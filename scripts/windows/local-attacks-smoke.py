@@ -17,7 +17,7 @@ locked directories run both ways. Whatever a case ends in, the filters of lockdo
 from the filtering engine directly, so the VM stays reachable: run it as a scheduled task, which goes
 on when lockdown cuts SSH. pipe-console-user and pipe-low-integrity need somebody signed in at the
 VM's screen, pipe-rdp somebody signed in over Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
-Needs installer-smoke.py, remote-access-smoke.py and what that lists with --files beside it.
+Needs pipe_flood.py, installer-smoke.py, remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import contextlib
@@ -28,6 +28,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +38,7 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 smoke = installer.smoke
 import tokens  # noqa: E402  Loading the smoke has checked that it is there.
+import pipe_flood  # noqa: E402
 
 Failure, Skip, expect, unblock = smoke.Failure, smoke.Skip, smoke.expect, smoke.unblock
 
@@ -47,6 +49,10 @@ TARGET = Path(r"C:\py\planted-target")
 LOCAL_PIPES, OVER_SMB = "\\\\.\\pipe\\", "\\\\127.0.0.1\\pipe\\"
 STATUS, LOGS = {"type": "status"}, {"type": "logs"}  # Reading the log needs the right to connect.
 STATUS_ONLY_LIMIT = 16 * 1024
+# How many connections the service gives one user, and how long a flood of them lasts.
+USER_SHARE, FLOOD_SECONDS = 8, 15
+# The desktop app gives up finding a free end of the pipe after about this long.
+ANSWER_LIMIT = 1.0
 REPARSE_POINT, ACCESS_DENIED = 0x400, 5
 # Everything a start could act on: lockdown, a session to offer, a phonebook, the log.
 PLANTED = {
@@ -189,6 +195,68 @@ def case_pipe_remote():
     got = ask(STATUS, path=smoke.PIPE.replace(LOCAL_PIPES, OVER_SMB))
     print(f"    over SMB: {got}")
     expect(got == "cannot open", f"a client over SMB got {got!r}")
+
+
+def timed(who):
+    """[(who, command, answer, seconds)] of a Status and a Disconnect by each caller in `who`. Without a
+    session a Disconnect changes nothing, and the service still asks its engine."""
+    found = []
+    for name, token in who:
+        for command in (STATUS, {"type": "disconnect", "sessionId": str(uuid.uuid4())}):
+            began = time.monotonic()
+            got = ask(command, token)
+            found.append((name, command["type"], got, time.monotonic() - began))
+    return found
+
+
+def flood_faults(answers, outcome):
+    """What was wrong: `answers` as from timed(), `outcome` as from pipe_flood.told()."""
+    wrong = [f"{who} got {got!r} for {command}" for who, command, got, _ in answers if got != "allowed"]
+    wrong += [f"{who} waited {seconds:.2f} s for {command}" for who, command, _, seconds in answers if seconds > ANSWER_LIMIT]
+    if outcome is None:
+        return [*wrong, "the flood did not run to its end"]
+    held, refused = outcome
+    if held != USER_SHARE:
+        wrong.append(f"the flooding user held {held} connections, expected {USER_SHARE}")
+    if not refused:
+        wrong.append("none of the flooding user's connections was refused")
+    return wrong
+
+
+def case_pipe_flood():
+    """While another user opens as many silent connections as it can, LocalSystem and the user at the
+    screen get their answers as fast as before."""
+    program, codes = Path(pipe_flood.__file__).resolve(), []
+    screen = tokens.console_session()
+    screen = tokens.session_user(screen) if screen is not None else None
+    who = [("LocalSystem", None), *([("the user at the screen", screen)] if screen else [])]
+
+    def show(when, answers):
+        for name, command in dict.fromkeys(entry[:2] for entry in answers):
+            took = sorted(seconds for *what, _, seconds in answers if what == [name, command])
+            print(f"    {when}, {name}, {command}: {len(took)} answers, median {took[len(took) // 2]:.3f} s, slowest {took[-1]:.3f} s")
+
+    with lab_token() as token, tokens.owned(screen) if screen else contextlib.nullcontext():
+        show("before", [entry for _ in range(10) for entry in timed(who)])
+        command = [sys.executable, "-I", str(program), smoke.PIPE, str(FLOOD_SECONDS)]
+        flood = threading.Thread(target=lambda: codes.append(tokens.run(token, command, program.parent, FLOOD_SECONDS + 30)))
+        flood.start()
+        answers = []
+        try:
+            time.sleep(2)  # Python has started by then, and the user holds their share.
+            while flood.is_alive():
+                answers += timed(who)
+                time.sleep(0.05)
+        finally:
+            flood.join()
+        show("during the flood", answers)
+        outcome = pipe_flood.told(codes[0]) if codes else None
+        print(f"    the flooding user (held at once, refused): {outcome}")
+        wrong = flood_faults(answers, outcome)
+        got = ask(STATUS, token)
+        if got != "allowed":
+            wrong.append(f"the flooding user got {got!r} for a status afterwards")
+        expect(not wrong, "; ".join(wrong[:10]))
 
 
 def running():
@@ -660,6 +728,7 @@ CASES = {
     "pipe-rdp": case_pipe_rdp,
     "pipe-anonymous": case_pipe_anonymous,
     "pipe-remote": case_pipe_remote,
+    "pipe-flood": case_pipe_flood,
     "pipe-squat": case_pipe_squat,
     "planted-directory": case_planted_directory,
     "planted-empty-locked": case_planted_empty_locked,

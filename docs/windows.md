@@ -22,7 +22,8 @@ Status reports every feature in `supportedFeatures` but `webSignIn`: OpenVPN [we
 
 - Pipe DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)`: interactive users get read/write data only, never `FILE_CREATE_PIPE_INSTANCE`. Only Administrators and LocalSystem can create pipes under `ProtectedPrefix\Administrators`, and the first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE`. Remote clients are rejected.
 - The caller's impersonation token is read after the 4-byte header. Networking commands: the active console user (`WTSQueryUserToken(WTSGetActiveConsoleSessionId())`, same session and SID) and LocalSystem. Low-integrity and AppContainer callers are refused. Others may read Status. The caller's code is not checked.
-- Limits: 16 request permits, 8 connections per SID, 4 kept for LocalSystem (`slots.rs`); header within 1 s, request within 5 s; 16 KiB body for Status-only callers.
+- The pipe is served on a thread of its own, and 4 instances always listen (`pipe_windows.rs`), so "busy" means that as many clients connected in the same moment. Windows gives the token only after a read, so until the header is there a connection counts for the user of the process that opened it, then for the token's; one whose process cannot be read is closed.
+- Limits: 16 connections served, 8 per SID, 4 kept for LocalSystem (`slots.rs`), so one ordinary user leaves at least 4 to the others; a connection over its share is closed before anything is read. Header within 1 s, request within 5 s; 16 KiB body for Status-only callers.
 
 ## Traffic guard (WFP)
 
@@ -164,7 +165,7 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run); the tunnel's permits gone before its adapter, with each engine.
 3. Names: learned routes across network changes (`gateway-change`, not yet run).
 4. DNS: OS DoH (`os-doh*`, not yet run with the block on the DNS Client service): whether its HTTPS sockets carry the service SID, and whether names always resolve while its lookups at the network's resolver are blocked; whether a program can make the service ask a reachable VPN's DNS server, which the guard permits it, for any name (`--probes` of `other-vpn-matrix.py`). The lab captures ports 53, 853, 5353 and 5355 on every adapter.
-5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
+5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting; a flood of connections ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
 6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`planted-*` in `local-attacks-smoke.py`): taking over locked directories by handle and `windows-restore-networking` with an unreadable store are not yet run.
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.

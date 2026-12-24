@@ -30,6 +30,7 @@ DELETE, WRITE_DAC, WRITE_OWNER = 0x10000, 0x40000, 0x80000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 NO_SESSION = 0xFFFFFFFF
 PIPE_BUSY = 231
+PIPE_INSTANCES = 20  # As the service's own: every end of a pipe must name the same number.
 
 
 class Busy(RuntimeError):
@@ -267,8 +268,8 @@ def open_pipe(path, level=IDENTIFICATION):
 
 
 def open_when_free(path, level=IDENTIFICATION, patience=10):
-    """open_pipe, once an end is free: the service listens on one at a time, which another program that
-    asks at the same moment may have. Python's own open() says only "[Errno 22]" then."""
+    """open_pipe, once an end is free: the service listens on a few at a time, which other programs that
+    ask at the same moment may have. Python's own open() says only "[Errno 22]" then."""
     deadline = time.monotonic() + patience
     while True:
         try:
@@ -292,7 +293,7 @@ def create_pipe(path, first=True, reject_remote=True):
     kernel.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR] + [wintypes.DWORD] * 6 + [ctypes.c_void_p]
     kernel.CreateNamedPipeW.restype = ctypes.c_void_p
     handle = kernel.CreateNamedPipeW(path, DUPLEX | (FIRST_INSTANCE if first else 0), REJECT_REMOTE if reject_remote else 0,
-                                     17, 4096, 4096, 0, None)
+                                     PIPE_INSTANCES, 4096, 4096, 0, None)
     check(handle != INVALID_HANDLE, f"creating {path}")
     return handle
 

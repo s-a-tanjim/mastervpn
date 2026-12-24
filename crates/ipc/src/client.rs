@@ -359,8 +359,9 @@ mod windows {
     }
 
     async fn open() -> Result<NamedPipeClient, ClientError> {
-        // Every instance can be busy for a moment while the server replaces
-        // one, or while its 16 requests are in flight.
+        // The server keeps several instances listening, but other clients can
+        // take them all in the same moment. Polled, as `WaitNamedPipeW` blocks
+        // its thread and reserves nothing.
         for _ in 0..20 {
             match open_once() {
                 Ok(client) => return Ok(client),

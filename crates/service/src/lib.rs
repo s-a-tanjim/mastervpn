@@ -54,6 +54,9 @@ mod openvpn_server;
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
 mod other_vpns;
+/// How the Windows pipe takes connections, tested on every host.
+#[cfg(any(windows, test))]
+mod pipe_windows;
 #[cfg(unix)]
 mod private_file;
 #[cfg(any(networked, test))]

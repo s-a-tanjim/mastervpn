@@ -4,9 +4,12 @@
 //! big-endian length, then UTF-8 JSON ([`mastervpn_ipc::frame`]). Limits match
 //! the Linux controller: requests are limited by what the controller accepts
 //! (16 KiB for Status-only, 2 MiB with networking) and to 16 KiB for a caller
-//! that may only read Status, at most 16 requests in flight (8 per user, 4
+//! that may only read Status, at most 16 connections served (8 per user, 4
 //! kept for LocalSystem, see [`crate::slots`]), one second for the length
 //! header and a five second deadline per connection.
+//!
+//! The pipe has a thread and a runtime of its own, so nothing the executors do
+//! keeps a client waiting for a listening instance.
 //!
 //! Pipe security:
 //!
@@ -23,8 +26,9 @@
 //! - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance: if anyone already
 //!   created the pipe, the service refuses to start instead of sharing the
 //!   name with a squatter.
-//! - Only [`MAX_ACTIVE`] + 1 instances exist: a connection is accepted only
-//!   while a request slot is free, so no caller can exhaust the instances.
+//! - At most [`MAX_INSTANCES`] instances exist, and [`crate::pipe_windows`]
+//!   keeps some of them listening: a connection over its user's share is closed
+//!   before anything is read, so no caller can exhaust the instances.
 //! - `PIPE_REJECT_REMOTE_CLIENTS`: no SMB access.
 //!
 //! Authorization happens per connection from the client's token
@@ -33,17 +37,29 @@
 
 use super::{
     PIPE_NAME,
-    authorization::{self, Decision, LOCAL_SYSTEM_SID},
+    authorization::{self, ConsoleFacts, Decision, LOCAL_SYSTEM_SID},
     identity,
 };
-use crate::{Controller, Peer, slots::Slots};
+use crate::{
+    Controller, Peer,
+    pipe_windows::{self, Instance, MAX_INSTANCES},
+    slots::{MAX_CLIENTS, Slot},
+};
 use mastervpn_ipc::{Request, frame};
-use std::{ffi::c_void, future::Future, io, pin::Pin, ptr, sync::Arc, time::Duration};
+use std::{
+    ffi::c_void,
+    future::Future,
+    io,
+    pin::Pin,
+    ptr,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
-    sync::{Semaphore, watch},
-    task::JoinSet,
+    runtime::{Builder, Runtime},
+    sync::{oneshot, watch},
 };
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -54,13 +70,13 @@ use windows_sys::Win32::{
 };
 
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
-const MAX_ACTIVE: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(5);
-/// The four-byte header must arrive within this: until then the caller is
-/// unidentified and its connection counts against no user.
+/// The four-byte header must arrive within this, so a silent client does not
+/// hold a slot for the whole request deadline.
 const HEADER_DEADLINE: Duration = Duration::from_secs(1);
-/// Between attempts to create the next listening instance.
-const CREATE_RETRY: Duration = Duration::from_millis(250);
+/// Windows' session manager must name the console user within this; otherwise
+/// the caller may only read Status.
+const CONSOLE_DEADLINE: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
     /// The decision for the connection whose request is being handled.
@@ -123,7 +139,7 @@ fn create(descriptor: &Descriptor, first: bool) -> io::Result<NamedPipeServer> {
         .pipe_mode(PipeMode::Byte)
         .access_inbound(true)
         .access_outbound(true)
-        .max_instances(MAX_ACTIVE + 1)
+        .max_instances(MAX_INSTANCES)
         .in_buffer_size(frame::MAX_STATUS_BYTES as u32)
         .out_buffer_size(frame::MAX_STATUS_BYTES as u32);
     // SAFETY: `attributes` and the descriptor it points to outlive the call.
@@ -135,89 +151,122 @@ fn create(descriptor: &Descriptor, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
+impl Instance for NamedPipeServer {
+    fn connected(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        self.connect()
+    }
+
+    fn caller(&self) -> io::Result<pipe_windows::Caller> {
+        let user = identity::connecting_user(self)?;
+        Ok(pipe_windows::Caller {
+            privileged: user == LOCAL_SYSTEM_SID,
+            user,
+        })
+    }
+}
+
+/// The pipe, on the thread that will serve it.
+pub struct Listener {
+    work: oneshot::Sender<Work>,
+    ended: oneshot::Receiver<()>,
+}
+
+struct Work {
+    controller: Arc<Controller>,
+    shutdown: watch::Receiver<bool>,
+}
+
 /// Create the first pipe instance. Call before reporting the service as
 /// running so that a squatted name is a start failure.
-pub fn bind() -> io::Result<(NamedPipeServer, Descriptor)> {
+pub fn bind() -> io::Result<Listener> {
+    let (bound, binding) = mpsc::sync_channel(1);
+    let (work, given) = oneshot::channel::<Work>();
+    let (served, ended) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("control-pipe".into())
+        .spawn(move || {
+            let (runtime, first, descriptor) = match bind_here() {
+                Ok(parts) => parts,
+                Err(error) => {
+                    let _ = bound.send(Err(error));
+                    return;
+                }
+            };
+            let _ = bound.send(Ok(()));
+            runtime.block_on(async {
+                if let Ok(work) = given.await {
+                    serve_here(work, first, &descriptor).await;
+                }
+            });
+            // Does not wait for a console lookup that hangs.
+            runtime.shutdown_background();
+            let _ = served.send(());
+        })?;
+    binding
+        .recv()
+        .map_err(|_| io::Error::other("The control pipe's thread ended before it began."))??;
+    Ok(Listener { work, ended })
+}
+
+fn bind_here() -> io::Result<(Runtime, NamedPipeServer, Descriptor)> {
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_CLIENTS)
+        .build()?;
     let descriptor = Descriptor::from_sddl(PIPE_SDDL)?;
-    let server = create(&descriptor, true)?;
-    Ok((server, descriptor))
+    let first = {
+        let _entered = runtime.enter();
+        create(&descriptor, true)?
+    };
+    Ok((runtime, first, descriptor))
 }
 
 /// Serves until `shutdown`, then ends every in-flight request and drops the
 /// controller, so the executor behind it can finish and reconcile.
 pub async fn serve(
     controller: Arc<Controller>,
-    (mut server, descriptor): (NamedPipeServer, Descriptor),
-    mut shutdown: watch::Receiver<bool>,
+    listener: Listener,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let active = Arc::new(Semaphore::new(MAX_ACTIVE));
-    let slots = Slots::default();
-    let mut tasks = JoinSet::new();
-    'serve: loop {
-        // Reap finished requests so the set stays small.
-        while tasks.try_join_next().is_some() {}
-        // Listen only while a request may start: the instances in use never
-        // exceed MAX_ACTIVE plus this listening one.
-        let permit = tokio::select! {
-            permit = active.clone().acquire_owned() => permit,
-            _ = shutdown.changed() => break,
-        };
-        let Ok(permit) = permit else { break };
-        let connected = tokio::select! {
-            connected = server.connect() => connected,
-            _ = shutdown.changed() => break,
-        };
-        // Replace the listening instance before serving the connected one. A
-        // failure must not end the service: retry until it succeeds.
-        let mut logged = false;
-        let next = loop {
-            match create(&descriptor, false) {
-                Ok(next) => break next,
-                Err(error) => {
-                    if !logged {
-                        crate::log_warn!(
-                            "request",
-                            "The next pipe instance could not be created; retrying: {error}"
-                        );
-                        logged = true;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(CREATE_RETRY) => {}
-                        _ = shutdown.changed() => break 'serve,
-                    }
-                }
-            }
-        };
-        let client = std::mem::replace(&mut server, next);
-        if connected.is_err() {
-            // A client that vanished between connect and accept (for example
-            // ERROR_NO_DATA) must not stop the server; drop that instance.
-            drop(client);
-            continue;
-        }
-        let controller = controller.clone();
-        let slots = slots.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            match tokio::time::timeout(DEADLINE, handle(&controller, &slots, client)).await {
-                Err(_) => {
-                    crate::log_warn!("request", "A request exceeded its five second deadline.");
-                }
-                Ok(Err(error)) => {
-                    crate::log_warn!("request", "A request ended without a reply: {error}");
-                }
-                Ok(Ok(())) => {}
-            }
-        });
-    }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    Ok(())
+    let work = Work {
+        controller,
+        shutdown,
+    };
+    let ended = || io::Error::other("The control pipe's thread ended unexpectedly.");
+    listener.work.send(work).map_err(|_| ended())?;
+    listener.ended.await.map_err(|_| ended())
 }
 
+async fn serve_here(work: Work, first: NamedPipeServer, descriptor: &Descriptor) {
+    let Work {
+        controller,
+        shutdown,
+    } = work;
+    pipe_windows::serve(
+        first,
+        || create(descriptor, false),
+        |pipe, slot| serve_connection(controller.clone(), slot, pipe),
+        shutdown,
+    )
+    .await;
+}
+
+async fn serve_connection(controller: Arc<Controller>, slot: Slot<String>, pipe: NamedPipeServer) {
+    match tokio::time::timeout(DEADLINE, handle(&controller, slot, pipe)).await {
+        Err(_) => {
+            crate::log_warn!("request", "A request exceeded its five second deadline.");
+        }
+        Ok(Err(error)) => {
+            crate::log_warn!("request", "A request ended without a reply: {error}");
+        }
+        Ok(Ok(())) => {}
+    }
+}
+
+/// `pipe` comes after `slot`, so it is closed first.
 async fn handle(
     controller: &Controller,
-    slots: &Slots<String>,
+    mut slot: Slot<String>,
     mut pipe: NamedPipeServer,
 ) -> Result<(), frame::FrameError> {
     let mut header = [0; 4];
@@ -230,11 +279,17 @@ async fn handle(
     let caller = identity::identify(&pipe)?;
     let user = caller.facts.user_sid.clone();
     let privileged = user == LOCAL_SYSTEM_SID;
-    // Over its user's share: close without reading, as the Linux server does.
-    let Some(_slot) = slots.take(user, privileged) else {
+    // The token decides whose connection this is, if a program opened the pipe
+    // while it impersonated somebody.
+    if !slot.hand_over(user, privileged) {
         return Ok(());
+    }
+    let console = if privileged {
+        None // Not asked about LocalSystem.
+    } else {
+        console().await
     };
-    let decision = authorization::decide(&caller.facts, identity::console().as_ref());
+    let decision = authorization::decide(&caller.facts, console.as_ref());
     if length > controller.request_limit()
         || (decision == Decision::StatusOnly && length > frame::MAX_STATUS_BYTES)
     {
@@ -269,4 +324,16 @@ async fn handle(
     let _ = pipe.read(&mut closed).await;
     let _ = pipe.disconnect();
     Ok(())
+}
+
+/// [`identity::console`] asks another process of Windows, which may be slow.
+async fn console() -> Option<ConsoleFacts> {
+    let lookup = tokio::task::spawn_blocking(identity::console);
+    match tokio::time::timeout(CONSOLE_DEADLINE, lookup).await {
+        Ok(found) => found.ok().flatten(),
+        Err(_) => {
+            crate::log_warn!("request", "Windows did not name the console user in time.");
+            None
+        }
+    }
 }

@@ -29,6 +29,7 @@ except ImportError:
 
 import anyconnect_cases as anyconnect
 import browser
+import pipe_flood
 import reach
 import sign_in_cases as sign_in
 import wfp
@@ -365,6 +366,73 @@ class Pipe(unittest.TestCase):
         with self.ends("end"), mock.patch.multiple(smoke.tokens, write=mock.Mock(), read=lambda *_: b"", close=mock.Mock()), \
                 self.assertRaisesRegex(RuntimeError, "end of stream"):
             smoke.request({"type": "status"})
+
+
+class PipeFlood(unittest.TestCase):
+    def flood(self, share, seconds=5):
+        """The flood against a service that serves `share` silent connections for a second each, closes
+        others at once, and has as many ends free each time as tokens.py says it listens on."""
+        clock, taken, refused, free, names = [0.0], {}, set(), [4], iter(range(1, 1_000_000))
+
+        def expire():
+            for pipe in [pipe for pipe, opened in taken.items() if clock[0] - opened >= 1]:
+                del taken[pipe]
+
+        def open_pipe(_):
+            expire()
+            if not free[0]:
+                raise Pipe.error(231)
+            free[0] -= 1
+            pipe = next(names)
+            if len(taken) < share:
+                taken[pipe] = clock[0]
+            else:
+                refused.add(pipe)
+            return pipe
+
+        def sleep(length):
+            clock[0] += length
+            free[0] = 4
+
+        def is_open(pipe):
+            expire()
+            return pipe in taken
+        with mock.patch.multiple(pipe_flood.tokens, open_pipe=open_pipe, close=lambda pipe: taken.pop(pipe, None)), \
+                mock.patch.object(pipe_flood, "is_open", is_open), \
+                mock.patch.object(pipe_flood, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)):
+            return pipe_flood.flood("pipe", seconds), len(refused), len(taken)
+
+    def test_what_a_flood_holds_and_what_is_refused(self):
+        (held, seen), refused, left = self.flood(attacks.USER_SHARE)
+        self.assertEqual((held, left), (attacks.USER_SHARE, 0))
+        self.assertGreater(seen, 100)
+        self.assertLessEqual(refused - seen, 4)
+        # Without a share it holds all it wants.
+        (held, seen), *_ = self.flood(1000)
+        self.assertEqual((held, seen), (pipe_flood.WANTED, 0))
+
+    def test_the_exit_status(self):
+        for outcome in ((8, 0), (8, 1234), (0, 0), (32, 9_999)):
+            self.assertEqual(pipe_flood.told(pipe_flood.status(*outcome)), outcome)
+        self.assertEqual(pipe_flood.told(pipe_flood.status(8, 123_456)), (8, 9_999))
+        for other in (None, 0, 1, 2, 0xC0000005):
+            self.assertIsNone(pipe_flood.told(other))
+
+    def test_faults(self):
+        fine = [("LocalSystem", "status", "allowed", 0.01), ("LocalSystem", "disconnect", "allowed", 0.02)]
+        self.assertEqual(attacks.flood_faults(fine, (8, 500)), [])
+        self.assertEqual(len(attacks.flood_faults([("x", "status", "no answer", 0.1), ("x", "status", "allowed", 1.5)], (8, 1))), 2)
+        for outcome, said in ((None, "did not run"), ((16, 5), "held 16"), ((8, 0), "none of")):
+            self.assertRegex(" ".join(attacks.flood_faults(fine, outcome)), said)
+
+    def test_the_service_agrees(self):
+        source = HERE.parents[1] / "crates/service/src"
+        slots, pipe = (source / "slots.rs").read_text(), (source / "pipe_windows.rs").read_text()
+
+        def number(name, text):
+            return int(re.search(rf"const {name}: usize = (\d+);", text)[1])
+        self.assertEqual(number("PER_USER", slots), attacks.USER_SHARE)
+        self.assertEqual(number("MAX_CLIENTS", slots) + number("LISTENING", pipe), attacks.tokens.PIPE_INSTANCES)
 
 
 class AfterKill(unittest.TestCase):

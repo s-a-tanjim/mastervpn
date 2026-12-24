@@ -7,9 +7,14 @@
 //! four-byte length header, then calls [`identify`], and decides before it
 //! reads the body.
 //!
+//! Until then a connection counts for the user of the process that opened it
+//! ([`connecting_user`]), which Windows tells at once. That decides only whose
+//! share it takes, never what it may do: the process ID could be another
+//! process' by now, and a service can open the pipe while it impersonates.
+//!
 //! The authoritative identity is the client's **impersonation token**, which
 //! the kernel binds to the client end of this pipe instance. The client PID
-//! from `GetNamedPipeClientProcessId` is recorded for logs and for
+//! from `GetNamedPipeClientProcessId` is otherwise recorded for logs and for
 //! [`crate::Peer::pid`] only; a PID is not an identity on Windows either.
 //!
 //! Clients must open the pipe with at least `SECURITY_IDENTIFICATION`
@@ -29,7 +34,10 @@ use windows_sys::Win32::{
     System::{
         Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient},
         RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
-        Threading::{GetCurrentThread, OpenThreadToken},
+        Threading::{
+            GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
 
@@ -73,12 +81,8 @@ impl Drop for Impersonation {
 /// thread that will not be preempted by other tasks between impersonation and
 /// revert: this function is synchronous and does both before returning.
 pub fn identify(pipe: &impl AsRawHandle) -> io::Result<Caller> {
+    let pid = client_process(pipe)?;
     let pipe = pipe.as_raw_handle() as HANDLE;
-    let mut pid = 0;
-    // SAFETY: `pipe` is a live server handle borrowed for this call.
-    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
     let token = {
         // SAFETY: `pipe` is a connected server end from which a header was read.
         if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
@@ -106,6 +110,34 @@ pub fn identify(pipe: &impl AsRawHandle) -> io::Result<Caller> {
         pid,
         rid: user.rid,
     })
+}
+
+/// The process that opened the client end.
+fn client_process(pipe: &impl AsRawHandle) -> io::Result<u32> {
+    let mut pid = 0;
+    // SAFETY: a live server handle borrowed for this call; the out-pointer is valid.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
+}
+
+/// The user SID, as text, of the process that opened the client end. Works
+/// before the client has written anything. Local calls that wait for nothing.
+pub fn connecting_user(pipe: &impl AsRawHandle) -> io::Result<String> {
+    let pid = client_process(pipe)?;
+    // SAFETY: plain Win32 call; the result is checked.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = Handle(process);
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: a live process handle; the out-pointer is valid.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(token_user(&Handle(token))?.text)
 }
 
 /// The user at the active console session. Requires `SE_TCB_NAME`, which

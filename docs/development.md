@@ -183,7 +183,7 @@ sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --p
 sudo scripts/linux/lab-headscale.py down
 ```
 
-On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. `--probes` tries a copy of a program named `tailscaled.exe`, a dialled RAS connection and ways to a kept VPN's DNS servers.
+On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. [`other-vpn-server.py`](../scripts/linux/other-vpn-server.py) runs the servers on the lab server VM and writes the one file from which [`other-vpn-lab.py`](../scripts/windows/other-vpn-lab.py) installs WireGuard and Tailscale in the Windows VM and makes the lab files; `down` of each undoes it. `--probes` tries a copy of a program named `tailscaled.exe`, a dialled RAS connection and ways to a kept VPN's DNS servers.
 
 The `suspend` case sleeps for a minute only after the kernel's suspend test (`/sys/power/pm_test`) showed that the clock's alarm wakes the VM; elsewhere it prints SKIP.
 
@@ -230,7 +230,7 @@ Changes to these need the platform's other smokes too, since every session uses 
 | Changed | Rerun |
 | --- | --- |
 | WFP filters or weights, name resolution rules, web sign-in (`windows/wfp.rs`, `windows/name_rules.rs`, `windows/sign_in.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; [`boot-smoke.py`](../scripts/windows/boot-smoke.py), every kind |
-| Pipe, authorization, data directory (`windows/pipe.rs`, `windows/identity.rs`, `windows/authorization.rs`, `windows/store.rs`) | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), then its `planted-*` cases with `--msi` |
+| Pipe, authorization, data directory (`windows/pipe.rs`, `pipe_windows.rs`, `slots.rs`, `windows/identity.rs`, `windows/authorization.rs`, `windows/store.rs`) | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), then its `planted-*` cases with `--msi` |
 | Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
 | pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
 | IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
