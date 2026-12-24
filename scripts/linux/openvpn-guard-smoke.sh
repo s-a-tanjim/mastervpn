@@ -7,16 +7,16 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 if [[ ${1:-} == --help ]]; then
   printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-guard-smoke.sh [path/to/openvpn_guard_lab]' \
     'Build experiments/openvpn with Rust tests enabled first. Use a disposable Linux VM.' \
-    'Requires nftables, iproute2, util-linux, procps, coreutils and Python 3.' \
-    'Creates fresh network/mount namespaces and private /run before any mutation.' \
+    'Requires nftables, iproute2, util-linux, procps, coreutils, dbus, systemd-resolved and Python 3.' \
+    'Creates fresh network/mount namespaces, private /run and /etc, and a private system bus and resolver before any mutation.' \
     'Checks real socket approval after host policy verification, then joined cleanup; no VPN handshake.'
   exit 0
 fi
 python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
-for tool in unshare mount readlink timeout python3 nft ip sysctl; do
-  command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"
-done
+root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
+. "$root/scripts/linux/lab-namespace.sh"
+lab_require_tools readlink timeout python3
 if [[ ${1:-} != --isolated ]]; then
   [[ $# -le 1 ]] || fail 'Unexpected arguments. See --help.'
   binary=$(readlink -f -- "${1:-target/openvpn/openvpn_guard_lab}")
@@ -29,12 +29,15 @@ fi
 [[ $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] || fail 'Network namespace isolation failed.'
 [[ $(readlink /proc/self/ns/mnt) != "$3" && $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] || fail 'Mount namespace isolation failed.'
 binary=$4
-root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
-mount --make-rprivate /
-mount -t tmpfs -o mode=0755,nosuid,nodev,noexec mastervpn-openvpn-lab /run
 # These settings are private to the newly created network namespace.
 sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lo.rp_filter=0
-trap '"$binary" --recover --owner 1000 >/dev/null 2>&1 || true' EXIT
+trap lab_inner_down EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ip link set lo up
+# The guard names the user systemd-resolved runs as, which it reads from the bus.
+lab_private_up mastervpn-openvpn-lab
+trap '"$binary" --recover --owner 1000 >/dev/null 2>&1 || true; lab_inner_down' EXIT
 python3 - "$binary" "$root" <<'PY'
 import json, pathlib, subprocess, sys, uuid
 binary, root = sys.argv[1], pathlib.Path(sys.argv[2])

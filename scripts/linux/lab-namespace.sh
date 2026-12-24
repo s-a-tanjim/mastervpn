@@ -5,7 +5,9 @@
 #   lab_inner_up/lab_inner_down: run inside that namespace and a private mount
 #     namespace; gives the controller its own /run, /etc, system bus and
 #     systemd-resolved, with lan0 as the only uplink.
-# Callers define fail() and run the inner stage through lab_enter.
+# A launcher without an uplink makes both namespaces itself and calls
+# lab_private_up/lab_inner_down. Callers define fail() and run the inner stage
+# through lab_enter.
 
 lab_upstream_dns() {
   # The approved bootstrap lookup uses the VM's own upstream resolver.
@@ -70,9 +72,11 @@ lab_enter() {
 
 lab_mount_owned() { mount "$@"; lab_mounts+=("${!#}"); }
 
-# lab_inner_up NAME UPSTREAM_DNS: sets lab_workdir under the private /run.
-lab_inner_up() {
-  local name=$1 upstream=$2
+# lab_private_up NAME: a private /run, /etc, system bus and systemd-resolved for
+# the network namespace this runs in, whose lo must be up. Sets lab_workdir under
+# /run. lab_inner_down undoes it.
+lab_private_up() {
+  local name=$1
   [[ $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] || fail 'Network namespace isolation failed.'
   [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] || fail 'Mount namespace isolation failed.'
   lab_mounts=()
@@ -149,6 +153,12 @@ BUS
     sleep 0.1
   done
   [[ $ready == true ]] || fail 'The private resolver did not become ready.'
+}
+
+# lab_inner_up NAME UPSTREAM_DNS: lab_private_up, with lan0 as the resolver's uplink.
+lab_inner_up() {
+  local name=$1 upstream=$2
+  lab_private_up "$name"
   resolvectl dns lan0 "$upstream"
   resolvectl default-route lan0 yes
 }
