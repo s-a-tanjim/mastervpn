@@ -4,7 +4,8 @@
 # except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and, while the router is on, the
 # default routes. It uses only documentation ranges.
 #
-#   remote-access-peer.sh up      start the servers (state in /var/tmp/ra-peer)
+#   remote-access-peer.sh up      start the servers (state in /var/tmp/ra-peer); one that does not
+#                                 start fails it, and everything is taken down again
 #   remote-access-peer.sh down    stop them and remove every namespace and link
 #   remote-access-peer.sh outage on|off   the VPN servers go silent; the "internet" stays up
 #   remote-access-peer.sh nat on|off      the servers see the client as behind a NAT router
@@ -34,7 +35,9 @@
 # and a page through a tunnel shows the client's address in a tunnel pool. A second OpenVPN
 # server there asks for a web sign-in; its page is on 203.0.113.20, and a site that no profile
 # lists on 203.0.113.21, both also addresses of the server. AnyConnect's servers run too, over IPv4
-# alone; the page of their browser sign-in, login.lab.test, is on 203.0.113.10.
+# alone; the page of their browser sign-in, login.lab.test, is on 203.0.113.10. The package ocserv
+# starts a server of its own and brings dnsmasq, which take ports 443 and 53. Before `up`:
+#   systemctl disable --now ocserv.service ocserv.socket dnsmasq.service
 #
 # Topology (client is the VM's main namespace):
 #   main --ra0/ra1-- rasrv (VPN servers, 172.31.1.2; "inside": 10.200.0.2 HTTP+DNS)
@@ -107,6 +110,14 @@ kill_tree() {
   local child
   for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
   kill "$1" 2>/dev/null || true
+}
+
+# Ends `up`, which then takes down what it started: the log goes too, so its end is shown.
+failed() {
+  local service=$1 message=$2
+  echo "$message; the end of its log:" >&2
+  tail -n 15 "$dir/$service.log" >&2 || true
+  exit 1
 }
 
 # SSTP: sstp-peer.py on TCP 443, and on 4431 to 4434 the servers a
@@ -247,6 +258,14 @@ CONF
   (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & echo $! > "$dir/sso-page.pid")
 }
 
+openvpn_ready() {
+  for _ in $(seq 30); do
+    ! grep -q 'Initialization Sequence Completed' "$dir/$1.log" 2>/dev/null || return 0
+    sleep 1
+  done
+  failed "$1" "$1 did not start"
+}
+
 # An OpenVPN server on UDP 1195, pool 10.205.1.0/24, that holds each client until its user has
 # signed in at a page; any name and password will do. openvpn-sign-in-peer.py decides over its
 # management socket, and serves the pages. VM mode only: on Linux, openvpn-session-smoke.py has its own.
@@ -285,7 +304,7 @@ log $dir/openvpn-sign-in.log
 verb 3
 OVPN
   openvpn --config "$dir/openvpn-sign-in.conf" --daemon
-  for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn-sign-in.log" 2>/dev/null && break; sleep 1; done
+  openvpn_ready openvpn-sign-in
   ip route replace 10.205.1.0/24 dev ovpn1 src 10.200.0.2
   (python3 "$here/openvpn-sign-in-peer.py" "$dir" serve > "$dir/sign-in.log" 2>&1 < /dev/null & echo $! > "$dir/sign-in.pid")
   sed 's/^\(remote .*\) 1194$/\1 1195/' "$dir/openvpn-client.ovpn" > "$dir/openvpn-sign-in.ovpn"
@@ -316,16 +335,19 @@ up() {
   for file in "${own_files[@]}"; do
     [[ -f $here/$file ]] || { echo "$here lacks $file: copy every file that '$0 files' lists" >&2; exit 1; }
   done
-  # The package's own server takes port 443, which the lab's namespace hides.
+  # The package's own server takes port 443, and the dnsmasq it brings port 53. The lab's namespaces hide both.
   if [[ $mode != ns ]]; then
     for unit in ocserv.service ocserv.socket; do
       ! systemctl is-active --quiet "$unit" ||
         { echo "$unit holds port 443: systemctl disable --now ocserv.service ocserv.socket" >&2; exit 1; }
     done
+    ! systemctl is-active --quiet dnsmasq.service ||
+      { echo "dnsmasq.service holds port 53: systemctl disable --now dnsmasq.service" >&2; exit 1; }
   fi
   [[ -e $dir ]] && { echo "already up ($dir exists); run down first" >&2; exit 1; }
   # Any user can make names in /var/tmp: this fails if there is one, even a dangling link.
   mkdir -m 0755 -- "$dir"
+  trap down EXIT
   install -d -m 0755 "$dir/swanctl/x509" "$dir/swanctl/x509ca" "$dir/swanctl/private" "$dir/www"
   modprobe ppp_mppe 2>/dev/null || true
   modprobe ppp_generic pppoe 2>/dev/null || true
@@ -591,9 +613,9 @@ secrets {
 }
 CONF
   (cd "$dir" && STRONGSWAN_CONF="$dir/strongswan.conf" SWANCTL_DIR="$dir/swanctl" \
-    in_srv env STRONGSWAN_CONF="$dir/strongswan.conf" /usr/sbin/charon-systemd > "$dir/charon.out" 2>&1 < /dev/null & echo $! > "$dir/charon.pid")
+    in_srv env STRONGSWAN_CONF="$dir/strongswan.conf" /usr/sbin/charon-systemd > "$dir/charon.log" 2>&1 < /dev/null & echo $! > "$dir/charon.pid")
   for _ in $(seq 50); do [[ -S $dir/charon.vici ]] && break; sleep 0.2; done
-  [[ -S $dir/charon.vici ]] || { echo 'charon did not start'; cat "$dir/charon.out"; exit 1; }
+  [[ -S $dir/charon.vici ]] || failed charon 'charon did not start'
   in_srv env SWANCTL_DIR="$dir/swanctl" swanctl --load-all --uri "unix://$dir/charon.vici"
 
   # xl2tpd (behind the IKEv1 transport SA) and pptpd.
@@ -637,19 +659,19 @@ name = lab
 pppoptfile = $dir/options.ppp
 length bit = yes
 CONF
-    (in_srv xl2tpd -D -c "$dir/$name.conf" -C "$dir/$name-control" -p "$dir/$name.pid" > "$dir/$name.log" 2>&1 < /dev/null &)
+    (in_srv xl2tpd -D -c "$dir/$name.conf" -C "$dir/$name-control" -p "$dir/$name-own.pid" > "$dir/$name.log" 2>&1 < /dev/null & echo $! > "$dir/$name.pid")
     first=$((first + 20))
   done
   cat > "$dir/pptpd.conf" <<CONF
 option $dir/options.pptpd
 localip 10.200.0.2
 remoteip 10.203.0.100-110
-pidfile $dir/pptpd.pid
+pidfile $dir/pptpd-own.pid
 CONF
   # pppd reads its secrets from /etc/ppp/chap-secrets.
   cp -a /etc/ppp/chap-secrets "$dir/chap-secrets.orig" 2>/dev/null || true
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
-  (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd.pid" > "$dir/pptpd.log" 2>&1 < /dev/null &)
+  (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd-own.pid" > "$dir/pptpd.log" 2>&1 < /dev/null & echo $! > "$dir/pptpd.pid")
   sstp_server
   if command -v ocserv >/dev/null; then anyconnect_servers; else echo 'no ocserv is installed: the lab has no AnyConnect server' >&2; fi
   sleep 1
@@ -736,7 +758,7 @@ push "dhcp-option DOMAIN corp.mastervpn.test"
 OVPN
     fi
     in_srv openvpn --config "$dir/openvpn.conf" --daemon
-    for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn.log" 2>/dev/null && break; sleep 1; done
+    openvpn_ready openvpn
     in_srv ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
     # Ahead of the route the address of ovpn0 brings (metric 256), which IPv6 keeps beside this one.
     [[ $mode != ns ]] || in_srv ip -6 route replace fdc0:205::/64 dev ovpn0 src fdc0:200::2 metric 100
@@ -745,31 +767,65 @@ OVPN
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
     if [[ $mode != ns ]]; then sign_in_server; fi
   fi
-  pages_answer
+  servers_listen
+  trap - EXIT
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
 }
 
-# Waits until every page and DNS server that `up` started takes connections.
-pages_answer() {
-  local deadline=$((SECONDS + 60)) place address port
-  while read -r place address port; do
-    until "$place" timeout 1 bash -c ': < "/dev/tcp/$1/$2"' _ "$address" "$port" < /dev/null 2>/dev/null; do
-      (( SECONDS < deadline )) || { echo "the lab's server on $address port $port does not answer; see the logs in $dir" >&2; exit 1; }
+# Whether the service itself has the port: another program that took it would answer there too.
+holds_port() {
+  local service=$1 place=$2 protocol=$3 port=$4 address=${5:-} pid sockets
+  [[ -s $dir/$service.pid ]] || return 1
+  sockets=$("$place" ss -Hlnp "--$protocol" "sport = :$port${address:+ and src $address}")
+  pid=$(cat "$dir/$service.pid")
+  for pid in "$pid" $(pgrep -P "$pid"); do
+    [[ $sockets != *"pid=$pid,"* ]] || return 0
+  done
+  return 1
+}
+
+# Waits until every server that `up` started listens on its ports.
+servers_listen() {
+  local deadline=$((SECONDS + 60)) service place protocol port address
+  while read -r service place protocol port address; do
+    until holds_port "$service" "$place" "$protocol" "$port" "$address"; do
+      if (( SECONDS >= deadline )) || { [[ -s $dir/$service.pid ]] && ! kill -0 "$(cat "$dir/$service.pid")" 2>/dev/null; }; then
+        failed "$service" "$service does not listen on $protocol port $port${address:+ of $address}"
+      fi
       sleep 0.2
     done
-  done < <(
-    echo in_srv 10.200.0.2 8080
-    echo in_srv 10.200.0.2 53
-    echo in_net 203.0.113.10 80
-    if [[ $mode == ns ]]; then
-      echo in_srv fdc0:200::2 8080
-      echo in_net 2001:db8:113::10 80
-      echo in_net 172.31.3.2 53
-    fi
-    # The page of the browser sign-in.
-    if [[ -f $dir/sso-page.pid ]]; then echo in_net 203.0.113.10 443; fi
-    if [[ -f $dir/sign-in.pid ]]; then echo in_srv "$page_ip" 443; echo in_srv "$other_ip" 443; fi
-  )
+  done < <(listeners)
+}
+
+# Each server's name (of its pid file and log), where it runs, protocol, port, and the address if it has one of its own.
+listeners() {
+  local port config
+  echo inside in_srv tcp 8080 10.200.0.2
+  printf 'dns in_srv %s 53\n' udp tcp
+  echo echo in_net tcp 80 203.0.113.10
+  if [[ $mode == ns ]]; then
+    echo inside6 in_srv tcp 8080 '[fdc0:200::2]'
+    echo echo in_net tcp 80 '[2001:db8:113::10]'
+    printf 'network-dns in_net %s 53\n' udp tcp
+  fi
+  printf 'charon in_srv udp %s\n' 500 4500
+  echo "xl2tpd in_srv udp 1701 $server_ip"
+  echo "xl2tpd-far in_srv udp 1701 $far_ip"
+  echo pptpd in_srv tcp 1723
+  printf 'sstp in_srv tcp %s\n' 443 4431 4432 4433 4434
+  if [[ -d $dir/ocserv ]]; then
+    for config in "$dir"/ocserv/*.conf; do
+      port=$(sed -n 's/^tcp-port = //p' "$config")
+      echo "ocserv/$(basename "$config" .conf) in_srv tcp $port"
+    done
+    printf 'sso-vpn in_srv tcp %s\n' 4447 4448 4450 4452
+    echo sso-page in_net tcp 443 203.0.113.10
+  fi
+  if [[ -f $dir/openvpn.conf ]]; then echo openvpn in_srv udp 1194; fi
+  if [[ -f $dir/sign-in.pid ]]; then
+    echo openvpn-sign-in in_srv udp 1195
+    for port in 443 80; do printf "sign-in in_srv tcp $port %s\n" "$page_ip" "$other_ip"; done
+  fi
 }
 
 # pptpd starts a pppd with these options for each call.

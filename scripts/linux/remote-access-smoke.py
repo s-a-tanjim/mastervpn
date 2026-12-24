@@ -331,7 +331,7 @@ def keep_evidence(case):
     probes = [f"curl -sS -m 3 {INTERNET}", "ping -n -c 2 -W 1 10.200.0.2"]
     if "rasrv" in servers:
         probes.append("ip netns exec rasrv ping -n -c 2 -W 1 172.31.1.1")
-    path = lab_evidence.save(case, [None, *servers], probes, [*sorted(PEER.glob("*.log")), PEER / "charon.out"])
+    path = lab_evidence.save(case, [None, *servers], probes, sorted(PEER.glob("*.log")))
     print(f"    the lab at that moment: {path}")
 
 
