@@ -651,6 +651,52 @@ class AfterKill(unittest.TestCase):
             self.watch([0] * 100, ["ERR"] * 100)
 
 
+class Relay(unittest.TestCase):
+    """The case against a service that says `states`, one a second, the last for good: (phase, protection)."""
+
+    def relay(self, *states, direct=True, leaks=False, refusals=("0", "1")):
+        clock, connected_at, fetched = [0.0], [], []
+
+        def status():
+            phase, protection = states[min(int(clock[0] - connected_at[0]), len(states) - 1)]
+            return {"phase": phase, "protection": protection, "failure": None, "retryCount": 0}
+
+        def fetch(*_):
+            if not connected_at:
+                return "hello through remote access" if direct else "ERR timed out"
+            now = status()
+            fetched.append(now["phase"])
+            return "hello through remote access" if leaks or now["protection"] == "off" else "ERR blocked"
+        with mock.patch.multiple(smoke, status=status, fetch=fetch, sstp=mock.Mock(), server=mock.Mock(side_effect=refusals),
+                                 connect=lambda *_, **__: connected_at.append(clock[0]), disconnect=mock.Mock(), leftovers=list,
+                                 time=types.SimpleNamespace(time=lambda: clock[0], strftime=lambda _: "",
+                                                            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            smoke.case_relay("sstp")
+        return fetched
+
+    def test_the_page_is_asked_for_only_behind_the_guard(self):
+        fetched = self.relay(*[("preparing", "off")] * 3, *[("authenticating", "blocking")] * 5, ("failed", "blocking"))
+        self.assertEqual(len(fetched), 30)
+        self.assertNotIn("preparing", fetched)
+
+    def test_what_fails(self):
+        guarded = ("authenticating", "blocking")
+        for states, options, said in (
+                ([guarded], {"direct": False}, "not reachable without a tunnel"),
+                ([("failed", "off")], {}, "no blocking guard: phase failed"),
+                ([("connected", "enforcing")], {}, "no blocking guard: phase connected"),
+                ([guarded], {"leaks": True}, "came through the relay"),
+                ([guarded, ("preparing", "off")], {}, "came through the relay"),
+                ([guarded], {"refusals": ("1", "1")}, "never refused")):
+            with self.subTest(said=said, states=states), self.assertRaisesRegex(smoke.Failure, said):
+                self.relay(*states, **options)
+
+    def test_a_guard_that_never_comes_up_ends_the_wait(self):
+        with self.assertRaisesRegex(RuntimeError, "timed out waiting for .*'preparing', 'off'"):
+            self.relay(("preparing", "off"))
+
+
 NOTHING_RUNS = mock.patch.object(subprocess, "run", side_effect=AssertionError("a command of this computer"))
 
 

@@ -1170,7 +1170,13 @@ def case_relay(case):
     log = "/var/tmp/ra-peer/sstp.log"
     refused = f"grep -c 'crypto binding refused: wrong MAC' {log} || true"
     before = int(server(refused).strip())
+    page = fetch(INSIDE)
+    expect(page == "hello through remote access", f"the inside page is not reachable without a tunnel before the session: {page}")
     connect(case, ["10.200.0.0/24"], source=sstp(SSTP_RELAY))
+    # Until the guard is up the page is still reachable without a tunnel. The session authenticates only behind it.
+    current = wait({"authenticating", "connected", "failed", "disconnected"}, 60)
+    expect(current["protection"] == "blocking",
+           f"no blocking guard: phase {current['phase']} protection {current['protection']} failure {current['failure']}")
     deadline = time.time() + 30
     while time.time() < deadline:
         page = fetch(INSIDE, 3)
