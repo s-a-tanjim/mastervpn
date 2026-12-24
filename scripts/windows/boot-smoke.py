@@ -11,7 +11,9 @@ installed and nothing connected. The lab arguments are that script's.
 
 `crash` needs one run. The others need two, with the host between them: `arm` turns lockdown on,
 connects a full tunnel, kills the service so that a failed session holds its guard, writes
-C:\\py\\boot-state.json and shuts down.
+C:\\py\\boot-state.json and shuts down. It also makes the lab's default route a persistent one that
+wins, without which the lab server would see nothing after the boot whatever left; `after-boot` and
+`clean` put the route back as it was.
 
     restart  Windows restarts by itself.
     fast     A shutdown as from the Start menu (shutdown /s /hybrid). Start the VM from the host
@@ -20,6 +22,8 @@ C:\\py\\boot-state.json and shuts down.
              VBoxManage controlvm win-test reset
 
 The lab server records what reaches it from this computer all the while. Prints PASS, FAIL or SKIP.
+After a failure the run ends the session and lockdown, without the service if need be, so the VM stays
+reachable: run it as a scheduled task, which goes on when lockdown cuts SSH.
 Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
@@ -38,6 +42,8 @@ Failure, Skip, expect, powershell = smoke.Failure, smoke.Skip, smoke.expect, smo
 GUARD, LOCKDOWN, own_filters = smoke.GUARD_PROVIDER, smoke.LOCKDOWN_PROVIDER, smoke.own_filters
 
 STATE = Path(r"C:\py\boot-state.json")
+# The lab's default route as it was before `arm`.
+ROUTE = Path(r"C:\py\boot-route.json")
 RECORD = "/run/ra-boot.txt"
 # Kernel-Boot's event 27 says how Windows started.
 BOOT_TYPES = {0: "full", 1: "fast"}
@@ -68,6 +74,66 @@ def load(text, booted):
     if booted <= state["armed"]:
         raise ValueError("the computer has not been started since `arm`")
     return state
+
+
+def default_routes(text):
+    """{(card, gateway): (route metric, interface metric)} of `CARD|GATEWAY|METRIC|METRIC` lines."""
+    found = {}
+    for line in text.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 4 and parts[2].isdigit():
+            found[parts[0], parts[1]] = int(parts[2]), int(parts[3] or 0)
+    return found
+
+
+def wins(routes, route):
+    """Whether Windows prefers `route` to every other default route: the lowest sum of metrics."""
+    return route in routes and all(sum(routes[route]) < sum(metrics) for other, metrics in routes.items() if other != route)
+
+
+def lab_route():
+    return smoke.LAB_CARD, smoke.LAB_GATEWAY
+
+
+def routes(store):
+    return default_routes(powershell(f"Get-NetRoute -DestinationPrefix 0.0.0.0/0 -PolicyStore {store} -ErrorAction SilentlyContinue | "
+                                     "ForEach-Object { \"$($_.InterfaceAlias)|$($_.NextHop)|$($_.RouteMetric)|$($_.InterfaceMetric)\" }"))
+
+
+def route_command(action, *more):
+    card, gateway = lab_route()
+    index = powershell(f"(Get-NetAdapter -Name '{card}').ifIndex").strip()
+    expect(index.isdigit(), f"no adapter {card!r}: {index[:200]}")
+    return smoke.run_status("route", *action, "0.0.0.0", "mask", "0.0.0.0", gateway, *more, "if", index)
+
+
+def keep_route():
+    """Makes the lab's default route persistent, with a metric that wins after the boot too."""
+    route = lab_route()
+    if not ROUTE.exists():
+        was = {store: routes(store).get(route, (None,))[0] for store in ("ActiveStore", "PersistentStore")}
+        ROUTE.write_text(json.dumps(was))
+    # A route that is there already cannot be added.
+    route_command(["delete"])
+    # New-NetRoute's persistent route comes back with metric 256.
+    code, text = route_command(["-p", "add"], "metric", "1")
+    active, kept = routes("ActiveStore"), routes("PersistentStore")
+    expect(code == 0 and route in kept, f"the lab's default route is not persistent: {text.strip()[:200]}; persistent: {kept}")
+    expect(wins(active, route), f"the default route of {route[0]} does not win, so the lab server would see nothing: {active}")
+
+
+def put_route_back():
+    if not ROUTE.exists():
+        return
+    (card, gateway), was = lab_route(), json.loads(ROUTE.read_text())
+    route_command(["delete"])
+    for store, metric in was.items():
+        if metric is not None:
+            powershell(f"New-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{card}' -NextHop {gateway} "
+                       f"-RouteMetric {metric} -PolicyStore {store} | Out-Null")
+    now = {store: routes(store).get((card, gateway), (None,))[0] for store in was}
+    expect(now == was, f"the metrics of the lab's default route were {was} and are {now}")
+    ROUTE.unlink()
 
 
 def controller():
@@ -114,11 +180,14 @@ def failed_session(protocol):
         page = smoke.fetch(smoke.INTERNET, 2)
         expect(page.startswith(("ERR", smoke.TUNNEL_PREFIX[protocol])), f"traffic left after the kill: {page!r}")
     now = answering()
-    connection = now["connection"]
-    expect(connection["phase"] == "failed" and connection["protection"] == "blocking",
-           f"after the kill: {connection['phase']}, {connection['protection']}")
+    smoke.recovered(now["connection"])
     expect(now["lockdown"]["enforced"], "lockdown is not enforced after the kill")
-    print(f"    after the kill: failed and blocking; filters (persistent, other): {found}")
+    found = own_filters()
+    expect(sum(found[GUARD]) and found[LOCKDOWN][0], f"filters once the service runs again: {found}")
+    # A RAS connection outlives the service.
+    page = smoke.fetch(smoke.INTERNET, 4)
+    expect(page.startswith(("ERR", smoke.TUNNEL_PREFIX[protocol])), f"traffic left once the service runs again: {page!r}")
+    print(f"    after the kill: the session is offered to Disconnect; filters (persistent, other): {found}")
 
 
 def finish():
@@ -154,11 +223,14 @@ def arm(how, protocol):
             raise Skip(f"this VM cannot hibernate, so Windows has no Fast Startup here: {text.strip()[:200]}")
         smoke.run("reg", "add", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
                   "/v", "HiberbootEnabled", "/t", "REG_DWORD", "/d", "1", "/f")
+    keep_route()
     failed_session(protocol)
     # Everything this computer sends beyond the lab network; lockdown lets nothing of it through.
     smoke.server("sudo systemctl stop ra-boot 2>/dev/null; sudo systemd-run --quiet --unit=ra-boot sh -c "
                  "\"timeout 3600 tcpdump -tt -nn -l -i enp0s8 'src host 172.31.1.1 and not dst net 172.31.1.0/24 "
                  f"and not multicast and not broadcast' > {RECORD} 2>/dev/null\"")
+    time.sleep(2)
+    recording("before the shutdown")
     STATE.write_text(json.dumps({"how": how, "protocol": protocol, "armed": time.time()}))
     print(f"ARMED {how}. After the boot: boot-smoke.py after-boot", flush=True)
     if how == "reset":
@@ -166,6 +238,11 @@ def arm(how, protocol):
         powershell("Write-VolumeCache C")
     else:
         smoke.run("shutdown", *(["/s", "/hybrid"] if how == "fast" else ["/r"]), "/t", "5")
+
+
+def recording(when):
+    state = smoke.server("systemctl is-active ra-boot", check=False).strip()
+    expect(state == "active", f"the lab server does not record {when} ({state or 'no answer'}), so nothing is proven")
 
 
 def unix_time(moment):
@@ -192,11 +269,14 @@ def after_boot():
     if sum(found[GUARD]):
         # The kernel, and the filtering engine in session 0, went on where they were.
         expect(how == "fast", "the session's filters survived a full start")
-        expect(connection["phase"] == "failed" and connection["protection"] == "blocking",
-               f"the guard is there, but the session is {connection['phase']}, {connection['protection']}")
+        smoke.recovered(connection)
     else:
-        expect(connection["phase"] == "disconnected", f"the guard is gone, but the session is {connection['phase']}")
+        expect((connection["phase"], connection["protection"]) == ("disconnected", "off"),
+               f"the guard is gone, but the session is {connection['phase']}, {connection['protection']}")
         expect(not found[LOCKDOWN][1], "lockdown's pass for a session is open without a session")
+    active = routes("ActiveStore")
+    expect(wins(active, lab_route()), f"after the boot the default route of {smoke.LAB_CARD} does not win, so the lab server saw nothing: {active}")
+    recording("after the boot")
     # The engine enforces lockdown from its own start; nothing is claimed for the time before.
     engine = unix_time("(Get-Process -Id (Get-CimInstance Win32_Service -Filter \"Name='BFE'\").ProcessId).StartTime")
     record = smoke.server(f"sudo systemctl stop ra-boot 2>/dev/null; cat {RECORD}")
@@ -207,12 +287,15 @@ def after_boot():
 
 
 def clean():
-    answering()
-    if smoke.status()["phase"] != "disconnected":
-        smoke.disconnect()
-    lockdown(False)
-    smoke.server("sudo systemctl stop ra-boot 2>/dev/null; true", check=False)
-    STATE.unlink(missing_ok=True)
+    """Each step runs whatever became of the one before."""
+    problems = smoke.open_network()
+    for step in (lambda: smoke.server("sudo systemctl stop ra-boot 2>/dev/null; true", check=False), put_route_back,
+                 lambda: STATE.unlink(missing_ok=True)):
+        try:
+            step()
+        except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
+            problems.append(str(error))
+    expect(not problems, f"not cleaned up: {'; '.join(problems)}")
 
 
 def main():
@@ -231,6 +314,7 @@ def main():
         # Lockdown blocks the page `prepare` asks for.
         smoke.use_lab(args)
     label = f"{args.phase}{f'-{args.how}' if args.how else ''}"
+    result = 1
     try:
         {"crash": lambda: crash(args.protocol), "arm": lambda: arm(args.how, args.protocol),
          "after-boot": after_boot, "clean": clean}[args.phase]()
@@ -243,14 +327,14 @@ def main():
         result = 0
     except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
         print(f"FAIL {label}: {error}", flush=True)
-        result = 1
-    if args.phase != "arm" or result:
-        try:
-            clean()
-        except (Failure, RuntimeError, OSError, LookupError) as error:
-            print(f"    not cleaned up: {error}", flush=True)
-        if args.phase != "arm":
-            smoke.trust("off")
+    finally:
+        if args.phase != "arm" or result:
+            try:
+                clean()
+            except Failure as error:
+                print(f"    {error}", flush=True)
+            if args.phase != "arm":
+                smoke.trust("off")
     return result
 
 

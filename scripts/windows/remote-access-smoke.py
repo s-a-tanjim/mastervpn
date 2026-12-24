@@ -48,7 +48,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # What this script loads or starts. The last one is in ../linux in the repository, and beside this file on the VM.
-FILES = [HERE / name for name in ("sign_in_cases.py", "anyconnect_cases.py", "tokens.py", "browser.py", "reach.py")]
+FILES = [HERE / name for name in ("sign_in_cases.py", "anyconnect_cases.py", "tokens.py", "browser.py", "reach.py", "wfp.py")]
 FILES.append(HERE / "independent_servers.py")
 if not FILES[-1].exists():
     FILES[-1] = HERE.parent / "linux/independent_servers.py"
@@ -59,6 +59,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "linux")]
 import anyconnect_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import sign_in_cases  # noqa: E402
+import wfp  # noqa: E402
 
 PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
 SERVER = "172.31.1.2"
@@ -84,8 +85,8 @@ OTHER, OTHER_ADDRESS = "other.mastervpn.test", "198.51.100.9"
 LAB_GATEWAY, LAB_GATEWAY6 = "172.31.1.3", "2001:db8:97::1"
 # The gateway the lab network changes to while connected.
 LAB_GATEWAY_LATER, LAB_NETWORK = "172.31.1.4", "172.31.1.0/24"
-GUARD_PROVIDER = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
-LOCKDOWN_PROVIDER = "54120230-cad2-4d45-a52d-44b84dc7217c"
+GUARD_PROVIDER, LOCKDOWN_PROVIDER = wfp.GUARD, wfp.LOCKDOWN
+DNS_CLIENT_BLOCK = "MasterVPN block Windows' lookups outside the tunnel"
 WFP_DUMP = Path(r"C:\py\wfp.xml")
 FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 CLIENT = "172.31.1.1"
@@ -325,34 +326,80 @@ def expect(condition, message):
         raise Failure(message)
 
 
-def filters(text):
-    """{provider: [persistent, other]} filter counts of ours in `netsh wfp show filters`."""
-    counts = {GUARD_PROVIDER: [0, 0], LOCKDOWN_PROVIDER: [0, 0]}
-    # A filter is an <item> with a <filterKey>; the conditions inside are items without one.
-    for block in re.split(r"<filterkey>", text.lower())[1:]:
-        provider = re.search(r"<providerkey>\{([0-9a-f-]+)\}", block)
-        if provider and provider.group(1) in counts:
-            persistent = "fwpm_filter_flag_persistent" in block
-            counts[provider.group(1)][0 if persistent else 1] += 1
-    return counts
-
-
-def wfp_dump():
-    """Every filter of Windows' filtering engine, as `netsh` prints them."""
-    code, text = run_status("netsh", "wfp", "show", "filters", f"file={WFP_DUMP}", timeout=120)
+def filters(dump=WFP_DUMP):
+    """Every filter of Windows' filtering engine; netsh's output stays in `dump`."""
+    code, text = run_status("netsh", "wfp", "show", "state", f"file={dump}", timeout=120)
     expect(code == 0, f"netsh did not list the filters: {text.strip()[:200]}")
-    data = WFP_DUMP.read_bytes()
-    text = data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace")
-    expect("<filterKey>" in text, "netsh listed no filters")
-    return text
+    data = Path(dump).read_bytes()
+    return wfp.parse(data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace"))
 
 
 def own_filters():
-    text = wfp_dump()
-    found = filters(text)
-    missed = [provider for provider, count in found.items() if provider in text.lower() and not sum(count)]
-    expect(not missed, f"filters of {missed} are there, but were not understood")
-    return found
+    """{provider: [persistent, other]} counts of MasterVPN's filters."""
+    return wfp.counts(filters())
+
+
+def recovered(connection):
+    """Requires what a service must say of a session that it found when it started, after a crash or a
+    fast start: the filters are there, but it has verified nothing (`ConnectionManager::recover`)."""
+    wanted = {"phase": "failed", "protection": "degraded", "failure": "cleanupIncomplete", "cleanupRequired": True}
+    found = {key: connection.get(key) for key in wanted}
+    expect(found == wanted, f"a session found at the service's start is {found}, expected {wanted}")
+
+
+def unblock():
+    """Deletes MasterVPN's filters from the filtering engine itself. Neither the service nor its data
+    directory takes part, so this opens the network whatever became of them."""
+    numbers = [one.number for one in filters() if one.provider in (GUARD_PROVIDER, LOCKDOWN_PROVIDER)]
+    if not numbers:
+        return
+    failed = wfp.delete(numbers)
+    print(f"    deleted {len(numbers) - len(failed)} filters directly", flush=True)
+    expect(not failed, f"filters that stay: {[hex(code) for code in failed]}")
+
+
+def release():
+    """Ends the session and lockdown as a user would."""
+    if status()["phase"] != "disconnected":
+        disconnect()
+    if request({"type": "status"})["lockdown"]["enabled"]:
+        request({"type": "setLockdown", "enabled": False, "allowLan": True})
+    found = own_filters()
+    expect(not any(map(sum, found.values())), f"filters after Disconnect, with lockdown off: {found}")
+
+
+def halt():
+    run("sc", "stop", "MasterVPN")
+    deadline = time.time() + 60
+    while "STOPPED" not in (state := run("sc", "query", "MasterVPN")) and "1060" not in state:
+        expect(time.time() < deadline, "the service did not stop")
+        time.sleep(0.5)
+
+
+def restore_networking():
+    """What the uninstaller runs. It ends the setting too, which would bring lockdown's filters back."""
+    program = re.search(r'BINARY_PATH_NAME\s*:\s*"([^"]+)"', run("sc", "qc", "MasterVPN"))
+    if program:
+        code, text = run_status(program[1], "windows-restore-networking", timeout=120)
+        expect(code == 0, f"windows-restore-networking: exit {code}: {text.strip()[:200]}")
+
+
+def open_network():
+    """The way out of a failed case, which may have left a guard or lockdown on, and this VM out of
+    reach. If the service does not end them, that happens without it. Returns what went wrong then."""
+    try:
+        release()
+        return []
+    except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
+        print(f"    the service does not open the network ({error}): opening it without", flush=True)
+    problems = []
+    for step in (halt, restore_networking, unblock, lambda: run("sc", "start", "MasterVPN")):
+        try:
+            step()
+        except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
+            problems.append(str(error))
+            print(f"    opening the network: {error}", flush=True)
+    return problems
 
 
 def leftovers():
@@ -874,6 +921,13 @@ def asks_over_https(address):
         return bool(capture.stop() & {(address, "tcp", 443), (address, "udp", 443)})
 
 
+def dns_client_blocked():
+    """The guard's block of everything Windows' DNS Client sends outside the tunnel, for each family."""
+    found = sorted((one.layer, one.action) for one in wfp.named(filters(), DNS_CLIENT_BLOCK) if one.provider == GUARD_PROVIDER)
+    expect(found == [(f"FWPM_LAYER_ALE_AUTH_CONNECT_{family}", "FWP_ACTION_BLOCK") for family in ("V4", "V6")],
+           f"expected a filter {DNS_CLIENT_BLOCK!r} for each family, found {found}")
+
+
 def os_doh(case, destinations, **options):
     """Windows' own DNS over HTTPS: off the tunnel it asks nobody, although it did before the
     session. Tried with a server added by hand and with one Windows knows."""
@@ -885,6 +939,7 @@ def os_doh(case, destinations, **options):
             if not asks_over_https(address):
                 raise Skip(f"Windows sent no DNS over HTTPS to {address} even without a session")
             connected(case, destinations, **options)
+            dns_client_blocked()
             expect(not asks_over_https(address), f"system lookups left for {address} over HTTPS, outside the tunnel")
             answer = timed_lookup("probe.mastervpn.test")
             expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
@@ -1202,9 +1257,9 @@ def case_service_crash(case):
     print(f"    traffic after the kill: {sorted(seen)}")
     current = status()
     print(f"    after the crash: phase={current['phase']} protection={current['protection']} failure={current['failure']}")
-    if current["phase"] != "disconnected":
-        disconnect()
-        current = wait({"disconnected", "failed"}, 90)
+    recovered(current)
+    disconnect()
+    current = wait({"disconnected", "failed"}, 90)
     expect(current["phase"] == "disconnected", f"stuck: {current['phase']} {current['failure']}")
     time.sleep(2)
     expect(not leftovers(), f"left behind: {leftovers()}")
@@ -1572,10 +1627,7 @@ def main():
             except (Failure, RuntimeError, OSError, KeyError, ValueError) as error:
                 failures += 1
                 print(f"FAIL {label}: {error}", flush=True)
-                try:
-                    disconnect()
-                except Exception:  # noqa: BLE001
-                    pass
+                open_network()
                 restore_server()
             if SERVER_KIND == "chr":
                 (LAB / f"chr-{protocol}-{case}.log").write_text(peer("log", check=False), encoding="utf-8")

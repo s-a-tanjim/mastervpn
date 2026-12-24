@@ -11,7 +11,6 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 import functools
-import ipaddress
 import json
 from pathlib import Path
 import re
@@ -21,6 +20,7 @@ import time
 
 import browser
 import tokens
+import wfp
 
 PROTOCOL, FEATURE = "openvpn-sign-in", "webSignIn"
 # As in ../linux/openvpn-sign-in-peer.py. OTHER_HOST is a site no profile lists.
@@ -35,13 +35,6 @@ SUSPEND_RESUME = 0x0800  # PROCESS_SUSPEND_RESUME
 
 
 # What the evidence says.
-
-def permits(text, address):
-    """How many filters of `netsh wfp show filters` let something through to exactly this address."""
-    number = int(ipaddress.ip_address(address))
-    named = re.compile(rf"(?<![\d.])(?:{re.escape(address)}|{number})(?![\d.])")
-    return sum("fwp_action_permit" in block and bool(named.search(block)) for block in re.split(r"<filterkey>", text.lower())[1:])
-
 
 def rules_for(text, server):
     """The names that `NAME,NAME|SERVERS` lines, one for each name rule, send to `server`."""
@@ -162,7 +155,7 @@ class Attempt:
         rules = self.lab.powershell(f"Get-ChildItem '{NAME_RULES}' -ErrorAction SilentlyContinue | "
                                     "ForEach-Object { ($_.GetValue('Name') -join ',') + '|' + $_.GetValue('GenericDNSServers') }")
         found = [f"name rule for {name}" for name in sorted(rules_for(rules, self.lab.FORWARDER))]
-        if count := permits(self.lab.wfp_dump(), PAGE_ADDRESS):
+        if count := wfp.permits(self.lab.filters(), PAGE_ADDRESS):
             found.append(f"{count} filters for {PAGE_ADDRESS}")
         return found
 

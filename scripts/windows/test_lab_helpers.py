@@ -31,6 +31,7 @@ import anyconnect_cases as anyconnect
 import browser
 import reach
 import sign_in_cases as sign_in
+import wfp
 
 
 def load(name, directory=HERE):
@@ -41,6 +42,7 @@ def load(name, directory=HERE):
 
 
 smoke, boot, attacks = load("remote-access-smoke"), load("boot-smoke"), load("local-attacks-smoke")
+installer = attacks.installer
 sign_in_peer = load("openvpn-sign-in-peer", HERE.parent / "linux")
 sso_peer = load("anyconnect-sso-peer", HERE.parent / "linux")
 
@@ -69,18 +71,152 @@ class Neighbour(unittest.TestCase):
         compile(smoke.KNOCK, "knock", "exec")
 
 
-def wfp_filter(provider, *flags):
-    return (f"<item><filterKey>{{0}}</filterKey><flags>{''.join(f'<item>{flag}</item>' for flag in flags)}</flags>"
-            f"<providerKey>{{{provider}}}</providerKey><filterCondition><item><fieldKey>X</fieldKey></item></filterCondition></item>")
+# A filter as Windows 11 lists it, recorded in the lab with `show filters`.
+RECORDED = """
+<item>
+	<filterKey>{aa3a620d-2b59-4547-ad4f-c72c0626e914}</filterKey>
+	<displayData>
+		<name>MasterVPN block the tunnel's address on other interfaces</name>
+		<description/>
+	</displayData>
+	<flags/>
+	<providerKey>{d12e9fa5-9bd8-42c8-b567-4ee9fbb11994}</providerKey>
+	<providerData/>
+	<layerKey>FWPM_LAYER_INBOUND_IPPACKET_V4</layerKey>
+	<subLayerKey>{a987ce89-b0f7-49af-bcde-f706308642cd}</subLayerKey>
+	<weight>
+		<type>FWP_UINT8</type>
+		<uint8>14</uint8>
+	</weight>
+	<filterCondition numItems="1">
+		<item>
+			<fieldKey>FWPM_CONDITION_IP_LOCAL_ADDRESS</fieldKey>
+			<matchType>FWP_MATCH_EQUAL</matchType>
+			<conditionValue>
+				<type>FWP_V4_ADDR_MASK</type>
+				<v4AddrMask>
+					<addr>10.204.0.2</addr>
+					<mask>255.255.255.255</mask>
+				</v4AddrMask>
+			</conditionValue>
+		</item>
+	</filterCondition>
+	<action>
+		<type>FWP_ACTION_BLOCK</type>
+		<filterType/>
+	</action>
+	<rawContext>0</rawContext>
+	<reserved/>
+	<filterId>736532</filterId>
+	<effectiveWeight>
+		<type>FWP_UINT64</type>
+		<uint64>16285016253645586432</uint64>
+	</effectiveWeight>
+</item>
+"""
+
+
+def wfp_filter(name="MasterVPN test", provider=wfp.GUARD, layer="FWPM_LAYER_ALE_AUTH_CONNECT_V4", action="FWP_ACTION_BLOCK",
+               flags=(), number=7, matches=""):
+    return (f"<item><filterKey>{{0}}</filterKey><displayData><name>{name}</name><description/></displayData>"
+            f"<flags>{''.join(f'<item>{flag}</item>' for flag in flags)}</flags><providerKey>{{{provider}}}</providerKey>"
+            f"<layerKey>{layer}</layerKey><filterCondition numItems=\"1\"><item><fieldKey>X</fieldKey><conditionValue>{matches}"
+            f"</conditionValue></item></filterCondition><action><type>{action}</type></action><filterId>{number}</filterId></item>")
+
+
+def wfp_state(*filters):
+    """What `netsh wfp show state` writes. What is around the filters is written by hand after
+    Microsoft's documentation, not recorded: providers, sublayers, and the filters inside their layers."""
+    return ('\ufeff<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<wfpstate><timeStamp>2026-12-24T03:00:00.000Z</timeStamp>'
+            f"<providers numItems=\"2\">{''.join(f'<item><providerKey>{{{key}}}</providerKey></item>' for key in (wfp.GUARD, wfp.LOCKDOWN))}</providers>"
+            f"<subLayers numItems=\"1\"><item><subLayerKey>{{1}}</subLayerKey><providerKey>{{{wfp.GUARD}}}</providerKey></item></subLayers>"
+            "<layers numItems=\"1\"><item><layer><layerKey>FWPM_LAYER_ALE_AUTH_CONNECT_V4</layerKey></layer><callouts numItems=\"0\"/>"
+            f"<filters>{''.join(filters)}</filters></item></layers></wfpstate>")
 
 
 class Filters(unittest.TestCase):
+    STRANGER = wfp_filter("Boot Time Filter", "00000000-0000-0000-0000-000000000001", flags=["FWPM_FILTER_FLAG_PERSISTENT"])
+
+    def test_a_recorded_filter(self):
+        one, = wfp.parse(wfp_state(RECORDED))
+        self.assertEqual(one[:6], ("MasterVPN block the tunnel's address on other interfaces", wfp.GUARD, "FWPM_LAYER_INBOUND_IPPACKET_V4",
+                                   "FWP_ACTION_BLOCK", False, 736532))
+        self.assertIn("10.204.0.2", one.conditions)
+
     def test_counts_by_provider_and_lifetime(self):
-        text = "<wfpdiag>" + wfp_filter(smoke.LOCKDOWN_PROVIDER.upper(), "FWPM_FILTER_FLAG_PERSISTENT") * 2 \
-            + wfp_filter(smoke.LOCKDOWN_PROVIDER) + wfp_filter(smoke.GUARD_PROVIDER) \
-            + wfp_filter("00000000-0000-0000-0000-000000000001", "FWPM_FILTER_FLAG_PERSISTENT") + "</wfpdiag>"
-        self.assertEqual(smoke.filters(text), {smoke.GUARD_PROVIDER: [0, 1], smoke.LOCKDOWN_PROVIDER: [2, 1]})
-        self.assertEqual(smoke.filters(""), {smoke.GUARD_PROVIDER: [0, 0], smoke.LOCKDOWN_PROVIDER: [0, 0]})
+        persistent = ["FWPM_FILTER_FLAG_PERSISTENT", "FWPM_FILTER_FLAG_INDEXED"]
+        text = wfp_state(*[wfp_filter(provider=wfp.LOCKDOWN.upper(), flags=persistent)] * 2, wfp_filter(provider=wfp.LOCKDOWN), RECORDED, self.STRANGER)
+        self.assertEqual(wfp.counts(wfp.parse(text)), {wfp.GUARD: [0, 1], wfp.LOCKDOWN: [2, 1]})
+        # The provider alone, which stays when its filters are gone, is none.
+        self.assertEqual(wfp.counts(wfp.parse(wfp_state(self.STRANGER))), {wfp.GUARD: [0, 0], wfp.LOCKDOWN: [0, 0]})
+
+    def test_what_is_not_understood_is_no_absence(self):
+        for text, said in (("", "not XML"), ("<wfpstate><layers>", "not XML"), (wfp_state(), "listed no filters"),
+                           (wfp_state(wfp_filter(number="")), "not understood"), (wfp_state(wfp_filter(layer="")), "not understood")):
+            with self.subTest(said=said), self.assertRaisesRegex(ValueError, said):
+                wfp.parse(text)
+        self.assertEqual(len(wfp.parse(wfp_state(self.STRANGER.replace("Boot", "\x01Boot")))), 1)
+
+    def test_only_a_permit_for_the_address_counts(self):
+        permit, page = "FWP_ACTION_PERMIT", sign_in.PAGE_ADDRESS
+        filters = [wfp_filter(action=action, matches=address) for action, address in (
+            (permit, page), (permit, "3405803796"), ("FWP_ACTION_BLOCK", page), (permit, page + "1"), (permit, "1" + page), (permit, "203.0.113.2"))]
+        self.assertEqual(wfp.permits(wfp.parse(wfp_state(*filters)), page), 2)
+
+    def test_the_list_is_the_whole_one(self):
+        asked = []
+
+        def netsh(*command, **_):
+            asked.append(command)
+            Path(command[-1].removeprefix("file=")).write_bytes(wfp_state(RECORDED).encode(encoding))
+            return 0, ""
+        for encoding in ("utf-8", "utf-16"):
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(smoke, "run_status", netsh):
+                self.assertEqual(len(smoke.filters(Path(directory, "wfp.xml"))), 1)
+        self.assertEqual({command[:4] for command in asked}, {("netsh", "wfp", "show", "state")})
+
+    def test_the_block_of_windows_own_lookups(self):
+        both = [wfp_filter(smoke.DNS_CLIENT_BLOCK, layer=f"FWPM_LAYER_ALE_AUTH_CONNECT_{family}") for family in ("V6", "V4")]
+        with mock.patch.object(smoke, "filters", lambda: wfp.parse(wfp_state(*both, RECORDED))):
+            smoke.dns_client_blocked()
+            both.pop()
+            with self.assertRaisesRegex(smoke.Failure, "found .*V6"):
+                smoke.dns_client_blocked()
+        self.assertIn(f'"{smoke.DNS_CLIENT_BLOCK}"', (HERE.parents[1] / "crates/service/src/windows/wfp.rs").read_text())
+
+
+class WayOut(unittest.TestCase):
+    """What a failed case ends with, so that the VM stays reachable."""
+
+    def ends(self, **broken):
+        ran = []
+
+        def step(name):
+            def run(*_):
+                ran.append(name)
+                if name in broken:
+                    raise broken[name]
+            return run
+        steps = {name: step(name) for name in ("release", "halt", "restore_networking", "unblock")}
+        with mock.patch.multiple(smoke, run=step("start"), **steps), contextlib.redirect_stdout(io.StringIO()):
+            return ran, smoke.open_network()
+
+    def test_the_service_opens_the_network(self):
+        self.assertEqual(self.ends(), (["release"], []))
+
+    def test_without_the_service_every_step_runs(self):
+        ran, problems = self.ends(release=OSError("no pipe"), halt=smoke.Failure("did not stop"), restore_networking=smoke.Failure("exit 1"))
+        self.assertEqual(ran, ["release", "halt", "restore_networking", "unblock", "start"])
+        self.assertEqual(problems, ["did not stop", "exit 1"])
+
+    def test_only_our_own_filters_are_deleted(self):
+        listed = wfp.parse(wfp_state(wfp_filter(number=7), Filters.STRANGER, wfp_filter(provider=wfp.LOCKDOWN, number=9)))
+        with mock.patch.object(smoke, "filters", lambda: listed), mock.patch.object(wfp, "delete", return_value=[]) as delete, mock.patch("builtins.print"):
+            smoke.unblock()
+            delete.assert_called_once_with([7, 9])
+            delete.return_value = [0x80320001]
+            with self.assertRaisesRegex(smoke.Failure, "filters that stay"):
+                smoke.unblock()
 
 
 class Boot(unittest.TestCase):
@@ -103,6 +239,73 @@ class Boot(unittest.TestCase):
         before, after = boot.left(record, 1001)
         self.assertEqual((len(before), len(after)), (1, 1))
         self.assertIn("172.31.1.1.6", after[0])
+
+    def test_the_labs_route_must_win(self):
+        # Written by hand: the harness's own format, with metrics of the lab's VM.
+        lab, other = ("Ethernet 2", "172.31.1.3"), ("Ethernet", "10.0.2.2")
+        found = boot.default_routes("Ethernet|10.0.2.2|0|25\r\nEthernet 2|172.31.1.3|1|5\r\n\r\nGet-NetRoute : nothing\r\n")
+        self.assertEqual(found, {other: (0, 25), lab: (1, 5)})
+        self.assertTrue(boot.wins(found, lab))
+        self.assertFalse(boot.wins(found, other))
+        self.assertFalse(boot.wins({**found, lab: (256, 5)}, lab))
+        self.assertFalse(boot.wins({**found, lab: (20, 5)}, lab))
+        self.assertFalse(boot.wins({other: (0, 25)}, lab))
+        self.assertEqual(boot.default_routes("Ethernet 2|172.31.1.3|1|"), {lab: (1, 0)})
+
+    def test_the_route_is_put_back_as_it_was(self):
+        lab = (smoke.LAB_CARD, smoke.LAB_GATEWAY)
+        stores = {"ActiveStore": {lab: (0, 5)}, "PersistentStore": {}}
+        before = json.dumps({store: str(value) for store, value in stores.items()})
+
+        def route(*command):
+            for held in stores.values():
+                if command[1] == "delete":
+                    held.pop(lab, None)
+                elif command[1] == "-p":
+                    held[lab] = (1, 5)
+            return 0, ""
+
+        def powershell(script):
+            if made := re.search(r"-RouteMetric (\d+) -PolicyStore (\w+)", script):
+                stores[made[2]][lab] = (int(made[1]), 5)
+            return "7"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.multiple(boot, ROUTE=Path(directory, "route.json"), powershell=powershell,
+                                                                             routes=lambda store: dict(stores[store])), \
+                mock.patch.object(boot.smoke, "run_status", route):
+            boot.keep_route()
+            self.assertEqual([held[lab] for held in stores.values()], [(1, 5)] * 2)
+            boot.keep_route()
+            boot.put_route_back()
+            self.assertEqual(json.dumps({store: str(value) for store, value in stores.items()}), before)
+            self.assertFalse(boot.ROUTE.exists())
+
+    def test_a_recovered_session_is_what_the_product_says(self):
+        found = {"phase": "failed", "protection": "degraded", "failure": "cleanupIncomplete", "cleanupRequired": True, "retryCount": 0}
+        smoke.recovered(found)
+        for wrong in ({"protection": "blocking"}, {"failure": None}, {"cleanupRequired": False}, {"phase": "disconnected"}):
+            with self.subTest(wrong=wrong), self.assertRaises(smoke.Failure):
+                smoke.recovered({**found, **wrong})
+        product = (HERE.parents[1] / "crates/core/src/connection/mod.rs").read_text().split("pub fn recover(", 1)[1].split("\n    }\n", 1)[0]
+        for part in ("ConnectionPhase::Failed", "ProtectionState::Degraded", "cleanup_required: true", "FailureCode::CleanupIncomplete"):
+            self.assertIn(part, product)
+
+
+class Installer(unittest.TestCase):
+    def test_what_a_package_offers(self):
+        def status(offered, **reasons):
+            return {"supportedProtocols": sorted(offered), "unavailableProtocols": [{"protocol": name, "reason": reason} for name, reason in reasons.items()]}
+        everything = installer.OFFERED | installer.HELPED
+        self.assertIsNone(installer.offer_fault(status(installer.OFFERED), False))
+        self.assertIsNone(installer.offer_fault(status(everything), True))
+        self.assertRegex(installer.offer_fault(status(installer.OFFERED - {"OpenVPN"}, OpenVPN="engineNotLoaded"), False),
+                         r"lacks OpenVPN \(engineNotLoaded\), and offers besides nothing")
+        self.assertRegex(installer.offer_fault(status(installer.OFFERED), True), r"with the .* lacks AnyConnect \(no reason given\), Fortinet")
+        self.assertRegex(installer.offer_fault(status(everything), False), "without the .* lacks nothing, and offers besides AnyConnect, Fortinet")
+
+    def test_the_service_agrees(self):
+        service = (HERE.parents[1] / "crates/service/src/windows/service.rs").read_text()
+        offered = set(re.findall(r"Protocol::(\w+)", re.search(r"available: vec!\[(.*?)\]", service, re.DOTALL)[1]))
+        self.assertEqual(offered | {"WireGuard", "OpenVPN"}, installer.OFFERED)
 
 
 class Machine(unittest.TestCase):
@@ -149,13 +352,6 @@ class LocalAttacks(unittest.TestCase):
     def test_without_qwinsta_the_case_is_skipped(self):
         with mock.patch.object(attacks.shutil, "which", return_value=None), self.assertRaisesRegex(attacks.Skip, "no qwinsta"):
             attacks.case_pipe_rdp()
-
-    def test_only_our_own_filters_are_deleted(self):
-        def one(provider, number):
-            return (f"<item><filterKey>{{1}}</filterKey><providerKey>{{{provider}}}</providerKey>"
-                    f"<filterCondition><item><fieldKey>x</fieldKey></item></filterCondition><filterId>{number}</filterId></item>")
-        text = one(smoke.GUARD_PROVIDER, 7) + one("00000000-0000-0000-0000-000000000000", 8) + one(smoke.LOCKDOWN_PROVIDER.upper(), 9)
-        self.assertEqual(attacks.filter_ids(text), [7, 9])
 
     @contextlib.contextmanager
     def lab(self, **changed):
@@ -221,15 +417,6 @@ class SignIn(unittest.TestCase):
         self.assertEqual((sign_in.URL, sign_in.SERVER_WAITS, browser.CONTENT.decode()),
                          (sign_in_peer.URL, sign_in_peer.SERVER_WAITS, sign_in_peer.CONTENT))
 
-    def test_only_a_permit_for_the_address_counts(self):
-        def block(action, address):
-            return (f"<item><filterKey>{{0}}</filterKey><filterCondition><item><conditionValue><v4AddrMask><addr>{address}</addr>"
-                    f"</v4AddrMask></conditionValue></item></filterCondition><action><type>{action}</type></action></item>")
-        permit, page = "FWP_ACTION_PERMIT", sign_in.PAGE_ADDRESS
-        self.assertEqual(sign_in.permits(block(permit, page) + block(permit, "3405803796") + block("FWP_ACTION_BLOCK", page)
-                                         + block(permit, page + "1") + block(permit, "1" + page) + block(permit, "203.0.113.2"), page), 2)
-        self.assertEqual(sign_in.permits("", page), 0)
-
     def test_name_rules_that_ask_the_service(self):
         text = "sign-in.lab.test,.IDP.example|127.77.77.53\r\n.corp.example|192.0.2.53\r\n.a.example|192.0.2.53;127.77.77.53\r\n|\r\n"
         self.assertEqual(sign_in.rules_for(text, smoke.FORWARDER), {"sign-in.lab.test", "idp.example", "a.example"})
@@ -277,9 +464,9 @@ class SignIn(unittest.TestCase):
         self.assertEqual(sent[1]["configuration"]["webSignIn"], {"sites": [sign_in.PAGE_HOST]})
 
     def test_a_leftover_of_the_window_is_found(self):
-        for rules, dump, count in (("", "", 0), (f"{sign_in.PAGE_HOST}|{smoke.FORWARDER}", "", 1),
-                                   ("", f"<filterKey></filterKey>{sign_in.PAGE_ADDRESS} FWP_ACTION_PERMIT", 1)):
-            this = sign_in.Attempt(self.lab([], powershell=lambda _, rules=rules: rules, wfp_dump=lambda dump=dump: dump), None)
+        passes = wfp.parse(wfp_state(wfp_filter(action="FWP_ACTION_PERMIT", matches=sign_in.PAGE_ADDRESS)))
+        for rules, filters, count in (("", [], 0), (f"{sign_in.PAGE_HOST}|{smoke.FORWARDER}", [], 1), ("", passes, 1)):
+            this = sign_in.Attempt(self.lab([], powershell=lambda _, rules=rules: rules, filters=lambda filters=filters: filters), None)
             self.assertEqual(len(this.window()), count)
 
 
@@ -308,11 +495,6 @@ ImageLoad.PreferSystem32=ON
 ExtensionPoint.DisableExtensionPoints=ON
 ChildProcess.DisallowChildProcessCreation=OFF
 """
-
-
-def named_filter(name, layer, action):
-    return (f"<item><filterKey>{{0}}</filterKey><displayData><name>{name}</name><description/></displayData>"
-            f"<layerKey>{layer}</layerKey><filterCondition numItems=\"1\"/><action><type>{action}</type></action></item>")
 
 
 class AnyConnect(unittest.TestCase):
@@ -385,13 +567,12 @@ class AnyConnect(unittest.TestCase):
         self.assertEqual(len(anyconnect.mitigation_faults("Get-ProcessMitigation : not recognized")), len(anyconnect.MITIGATIONS))
 
     def test_filters_by_name(self):
-        name = "MasterVPN block all else of a VPN helper&apos;s account"
-        text = "".join(named_filter(name, layer, "FWP_ACTION_BLOCK") for layer in sorted(anyconnect.LAYERS)) \
-            + named_filter("MasterVPN permit VPN server", "FWPM_LAYER_ALE_AUTH_CONNECT_V4", "FWP_ACTION_PERMIT")
-        for written in (text, text.replace("&apos;", "'")):
-            found = anyconnect.named_filters(written, anyconnect.BLOCK)
-            self.assertEqual({(layer, action) for layer, action, _ in found}, {(layer, "FWP_ACTION_BLOCK") for layer in anyconnect.LAYERS})
-        self.assertEqual(len(anyconnect.named_filters(text, anyconnect.PERMIT)), 1)
+        name = anyconnect.BLOCK
+        for written in (name, name.replace("'", "&apos;")):
+            blocks = [wfp_filter(written, layer=layer) for layer in sorted(anyconnect.LAYERS)]
+            found = wfp.parse(wfp_state(*blocks, wfp_filter(anyconnect.PERMIT, action="FWP_ACTION_PERMIT")))
+            self.assertEqual({one.layer for one in wfp.named(found, name)}, anyconnect.LAYERS)
+            self.assertEqual([one.action for one in wfp.named(found, anyconnect.PERMIT)], ["FWP_ACTION_PERMIT"])
 
     def test_what_went_to_the_server(self):
         seen = {(smoke.SERVER, "tcp", 4440), (smoke.SERVER, "tcp", 22), (smoke.SERVER, "udp", 443), ("198.51.100.1", "tcp", 80)}

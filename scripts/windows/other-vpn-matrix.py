@@ -20,7 +20,7 @@ describe() in scripts/linux/lab-headscale.py writes, with these differences:
 
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
-The filters of each session are kept in DIR as wfp-<row>.xml for review.
+The state of the filtering engine in each session is kept in DIR as wfp-<row>.xml for review.
 Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
@@ -75,15 +75,10 @@ def connect(lab, full, names):
     return wait(lambda now: now["phase"] in ("connected", "failed") or now["failure"], 60, "Connect")
 
 
-def filters(path):
-    run("netsh", "wfp", "show", "filters", f"file={path}", timeout=120)
-    return Path(path).read_text(encoding="utf-8", errors="replace").lower()
-
-
 def disconnect():
     smoke.disconnect()
-    path = Path(r"C:\py\wfp-after.xml")
-    expect(smoke.GUARD_PROVIDER not in filters(path), "Disconnect left filters of the guard")
+    left = sum(smoke.own_filters()[smoke.GUARD_PROVIDER])
+    expect(not left, f"Disconnect left {left} filters of the guard")
     expect(OWN_NAME_RULES not in name_rules(), "Disconnect left name rules")
 
 
@@ -214,7 +209,7 @@ def row(lab, output, first, routing, dns, exit_node, reachable):
             outcome = f"refused: {now['failure']}"
         else:
             expect(now["phase"] == "connected", f"Connect gave {now['phase']}, failure {now['failure']}")
-            filters(kept)
+            smoke.filters(kept)
             with Capture() as capture:
                 check_session(lab, full, allowed, first, dns == "on")
                 found = leaks(lab, capture.stop(), full, allowed)
@@ -231,7 +226,7 @@ def row(lab, output, first, routing, dns, exit_node, reachable):
             # Blocked from its servers in full mode, it may never come up.
             run_all(other["up"], check=False)
             time.sleep(12)
-            filters(kept)
+            smoke.filters(kept)
             conflict = conflicts(lab)
             if conflict:
                 now = wait(lambda now: now["failure"], 60, f"A conflict ({conflict}) while connected")

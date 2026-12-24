@@ -179,6 +179,10 @@ def removed():
         print(f"    kept: {sorted(path.name for path in data.iterdir())}")
 
 
+# What every build offers, and what one with the OpenConnect helper adds.
+OFFERED = {"WireGuard", "OpenVPN", "IKEv2", "L2TP", "PPTP", "SSTP"}
+HELPED = {"AnyConnect", "GlobalProtect", "Fortinet"}
+
 # The OpenConnect helper, which only some packages carry: packaging/windows/openconnect-fragment.wxs.
 
 HELPER, HELPER_SID = smoke.anyconnect_cases.HELPER, smoke.anyconnect_cases.HELPER_SID
@@ -301,6 +305,23 @@ def check_openconnect():
     print("    the OpenConnect helper is confined as intended")
 
 
+def offer_fault(status, helper):
+    """What the service offers beyond or short of what its package is for, or None. `helper`: the
+    package carries the OpenConnect helper."""
+    meant, offered = OFFERED | (HELPED if helper else set()), set(status.get("supportedProtocols", []))
+    if offered == meant:
+        return None
+    reasons = {entry["protocol"]: entry["reason"] for entry in status.get("unavailableProtocols", [])}
+    missing = [f"{name} ({reasons.get(name, 'no reason given')})" for name in sorted(meant - offered)]
+    return (f"the service of a package {'with' if helper else 'without'} the OpenConnect helper lacks {', '.join(missing) or 'nothing'}, "
+            f"and offers besides {', '.join(sorted(offered - meant)) or 'nothing'}")
+
+
+def check_offer(status):
+    fault = offer_fault(status, "1060" not in smoke.run("sc", "query", HELPER))
+    expect(not fault, fault)
+
+
 def openconnect_left():
     """What an uninstall left of the helper."""
     left = [] if "1060" in smoke.run("sc", "query", HELPER) else [f"the service {HELPER}"]
@@ -387,9 +408,7 @@ def main():
         expect(source and source.lower().endswith(r"\eventcreate.exe"), f"Event Log source: {source}")
         event = started_event()
         expect(event.startswith("service: Starting version"), f"no start event in the Event Log: {event!r}")
-        protocols = status.get("supportedProtocols", [])
-        helped = {"AnyConnect", "GlobalProtect", "Fortinet"} & set(protocols)
-        expect(len(protocols) - len(helped) == 5 and len(helped) in (0, 3), f"offered protocols: {protocols}")
+        check_offer(status)
         check_openconnect()
 
     def refused_while_connected():
@@ -408,7 +427,9 @@ def main():
     def upgrade_after_disconnect():
         install(later, "upgrade-next")
         installed_as(NEXT_VERSION)
-        expect(answering() is not None, "the upgraded service does not answer")
+        status = answering()
+        expect(status is not None, "the upgraded service does not answer")
+        check_offer(status)
         check_openconnect()
 
     def uninstall_while_connected(protocol):
@@ -425,7 +446,9 @@ def main():
     def final_install():
         install(new, "final")
         installed_as(new_version)
-        expect(answering() is not None, "the service does not answer")
+        status = answering()
+        expect(status is not None, "the service does not answer")
+        check_offer(status)
         check_openconnect()
 
     steps = [("clean-start", clean_start), ("install", fresh_install), ("upgrade", upgrade_idle),

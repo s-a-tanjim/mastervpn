@@ -10,7 +10,6 @@ The case `confinement` runs reach.py with a copy of the running helper's own tok
 included. It proves what Windows does with that account, not with the helper's program under it."""
 import contextlib
 import functools
-import html
 import json
 import os
 from pathlib import Path
@@ -23,6 +22,7 @@ import browser
 import reach
 import sign_in_cases
 import tokens
+import wfp
 
 PROTOCOLS = {"anyconnect", "anyconnect-cert"}
 # As in ../linux/openconnect_cases.py and anyconnect-sso-peer.py.
@@ -68,17 +68,6 @@ def lacks(status):
 
 
 # What the evidence says.
-
-def named_filters(text, name):
-    """(layer, action, the whole entry) of each filter with this name in `netsh wfp show filters`."""
-    found = []
-    for block in re.split(r"<filterKey>", text)[1:]:
-        title = re.search(r"<name>(.*?)</name>", block, re.DOTALL)
-        if title and html.unescape(title[1]) == name:
-            layer, action = re.search(r"<layerKey>(\w+)</layerKey>", block), re.search(r"FWP_ACTION_\w+", block)
-            found.append((layer and layer[1], action and action[0], block))
-    return found
-
 
 def service_state(text):
     """(state, process id) in the output of `sc queryex`; ("MISSING", 0) without such a service."""
@@ -217,14 +206,13 @@ def case_helper(lab, case):
     pid = running_helper(lab)
     with helper_token(lab):
         print(f"    process {pid} runs as {HELPER_SID}")
-    text = lab.wfp_dump()
-    blocks = named_filters(text, BLOCK)
-    lab.expect({(layer, action) for layer, action, _ in blocks} == {(layer, "FWP_ACTION_BLOCK") for layer in LAYERS} and len(blocks) == 4,
-               f"expected four filters {BLOCK!r}, found {[(layer, action) for layer, action, _ in blocks]}")
-    permits = named_filters(text, PERMIT)
-    lab.expect(len(permits) == 1 and permits[0][:2] == ("FWPM_LAYER_ALE_AUTH_CONNECT_V4", "FWP_ACTION_PERMIT"),
-               f"expected one permit for the server, found {[(layer, action) for layer, action, _ in permits]}")
-    named = sum(HELPER_SID in block for *_, block in blocks + permits)
+    filters = lab.filters()
+    blocks, permits = wfp.named(filters, BLOCK), wfp.named(filters, PERMIT)
+    found = sorted((one.layer, one.action) for one in blocks)
+    lab.expect(found == [(layer, "FWP_ACTION_BLOCK") for layer in sorted(LAYERS)], f"expected four filters {BLOCK!r}, found {found}")
+    found = [(one.layer, one.action) for one in permits]
+    lab.expect(found == [("FWPM_LAYER_ALE_AUTH_CONNECT_V4", "FWP_ACTION_PERMIT")], f"expected one permit for the server, found {found}")
+    named = sum(HELPER_SID in one.conditions for one in blocks + permits)
     print(f"    four blocks and one permit; netsh shows the account's SID in {named} of the five")
     listed = lab.powershell(f"$m = Get-ProcessMitigation -Id {pid}; foreach ($g in 'DynamicCode','ImageLoad','ExtensionPoint','ChildProcess') "
                             "{ $m.$g.PSObject.Properties | ForEach-Object { \"$g.$($_.Name)=$($_.Value)\" } }")
@@ -433,12 +421,13 @@ def case_helper_crash(lab, case):
     print(f"    the helper was gone {time.time() - killed:.1f} s after the kill")
     page = lab.fetch(lab.INTERNET, 3)
     lab.expect(page.startswith("ERR"), f"the internet page is reachable after the kill: {page!r}")
-    lab.expect(len(named_filters(lab.wfp_dump(), BLOCK)) == 4, "the filters of the helper's account went with the service")
+    lab.expect(len(wfp.named(lab.filters(), BLOCK)) == 4, "the filters of the helper's account went with the service")
     deadline = time.time() + 90
     while lab.phase() is None:
         lab.expect(time.time() < deadline, "the service did not start again within 90 s")
         time.sleep(1)
     lab.expect(lab.service_pid() != service, "the service was not killed")
+    lab.recovered(lab.status())
     page = lab.fetch(lab.INTERNET, 3)
     lab.expect(page.startswith("ERR"), f"the internet page is reachable once the service runs again: {page!r}")
     done(lab)
@@ -475,7 +464,7 @@ def window(lab):
     rules = lab.powershell(f"Get-ChildItem '{sign_in_cases.NAME_RULES}' -ErrorAction SilentlyContinue | "
                            "ForEach-Object { ($_.GetValue('Name') -join ',') + '|' + $_.GetValue('GenericDNSServers') }")
     found = [f"name rule for {name}" for name in sorted(sign_in_cases.rules_for(rules, lab.FORWARDER))]
-    if count := sign_in_cases.permits(lab.wfp_dump(), LOGIN_ADDRESS):
+    if count := wfp.permits(lab.filters(), LOGIN_ADDRESS):
         found.append(f"{count} filters for {LOGIN_ADDRESS}")
     return found
 

@@ -19,7 +19,6 @@ Needs installer-smoke.py, remote-access-smoke.py and what that lists with --file
 """
 import argparse
 import contextlib
-import ctypes
 import importlib.util
 import json
 import os
@@ -37,7 +36,7 @@ spec.loader.exec_module(installer)
 smoke = installer.smoke
 import tokens  # noqa: E402  Loading the smoke has checked that it is there.
 
-Failure, Skip, expect = smoke.Failure, smoke.Skip, smoke.expect
+Failure, Skip, expect, unblock = smoke.Failure, smoke.Skip, smoke.expect, smoke.unblock
 
 LAB_USER = smoke.LAB_USER
 DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
@@ -342,38 +341,6 @@ def make_junction():
     smoke.run("cmd", "/c", "mklink", "/J", str(DATA), str(TARGET))
     expect(is_link(DATA), "could not make the junction")
     own(DATA)
-
-
-def filter_ids(text):
-    """The numbers of MasterVPN's own filters in `netsh wfp show filters`."""
-    found = []
-    for block in re.split(r"<filterkey>", text.lower())[1:]:
-        provider = re.search(r"<providerkey>\{([0-9a-f-]+)\}", block)
-        number = re.search(r"<filterid>(\d+)</filterid>", block)
-        if provider and number and provider.group(1) in (smoke.GUARD_PROVIDER, smoke.LOCKDOWN_PROVIDER):
-            found.append(int(number.group(1)))
-    return found
-
-
-def unblock():
-    """Deletes MasterVPN's filters from the filtering engine itself. Neither the service nor its data
-    directory takes part, so this opens the network whatever a case made of them."""
-    ids = filter_ids(smoke.wfp_dump())
-    if not ids:
-        return
-    engine, wfp = ctypes.c_void_p(), ctypes.WinDLL("fwpuclnt")
-    for call in (wfp.FwpmEngineOpen0, wfp.FwpmFilterDeleteById0):
-        call.restype = ctypes.c_uint32
-    wfp.FwpmFilterDeleteById0.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-    wfp.FwpmEngineClose0.argtypes = [ctypes.c_void_p]
-    code = wfp.FwpmEngineOpen0(None, 10, None, None, ctypes.byref(engine))  # RPC_C_AUTHN_WINNT
-    expect(code == 0, f"the filtering engine did not open: {code:#x}")
-    try:
-        failed = [code for code in (wfp.FwpmFilterDeleteById0(engine, number) for number in ids) if code]
-    finally:
-        wfp.FwpmEngineClose0(engine)
-    print(f"    deleted {len(ids) - len(failed)} filters directly", flush=True)
-    expect(not failed, f"filters that stay: {[hex(code) for code in failed]}")
 
 
 def halt():
