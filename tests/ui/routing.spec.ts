@@ -1351,10 +1351,12 @@ test.describe("the DNS lens", () => {
     await page.getByRole("button", { name: "Routing", exact: true }).click();
     const map = page.getByRole("region", { name: "Routing map" });
     const lens = map.getByRole("group", { name: "Show on the map" });
+    const search = map.getByRole("button", { name: "Where does this go?" });
     return {
       map,
       dns: lens.getByRole("button", { name: "DNS" }),
       traffic: lens.getByRole("button", { name: "Traffic" }),
+      search,
       ask: map.getByRole("searchbox", { name: "Where does this go?" }),
       rule: (name: string) =>
         map
@@ -1424,12 +1426,13 @@ test.describe("the DNS lens", () => {
   test("says where a name or an address goes, and lights its way", async ({
     page,
   }) => {
-    const { map, dns, ask, rule, resolver } = await open(page);
+    const { map, dns, search, ask, rule, resolver } = await open(page);
     await addDestination(map, "Media", "*.video.test, YouTube", "Direct");
     await addDestination(map, "Lab", "192.0.2.0/24", "Direct");
     const answer = map.locator(".routing-answer");
     await expect(answer).toHaveText("");
 
+    await search.click();
     await ask.fill("https://live.video.test/watch");
     await expect(answer).toHaveText(
       "Matched by Media, Looked up by This network's DNS, Leaves through Direct",
@@ -1474,6 +1477,89 @@ test.describe("the DNS lens", () => {
     await expect(answer).toHaveText("Not a hostname or an address.");
     await ask.fill("");
     await expect(map.locator("[data-lit]")).toHaveCount(0);
+  });
+
+  test("keeps the question behind an icon, and closing it clears the map", async ({
+    page,
+  }) => {
+    const { map, dns, search, ask } = await open(page);
+    const board = map.locator(".routing-board");
+    const lit = map.locator("[data-lit]");
+    const top = async () => (await board.boundingBox())!.y;
+    await expect(search).toHaveAttribute("aria-expanded", "false");
+    await expect(ask).toHaveCount(0);
+
+    // The field opens in the row, so the map stays where it is.
+    const closedTop = await top();
+    await search.click();
+    await expect(ask).toBeFocused();
+    await expect(search).toHaveAttribute("aria-expanded", "true");
+    expect(await top()).toBe(closedTop);
+    await search.click();
+    await expect(ask).toHaveCount(0);
+    await expect(search).toBeFocused();
+
+    // Without a question it closes when it is left; with one it stays.
+    await search.click();
+    await map.getByRole("heading", { name: "Routing map" }).click();
+    await expect(ask).toHaveCount(0);
+    await search.click();
+    await ask.fill("example.com");
+    await expect(lit).not.toHaveCount(0);
+    await dns.click();
+    await expect(dns).toHaveAttribute("aria-pressed", "true");
+    await expect(ask).toHaveValue("example.com");
+    // Emptied while in use, it stays open.
+    await ask.fill("");
+    await expect(ask).toBeFocused();
+    await ask.fill("example.com");
+
+    await ask.press("Escape");
+    await expect(ask).toHaveCount(0);
+    await expect(lit).toHaveCount(0);
+    await expect(map.locator(".routing-answer")).toHaveText("");
+    await expect(search).toBeFocused();
+    await search.click();
+    await expect(ask).toHaveValue("");
+    await ask.press("Escape");
+
+    await page.keyboard.press("Control+f");
+    await expect(ask).toBeFocused();
+    await ask.fill("example.com");
+    await dns.click();
+    await page.keyboard.press("Control+f");
+    await expect(ask).toBeFocused();
+    await page.keyboard.type("dns.google");
+    await expect(ask).toHaveValue("dns.google");
+  });
+
+  test("Ctrl+F is the map's only while the map is shown", async ({ page }) => {
+    const { map, search, ask } = await open(page);
+    const pressFind = () =>
+      page.evaluate(() => {
+        const find = new KeyboardEvent("keydown", {
+          key: "f",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        document.activeElement!.dispatchEvent(find);
+        return find.defaultPrevented;
+      });
+    expect(await pressFind()).toBe(true);
+    await ask.press("Escape");
+    await page.evaluate(() => {
+      const dialog = document.createElement("dialog");
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+    expect(await pressFind()).toBe(false);
+    await page.evaluate(() => document.querySelector("dialog[open]")!.remove());
+    await expect(search).toHaveAttribute("aria-expanded", "false");
+
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    await expect(map).toHaveCount(0);
+    expect(await pressFind()).toBe(false);
   });
 
   test("Block app DNS is set here, applies at once and reaches Connect", async ({
@@ -1552,7 +1638,7 @@ test.describe("the DNS lens", () => {
   test("adds a resolver, wires names to it and sends the wires on Connect", async ({
     page,
   }) => {
-    const { map, dns, ask, rule, resolver } = await open(page);
+    const { map, dns, search, ask, rule, resolver } = await open(page);
     await addDestination(map, "Mail", "example.com", "Tunnel");
     await addDestination(map, "Media", "video.test", "Direct");
     await dns.click();
@@ -1595,6 +1681,7 @@ test.describe("the DNS lens", () => {
     await expect(map.locator(".routing-wire[data-follows]")).toHaveCount(1);
 
     const answer = map.locator(".routing-answer");
+    await search.click();
     await ask.fill("video.test");
     await expect(answer).toHaveText("Matched by Media, Blocked");
     await ask.fill("example.com");
@@ -1746,7 +1833,7 @@ test.describe("the DNS lens", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    const { map, dns, ask, resolver } = await open(page);
+    const { map, dns, search, ask, resolver } = await open(page);
     await page.evaluate(() => {
       window.__HOST_NETWORK__!.resolvers.length = 1;
     });
@@ -1768,6 +1855,7 @@ test.describe("the DNS lens", () => {
       .toBe(true);
 
     await page.setViewportSize({ width: 1280, height: 500 });
+    await search.click();
     await ask.fill("dns.google");
     await expect(resolver("blocked")).toBeInViewport({ ratio: 1 });
   });

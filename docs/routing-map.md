@@ -71,7 +71,7 @@ A VPN another program runs is an exit of its own, named after the program (**Tai
 
 ## Where does this go?
 
-The field above the graph takes a hostname, an address or a URL, lights its row, wire and exit or resolver in the lens in use, and prints the matching row, the resolver and the exit (`where-it-goes.ts`). For an address it adds what the computer does without the VPN. Nothing is looked up.
+The search icon above the graph, or Ctrl+F, opens a field that takes a hostname, an address or a URL, lights its row, wire and exit or resolver in the lens in use, and prints the matching row, the resolver and the exit (`where-it-goes.ts`). Escape closes it and clears the question. For an address it adds what the computer does without the VPN. Nothing is looked up.
 
 It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name (its resolver, and separately its exit), names the VPN assigned, other VPNs' names, this network's, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
 

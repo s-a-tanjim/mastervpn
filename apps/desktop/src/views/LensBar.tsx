@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronRight, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -54,6 +54,37 @@ export function LensBar({
   /** Null while nothing is asked. */
   line: WhereLine | null;
 }) {
+  const [searching, setSearching] = useState(question !== "");
+  const field = useRef<HTMLInputElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+
+  /** A closed field asks nothing, so the map is never lit by a hidden name. */
+  const close = () => {
+    onQuestion("");
+    setSearching(false);
+    toggle.current?.focus();
+  };
+
+  useEffect(() => {
+    const onFind = (event: KeyboardEvent) => {
+      if (
+        event.key.toLowerCase() !== "f" ||
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        document.querySelector("dialog[open]")
+      )
+        return;
+      event.preventDefault();
+      setSearching(true);
+      // A field that is already open is not mounted again.
+      field.current?.focus();
+      field.current?.select();
+    };
+    window.addEventListener("keydown", onFind);
+    return () => window.removeEventListener("keydown", onFind);
+  }, []);
+
   return (
     <div className="routing-lens">
       <div
@@ -78,17 +109,45 @@ export function LensBar({
           </Button>
         ))}
       </div>
-      <Input
-        type="search"
+      <Button
+        ref={toggle}
+        variant="ghost"
+        size="icon-sm"
         aria-label="Where does this go?"
-        placeholder="Where does this go? teams.example.com"
-        className="h-8 min-w-0 flex-1"
-        maxLength={2048}
-        spellCheck={false}
-        autoComplete="off"
-        value={question}
-        onChange={(event) => onQuestion(event.target.value)}
-      />
+        title="Where does this go?"
+        aria-expanded={searching}
+        className="text-muted-foreground aria-expanded:bg-muted aria-expanded:text-foreground"
+        // The field keeps the focus, or its blur would close it before the click.
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => (searching ? close() : setSearching(true))}
+      >
+        <Search />
+      </Button>
+      {searching && (
+        <Input
+          ref={field}
+          autoFocus
+          type="search"
+          aria-label="Where does this go?"
+          placeholder="Where does this go? teams.example.com"
+          className="h-8 min-w-0 flex-1"
+          maxLength={2048}
+          spellCheck={false}
+          autoComplete="off"
+          value={question}
+          onChange={(event) => onQuestion(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            close();
+          }}
+          onBlur={(event) => {
+            // Still the active element when only the window lost the focus.
+            if (question === "" && event.target !== document.activeElement)
+              setSearching(false);
+          }}
+        />
+      )}
       <p className="routing-answer" role="status">
         {line &&
           ("problem" in line ? (

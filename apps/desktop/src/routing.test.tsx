@@ -3,6 +3,7 @@ import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ALL_FEATURES } from "./connection";
 import { RoutingMapReview } from "./RoutingMapReview";
+import { LensBar } from "./views/LensBar";
 import { Routing } from "./views/Routing";
 import { RuleEntries } from "./views/RoutingEntries";
 import { GroupsPanel, Overlaps } from "./views/RoutingGroups";
@@ -297,6 +298,33 @@ describe("routing map", () => {
     const used = render({ saved, connectedId: "profile", live: offered });
     expect(state(used)).toBe("Saved In use");
     expect(used).not.toContain("connected without this map");
+  });
+});
+
+describe("the question on the routing map", () => {
+  const lensBar = (question: string) =>
+    renderToStaticMarkup(
+      <LensBar
+        lens="traffic"
+        onLens={() => {}}
+        question={question}
+        onQuestion={() => {}}
+        line={null}
+      />,
+    );
+
+  it("is an icon until it is opened", () => {
+    const html = render();
+    expect(html).toMatch(
+      /<button[^>]*aria-label="Where does this go\?"[^>]*aria-expanded="false"/,
+    );
+    expect(html).not.toContain('type="search"');
+  });
+
+  it("is open while something is asked", () => {
+    const html = lensBar("example.com");
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toMatch(/<input[^>]*type="search"[^>]*value="example\.com"/);
   });
 });
 
