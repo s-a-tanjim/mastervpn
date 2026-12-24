@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -1201,24 +1202,126 @@ class AnyConnect(unittest.TestCase):
         self.assertEqual(given, [anyconnect.PRIVILEGE])
 
 
+# What reach.c takes from Winsock, by the names of this computer's sockets. Its exit status has more bits than one has here.
+WINSOCK = """
+#include <errno.h>
+#include <netdb.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+typedef int SOCKET, WSADATA;
+#define INVALID_SOCKET (-1)
+#define WSAEWOULDBLOCK EINPROGRESS
+#define MAKEWORD(low, high) ((low) | (high) << 8)
+#define WSAStartup(version, data) (*(data) = 0)
+#define WSAGetLastError() errno
+#define ioctlsocket ioctl
+#define closesocket close
+"""
+PRINTED = """
+#include <stdio.h>
+int probe(int count, char **arguments);
+int main(int count, char **arguments) { return printf("%d", probe(count, arguments)) < 0; }
+"""
+
+
 class Reach(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_what_is_reached(self):
-        echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        with echo, socket.create_server(("127.0.0.1", 0)) as listener:
-            echo.bind(("127.0.0.1", 0))
-            threading.Thread(target=lambda: echo.sendto(*echo.recvfrom(512)), daemon=True).start()
-            with socket.create_server(("127.0.0.1", 0)) as closed:
-                nobody = closed.getsockname()[1]
-            targets = [f"tcp:127.0.0.1:{listener.getsockname()[1]}", f"tcp:127.0.0.1:{nobody}", f"udp:127.0.0.1:{echo.getsockname()[1]}",
-                       f"udp:127.0.0.1:{nobody}"]
-            self.assertEqual(reach.outcome(reach.main(targets), targets), dict(zip(targets, (True, False, True, False))))
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in (("winsock2.h", WINSOCK), ("ws2tcpip.h", ""), ("main.c", PRINTED)):
+                Path(directory, name).write_text(text)
+            built = Path(directory, "reach")
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", directory, "-Dmain=probe", "-c", reach.SOURCE, "-o", f"{built}.o"], check=True)
+            subprocess.run(["cc", "-o", built, f"{built}.o", Path(directory, "main.c")], check=True)
+
+            def status(*targets):
+                return int(subprocess.run([built, *targets], capture_output=True, text=True, check=True).stdout)
+
+            with anyconnect.loopback() as (tcp, udp), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+                silent.bind(("127.0.0.1", 0))
+                with socket.create_server(("127.0.0.1", 0)) as closed:
+                    nobody = closed.getsockname()[1]
+                targets = [tcp, f"tcp:127.0.0.1:{nobody}", udp, f"udp:127.0.0.1:{nobody}", f"udp:127.0.0.1:{silent.getsockname()[1]}"]
+                self.assertEqual(reach.outcome(status(*targets), targets), dict(zip(targets, (True, False, True, False, False))))
+                self.assertEqual(status(*[tcp] * 8), reach.STARTED + 0xFF)
+                for wrong in ([], [tcp] * 9, ["icmp:127.0.0.1:1"], ["tcp:1"], ["tcp:localhost:1"]):
+                    self.assertIsNone(reach.outcome(status(*wrong), wrong), wrong)
 
     def test_a_program_that_did_not_run_proves_nothing(self):
-        # Python's own error, a wrong use, a missing DLL, stopped after the time.
-        for status in (0, 1, 2, 0xC0000142, None):
+        # Its own errors, a missing DLL, one that did not start, the harness's own timeout, stopped after the time.
+        for status in (0, 1, 2, 3, 0xC0000135, 0xC0000142, -1, None):
             self.assertIsNone(reach.outcome(status, ["tcp:127.0.0.1:1"]))
-        self.assertEqual(reach.main([]), 2)
-        self.assertEqual(reach.target("tcp:[::1]:29786"), ("tcp", "::1", 29786))
+            lab = types.SimpleNamespace(expect=smoke.expect, run_status=lambda *_, status=status, **__: (status, ""))
+            with self.assertRaisesRegex(smoke.Failure, "nothing is proven"), mock.patch.object(smoke.tokens, "run", return_value=status):
+                anyconnect.tries(lab, "token" if status is None else None, ["tcp:127.0.0.1:1"], program=Path("reach.exe"))
+
+    def test_it_is_compiled_when_it_changed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, gcc = Path(directory, "reach.c"), Path(directory, "gcc")
+            source.write_text("one")
+            gcc.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho built >> "$2"\n')
+            gcc.chmod(0o755)
+            with mock.patch.object(reach, "SOURCE", source), mock.patch.dict(os.environ, MASTERVPN_LAB_GCC=str(gcc)):
+                built = reach.program()
+                self.assertEqual((reach.program(), built.read_text()), (built, "built\n"))
+                os.utime(source, (built.stat().st_mtime + 5,) * 2)
+                self.assertEqual(reach.program().read_text(), "built\n" * 2)
+                gcc.write_text("#!/bin/sh\necho 'reach.c:1: error' >&2\nexit 1\n")
+                built.unlink()
+                with self.assertRaisesRegex(RuntimeError, "does not compile: reach.c:1: error"):
+                    reach.program()
+            with mock.patch.object(reach, "TOOLS", Path(directory)), mock.patch.dict(os.environ):
+                os.environ.pop("MASTERVPN_LAB_GCC", None)
+                with self.assertRaisesRegex(RuntimeError, "needs a compiler"):
+                    reach.compiler()
+
+    def test_the_helpers_program_is_put_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            installed, probe = Path(directory, anyconnect.PROGRAM), Path(directory, "reach.exe")
+            installed.write_text("helper")
+            probe.write_text("probe")
+            with self.assertRaises(smoke.Failure), anyconnect.in_place_of(installed, probe) as program:
+                self.assertEqual((program, program.read_text()), (installed, "probe"))
+                raise smoke.Failure("reached")
+            self.assertEqual(installed.read_text(), "helper")
+            self.assertEqual({path.name for path in Path(directory).iterdir()}, {anyconnect.PROGRAM, "reach.exe"})
+            Path(directory, "openconnect-helper.kept").write_text("helper")
+            with self.assertRaisesRegex(RuntimeError, "restore it: move /y"), anyconnect.in_place_of(installed, probe):
+                self.fail("it went on")
+            self.assertEqual(installed.read_text(), "helper")
+
+    def test_the_confinement_case(self):
+        """Its verdict for what the two programs reach, the rest of the lab left out."""
+        inside, own = f"tcp:{smoke.RESOLVER}:8080", f"tcp:{smoke.SERVER}:{anyconnect.MAIN}"
+
+        def verdict(plain, in_place, controls=True):
+            def tries(_, token, targets, restricted=False, program=None):
+                if not restricted:
+                    return dict.fromkeys(targets, controls)
+                return {target: target.split(":")[1] == "127.0.0.1" and "loopback" in found or target in found
+                        for found in [in_place if program else plain] for target in targets}
+
+            def nothing(*_, **__):
+                return contextlib.nullcontext("nothing")
+            lab = types.SimpleNamespace(**{**vars(smoke), "server": nothing, "connected": nothing, "lab_user": nothing, "running_helper": nothing,
+                                           "powershell": lambda _: anyconnect.PROGRAM})
+            account = smoke.tokens.Identity(anyconnect.HELPER_SID, [], [anyconnect.HELPER_SID, anyconnect.WRITE_RESTRICTED])
+            with mock.patch.multiple(anyconnect, tries=tries, works=nothing, done=nothing, helper_token=nothing, in_place_of=nothing,
+                                     running_helper=lambda _: 1), \
+                    mock.patch.multiple(smoke.tokens, log_on=nothing, owned=nothing, identity=lambda _: account), \
+                    mock.patch.object(reach, "program"), mock.patch.object(anyconnect.time, "sleep"), mock.patch("builtins.print"):
+                anyconnect.case_confinement(lab, "anyconnect")
+
+        verdict({"loopback"}, {"loopback", own})
+        for found, message in (((set(), {"loopback", own}), "own path .* does not reach"),
+                               (({"loopback"}, {"loopback"}), f"helper's program .* does not reach .*{own}"),
+                               (({"loopback", own}, {"loopback", own}), f"own path .* reached .*{own}"),
+                               (({"loopback"}, {"loopback", own, inside}), f"helper's program .* reached .*{inside}"),
+                               (({"loopback"}, {"loopback", own}, False), "proves nothing")):
+            with self.subTest(message), self.assertRaisesRegex(smoke.Failure, message):
+                verdict(*found)
 
 
 class Harness(unittest.TestCase):
@@ -1245,13 +1348,13 @@ class Harness(unittest.TestCase):
             self.assertLessEqual({name for name in needed if any((HERE.parent / place / name).exists() for place in ("windows", "linux"))}, names, path)
         with tempfile.TemporaryDirectory() as directory:
             for path in map(Path, listed):
-                if path.name != "reach.py":
+                if path.name != "reach.c":
                     Path(directory, path.name).write_bytes(path.read_bytes())
             command = [sys.executable, Path(directory, "remote-access-smoke.py"), "--list"]
             done = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(done.returncode, 1)
-            self.assertRegex(done.stderr, "lacks reach.py: copy every file")
-            Path(directory, "reach.py").write_bytes((HERE / "reach.py").read_bytes())
+            self.assertRegex(done.stderr, "lacks reach.c: copy every file")
+            Path(directory, "reach.c").write_bytes((HERE / "reach.c").read_bytes())
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
 

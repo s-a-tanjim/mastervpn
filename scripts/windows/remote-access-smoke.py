@@ -48,7 +48,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # What this script loads or starts. The last one is in ../linux in the repository, and beside this file on the VM.
-FILES = [HERE / name for name in ("sign_in_cases.py", "anyconnect_cases.py", "tokens.py", "browser.py", "reach.py", "wfp.py")]
+FILES = [HERE / name for name in ("sign_in_cases.py", "anyconnect_cases.py", "tokens.py", "browser.py", "reach.py", "reach.c", "wfp.py")]
 FILES.append(HERE / "independent_servers.py")
 if not FILES[-1].exists():
     FILES[-1] = HERE.parent / "linux/independent_servers.py"

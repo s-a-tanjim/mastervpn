@@ -5,6 +5,7 @@ anyconnect_cases.py.
 file made under it belongs to that user, and a pipe server that identifies its client sees it. No
 process of that user is started. `run` starts one, for what only a program of theirs shows. ctypes
 finds the Windows libraries only when a function is called."""
+import collections
 import contextlib
 import ctypes
 from ctypes import wintypes
@@ -15,10 +16,10 @@ INTERACTIVE, NETWORK = 2, 3  # LOGON32_LOGON_*
 MAXIMUM_ALLOWED, IMPERSONATION = 0x02000000, 2
 PRIMARY_TOKEN, IMPERSONATION_TOKEN = 1, 2  # TOKEN_TYPE
 WAIT_OBJECT, WAIT_TIMEOUT = 0, 0x102
-TOKEN_USER, SESSION_ID, INTEGRITY_LEVEL = 1, 12, 25  # TOKEN_INFORMATION_CLASS
+TOKEN_USER, TOKEN_GROUPS, RESTRICTED_SIDS, SESSION_ID, INTEGRITY_LEVEL = 1, 2, 11, 12, 25  # TOKEN_INFORMATION_CLASS
 QUERY_LIMITED_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY = 0x1000, 0x2, 0x8
 ADJUST_PRIVILEGES, PRIVILEGE_ENABLED = 0x20, 0x2
-DETACHED_PROCESS = 0x8
+CREATE_SUSPENDED, DETACHED_PROCESS = 0x4, 0x8
 SE_GROUP_INTEGRITY = 0x20
 GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
 SQOS_PRESENT = 0x00100000
@@ -36,6 +37,11 @@ PIPE_INSTANCES = 22  # As the service's own: every end of a pipe must name the s
 
 class Busy(RuntimeError):
     """Every end of a pipe stayed in use. Not an OSError: a server is there, and it has refused nothing."""
+
+
+# What an access check, such as that of a filter for an account, looks at in a token: the account, its
+# groups with their attributes, and the accounts one of which must be allowed too.
+Identity = collections.namedtuple("Identity", "user groups restricting")
 
 
 class Label(ctypes.Structure):
@@ -125,30 +131,58 @@ def session_user(session):
 
 
 @contextlib.contextmanager
-def process_token(pid):
-    """A token like the one a process runs with, its restrictions included."""
-    kernel, advapi, token = library("kernel32"), library("advapi32"), wintypes.HANDLE()
-    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], ctypes.c_void_p
+def token_of(process):
+    """A token like the one an open process runs with, its restrictions included."""
+    advapi, token = library("advapi32"), wintypes.HANDLE()
     advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-    with owned(check(kernel.OpenProcess(QUERY_LIMITED_INFORMATION, False, pid), f"OpenProcess {pid}")) as process:
-        check(advapi.OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, ctypes.byref(token)), f"OpenProcessToken {pid}")
+    check(advapi.OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, ctypes.byref(token)), "OpenProcessToken")
     with owned(token), owned(duplicate(token, PRIMARY_TOKEN)) as copy:
         yield copy
 
 
-def user_sid(token):
-    """The account of a token, as text."""
-    advapi, kernel = library("advapi32"), library("kernel32")
-    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+@contextlib.contextmanager
+def process_token(pid):
+    kernel = library("kernel32")
+    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], ctypes.c_void_p
+    with owned(check(kernel.OpenProcess(QUERY_LIMITED_INFORMATION, False, pid), f"OpenProcess {pid}")) as process, token_of(process) as token:
+        yield token
+
+
+def sid_text(sid):
+    advapi, kernel, text = library("advapi32"), library("kernel32"), ctypes.c_void_p()
     advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    buffer, size, text = ctypes.create_string_buffer(256), wintypes.DWORD(), ctypes.c_void_p()
-    check(advapi.GetTokenInformation(token, TOKEN_USER, buffer, len(buffer), ctypes.byref(size)), "GetTokenInformation")
-    check(advapi.ConvertSidToStringSidW(Label.from_buffer(buffer).sid, ctypes.byref(text)), "ConvertSidToStringSid")
+    check(advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)), "ConvertSidToStringSid")
     try:
         return ctypes.wstring_at(text)
     finally:
         kernel.LocalFree(text)
+
+
+def information(token, kind):
+    """A buffer with what Windows says of a token; the SIDs in it are pointers into the buffer."""
+    advapi, buffer, size = library("advapi32"), ctypes.create_string_buffer(16384), wintypes.DWORD()
+    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    check(advapi.GetTokenInformation(token, kind, buffer, len(buffer), ctypes.byref(size)), "GetTokenInformation")
+    return buffer
+
+
+def user_sid(token):
+    """The account of a token, as text."""
+    buffer = information(token, TOKEN_USER)
+    return sid_text(Label.from_buffer(buffer).sid)
+
+
+def identity(token):
+    def listed(kind):
+        buffer = information(token, kind)
+        # TOKEN_GROUPS: a count, then the entries at the alignment of a pointer.
+        entries = (Label * wintypes.DWORD.from_buffer(buffer).value).from_buffer(buffer, ctypes.sizeof(ctypes.c_void_p))
+        return sorted((sid_text(entry.sid), entry.attributes) for entry in entries)
+
+    # The integrity level is listed among the groups. No access check compares it with an account.
+    groups = [(sid, attributes) for sid, attributes in listed(TOKEN_GROUPS) if not attributes & SE_GROUP_INTEGRITY]
+    return Identity(user_sid(token), groups, [sid for sid, _ in listed(RESTRICTED_SIDS)])
 
 
 def set_information(token, kind, value, size):
@@ -217,8 +251,9 @@ def past_access_lists():
 def run(token, command, directory, timeout, restricted=False):
     """Runs a program as `token`'s user in this session; its exit status, or None if it was stopped
     after `timeout` seconds. Windows lets that user use this process's desktop, without which a program
-    does not start. A `restricted` token gets neither desktop nor console, so the program may need none.
-    The command line has 1024 characters at most."""
+    does not start. A `restricted` token gets neither desktop nor console, so the program may need none;
+    it runs only once its process is seen to have the token's identity. The command line has 1024
+    characters at most."""
     advapi, kernel = library("advapi32"), library("kernel32")
     advapi.CreateProcessWithTokenW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
                                                ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
@@ -226,6 +261,7 @@ def run(token, command, directory, timeout, restricted=False):
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.ResumeThread.argtypes, kernel.ResumeThread.restype = [wintypes.HANDLE], ctypes.c_int32
     kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
                                             wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
@@ -234,14 +270,22 @@ def run(token, command, directory, timeout, restricted=False):
     line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
     with owned(duplicate(token, PRIMARY_TOKEN)) as primary:
         if restricted:
-            done = advapi.CreateProcessAsUserW(primary, None, line, None, None, False, DETACHED_PROCESS, None, str(directory),
-                                               ctypes.byref(startup), ctypes.byref(started))
+            done = advapi.CreateProcessAsUserW(primary, None, line, None, None, False, DETACHED_PROCESS | CREATE_SUSPENDED, None,
+                                               str(directory), ctypes.byref(startup), ctypes.byref(started))
         else:
             done = advapi.CreateProcessWithTokenW(primary, 0, None, line, 0, None, str(directory), ctypes.byref(startup),
                                                   ctypes.byref(started))
         check(done, f"starting {command[0]} as another user")
-    close(started.thread)
-    with owned(started.process) as process:
+    with owned(started.process) as process, owned(started.thread) as thread:
+        if restricted:
+            try:
+                with token_of(process) as own:
+                    if (found := identity(own)) != (wanted := identity(token)):
+                        raise RuntimeError(f"{command[0]} got another identity: {found}, not {wanted}")
+                check(kernel.ResumeThread(thread) >= 0, "ResumeThread")
+            except BaseException:
+                kernel.TerminateProcess(process, 1)
+                raise
         ended = kernel.WaitForSingleObject(process, int(timeout * 1000))
         if ended == WAIT_TIMEOUT:
             check(kernel.TerminateProcess(process, 1), "TerminateProcess")

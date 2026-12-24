@@ -6,16 +6,19 @@ remote-access-peer.sh: ocserv, and anyconnect-sso-peer.py for a password without
 refusals, for the browser sign-in and for compression nobody asked for. Traffic, routing, DNS and
 recovery are the runner's cases for every protocol. GlobalProtect and Fortinet have no free server.
 
-The case `confinement` runs reach.py with a copy of the running helper's own token, restrictions
-included. It proves what Windows does with that account, not with the helper's program under it."""
+The case `confinement` runs reach.c with a copy of the running helper's own token, restrictions
+included, from its own path and from the path of the helper's program. It proves what Windows does with
+that account and that path, not with the helper's process: its job and mitigations are not in it."""
 import contextlib
 import functools
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sys
+import threading
 import time
 
 import browser
@@ -33,6 +36,8 @@ LOGIN, LOGIN_ADDRESS = "login.lab.test", "203.0.113.10"
 SHARED = "/var/tmp/ra-peer/sso"
 HELPER, PROGRAM, ADAPTER = "MasterVPNOpenConnect", "openconnect-helper.exe", "MasterVPN OpenConnect"
 HELPER_SID = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865"
+# WRITE RESTRICTED, among the accounts one of which must be allowed for a write.
+WRITE_RESTRICTED = "S-1-5-33"
 PRIVILEGE, UNWANTED = "SeChangeNotifyPrivilege", "SeImpersonatePrivilege"
 BLOCK, PERMIT = "MasterVPN block all else of a VPN helper's account", "MasterVPN permit VPN server"
 LAYERS = {f"FWPM_LAYER_ALE_AUTH_{kind}_{family}" for kind in ("CONNECT", "RECV_ACCEPT") for family in ("V4", "V6")}
@@ -164,23 +169,73 @@ def ping_until(lab, address, seconds):
     return False
 
 
-def tries(lab, token, targets, restricted):
-    """{target: reached} by reach.py under this token."""
-    program = Path(reach.__file__).resolve()
-    command = [sys.executable, "-I", "-S", "-B", str(program), *targets]
-    status = tokens.run(token, command, program.parent, 60, restricted)
+def tries(lab, token, targets, restricted=False, program=None):
+    """{target: reached} by reach.c, or the copy of it at `program`, under this token; None is this process's own."""
+    program = program or reach.program()
+    if token is None:
+        status = lab.run_status(str(program), *targets, timeout=60)[0]
+    else:
+        status = tokens.run(token, [str(program), *targets], program.parent, 60, restricted)
     result = reach.outcome(status, targets)
-    lab.expect(result is not None, f"reach.py did not run as that account, so nothing is proven: "
+    lab.expect(result is not None, f"{program.name} did not run as that account, so nothing is proven: "
                                    f"{'no end after 60 s' if status is None else f'status {status:#x}'}")
     return result
 
 
 @contextlib.contextmanager
+def loopback():
+    """A TCP and a UDP target on this computer, which every account must reach."""
+    def answer():
+        while True:
+            try:
+                echo.sendto(*echo.recvfrom(512))
+            except ConnectionResetError:  # The one who asked is gone.
+                continue
+            except OSError:
+                return
+
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo:
+        echo.bind(("127.0.0.1", 0))
+        threading.Thread(target=answer, daemon=True).start()
+        yield [f"tcp:127.0.0.1:{listener.getsockname()[1]}", f"udp:127.0.0.1:{echo.getsockname()[1]}"]
+
+
+@contextlib.contextmanager
 def helper_token(lab):
+    """A copy of the running helper's token, once it is seen to be the confined account's."""
     with tokens.process_token(running_helper(lab)) as token:
-        account = tokens.user_sid(token)
-        lab.expect(account == HELPER_SID, f"the helper runs as {account}, expected {HELPER_SID}")
+        account = tokens.identity(token)
+        lab.expect(account.user == HELPER_SID, f"the helper runs as {account.user}, expected {HELPER_SID}")
+        lab.expect({HELPER_SID, WRITE_RESTRICTED} <= set(account.restricting), f"the helper's token is not write-restricted: {account}")
         yield token
+
+
+@contextlib.contextmanager
+def in_place_of(installed, program):
+    """A copy of `program` at the path `installed`, by which the guard knows the helper's program. Windows lets a running
+    program be renamed, and the service looks at the file only when it starts the helper."""
+    kept, copy = installed.with_suffix(".kept"), installed.with_suffix(".probe")
+    restore = f'move /y "{kept}" "{installed}"'
+    if kept.exists():
+        raise RuntimeError(f"an earlier run left the helper's program renamed; restore it: {restore}")
+    try:
+        shutil.copyfile(program, copy)
+        os.replace(installed, kept)
+        try:
+            os.replace(copy, installed)
+            yield installed
+        finally:
+            # Windows may hold a program for a moment after its end.
+            deadline = time.monotonic() + 10
+            while kept.exists():
+                try:
+                    os.replace(kept, installed)
+                except OSError as error:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"the helper's program was not put back ({error}); restore it: {restore}") from error
+                    time.sleep(0.2)
+    finally:
+        copy.unlink(missing_ok=True)
 
 
 def works(lab):
@@ -225,31 +280,37 @@ def case_helper(lab, case):
 
 
 def case_confinement(lab, case):
-    """In split routing a program with the helper's token reaches loopback and nothing else: no other address, not the
-    server's own port, nothing inside the tunnel, over TCP or UDP. An ordinary user reaches all of that but port 53."""
-    with lab.lab_user() as password, tokens.owned(tokens.log_on(lab.LAB_USER, password)) as user, \
-            socket.create_server(("127.0.0.1", 0)) as listener:
-        loopback = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
-        other, own, echo, dns = "tcp:203.0.113.10:80", f"tcp:{lab.SERVER}:{MAIN}", f"udp:{lab.SERVER}:{ECHO_PORT}", f"udp:{lab.OWN_DNS}:53"
-        inside = f"tcp:{lab.RESOLVER}:8080"
+    """In split routing a program with the helper's token reaches loopback alone: no other address, not the server's own
+    port, nothing inside the tunnel, over TCP or UDP. From the path of the helper's program it also reaches the server's
+    port, and still nothing else. An ordinary user reaches all of that but port 53."""
+    other, own, echo, dns = "tcp:203.0.113.10:80", f"tcp:{lab.SERVER}:{MAIN}", f"udp:{lab.SERVER}:{ECHO_PORT}", f"udp:{lab.OWN_DNS}:53"
+    inside = f"tcp:{lab.RESOLVER}:8080"
+    with lab.lab_user() as password, tokens.owned(tokens.log_on(lab.LAB_USER, password)) as user, loopback() as here:
         lab.server(f"sudo systemctl stop ra-echo 2>/dev/null; sudo systemd-run --quiet --unit=ra-echo python3 -c \"{ECHO}\"")
         try:
             time.sleep(1)
-            outside = [loopback, other, own, echo, dns]
-            before = tries(lab, user, outside, False)
-            lab.expect(all(before.values()), f"without a session an ordinary user does not reach everything, so the case proves nothing: {before}")
+            outside = [*here, other, own, echo, dns]
+            before = tries(lab, None, outside)
+            lab.expect(all(before.values()), f"without a session LocalSystem does not reach everything, so the case proves nothing: {before}")
             lab.connected(case, ["10.200.0.0/24"])
             works(lab)
             targets = [*outside, inside]
-            ordinary = tries(lab, user, targets, False)
+            ordinary = tries(lab, user, targets)
             lab.expect(all(reached for target, reached in ordinary.items() if target != dns),
                        f"during the session an ordinary user does not reach what is not protected: {ordinary}")
             with helper_token(lab) as token:
+                print(f"    the helper's token: {HELPER_SID}, writes restricted to {', '.join(tokens.identity(token).restricting)}")
                 confined = tries(lab, token, targets, True)
-            lab.expect(confined[loopback], "the helper's account does not reach loopback, so a failure elsewhere proves nothing")
-            free = [target for target, reached in confined.items() if reached and target != loopback]
-            lab.expect(not free, f"the helper's account reached {free}")
-            print(f"    as {HELPER}: loopback only; blocked: {', '.join(targets[1:])}")
+                installed = Path(lab.powershell(f"(Get-Process -Id {running_helper(lab)}).Path").strip())
+                lab.expect(installed.name.lower() == PROGRAM, f"the helper's program is {installed}, expected {PROGRAM}")
+                with in_place_of(installed, reach.program()) as program:
+                    permitted = tries(lab, token, targets, True, program)
+            for found, what, allowed in ((confined, "from its own path", here), (permitted, "from the path of the helper's program", [*here, own])):
+                missed = [target for target in allowed if not found[target]]
+                lab.expect(not missed, f"{what} the helper's account does not reach {missed}, so a failure elsewhere proves nothing")
+                free = [target for target in targets if found[target] and target not in allowed]
+                lab.expect(not free, f"{what} the helper's account reached {free}")
+                print(f"    as {HELPER} {what}: {', '.join(allowed)}; blocked: {', '.join(target for target in targets if target not in allowed)}")
             print(f"    as {lab.LAB_USER}: all of them" + ("" if ordinary[dns] else "; port 53 is blocked for every program"))
         finally:
             lab.server("sudo systemctl stop ra-echo", check=False)
@@ -488,7 +549,7 @@ def case_browser_sign_in(lab, case):
     with lab.lab_user() as password, tokens.owned(tokens.log_on(lab.LAB_USER, password)) as user:
         lab.own_dns(lab.OWN_DNS)
         try:
-            lab.expect(tries(lab, user, [page], False)[page], "the page's server is not reachable even without a session")
+            lab.expect(tries(lab, user, [page])[page], "the page's server is not reachable even without a session")
             before = int(lab.server(accepted).strip())
             lab.connect(case, lab.everything_but_lan(), source=anyconnect(lab, SSO, "browser"), username="", password="", allow_lan=True)
             deadline = time.time() + 60
@@ -499,13 +560,12 @@ def case_browser_sign_in(lab, case):
             lab.expect(shown["host"] == LOGIN and not shown["open"] and current["protection"] == "blocking",
                        f"unexpected sign-in: {shown}, protection {current['protection']}")
             found = window(lab)
-            lab.expect(not found and not tries(lab, user, [page], False)[page], f"the page was open before the user opened it: {found}")
+            lab.expect(not found and not tries(lab, user, [page])[page], f"the page was open before the user opened it: {found}")
             url = lab.request({"type": "openSignIn", "sessionId": current["session"]["id"], "host": LOGIN, "approve": True})["url"]
-            lab.expect(tries(lab, user, [page], False)[page], "an ordinary user does not reach the page of the open window")
-            with helper_token(lab) as token, socket.create_server(("127.0.0.1", 0)) as listener:
-                loopback = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
-                confined = tries(lab, token, [loopback, page], True)
-            lab.expect(confined == {loopback: True, page: False}, f"with the window open the helper's account reached: {confined}")
+            lab.expect(tries(lab, user, [page])[page], "an ordinary user does not reach the page of the open window")
+            with helper_token(lab) as token, loopback() as here:
+                confined = tries(lab, token, [*here, page], True)
+            lab.expect(confined == {**dict.fromkeys(here, True), page: False}, f"with the window open the helper's account reached: {confined}")
             print("    window open: an ordinary user reaches the page, the helper's account does not")
             seen = browse(user, "--sign-in", url)
             lab.expect(seen == "loaded", f"the browser's sign-in: {seen}")

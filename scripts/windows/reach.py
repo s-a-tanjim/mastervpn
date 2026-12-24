@@ -1,40 +1,39 @@
-#!/usr/bin/env python3
-"""Tries addresses as the account it was started with, for anyconnect_cases.py.
+"""reach.c for anyconnect_cases.py: compiles it, and reads its exit status.
 
-    python reach.py tcp:ADDRESS:PORT|udp:ADDRESS:PORT ...
+The compiler is the one packaging/windows/build-openconnect.ps1 unpacks, below its checkout in
+C:\\src\\mastervpn. MASTERVPN_LAB_GCC names another."""
+import os
+from pathlib import Path
+import subprocess
 
-A TCP target is reached when it takes a connection, a UDP target, which must be a DNS server, when it
-answers a query. It writes nothing: the exit status is STARTED plus a bit for each target reached, the
-first one the lowest."""
-import socket
-import sys
-
-STARTED, MOST = 0x100, 8
-TIMEOUT = 4
-QUERY = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05probe\x0amastervpn\x04test\x00\x00\x01\x00\x01"
+SOURCE = Path(__file__).resolve().with_name("reach.c")
+TOOLS, COMPILER = Path(r"C:\src\mastervpn\target\openconnect-windows"), "winlibs-*/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+STARTED = 0x100
 
 
-def target(text):
-    """(protocol, address, port)"""
-    protocol, _, rest = text.partition(":")
-    address, _, port = rest.rpartition(":")
-    if protocol not in ("tcp", "udp"):
-        raise ValueError(f"not a target: {text}")
-    return protocol, address.strip("[]"), int(port)
+def compiler():
+    if named := os.environ.get("MASTERVPN_LAB_GCC"):
+        return Path(named)
+    found = sorted(TOOLS.glob(COMPILER))
+    if not found:
+        raise RuntimeError(f"reach.c needs a compiler, and there is no {TOOLS / COMPILER}: run build-openconnect.ps1 or set MASTERVPN_LAB_GCC")
+    return found[-1]
 
 
-def reached(protocol, address, port):
-    kind = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
-    try:
-        with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, kind) as probe:
-            probe.settimeout(TIMEOUT)
-            probe.connect((address, port))
-            if protocol == "udp":
-                probe.send(QUERY)
-                return probe.recv(512)[:2] == QUERY[:2]
-            return True
-    except OSError:
-        return False
+def command(gcc, output):
+    return [str(gcc), "-static", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-D_WIN32_WINNT=0x0A00", "-o", str(output), str(SOURCE), "-lws2_32"]
+
+
+def program():
+    """reach.exe beside its source, compiled if it is missing or older."""
+    built = SOURCE.with_suffix(".exe")
+    if not built.exists() or built.stat().st_mtime < SOURCE.stat().st_mtime:
+        gcc = compiler()
+        done = subprocess.run(command(gcc, built), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                              env={**os.environ, "PATH": os.pathsep.join((str(gcc.parent), os.environ.get("PATH", "")))})
+        if done.returncode:
+            raise RuntimeError(f"reach.c does not compile: {(done.stdout + done.stderr).strip()[:600]}")
+    return built
 
 
 def outcome(status, targets):
@@ -42,13 +41,3 @@ def outcome(status, targets):
     if status is None or status >> 9 or not status & STARTED:
         return None
     return {name: bool(status >> bit & 1) for bit, name in enumerate(targets)}
-
-
-def main(targets):
-    if not 0 < len(targets) <= MOST:
-        return 2
-    return STARTED + sum(reached(*target(text)) << bit for bit, text in enumerate(targets))
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
