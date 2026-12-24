@@ -1471,17 +1471,14 @@ pub fn remove_owned() -> io::Result<()> {
     remove_all(&Engine::open(Persistence::UntilReboot)?, &SESSION)
 }
 
-/// Takes the permits on interfaces out of a guard that an ended service left:
-/// nobody watches those interfaces, and Windows gives their LUIDs out again.
-/// `tunnel` also takes the session's own, whose adapter went with the service
-/// or is about to go.
-pub fn revoke_left(tunnel: bool) -> io::Result<()> {
+/// Takes the permits on interfaces, the session's own and other VPNs', out of
+/// a guard that an ended service left: nobody watches those interfaces, and
+/// Windows gives their LUIDs out again.
+pub fn revoke_left() -> io::Result<()> {
     // Not dynamic, as in `remove_owned`.
     let engine = Engine::open(Persistence::UntilReboot)?;
     let mut left = engine.marked(OTHER_VPN_MARK)?;
-    if tunnel {
-        left.extend(engine.marked(TUNNEL_MARK)?);
-    }
+    left.extend(engine.marked(TUNNEL_MARK)?);
     engine.withdraw(&left.into_iter().collect())
 }
 

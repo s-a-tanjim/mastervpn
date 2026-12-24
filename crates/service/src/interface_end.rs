@@ -121,4 +121,22 @@ mod tests {
             assert_eq!(engine.matches(END).count(), callers.len());
         }
     }
+
+    #[test]
+    fn a_restarted_windows_service_withdraws_every_left_permit() {
+        const SERVICE: &str = include_str!("windows/service.rs");
+        const WFP: &str = include_str!("windows/wfp.rs");
+        let service = SERVICE.replace("\r\n", "\n");
+        let (_, recovery) = service.split_once("\nfn recover(").unwrap();
+        let (recovery, _) = recovery.split_once("\n}\n").unwrap();
+        // A statement of its own, whether or not a connection is still up.
+        assert!(recovery.contains("\n    match wfp::revoke_left() {\n"));
+        let wfp = WFP.replace("\r\n", "\n");
+        let (_, revocation) = wfp.split_once("\npub fn revoke_left()").unwrap();
+        let (revocation, _) = revocation.split_once("\n}\n").unwrap();
+        for mark in ["OTHER_VPN_MARK", "TUNNEL_MARK"] {
+            assert!(revocation.contains(mark), "{mark}");
+        }
+        assert!(!revocation.contains("if "));
+    }
 }

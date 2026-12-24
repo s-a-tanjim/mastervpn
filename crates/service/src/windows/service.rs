@@ -109,12 +109,18 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
         record.session_id()
     );
     store::set_session_flag(true)?;
-    // Windows' own connection is still up and keeps its permit.
-    if let Err(error) = wfp::revoke_left(!dialled) {
-        crate::log_error!(
+    // Also of a connection of Windows' that is still up: the session counts as
+    // failed, so nothing would notice its interface going. Disconnect hangs up.
+    match wfp::revoke_left() {
+        Ok(()) if dialled => crate::log_warn!(
+            "guard",
+            "The earlier run's IKEv2, L2TP, PPTP or SSTP connection is still up. Its traffic is blocked until Disconnect ends it."
+        ),
+        Ok(()) => {}
+        Err(error) => crate::log_error!(
             "guard",
             "The permits an earlier run left could not be withdrawn: {error}"
-        );
+        ),
     }
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,

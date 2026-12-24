@@ -55,6 +55,8 @@ The periodic check enumerates our provider's filters and looks for every ID. WFP
 
 Windows gives a LUID out again, so the permits on the tunnel's interface are deleted, and read back as gone, before the adapter is closed or the connection hung up (`interface_end.rs`). The blocks for the tunnel's addresses stay until the next tunnel's replace them or the guard is released.
 
+After a crash the restarted service withdraws the permits on the session's interface and on other VPNs'. A RAS connection that is still up stays up, but protected traffic no longer leaves, not even through it, until Disconnect hangs it up.
+
 The tunnel's DNS servers are read back from the interface list when they are set, and after its interface is closed no interface with its LUID may still list them; otherwise Connect or the cleanup fails. Not yet run.
 
 ## Other VPN software

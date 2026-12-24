@@ -861,8 +861,9 @@ impl interface_end::Engine for WindowsRemote {
     fn withdraw_permits(&mut self) -> std::io::Result<()> {
         match self.guard.as_mut() {
             Some(guard) => guard.revoke_tunnel(),
-            // Windows' own connection outlived an earlier run, with its permit.
-            None if dialled() => wfp::revoke_left(true),
+            // Windows' own connection outlived an earlier run. The start took
+            // its permit away; this tries again should that have failed.
+            None if dialled() => wfp::revoke_left(),
             None => Ok(()),
         }
     }

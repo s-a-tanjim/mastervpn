@@ -89,7 +89,7 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 pub fn restore_networking() -> std::io::Result<()> {
     // First: a connection keeps its phonebook open. It ends in any case, but
     // after its permits.
-    let withdrawn = or_no_engine(wfp::revoke_left(true));
+    let withdrawn = or_no_engine(wfp::revoke_left());
     let hung_up = withdrawn.and(remote::hang_up());
     // Only what is certainly the service's is cleaned up. Something foreign
     // that cannot be moved holds nothing of ours, so it is no failure here.
