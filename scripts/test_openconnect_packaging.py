@@ -207,12 +207,42 @@ class Installer(unittest.TestCase):
             self.assertEqual(order[f"{name}Back"].get("Before"), "DeleteServices")
         for action in actions.values():
             command = action.get("ExeCommand")
+            # Windows Installer takes text in braces for its own.
+            self.assertNotRegex(command, "[{}]")
             self.assertTrue(command.startswith('"[System64Folder]'), command)
             self.assertEqual(action.get("Impersonate"), "no")
             self.assertLessEqual(len(command), 255)
 
 
+    def test_the_installer_runs_the_confined_helper_once_and_waits_only_to_stop_it(self):
+        actions = {action.get("Id"): action for action in self.fragment.iter(f"{WIX}CustomAction")}
+        sequence = self.fragment.find(f".//{WIX}InstallExecuteSequence")
+        order = {item.get("Action"): item for item in sequence}
+        run, wait = actions["OpenConnectFirstRun"], actions["OpenConnectAwaitStart"]
+        self.assertEqual((run.get("Execute"), run.get("Return")), ("deferred", "asyncNoWait"))
+        # No argument: with one the helper would look for a session's pipes.
+        self.assertEqual(run.get("ExeCommand"), f'"[System64Folder]sc.exe" start {self.values["Service"]}')
+        self.assertNotEqual(run.get("Directory"), "OpenConnectDir")
+        self.assertEqual((order["OpenConnectFirstRun"].get("After"), order["OpenConnectFirstRun"].text),
+                         ("StartServices", "$OpenConnectServiceExe=3"))
+        self.assertEqual((wait.get("Execute"), wait.get("Return")), ("deferred", "ignore"))
+        self.assertEqual((order["OpenConnectAwaitStart"].get("Before"), order["OpenConnectAwaitStart"].text),
+                         ("StopServices", "?OpenConnectServiceExe=3"))
+
+
 class InstallerSmoke(unittest.TestCase):
+    def test_whether_the_helper_has_run(self):
+        def answer(state, code):
+            return f"        STATE              : 1  {state} \r\n        WIN32_EXIT_CODE    : {code}  (0x0)\r\n"
+
+        self.assertEqual(installer.first_run(answer("STOPPED", 0)), 0)
+        self.assertEqual(installer.first_run(answer("STOPPED", 1053)), 1053)
+        for state, code in (("STOPPED", 1077), ("START_PENDING", 0), ("RUNNING", 0)):
+            with self.subTest(state=state, code=code):
+                self.assertIsNone(installer.first_run(answer(state, code)))
+        with self.assertRaises(installer.Failure):
+            installer.first_run("")
+
     def test_who_may_write_a_file(self):
         usual = "O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GA;;;CO)(A;ID;0x1200a9;;;AC)"
         self.assertEqual(installer.other_writers(usual), [])

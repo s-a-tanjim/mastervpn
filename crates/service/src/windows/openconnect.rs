@@ -55,8 +55,9 @@ use windows_service::{
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_SERVICE_DOES_NOT_EXIST,
-            GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_SERVICE_ALREADY_RUNNING,
+            ERROR_SERVICE_DOES_NOT_EXIST, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         NetworkManagement::Ndis::NET_LUID_LH,
         Networking::WinSock::{AF_INET, AF_INET6},
@@ -97,6 +98,9 @@ const SERVICE_SID_TYPE_RESTRICTED: u32 = 3;
 const ADAPTER_NAME: &str = "MasterVPN OpenConnect";
 /// The service, and both of its pipes, must be there by then.
 const START_WAIT: Duration = Duration::from_secs(10);
+/// How long the installer's own start of the helper, which may still be under
+/// way, is waited for. Windows checks the new files meanwhile.
+const FIRST_RUN_WAIT: Duration = Duration::from_secs(45);
 /// How long the service may take to stop before it is killed, and then again
 /// until it is seen stopped.
 const SERVICE_STOP_WAIT: Duration = Duration::from_secs(5);
@@ -557,10 +561,28 @@ impl Process {
             Ok(())
         }
     }
+
+    /// Lets a start that is under way come to its end: Windows refuses to stop
+    /// a service until then, and killing it would only begin the check of its
+    /// files again.
+    fn let_start_end(&self) -> io::Result<()> {
+        let Some(service) = open_service(ServiceAccess::QUERY_STATUS)? else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + FIRST_RUN_WAIT;
+        while service.query_status().map_err(from_service)?.current_state
+            == ServiceState::StartPending
+            && self.still_wanted(deadline).is_ok()
+        {
+            std::thread::sleep(LOOK_AGAIN);
+        }
+        Ok(())
+    }
 }
 
 impl plan::Helper for Process {
     fn stop_service(&mut self) -> io::Result<()> {
+        self.let_start_end()?;
         stop_service()
     }
 
@@ -582,7 +604,19 @@ impl plan::Helper for Process {
         let service = open_service(ServiceAccess::START | ServiceAccess::QUERY_STATUS)?
             .ok_or(io::ErrorKind::NotFound)?;
         let _kept = super::public_files::keep(&self.program)?;
-        service.start(&[&self.id]).map_err(from_service)?;
+        let deadline = Instant::now() + FIRST_RUN_WAIT;
+        loop {
+            self.still_wanted(deadline)?;
+            match service.start(&[&self.id]).map_err(from_service) {
+                // The installer's start came first. It ends by itself.
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) =>
+                {
+                    std::thread::sleep(LOOK_AGAIN);
+                }
+                result => break result?,
+            }
+        }
         let deadline = Instant::now() + START_WAIT;
         loop {
             let status = service.query_status().map_err(from_service)?;

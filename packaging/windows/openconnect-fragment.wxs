@@ -9,8 +9,9 @@
     account            NT SERVICE\MasterVPNOpenConnect, a virtual account of its
                        own without a password. The account's SID is the service's
                        SID, S-1-5-80- and the SHA-1 of its name.
-    start              on demand, by the MasterVPN service only (DACL below). No
-                       failure actions: only MasterVPN starts it again.
+    start              on demand, by LocalSystem only (DACL below): MasterVPN
+                       for each attempt, and the installer once. No failure
+                       actions: only MasterVPN starts it again.
     privileges         SeChangeNotifyPrivilege. Without a list the account would
                        have SeImpersonatePrivilege among others.
     service SID type   restricted: a write must be allowed to the account's own
@@ -85,6 +86,23 @@
     <CustomAction Id="OpenConnectAccess" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset $(var.Service) $(var.ServiceSddl)" />
 
+    <!-- Windows checks a new program when it first runs. Microsoft Defender may
+         ask its cloud service then and wait most of a minute for an answer,
+         which the guard of a user's first connection would block. So the helper
+         runs once here. Started without an attempt's id it loads its library,
+         opens nothing and ends with success (platform_windows.c). Nobody waits
+         for it, and no failure of it counts. After StartServices, as Windows may
+         hold up the start of another service meanwhile. The working directory is
+         one that an uninstall does not remove. -->
+    <CustomAction Id="OpenConnectFirstRun" Directory="ProgramFiles64Folder" Execute="deferred" Impersonate="no" Return="asyncNoWait"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; start $(var.Service)" />
+
+    <!-- Windows refuses to stop a service that is still starting, which could
+         fail an uninstall or upgrade right after an install. Written without
+         braces, which Windows Installer reads as its own. -->
+    <CustomAction Id="OpenConnectAwaitStart" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-Service $(var.Service) | Where-Object Status -eq StartPending | ForEach-Object WaitForStatus Stopped '00:00:45'&quot;" />
+
     <!-- An upgrade removes the old version first. If it then fails, Windows
          Installer creates the old service again, with what its own tables hold
          and so without these three. Rollback runs backwards: scheduled before
@@ -98,14 +116,16 @@
 
     <!-- The first start gives the account a user profile, which Windows keeps
          when the service goes. It holds nothing of ours. Once the helper has
-         run, Windows keeps the profile loaded until it restarts: this step then
-         fails and the profile stays. It is removed if the helper has not run
-         since Windows started. -->
+         run, as it does at the install, Windows keeps the profile loaded until it
+         restarts: this step then fails and the profile stays. It is removed if
+         the helper has not run since Windows started. -->
     <CustomAction Id="OpenConnectRemoveProfile" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-CimInstance Win32_UserProfile -Filter 'SID=''$(var.ServiceSid)''' | Remove-CimInstance&quot;" />
 
-    <!-- $OpenConnectServiceExe: 3 installs or repairs the component, 2 removes it. -->
+    <!-- $OpenConnectServiceExe: 3 installs or repairs the component, 2 removes it.
+         ?OpenConnectServiceExe=3: it was installed before. -->
     <InstallExecuteSequence>
+      <Custom Action="OpenConnectAwaitStart" Before="StopServices"><![CDATA[?OpenConnectServiceExe=3]]></Custom>
       <Custom Action="OpenConnectSidTypeBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
       <Custom Action="OpenConnectPrivilegesBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
       <Custom Action="OpenConnectAccessBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
@@ -113,6 +133,7 @@
       <Custom Action="OpenConnectSidType" After="InstallServices"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
       <Custom Action="OpenConnectPrivileges" After="OpenConnectSidType"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
       <Custom Action="OpenConnectAccess" After="OpenConnectPrivileges"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
+      <Custom Action="OpenConnectFirstRun" After="StartServices"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
     </InstallExecuteSequence>
   </Fragment>
 </Wix>

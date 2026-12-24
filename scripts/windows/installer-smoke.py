@@ -200,6 +200,9 @@ HELPED = {"AnyConnect", "GlobalProtect", "Fortinet"}
 # The OpenConnect helper, which only some packages carry: packaging/windows/openconnect-fragment.wxs.
 
 HELPER, HELPER_SID = smoke.anyconnect_cases.HELPER, smoke.anyconnect_cases.HELPER_SID
+# How long a start of the helper may take: a connection attempt's limit (windows/remote.rs). Windows checks files that are new to it.
+HELPER_START = 45
+NEVER_STARTED = 1077
 LAB_ADMINISTRATOR = "mvpn-lab-admin"
 # LocalSystem has every right to the service; administrators read, and nobody else is listed.
 HELPER_ACCESS = {"SY": set("CC DC LC SW RP WP DT LO CR SD RC WD WO".split()), "BA": set("CC LC SW RC".split())}
@@ -265,6 +268,24 @@ def helper_directory():
     return Path(service()["path"].split(".exe")[0].strip('" ')).parent / "openconnect"
 
 
+def first_run(text):
+    """How the helper's first run since its service was created ended, in the output of `sc query`: its exit code, or None
+    while there is none. Windows keeps 1077, ERROR_SERVICE_NEVER_STARTED, as the exit code of a service until it is started."""
+    code = re.search(r"WIN32_EXIT_CODE\s*:\s*(\d+)", text)
+    expect(code, f"the answer of sc is not understood: {text.strip()[:200]!r}")
+    return int(code[1]) if "STOPPED" in text and int(code[1]) != NEVER_STARTED else None
+
+
+def await_first_run():
+    """The installer starts the helper once and does not wait for it."""
+    deadline = time.time() + HELPER_START
+    while (code := first_run(smoke.run("sc", "query", HELPER))) is None:
+        expect(time.time() < deadline, f"{HELPER_START} s after the install the helper has not run and stopped: "
+                                       f"{smoke.run('sc', 'queryex', HELPER)}")
+        time.sleep(0.5)
+    print("    the installer ran the helper once" + (f", which ended with error {code}" if code else ""))
+
+
 def service_right(token, name, right):
     """What Windows answers a caller with this token that opens a service for `right`: 0, or an error code."""
     import tokens
@@ -308,6 +329,7 @@ def check_openconnect():
         expect(not directory.exists(), f"{directory} without the service {HELPER}")
         print("    this package carries no OpenConnect helper")
         return
+    await_first_run()
     config = smoke.run("sc", "qc", HELPER)
     expect(rf"NT SERVICE\{HELPER}".lower() in config.lower(), f"the helper's account: {config}")
     expect("DEMAND_START" in config and "WIN32_OWN_PROCESS" in config, f"the helper's configuration: {config}")
@@ -331,7 +353,9 @@ def check_openconnect():
             code = service_right(token, HELPER, right)
             expect(code == 5, f"an administrator gets {code}, not \"access denied\", for right {right:#x} to the helper")
     # LocalSystem may start it. Without a pipe to open it ends at once: the account can log on and the DLL loads.
-    code, text = smoke.run_status("sc", "start", HELPER)
+    started = time.time()
+    code, text = smoke.run_status("sc", "start", HELPER, timeout=HELPER_START)
+    print(f"    the helper's start took {time.time() - started:.1f} s")
     expect(code == 0, f"LocalSystem cannot start the helper: {text.strip()[:300]}")
     deadline = time.time() + 15
     while "STOPPED" not in (state := smoke.run("sc", "query", HELPER)) and time.time() < deadline:
