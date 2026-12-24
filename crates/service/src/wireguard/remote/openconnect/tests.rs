@@ -200,10 +200,24 @@ const REACHED: &str = "POST https://vpn.example.com/\n\
                        SSL negotiation with vpn.example.com\n\
                        Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.3)\n";
 
+fn output(stdout: io::PipeReader, stderr: io::PipeReader, protocol: RemoteProtocol) -> Output {
+    Output::new(stdout, stderr, "192.0.2.1".parse().unwrap(), protocol).unwrap()
+}
+
+/// What follows from openconnect's `progress`.
+fn said(progress: &str, protocol: RemoteProtocol) -> Output {
+    let (stdout, mut writer) = io::pipe().unwrap();
+    let (stderr, _) = io::pipe().unwrap();
+    let mut output = output(stdout, stderr, protocol);
+    writer.write_all(progress.as_bytes()).unwrap();
+    output.drain(false);
+    output
+}
+
 fn cause(progress: &str, errors: &[u8]) -> FailureCode {
     let (stdout, mut progress_writer) = io::pipe().unwrap();
     let (stderr, mut errors_writer) = io::pipe().unwrap();
-    let mut output = Output::new(stdout, stderr, "192.0.2.1".parse().unwrap()).unwrap();
+    let mut output = output(stdout, stderr, RemoteProtocol::AnyConnect);
     progress_writer.write_all(progress.as_bytes()).unwrap();
     errors_writer.write_all(errors).unwrap();
     output.failure().0
@@ -296,14 +310,6 @@ const TUNNEL: &str = "Got CONNECT response: HTTP/1.1 200 CONNECTED\n\
 
 #[test]
 fn a_compressed_channel_is_seen_however_it_is_said() {
-    let said = |progress: &str| {
-        let (stdout, mut writer) = io::pipe().unwrap();
-        let (stderr, _) = io::pipe().unwrap();
-        let mut output = Output::new(stdout, stderr, "192.0.2.1".parse().unwrap()).unwrap();
-        writer.write_all(progress.as_bytes()).unwrap();
-        output.drain(false);
-        output.compressed
-    };
     let plain = format!(
         "{REACHED}Content-Encoding: identity\n{TUNNEL}\
          Configured as 192.0.2.10, with SSL connected and DTLS disabled\n\
@@ -311,7 +317,8 @@ fn a_compressed_channel_is_seen_however_it_is_said() {
          Established DTLS connection (using GnuTLS). Ciphersuite \
          (DTLS1.2)-(ECDHE-RSA)-(AES-256-GCM).\n"
     );
-    assert!(!said(&plain));
+    let compressed = |text: &str| said(text, RemoteProtocol::AnyConnect).compressed;
+    assert!(!compressed(&plain));
     for line in [
         "X-CSTP-Content-Encoding: lzs",
         "X-CSTP-Content-Encoding: oc-lz4",
@@ -325,7 +332,37 @@ fn a_compressed_channel_is_seen_however_it_is_said() {
         "Configured as 10.77.0.2 + fd77::2/64, with SSL + LZS connected and DTLS + LZS disabled",
         "DTLS connection compression using LZS.",
     ] {
-        assert!(said(&format!("{plain}{line}\n")), "{line}");
+        assert!(compressed(&format!("{plain}{line}\n")), "{line}");
+    }
+}
+
+#[test]
+fn a_connection_whose_terms_were_not_shown_is_not_taken() {
+    const ANSWER: &str = "Got CONNECT response: HTTP/1.1 200 OK\n";
+    const HEADER: &str = "X-CSTP-Address: 10.77.0.2\n";
+    const CONNECTED: &str = "CSTP connected. DPD 30, Keepalive 0\n";
+    let broken = |lines: &[&str], protocol, up| {
+        said(&[REACHED, &lines.concat()].concat(), protocol)
+            .broken_terms(up)
+            .is_some()
+    };
+    let any_connect = |lines: &[&str], up| broken(lines, RemoteProtocol::AnyConnect, up);
+    let first = [ANSWER, HEADER, CONNECTED];
+    // Nothing is missing while there is no connection.
+    assert!(!any_connect(&[], false) && !any_connect(&[ANSWER], false));
+    assert!(!any_connect(&first, false) && !any_connect(&first, true));
+    assert!(any_connect(&[ANSWER, CONNECTED], false));
+    // Shown too late, or in the answer to something else.
+    assert!(any_connect(&[ANSWER, CONNECTED, HEADER], false));
+    assert!(any_connect(&[HEADER, ANSWER, CONNECTED], false));
+    // A tunnel whose connection was never announced.
+    assert!(any_connect(&[], true) && any_connect(&[ANSWER, HEADER], true));
+    // Each connection shows its own.
+    let again = |more: &[&str]| any_connect(&[&first[..], more].concat(), true);
+    assert!(!again(&first));
+    assert!(again(&[ANSWER, CONNECTED]) && again(&[CONNECTED]));
+    for other in [RemoteProtocol::GlobalProtect, RemoteProtocol::Fortinet] {
+        assert!(!broken(&[], other, true));
     }
 }
 
@@ -377,6 +414,11 @@ env > "$here/environment"
 grep -E '^(NoNewPrivs|CapEff):' /proc/self/status > "$here/status"
 # One message, however many lines.
 tell() { cat > "$here/message"; cat "$here/message" >&$MASTERVPN_CHANNEL; }
+connected() {
+  echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
+  printf 'X-CSTP-%s\n' 'Address: 10.77.0.2' "$@"
+  echo 'CSTP connected. DPD 30, Keepalive 0'
+}
 "#;
 
 fn engine(directory: &Directory, then: &str, attempt: Attempt) -> OpenConnect {
@@ -425,7 +467,7 @@ async fn an_attempt_reports_the_tunnel_carries_packets_and_ends_with_its_program
     let directory = Directory::new();
     let mut engine = engine(
         &directory,
-        "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n\
+        "connected\nprintf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n\
          CISCO_DEF_DOMAIN=corp.example\\n' | tell\n\
          printf 'a packet' | tell\n\
          exec sleep 60\n",
@@ -467,9 +509,8 @@ async fn an_attempt_reports_the_tunnel_carries_packets_and_ends_with_its_program
 
 #[tokio::test]
 async fn compression_the_server_switches_on_ends_the_attempt_and_the_session() {
-    let report =
-        "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n";
-    let header = "echo 'X-CSTP-Content-Encoding: lzs'\n";
+    let report = "connected\nprintf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n";
+    let header = "connected 'Content-Encoding: lzs'\n";
     let reconnect = "while [ ! -e \"$here/reconnect\" ]; do sleep 0.01; done\n";
     for (then, connects) in [
         (format!("{header}{report}exec sleep 60\n"), false),
@@ -515,7 +556,7 @@ async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
     let directory = Directory::new();
     let mut engine = engine(
         &directory,
-        "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n",
+        "connected\nprintf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n",
         password(),
     );
     // Reads as closed once the last descriptor of the device is.

@@ -456,6 +456,39 @@ const COMPRESSED: [&str; 6] = [
     "DTLS connection compression using ",
 ];
 
+/// Whether openconnect has shown what an AnyConnect server set, without which
+/// [`COMPRESSED`] would miss a server that breaks the terms: one that says
+/// nothing of them any more is not trusted to have kept them.
+#[derive(Default)]
+struct Terms {
+    /// A header of the answer to the CONNECT being made.
+    shown: bool,
+    /// A connection was made and its headers were shown.
+    read: bool,
+    /// A connection was made and they were not.
+    missed: bool,
+}
+
+impl Terms {
+    /// openconnect takes no answer without an address, so each has a header
+    /// with this start.
+    const HEADER: &str = "X-CSTP-";
+
+    fn see(&mut self, line: &str) {
+        if line.starts_with("Got CONNECT response: ") {
+            self.shown = false;
+        } else if line.starts_with(Self::HEADER) {
+            self.shown = true;
+        } else if line.starts_with("CSTP connected.") {
+            if std::mem::take(&mut self.shown) {
+                self.read = true;
+            } else {
+                self.missed = true;
+            }
+        }
+    }
+}
+
 fn find(causes: &[(&str, FailureCode, &'static str)], line: &str) -> Option<Cause> {
     causes
         .iter()
@@ -532,6 +565,8 @@ struct Output {
     reached: bool,
     /// The server switched compression on, now or at a reconnect.
     compressed: bool,
+    /// For AnyConnect; the others' data is never compressed.
+    terms: Option<Terms>,
     /// The first of each stands: what follows it is its consequence.
     refusal: Option<Cause>,
     unreached: Option<Cause>,
@@ -556,13 +591,19 @@ impl Output {
         "Private key appears not to support RSA-PSS",
     ];
 
-    fn new(progress: io::PipeReader, errors: io::PipeReader, server: IpAddr) -> io::Result<Self> {
+    fn new(
+        progress: io::PipeReader,
+        errors: io::PipeReader,
+        server: IpAddr,
+        protocol: RemoteProtocol,
+    ) -> io::Result<Self> {
         Ok(Self {
             progress: Lines::new(progress)?,
             errors: Lines::new(errors)?,
             connected: format!("Connected to {server}:"),
             reached: false,
             compressed: false,
+            terms: (protocol == RemoteProtocol::AnyConnect).then(Terms::default),
             refusal: None,
             unreached: None,
         })
@@ -573,11 +614,25 @@ impl Output {
             self.reached |= !line.starts_with(&self.connected)
                 && !Self::BEFORE.iter().any(|known| line.starts_with(known));
             self.compressed |= COMPRESSED.iter().any(|phrase| line.contains(phrase));
+            if let Some(terms) = &mut self.terms {
+                terms.see(line);
+            }
         });
         self.errors.drain(last, |line| {
             self.refusal = self.refusal.or_else(|| find(&REFUSALS, line));
             self.unreached = self.unreached.or_else(|| find(&UNREACHED, line));
         });
+    }
+
+    /// What is wrong with the terms of the connection, `up` once its tunnel is
+    /// reported.
+    fn broken_terms(&self, up: bool) -> Option<&'static str> {
+        if self.compressed {
+            return Some("The server switched on compression.");
+        }
+        let terms = self.terms.as_ref()?;
+        (terms.missed || up && !terms.read)
+            .then_some("openconnect did not show the server's terms, so they could not be read.")
     }
 
     /// Why no tunnel came up, once openconnect has ended.
@@ -669,7 +724,7 @@ impl OpenConnect {
         inherited.push(far);
         let (progress, stdout) = io::pipe()?;
         let (errors, stderr) = io::pipe()?;
-        let output = Output::new(progress, errors, server)?;
+        let output = Output::new(progress, errors, server, attempt.profile.protocol())?;
         let device = device.try_clone()?;
         let helper = helpers::spawn(
             &self.program,
@@ -717,8 +772,8 @@ impl OpenConnect {
         let told = lock(&running.told);
         let exited = running.helper.exited().is_some();
         running.output.drain(exited);
-        if running.output.compressed {
-            crate::log_error!("engine", "The server switched on compression.");
+        if let Some(message) = running.output.broken_terms(told.tunnel.is_some()) {
+            crate::log_error!("engine", "{message}");
             return failed(FailureCode::UnsupportedConfiguration);
         }
         if exited {
