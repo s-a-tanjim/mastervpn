@@ -485,6 +485,7 @@ mod tests {
         let vpn = |interface: &str, open: bool| OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: interface.into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: open.then(|| crate::other_vpns::Reachable {
@@ -805,6 +806,7 @@ mod tests {
         policy.others = vec![OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: "utun6".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(crate::other_vpns::Reachable {

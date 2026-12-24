@@ -1372,6 +1372,7 @@ mod tests {
         others.pin(vec![OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: "wg0".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
@@ -2241,6 +2242,7 @@ mod tests {
         others.pin(vec![crate::other_vpns::OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: "wg0".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: None,

@@ -34,6 +34,10 @@ pub(crate) struct OtherVpn {
     /// What Windows' filters match instead of the index; 0 elsewhere.
     #[serde(skip)]
     pub luid: u64,
+    /// The adapter's GUID on Windows, which gives a LUID out again; empty
+    /// elsewhere.
+    #[serde(skip)]
+    pub guid: String,
     pub interface: String,
     pub program: OtherVpnProgram,
     /// `None`: nothing leaves through it.
@@ -164,6 +168,7 @@ pub(crate) fn pin(
             Ok(OtherVpn {
                 index: vpn.index,
                 luid: 0,
+                guid: String::new(),
                 interface: vpn.interface,
                 program: vpn.program,
                 reachable,
@@ -190,6 +195,34 @@ pub(crate) fn changed(pinned: &[OtherVpn], found: &[Detected]) -> BTreeSet<Strin
             })
         })
         .map(|vpn| vpn.interface.clone())
+        .collect()
+}
+
+/// A network adapter as Windows lists it now, up or not.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Present {
+    pub luid: u64,
+    pub guid: String,
+    /// Whether an administrator installed its device.
+    pub installed: bool,
+}
+
+/// The LUIDs of kept VPNs whose adapter is not `present` as it was pinned.
+/// Another adapter may get such a LUID, so nothing may stay permitted on it.
+#[cfg(any(windows, test))]
+pub(crate) fn lost(pinned: &[OtherVpn], present: &[Present]) -> Vec<u64> {
+    pinned
+        .iter()
+        .filter(|vpn| {
+            vpn.reachable.is_some()
+                && !present.iter().any(|now| {
+                    now.installed
+                        && now.luid == vpn.luid
+                        && now.guid.eq_ignore_ascii_case(&vpn.guid)
+                })
+        })
+        .map(|vpn| vpn.luid)
         .collect()
 }
 
@@ -455,6 +488,7 @@ mod tests {
         OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: interface.into(),
             program: OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
@@ -674,5 +708,59 @@ mod tests {
         // The networks of a blocked one change nothing for the session.
         let blocked = pin(&[], vec![before], &[]).unwrap();
         assert!(changed(&blocked, &[found("wg0", 7, &["203.0.113.0/24"])]).is_empty());
+    }
+
+    #[test]
+    fn a_kept_vpn_is_lost_unless_its_own_adapter_is_there() {
+        const GUID: &str = "{0D1C2B3A-0000-4000-8000-000000000001}";
+        const OTHER: &str = "{0D1C2B3A-0000-4000-8000-000000000002}";
+        let kept = OtherVpn {
+            luid: 7,
+            guid: GUID.into(),
+            ..vpn("wg0", &["198.51.100.0/24"], &[])
+        };
+        let adapter = |luid, guid: &str, installed| Present {
+            luid,
+            guid: guid.into(),
+            installed,
+        };
+        for (what, present, gone) in [
+            ("present", vec![adapter(7, GUID, true)], false),
+            (
+                "present beside another",
+                vec![adapter(8, OTHER, true), adapter(7, GUID, true)],
+                false,
+            ),
+            ("gone", vec![], true),
+            ("another with its LUID", vec![adapter(7, OTHER, true)], true),
+            (
+                "its GUID with another LUID",
+                vec![adapter(8, GUID, true)],
+                true,
+            ),
+            (
+                "unidentified or dialled",
+                vec![adapter(7, GUID, false)],
+                true,
+            ),
+            (
+                "its LUID and GUID on two others",
+                vec![adapter(7, OTHER, true), adapter(8, GUID, true)],
+                true,
+            ),
+        ] {
+            let expected: &[u64] = if gone { &[7] } else { &[] };
+            assert_eq!(
+                lost(std::slice::from_ref(&kept), &present),
+                expected,
+                "{what}"
+            );
+        }
+        // A blocked one has no permit to lose.
+        let blocked = OtherVpn {
+            reachable: None,
+            ..kept
+        };
+        assert!(lost(&[blocked], &[]).is_empty());
     }
 }

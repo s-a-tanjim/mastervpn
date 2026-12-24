@@ -109,6 +109,13 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
         record.session_id()
     );
     store::set_session_flag(true)?;
+    // Windows' own connection is still up and keeps its permit.
+    if let Err(error) = wfp::revoke_left(!dialled) {
+        crate::log_error!(
+            "guard",
+            "The permits an earlier run left could not be withdrawn: {error}"
+        );
+    }
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,
         Protocol::OpenVPN => Owner::OpenVpn,

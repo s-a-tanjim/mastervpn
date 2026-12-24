@@ -295,7 +295,7 @@ impl WindowsRemote {
         if config.protocol().is_openconnect() {
             self.prepare_helper(config)?;
         }
-        other_vpns::pin_found(&config.other_vpns)?;
+        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
         let server = self.server(config, clean, cancel).await?;
         if self.server.is_some_and(|pinned| pinned != server) {
             return Err(FailureCode::CleanupIncomplete);
@@ -801,7 +801,7 @@ impl WindowsRemote {
             held: &mut self.held,
             gate: sign_in::Gate {
                 window: &mut self.window,
-                guard: self.guard.as_ref(),
+                guard: self.guard.as_mut(),
                 others: &config.other_vpns,
             },
         }
@@ -979,6 +979,9 @@ impl crate::executor::Platform for WindowsRemote {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             return Ok(None);
         }
         if !self.progress()? || self.link.is_none() {

@@ -36,13 +36,13 @@ pub(super) type Window = crate::sign_in_windows::Window<Computer>;
 /// A session's guard and the window beside it.
 pub(super) struct Gate<'a> {
     pub window: &'a mut Option<Window>,
-    pub guard: Option<&'a Guard>,
+    pub guard: Option<&'a mut Guard>,
     pub others: &'a Arc<OtherVpns>,
 }
 
 impl Gate<'_> {
     fn guarded(&self) -> Result<(), FailureCode> {
-        if wfp::intact(self.guard) {
+        if wfp::intact(self.guard.as_deref()) {
             Ok(())
         } else {
             Err(FailureCode::ProtectionLost)
@@ -53,7 +53,7 @@ impl Gate<'_> {
 impl held_sign_in::Gate for Gate<'_> {
     async fn check(&mut self) -> Result<(), FailureCode> {
         self.guarded()?;
-        other_vpns::pin_found(self.others)?;
+        other_vpns::pin_found(self.others, self.guard.as_deref_mut())?;
         let Some(window) = self.window else {
             return Ok(());
         };

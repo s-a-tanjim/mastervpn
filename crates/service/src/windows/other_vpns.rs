@@ -6,13 +6,13 @@ use super::{
     registry::Key,
     wfp::{self, Guard, OtherTunnel, Others},
 };
-use crate::other_vpns::{LinkNames, OtherVpns, Refused, changed, pin};
+use crate::other_vpns::{LinkNames, OtherVpn, OtherVpns, Present, Refused, changed, lost, pin};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
     other_vpn::{
         OtherVpnProgram,
-        windows::{self, Adapter, Found, NameRule, Origin},
+        windows::{self, Adapter, Device, Found, NameRule, Origin},
     },
 };
 use mastervpn_ipc::network_devices;
@@ -25,30 +25,94 @@ const TAILSCALE_SERVICE: &str = r"SYSTEM\CurrentControlSet\Services\Tailscale";
 struct Snapshot {
     found: Vec<Found>,
     rules: Vec<NameRule>,
-    /// LUID values by interface index.
-    luids: BTreeMap<u32, u64>,
+    /// Each adapter's LUID value and GUID by interface index.
+    adapters: BTreeMap<u32, (u64, String)>,
     /// What was seen of each adapter that should have a device and has none.
     unidentified: Vec<String>,
+}
+
+/// The adapters of this computer, up or not, and their devices.
+struct Seen {
+    adapters: Vec<(ras::Adapter, Origin)>,
+    devices: Vec<Device>,
+}
+
+impl Seen {
+    fn read() -> io::Result<Self> {
+        let devices = network_devices::read()?;
+        let adapters = ras::adapters()?
+            .into_iter()
+            .map(|adapter| {
+                let luid = adapter.view.luid;
+                let origin = Origin::of(adapter.kind, &adapter.guid, luid, &devices);
+                (adapter, origin)
+            })
+            .collect();
+        Ok(Self { adapters, devices })
+    }
+
+    fn present(&self) -> Vec<Present> {
+        self.adapters
+            .iter()
+            .map(|(adapter, origin)| Present {
+                luid: adapter.view.luid,
+                guid: adapter.guid.clone(),
+                installed: origin.installed(),
+            })
+            .collect()
+    }
+}
+
+/// Takes the permits of kept VPNs whose adapter is not among `present` out of
+/// the guard. An adapter that comes back is reachable from the next Connect.
+fn withdraw(
+    others: &OtherVpns,
+    present: &[Present],
+    guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
+    let (Some(pinned), Some(guard)) = (others.pinned(), guard) else {
+        return Ok(());
+    };
+    let lost = lost(pinned, present);
+    guard.withdraw(&lost).map_err(|error| {
+        crate::log_error!(
+            "guard",
+            "A VPN that is gone could not be taken out of the guard: {error}"
+        );
+        FailureCode::ProtectionLost
+    })
+}
+
+/// While only the guard is held: withdraws what [`check`] would. Adapters that
+/// cannot be read count as gone.
+pub(super) fn recheck(others: &OtherVpns, guard: Option<&mut Guard>) -> Result<(), FailureCode> {
+    if guard.is_none() || others.pinned().is_none() {
+        return Ok(());
+    }
+    let present = Seen::read().map(|seen| seen.present());
+    let present = present.unwrap_or_else(|error| {
+        unread(error);
+        Vec::new()
+    });
+    withdraw(others, &present, guard)
 }
 
 /// `link` is the LUID value of the session's own interface. Another of
 /// MasterVPN's is left out by its GUID, but only with its device: a dialled
 /// connection can name any GUID.
-fn read(link: Option<u64>) -> io::Result<Snapshot> {
+fn read(seen: Seen, link: Option<u64>) -> io::Result<Snapshot> {
     let own = names::own_adapters();
-    let devices = network_devices::read()?;
-    let mut luids = BTreeMap::new();
-    let adapters: Vec<Adapter> = ras::adapters()?
+    let Seen { adapters, devices } = seen;
+    let mut known = BTreeMap::new();
+    let adapters: Vec<Adapter> = adapters
         .into_iter()
-        .filter(|adapter| adapter.view.up && Some(adapter.view.luid) != link)
-        .filter_map(|adapter| {
+        .filter(|(adapter, origin)| {
             let luid = adapter.view.luid;
-            let origin = Origin::of(adapter.kind, &adapter.guid, luid, &devices);
-            if origin.installed() && own.contains(&luid) {
-                return None;
-            }
-            luids.insert(adapter.index, luid);
-            Some(Adapter {
+            adapter.view.up && Some(luid) != link && !(origin.installed() && own.contains(&luid))
+        })
+        .map(|(adapter, origin)| {
+            known.insert(adapter.index, (adapter.view.luid, adapter.guid.clone()));
+            Adapter {
                 index: adapter.index,
                 name: adapter.view.name,
                 origin,
@@ -57,7 +121,7 @@ fn read(link: Option<u64>) -> io::Result<Snapshot> {
                 addresses: adapter.view.addresses,
                 dns: adapter.dns,
                 suffix: adapter.suffix,
-            })
+            }
         })
         .collect();
     let unidentified = adapters
@@ -79,7 +143,7 @@ fn read(link: Option<u64>) -> io::Result<Snapshot> {
                 adapter.name,
                 adapter.kind,
                 adapter.guid,
-                luids.get(&adapter.index).copied().unwrap_or_default(),
+                known.get(&adapter.index).map_or(0, |(luid, _)| *luid),
                 devices.len(),
             )
         })
@@ -92,7 +156,7 @@ fn read(link: Option<u64>) -> io::Result<Snapshot> {
     Ok(Snapshot {
         found: windows::find(&adapters, &routes, &rules),
         rules,
-        luids,
+        adapters: known,
         unidentified,
     })
 }
@@ -104,9 +168,12 @@ fn unread(error: io::Error) -> FailureCode {
 
 /// Refuses an attempt beside a VPN that takes everything or software that
 /// answers every name, before its server is looked up, and pins the other
-/// VPNs once per connection.
-pub(super) fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
-    let snapshot = read(None).map_err(unread)?;
+/// VPNs once per connection. On a retry, permits of `guard` whose VPN is gone
+/// are withdrawn first.
+pub(super) fn pin_found(others: &OtherVpns, guard: Option<&mut Guard>) -> Result<(), FailureCode> {
+    let seen = Seen::read().map_err(unread)?;
+    withdraw(others, &seen.present(), guard)?;
+    let snapshot = read(seen, None).map_err(unread)?;
     if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules) {
         return Err(conflict.into());
     }
@@ -142,9 +209,10 @@ pub(super) fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
     let found = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut pinned = pin(others.allowed(), found, &links)?;
     for vpn in &mut pinned {
-        vpn.luid = *snapshot
-            .luids
+        (vpn.luid, vpn.guid) = snapshot
+            .adapters
             .get(&vpn.index)
+            .cloned()
             .ok_or(FailureCode::PolicyVerificationFailed)?;
     }
     others.pin(pinned);
@@ -152,7 +220,8 @@ pub(super) fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
     Ok(())
 }
 
-/// What the guard holds for the pinned VPNs.
+/// What the guard holds for the pinned VPNs. One that went away since it was
+/// pinned is only blocked.
 pub(super) fn guarded(others: &OtherVpns) -> Result<Others, FailureCode> {
     guard_inputs(others).map_err(|error| {
         crate::log_error!("guard", "Other VPNs could not be guarded: {error}");
@@ -165,16 +234,18 @@ fn guard_inputs(others: &OtherVpns) -> io::Result<Others> {
     if pinned.is_empty() {
         return Ok(Others::default());
     }
+    let lost = lost(pinned, &Seen::read()?.present());
+    let open = |vpn: &OtherVpn| vpn.reachable.clone().filter(|_| !lost.contains(&vpn.luid));
     let tailscale = pinned
         .iter()
-        .any(|vpn| vpn.program == OtherVpnProgram::Tailscale && vpn.reachable.is_some());
+        .any(|vpn| vpn.program == OtherVpnProgram::Tailscale && open(vpn).is_some());
     Ok(Others {
         tunnels: pinned
             .iter()
             .map(|vpn| OtherTunnel {
                 luid: vpn.luid,
                 tailscale: vpn.program == OtherVpnProgram::Tailscale,
-                open: vpn.reachable.clone(),
+                open: open(vpn),
             })
             .collect(),
         service: names::application_id()?,
@@ -210,34 +281,42 @@ fn tailscaled() -> io::Result<Option<Vec<u8>>> {
     wfp::application_id(Path::new(&path)).map(Some)
 }
 
-/// Reports what differs from the pinned VPNs, and blocks tunnels that were
-/// not there: nothing new is reachable until the next connection. A conflict
+/// Withdraws the permits of kept VPNs whose adapter is gone or another, before
+/// anything else. Then reports what differs from the pinned VPNs, and blocks
+/// tunnels that were not there: nothing new is reachable until the next connection. A conflict
 /// that would refuse Connect fails the session. `link` is
 /// the session's own interface.
 pub(super) fn check(
     others: &OtherVpns,
     link: NET_LUID_LH,
-    guard: Option<&mut Guard>,
+    mut guard: Option<&mut Guard>,
 ) -> Result<(), FailureCode> {
     let Some(pinned) = others.pinned() else {
         return Ok(());
     };
+    let seen = Seen::read().map_err(unread)?;
+    withdraw(others, &seen.present(), guard.as_deref_mut())?;
     // SAFETY: reading the integer view of the LUID union.
-    let snapshot = read(Some(unsafe { link.Value })).map_err(unread)?;
+    let snapshot = read(seen, Some(unsafe { link.Value })).map_err(unread)?;
     let conflict = windows::conflict(&snapshot.found, &snapshot.rules);
     let found: Vec<_> = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut different = changed(pinned, &found);
-    // An index can be given to another interface.
+    // An index can be given to another interface, and a permit once withdrawn
+    // stays so.
     different.extend(
         pinned
             .iter()
-            .filter(|vpn| snapshot.luids.get(&vpn.index) != Some(&vpn.luid))
+            .filter(|vpn| {
+                snapshot.adapters.get(&vpn.index).map(|(luid, _)| *luid) != Some(vpn.luid)
+                    || (vpn.reachable.is_some()
+                        && guard.as_ref().is_some_and(|guard| !guard.permits(vpn.luid)))
+            })
             .map(|vpn| vpn.interface.clone()),
     );
     others.set_changed(different);
     let new: Vec<u64> = found
         .iter()
-        .filter_map(|vpn| snapshot.luids.get(&vpn.index).copied())
+        .filter_map(|vpn| snapshot.adapters.get(&vpn.index).map(|(luid, _)| *luid))
         .filter(|luid| !pinned.iter().any(|vpn| vpn.luid == *luid))
         .collect();
     if let Some(guard) = guard {

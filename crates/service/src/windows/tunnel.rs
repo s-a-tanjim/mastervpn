@@ -517,7 +517,7 @@ impl crate::executor::Platform for WindowsTunnel {
             Action::Prepare { profile } => {
                 async {
                     // Before any lookup: beside a conflict nothing is asked.
-                    other_vpns::pin_found(&config.other_vpns)?;
+                    other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
                     self.resolve(config, &cancel).await?;
                     self.prepare(effect.attempt.session_id(), profile, config)?;
                     Ok(Event::Prepared)
@@ -551,6 +551,9 @@ impl crate::executor::Platform for WindowsTunnel {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;

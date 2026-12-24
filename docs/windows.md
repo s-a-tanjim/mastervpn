@@ -66,7 +66,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 - **Any other VPN:** its outer packets have no permit. It stays up if its sockets follow the session's routes into the tunnel; one that binds to the physical adapter, or whose server is a protected destination in split mode, goes silent.
 - **Names:** its adapter's DNS suffix and the name resolution policy (NRPT) rules whose servers lie in its networks. Our own NRPT rules send those names to the forwarder; the more specific rule wins, and where another program's does, weight 12 drops the query. With group policy rules present Windows ignores ours, and such names fail.
 - **Refused at Prepare:** a Tailscale exit node (`tailscaleExitNode`), and a `.` rule (`tailscaleDns`, `otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
-- **While connected:** each full check blocks tunnels that were not there, by LUID.
+- **While connected:** each full check, every 5 s and on interface, address or route changes, first withdraws every permit on the LUID of a kept VPN whose own adapter (same GUID and LUID, installed device) is gone, and verifies the guard. The LUID stays blocked and the session goes on, with the VPN reported as changed; it is reachable again from the next Connect. Changed networks alone are only reported. Then tunnels that were not there are blocked, by LUID. The same withdrawal runs when a retry starts and while a failed session holds the guard, and a service that finds a guard at its start withdraws all these permits.
 
 ## Lockdown
 

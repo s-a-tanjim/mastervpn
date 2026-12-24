@@ -338,6 +338,10 @@ unsafe impl Send for Engine {}
 
 /// Provider data that marks a name-set filter.
 const NAMES_MARK: u8 = b'N';
+/// Provider data that marks a permit on another VPN's interface.
+const OTHER_VPN_MARK: u8 = b'V';
+/// Provider data that marks a permit on the session's own interface.
+const TUNNEL_MARK: u8 = b'T';
 /// Provider data that marks a sign-in window's filter.
 const WINDOW_MARK: u8 = b'W';
 
@@ -413,9 +417,10 @@ impl Engine {
         }
     }
 
-    /// Adds a session guard's filter.
-    fn add(&self, rule: &Rule) -> io::Result<u64> {
-        self.add_filter(&SESSION, rule, None, false)
+    /// Adds a session guard's filter, with `mark` if it permits an interface.
+    fn add(&self, rule: &Rule, mark: u8) -> io::Result<u64> {
+        let mark = rule.permitted_interface().map(|_| mark);
+        self.add_filter(&SESSION, rule, mark, false)
     }
 
     /// Adds `rule` as `owner`'s filter, carrying `mark` as its provider data,
@@ -936,6 +941,21 @@ fn hosts(addresses: &[IpAddr]) -> Vec<IpNet> {
     addresses.iter().copied().map(IpNet::from).collect()
 }
 
+impl Rule {
+    /// The LUID of the interface it lets packets through, if it names one.
+    fn permitted_interface(&self) -> Option<u64> {
+        if self.action != FWP_ACTION_PERMIT {
+            return None;
+        }
+        self.conditions
+            .iter()
+            .find_map(|condition| match condition {
+                Condition::LocalInterface(luid) => Some(*luid),
+                _ => None,
+            })
+    }
+}
+
 fn block_other_vpn(layer: Layer, luid: u64) -> Rule {
     Rule {
         name: "MasterVPN block another VPN",
@@ -1058,6 +1078,9 @@ pub struct Guard {
     engine: Engine,
     base: Vec<u64>,
     tunnel: Vec<u64>,
+    /// The LUID of a kept VPN and the filter that permits something on it.
+    /// These are in `base` too.
+    kept: Vec<(u64, u64)>,
     /// LUIDs of tunnels that appeared after the guard was armed.
     late: Vec<u64>,
 }
@@ -1071,17 +1094,24 @@ impl Guard {
             return Err(GuardError::Retained);
         }
         let dns_client = standing::account(DNS_CLIENT_SID)?;
+        let rules = base_rules(policy, &dns_client);
         let base = engine.transaction(|engine| {
             engine.ensure_provider_and_sublayer(&SESSION)?;
-            base_rules(policy, &dns_client)
+            rules
                 .iter()
-                .map(|rule| engine.add(rule))
+                .map(|rule| engine.add(rule, OTHER_VPN_MARK))
                 .collect::<io::Result<Vec<_>>>()
         })?;
+        let kept = rules
+            .iter()
+            .zip(&base)
+            .filter_map(|(rule, id)| Some((rule.permitted_interface()?, *id)))
+            .collect();
         Ok(Self {
             engine,
             base,
             tunnel: Vec::new(),
+            kept,
             late: Vec::new(),
         })
     }
@@ -1104,7 +1134,7 @@ impl Guard {
             let added = tunnel_rules(value, dns_only)
                 .iter()
                 .chain(&arrival)
-                .map(|rule| engine.add(rule))
+                .map(|rule| engine.add(rule, TUNNEL_MARK))
                 .collect::<io::Result<Vec<_>>>()?;
             for id in &old {
                 engine.delete(*id)?;
@@ -1127,11 +1157,39 @@ impl Guard {
         let added = self.engine.transaction(|engine| {
             new.iter()
                 .flat_map(|luid| LAYERS.map(|layer| block_other_vpn(layer, *luid)))
-                .map(|rule| engine.add(&rule))
+                .map(|rule| engine.add(&rule, OTHER_VPN_MARK))
                 .collect::<io::Result<Vec<_>>>()
         })?;
         self.base.extend(added);
         self.late.extend(new);
+        Ok(())
+    }
+
+    /// Whether anything is permitted on a kept VPN's interface.
+    pub fn permits(&self, luid: u64) -> bool {
+        self.kept.iter().any(|(kept, _)| *kept == luid)
+    }
+
+    /// Withdraws every permit on kept VPNs' interfaces `luids` for the rest of
+    /// the session, and reads back that they are gone and the rest is there.
+    /// The block on each stays, so nothing passes on an adapter that gets one.
+    pub fn withdraw(&mut self, luids: &[u64]) -> io::Result<()> {
+        let (lost, kept): (Vec<_>, Vec<_>) = self
+            .kept
+            .iter()
+            .copied()
+            .partition(|(luid, _)| luids.contains(luid));
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let lost: BTreeSet<u64> = lost.into_iter().map(|(_, id)| id).collect();
+        self.engine
+            .transaction(|engine| lost.iter().try_for_each(|id| engine.delete(*id)))?;
+        self.kept = kept;
+        self.base.retain(|id| !lost.contains(id));
+        if self.engine.owned()?.iter().any(|id| lost.contains(id)) || !self.verify() {
+            return Err(io::Error::other("the guard differs after the change"));
+        }
         Ok(())
     }
 
@@ -1393,6 +1451,21 @@ pub fn remove_owned() -> io::Result<()> {
     // A dynamic session may not delete objects added by a non-dynamic one
     // (FWP_E_DYNAMIC_SESSION_IN_PROGRESS), which is how the guard is armed.
     remove_all(&Engine::open(Persistence::UntilReboot)?, &SESSION)
+}
+
+/// Takes the permits on interfaces out of a guard that an ended service left:
+/// nobody watches those interfaces, and Windows gives their LUIDs out again.
+/// `tunnel` also takes the session's own, whose adapter went with the service.
+pub fn revoke_left(tunnel: bool) -> io::Result<()> {
+    // Not dynamic, as in `remove_owned`.
+    let engine = Engine::open(Persistence::UntilReboot)?;
+    engine.transaction(|engine| {
+        let mut left = engine.marked(OTHER_VPN_MARK)?;
+        if tunnel {
+            left.extend(engine.marked(TUNNEL_MARK)?);
+        }
+        left.into_iter().try_for_each(|id| engine.delete(id))
+    })
 }
 
 /// The guard as armed; without a guard object (a restarted service), that
@@ -1776,6 +1849,12 @@ mod tests {
                             matches!(condition, Condition::Application(id) if id == &[1] || id == &[7])
                         }))
             );
+        }
+        // Every permit on an interface can be withdrawn by its LUID.
+        for rule in &rules {
+            let interface = rule.conditions.contains(&Condition::LocalInterface(5));
+            let expected = (rule.action == FWP_ACTION_PERMIT && interface).then_some(5);
+            assert_eq!(rule.permitted_interface(), expected);
         }
         // Nothing opens a blocked one.
         let blocked = other_rules(&others(None, false));

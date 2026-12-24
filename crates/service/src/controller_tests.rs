@@ -767,6 +767,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         .map(|n| OtherVpn {
             index: 7,
             luid: 0,
+            guid: String::new(),
             interface: interface(n),
             program: OtherVpnProgram::Tailscale,
             reachable: (n < MAX_ALLOWED).then(|| Reachable {

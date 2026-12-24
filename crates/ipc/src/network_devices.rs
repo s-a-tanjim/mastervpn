@@ -4,8 +4,8 @@
 //!
 //! NDIS registers an interface of class `GUID_DEVINTERFACE_NET` for every
 //! miniport, and that leads to the device and its driver's key, whatever setup
-//! class the key is under: Wintun and WireGuardNT adapters are software
-//! devices, outside the class of network adapters.
+//! class the key is under: that of a tunnel is not always the class of network
+//! adapters.
 use mastervpn_core::other_vpn::windows::{Device, luid};
 use std::{collections::BTreeSet, io, ptr};
 use windows_sys::Win32::{

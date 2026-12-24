@@ -262,7 +262,7 @@ impl WindowsOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
-        other_vpns::pin_found(&config.other_vpns)?;
+        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -421,7 +421,7 @@ impl WindowsOpenVpn {
             held: &mut self.held,
             gate: sign_in::Gate {
                 window: &mut self.window,
-                guard: self.guard.as_ref(),
+                guard: self.guard.as_mut(),
                 others: &config.other_vpns,
             },
         }
@@ -1018,6 +1018,9 @@ impl crate::executor::Platform for WindowsOpenVpn {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;

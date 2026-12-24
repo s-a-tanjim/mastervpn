@@ -173,6 +173,7 @@ pub(super) async fn check(
             .map(|vpn| OtherVpn {
                 index: vpn.index,
                 luid: 0,
+                guid: String::new(),
                 interface: vpn.interface,
                 program: vpn.program,
                 reachable: None,
