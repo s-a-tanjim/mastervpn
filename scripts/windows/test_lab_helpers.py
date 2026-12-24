@@ -1295,6 +1295,18 @@ class Reach(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "needs a compiler"):
                     reach.compiler()
 
+    def test_who_is_privileged(self):
+        def privileged(user, *groups, elevated=False):
+            return smoke.tokens.privileged(smoke.tokens.Identity(user, list(groups), []), elevated)
+        user, users, administrators = "S-1-5-21-1-2-3-1001", ("S-1-5-32-545", 0x7), "S-1-5-32-544"
+        self.assertIsNone(privileged(user, users))
+        self.assertIsNone(privileged(anyconnect.HELPER_SID, users))
+        # The filtered token of an administrator: the group is there only to deny.
+        self.assertIsNone(privileged(user, users, (administrators, 0x10)))
+        self.assertIn("administrators", privileged(user, users, (administrators, 0xF)))
+        self.assertIn("elevated", privileged(user, users, elevated=True))
+        self.assertIn("S-1-5-18", privileged("S-1-5-18"))
+
     def test_the_helpers_program_is_put_back(self):
         with tempfile.TemporaryDirectory() as directory:
             installed, probe = Path(directory, anyconnect.PROGRAM), Path(directory, "reach.exe")
@@ -1315,8 +1327,8 @@ class Reach(unittest.TestCase):
         inside, own = f"tcp:{smoke.RESOLVER}:8080", f"tcp:{smoke.SERVER}:{anyconnect.MAIN}"
 
         def verdict(plain, in_place, unreached=None):
-            def tries(_, token, targets, restricted=False, program=None):
-                if not restricted:
+            def tries(_, token, targets, program=None):
+                if token != "helper":
                     return {target: token is not None or target != unreached for target in targets}
                 return {target: target.split(":")[1] == "127.0.0.1" and "loopback" in found or target in found
                         for found in [in_place if program else plain] for target in targets}
@@ -1326,7 +1338,7 @@ class Reach(unittest.TestCase):
             lab = types.SimpleNamespace(**{**vars(smoke), "server": nothing, "connected": nothing, "lab_user": nothing, "running_helper": nothing,
                                            "powershell": lambda _: anyconnect.PROGRAM})
             account = smoke.tokens.Identity(anyconnect.HELPER_SID, [], [anyconnect.HELPER_SID, anyconnect.WRITE_RESTRICTED])
-            with mock.patch.multiple(anyconnect, tries=tries, works=nothing, done=nothing, helper_token=nothing, in_place_of=nothing,
+            with mock.patch.multiple(anyconnect, tries=tries, works=nothing, done=nothing, helper_token=lambda _: contextlib.nullcontext("helper"), in_place_of=nothing,
                                      running_helper=lambda _: 1), \
                     mock.patch.multiple(smoke.tokens, log_on=nothing, owned=nothing, identity=lambda _: account), \
                     mock.patch.object(reach, "program"), mock.patch.object(anyconnect.time, "sleep"), mock.patch("builtins.print"):

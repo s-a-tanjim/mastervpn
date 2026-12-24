@@ -168,13 +168,13 @@ def ping_until(lab, address, seconds):
     return False
 
 
-def tries(lab, token, targets, restricted=False, program=None):
+def tries(lab, token, targets, program=None):
     """{target: reached} by reach.c, or the copy of it at `program`, under this token; None is this process's own."""
     program = program or reach.program()
     if token is None:
         status = lab.run_status(str(program), *targets, timeout=60)[0]
     else:
-        status = tokens.run(token, [str(program), *targets], program.parent, 60, restricted)
+        status = tokens.run(token, [str(program), *targets], program.parent, 60)
     result = reach.outcome(status, targets)
     lab.expect(result is not None, f"{program.name} did not run as that account, so nothing is proven: "
                                    f"{'no end after 60 s' if status is None else f'status {status:#x}'}")
@@ -300,11 +300,11 @@ def case_confinement(lab, case):
                        f"during the session an ordinary user does not reach what is not protected: {ordinary}")
             with helper_token(lab) as token:
                 print(f"    the helper's token: {HELPER_SID}, writes restricted to {', '.join(tokens.identity(token).restricting)}")
-                confined = tries(lab, token, targets, True)
+                confined = tries(lab, token, targets)
                 installed = Path(lab.powershell(f"(Get-Process -Id {running_helper(lab)}).Path").strip())
                 lab.expect(installed.name.lower() == PROGRAM, f"the helper's program is {installed}, expected {PROGRAM}")
                 with in_place_of(installed, reach.program()) as program:
-                    permitted = tries(lab, token, targets, True, program)
+                    permitted = tries(lab, token, targets, program)
             for found, what, allowed in ((confined, "from its own path", here), (permitted, "from the path of the helper's program", [*here, own])):
                 missed = [target for target in allowed if not found[target]]
                 lab.expect(not missed, f"{what} the helper's account does not reach {missed}, so a failure elsewhere proves nothing")
@@ -537,6 +537,7 @@ def case_browser_sign_in(lab, case):
         lab.own_dns(lab.OWN_DNS)
         try:
             lab.expect(tries(lab, user, [page])[page], "the page's server is not reachable even without a session")
+            lab.expect((found := lab.lookup(LOGIN)) == LOGIN_ADDRESS, f"without a session {LOGIN} is {found!r}, expected {LOGIN_ADDRESS}")
             before = int(lab.server(accepted).strip())
             lab.connect(case, lab.everything_but_lan(), source=anyconnect(lab, SSO, "browser"), username="", password="", allow_lan=True)
             deadline = time.time() + 60
@@ -549,9 +550,11 @@ def case_browser_sign_in(lab, case):
             found = window(lab)
             lab.expect(not found and not tries(lab, user, [page])[page], f"the page was open before the user opened it: {found}")
             url = lab.request({"type": "openSignIn", "sessionId": current["session"]["id"], "host": LOGIN, "approve": True})["url"]
-            lab.expect(tries(lab, user, [page])[page], "an ordinary user does not reach the page of the open window")
+            # The window lets an address through once a lookup of the page's name has found it, as a browser's does.
+            lab.expect((found := lab.lookup(LOGIN)) == LOGIN_ADDRESS, f"with the window open {LOGIN} is {found!r}, expected {LOGIN_ADDRESS}")
+            lab.expect(tries(lab, user, [page])[page], f"an ordinary user does not reach the page of the open window: {window(lab)}")
             with helper_token(lab) as token, loopback() as here:
-                confined = tries(lab, token, [*here, page], True)
+                confined = tries(lab, token, [*here, page])
             lab.expect(confined == {**dict.fromkeys(here, True), page: False}, f"with the window open the helper's account reached: {confined}")
             print("    window open: an ordinary user reaches the page, the helper's account does not")
             seen = browse(user, "--sign-in", url)

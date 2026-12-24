@@ -16,11 +16,12 @@ INTERACTIVE, NETWORK = 2, 3  # LOGON32_LOGON_*
 MAXIMUM_ALLOWED, IMPERSONATION = 0x02000000, 2
 PRIMARY_TOKEN, IMPERSONATION_TOKEN = 1, 2  # TOKEN_TYPE
 WAIT_OBJECT, WAIT_TIMEOUT = 0, 0x102
-TOKEN_USER, TOKEN_GROUPS, RESTRICTED_SIDS, SESSION_ID, INTEGRITY_LEVEL = 1, 2, 11, 12, 25  # TOKEN_INFORMATION_CLASS
+TOKEN_USER, TOKEN_GROUPS, RESTRICTED_SIDS, SESSION_ID, ELEVATION, INTEGRITY_LEVEL = 1, 2, 11, 12, 20, 25  # TOKEN_INFORMATION_CLASS
 QUERY_LIMITED_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY = 0x1000, 0x2, 0x8
 ADJUST_PRIVILEGES, PRIVILEGE_ENABLED = 0x20, 0x2
 CREATE_SUSPENDED, DETACHED_PROCESS = 0x4, 0x8
-SE_GROUP_INTEGRITY = 0x20
+GROUP_ENABLED, SE_GROUP_INTEGRITY = 0x4, 0x20
+SYSTEM_ACCOUNTS, ADMINISTRATORS = {"S-1-5-18", "S-1-5-19", "S-1-5-20"}, "S-1-5-32-544"
 GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
 SQOS_PRESENT = 0x00100000
 # What a client lets a server do with its identity: SECURITY_IMPERSONATION_LEVEL << 16.
@@ -248,16 +249,32 @@ def past_access_lists():
             raise SystemExit("RevertToSelf failed")
 
 
-def run(token, command, directory, timeout, restricted=False):
+def privileged(account, elevated):
+    """Why what a program of this identity reaches says nothing of an ordinary user or a confined service, or None."""
+    if account.user in SYSTEM_ACCOUNTS:
+        return f"it runs as {account.user}"
+    if any(sid == ADMINISTRATORS and attributes & GROUP_ENABLED for sid, attributes in account.groups):
+        return "it is one of the administrators"
+    return "it is elevated" if elevated else None
+
+
+def check_identity(process, token, name):
+    """The process has the identity of `token`, and that is nobody privileged."""
+    with token_of(process) as own:
+        found, wanted = identity(own), identity(token)
+        elevated = bool(wintypes.DWORD.from_buffer(information(own, ELEVATION)).value)
+    if found != wanted:
+        raise RuntimeError(f"{name} got another identity: {found}, not {wanted}")
+    if why := privileged(found, elevated):
+        raise RuntimeError(f"{name} was to run without privileges, but {why}")
+
+
+def run(token, command, directory, timeout):
     """Runs a program as `token`'s user in this session; its exit status, or None if it was stopped
-    after `timeout` seconds. Windows lets that user use this process's desktop, without which a program
-    does not start. A `restricted` token gets neither desktop nor console, so the program may need none;
-    it runs only once its process is seen to have the token's identity. The command line has 1024
-    characters at most."""
+    after `timeout` seconds. It gets no console, which that user could not use, and a desktop of the
+    user's own that nobody sees. It runs only once its process is seen to have the token's identity and
+    no privileges."""
     advapi, kernel = library("advapi32"), library("kernel32")
-    advapi.CreateProcessWithTokenW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
-                                               ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
-                                               ctypes.POINTER(ProcessInformation)]
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -266,26 +283,21 @@ def run(token, command, directory, timeout, restricted=False):
     advapi.CreateProcessAsUserW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
                                             wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
                                             ctypes.POINTER(StartupInfo), ctypes.POINTER(ProcessInformation)]
-    startup, started = StartupInfo(size=ctypes.sizeof(StartupInfo)), ProcessInformation()
+    # An empty name, unlike none, is not this process's desktop: LocalSystem's, closed to others. Python's
+    # ssl and ctypes load user32, which must open one.
+    startup, started = StartupInfo(size=ctypes.sizeof(StartupInfo), desktop=""), ProcessInformation()
     line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
     with owned(duplicate(token, PRIMARY_TOKEN)) as primary:
-        if restricted:
-            done = advapi.CreateProcessAsUserW(primary, None, line, None, None, False, DETACHED_PROCESS | CREATE_SUSPENDED, None,
-                                               str(directory), ctypes.byref(startup), ctypes.byref(started))
-        else:
-            done = advapi.CreateProcessWithTokenW(primary, 0, None, line, 0, None, str(directory), ctypes.byref(startup),
-                                                  ctypes.byref(started))
-        check(done, f"starting {command[0]} as another user")
+        check(advapi.CreateProcessAsUserW(primary, None, line, None, None, False, DETACHED_PROCESS | CREATE_SUSPENDED, None,
+                                          str(directory), ctypes.byref(startup), ctypes.byref(started)),
+              f"starting {command[0]} as another user")
     with owned(started.process) as process, owned(started.thread) as thread:
-        if restricted:
-            try:
-                with token_of(process) as own:
-                    if (found := identity(own)) != (wanted := identity(token)):
-                        raise RuntimeError(f"{command[0]} got another identity: {found}, not {wanted}")
-                check(kernel.ResumeThread(thread) >= 0, "ResumeThread")
-            except BaseException:
-                kernel.TerminateProcess(process, 1)
-                raise
+        try:
+            check_identity(process, token, command[0])
+            check(kernel.ResumeThread(thread) >= 0, "ResumeThread")
+        except BaseException:
+            kernel.TerminateProcess(process, 1)
+            raise
         ended = kernel.WaitForSingleObject(process, int(timeout * 1000))
         if ended == WAIT_TIMEOUT:
             check(kernel.TerminateProcess(process, 1), "TerminateProcess")
