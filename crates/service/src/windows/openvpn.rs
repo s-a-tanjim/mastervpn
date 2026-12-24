@@ -34,25 +34,35 @@
 //! without credentials, which is then armed and started. After a challenge,
 //! failures end the attempt: the original credentials are never replayed.
 //!
-//! Not built: pending (web) authentication, which fails as
-//! `unsupportedConfiguration`; a reconnect inside one engine handle, which
-//! fails the attempt so the executor's guarded retry starts a fresh one.
+//! A web sign-in holds the attempt inside `VerifyPolicy`: what happens next is
+//! [`crate::web_sign_in_step`]'s, and [`super::sign_in`] opens the window for
+//! the page's sites. The window is closed and the ordinary guard verified
+//! before the tunnel is made, and however the attempt ends.
+//!
+//! Not built: a reconnect inside one engine handle, which fails the attempt so
+//! the executor's guarded retry starts a fresh one.
 use super::{
     names::{self, WinHost},
     net,
     openvpn_engine::{self, Engine, Library},
     other_vpns,
     ras::PublishedDns,
+    sign_in::{Computer, Window},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
+    clock::boot_time,
     executor::Depth,
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
     other_vpns::Yield,
+    session_config::FEATURES,
+    sign_in::SignIn,
+    sign_in_windows::Health,
+    web_sign_in_step::{Event as Turn, Standing, Step, step},
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -69,10 +79,17 @@ use mastervpn_core::{
         observation::{EngineObservation, EnginePhase},
         remote::{TransportProtocol, TransportTarget},
         transport::InterfaceReview,
+        web_sign_in::SignInRequest,
     },
     policy::PolicyError,
 };
-use std::{net::IpAddr, num::NonZeroU32, sync::Arc, time::Duration};
+use mastervpn_ipc::ControllerFeature;
+use std::{
+    net::IpAddr,
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
     Win32::{
@@ -85,6 +102,9 @@ use windows_sys::{
 /// The OpenVPN adapter's fixed identity, distinct from WireGuard's.
 pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x3c1f6a52_8e0d_4b7a_9c41_d2e8a0b5f613);
 const ADAPTER_NAME: &str = "MasterVPN OpenVPN";
+/// How often other VPNs and an open window are checked while the server holds
+/// an attempt for a web sign-in.
+const HELD_CHECK: Duration = Duration::from_secs(1);
 
 pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;
 
@@ -141,6 +161,7 @@ fn policy(
                 TransportProtocol::Tcp => Transport::Tcp,
             },
             application: Some(application.to_vec()),
+            account: None,
         }],
         local: config.local.clone(),
         others,
@@ -192,6 +213,12 @@ pub struct WindowsOpenVpn {
     /// with the original credentials.
     authentication_seen: bool,
     tunnel: Option<Tunnel>,
+    /// Since when the server has held this attempt for a web sign-in, also once
+    /// it no longer does.
+    held: Option<Instant>,
+    held_checked: Option<Instant>,
+    /// Lets the sign-in's sites out; never beside a tunnel.
+    window: Option<Window>,
     /// The physical interface the transport socket is bound to.
     bound: Option<(u32, NET_LUID_LH)>,
     guard: Option<Guard>,
@@ -212,6 +239,9 @@ impl WindowsOpenVpn {
             pending: None,
             authentication_seen: false,
             tunnel: None,
+            held: None,
+            held_checked: None,
+            window: None,
             bound: None,
             guard: None,
             dns: None,
@@ -271,6 +301,7 @@ impl WindowsOpenVpn {
             username: config.username(),
             password: config.password(),
             response: &response,
+            web_sign_in: config.sign_in().is_some(),
         };
         let engine = Engine::create(self.libraries.engine.clone(), &input)
             .map_err(|_| FailureCode::UnsupportedConfiguration)?;
@@ -338,11 +369,9 @@ impl WindowsOpenVpn {
                 return Ok(Progress::Challenged);
             }
             AuthState::Waiting => {
-                crate::log_warn!(
-                    "engine",
-                    "The server asked for a web or pending sign-in, which Windows does not support yet."
-                );
-                return Err(FailureCode::SignInUnsupported);
+                self.await_sign_in(config).await?;
+                self.keep_transport(&observation)?;
+                return Ok(Progress::Observed(observation));
             }
             AuthState::Static => {
                 crate::log_warn!(
@@ -357,8 +386,10 @@ impl WindowsOpenVpn {
             }
             _ => {}
         }
+        self.leave_sign_in(config).await?;
         match raw.event {
-            2 => return Err(FailureCode::UnsupportedConfiguration),
+            // The latest event can still be the request the user has met.
+            2 if self.held.is_none() => return Err(FailureCode::UnsupportedConfiguration),
             3 => return Err(FailureCode::AuthenticationRejected),
             event @ 4..=6 => {
                 crate::log_error!("engine", "The engine raised policy event {event}.");
@@ -366,6 +397,22 @@ impl WindowsOpenVpn {
             }
             _ => {}
         }
+        self.keep_transport(&observation)?;
+        self.review_tunnel(config).await?;
+        if observation.connected() {
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+            let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
+                return Err(FailureCode::Transport);
+            }
+        }
+        Ok(Progress::Observed(observation))
+    }
+
+    /// The engine still runs its first connection, behind the guard, and its
+    /// transport socket is bound.
+    fn keep_transport(&mut self, observation: &EngineObservation) -> Result<(), FailureCode> {
         if observation.phase() != EnginePhase::Running || observation.generation() > 1 {
             // Finished without a cause, or reconnected inside this handle:
             // a fresh guarded attempt handles both.
@@ -377,17 +424,191 @@ impl WindowsOpenVpn {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
-        self.review_transport()?;
-        self.review_tunnel(config).await?;
-        if observation.connected() {
+        self.review_transport()
+    }
+
+    /// Where the attempt stands with its sign-in, read just before each
+    /// decision.
+    fn standing(&self, config: &OpenVpnConfiguration) -> Standing {
+        let held = self.held.map(|since| since.elapsed());
+        Standing::of(config.sign_in().map(AsRef::as_ref), held)
+    }
+
+    /// One look at an attempt the server holds for a web sign-in.
+    async fn await_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        if self.tunnel.is_some() {
+            crate::log_warn!(
+                "engine",
+                "The server asked for a web sign-in while connected."
+            );
+            return Err(FailureCode::SignInUnsupported);
+        }
+        self.held.get_or_insert_with(Instant::now);
+        let request = if config.sign_in().is_some() {
+            self.check_held(config).await?;
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
-            let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
-            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
-                return Err(FailureCode::Transport);
+            let offer = engine
+                .sign_in_offer()
+                .map_err(|_| FailureCode::EngineFailed)?;
+            SignInRequest::read(&offer).map_err(|_| FailureCode::PolicyVerificationFailed)?
+        } else {
+            SignInRequest::Pending
+        };
+        match step(self.standing(config), Turn::Held(&request)) {
+            Step::End(code) => {
+                match &request {
+                    SignInRequest::Refused(reason) => crate::log_warn!(
+                        "engine",
+                        "The server's sign-in page was refused: {reason}."
+                    ),
+                    _ if code == FailureCode::SignInUnsupported => {
+                        crate::log_warn!("engine", "The server waits for a sign-in without a page.")
+                    }
+                    _ => {}
+                }
+                return Err(match code {
+                    // No setting of the profile helps while it cannot be on.
+                    FailureCode::SignInDisabled
+                        if !FEATURES.contains(&ControllerFeature::WebSignIn) =>
+                    {
+                        FailureCode::SignInUnsupported
+                    }
+                    code => code,
+                });
+            }
+            Step::Show => {
+                if let (Some(sign_in), SignInRequest::Page { page, timeout }) =
+                    (config.sign_in(), request)
+                {
+                    sign_in.begin(page, timeout).ok_or(FailureCode::Transport)?;
+                }
+            }
+            _ => {}
+        }
+        self.open_sign_in(config).await
+    }
+
+    /// Another VPN that takes every name ends a sign-in as it refuses Connect,
+    /// and an open window is as it was made.
+    async fn check_held(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        if self
+            .held_checked
+            .is_some_and(|checked| checked.elapsed() < HELD_CHECK)
+        {
+            return Ok(());
+        }
+        other_vpns::pin_found(&config.other_vpns)?;
+        if let Some(window) = &mut self.window {
+            match window.check().await {
+                Ok(Health::Intact) => {}
+                // Its thread ends it at the sign-in's deadline.
+                Ok(Health::Over) => return Err(FailureCode::SignInTimedOut),
+                Ok(Health::Changed) => {
+                    crate::log_error!("dns", "Something else changed the sign-in window.");
+                    return Err(FailureCode::PolicyVerificationFailed);
+                }
+                Err(error) => {
+                    crate::log_error!("dns", "The sign-in window could not be read: {error}");
+                    return Err(FailureCode::PolicyVerificationFailed);
+                }
             }
         }
-        Ok(Progress::Observed(observation))
+        self.held_checked = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Opens the window once the user asks for the page, and hands it out.
+    async fn open_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        let Some(sign_in) = config.sign_in() else {
+            return Ok(());
+        };
+        let Some(request) = sign_in.requested() else {
+            return Ok(());
+        };
+        match step(self.standing(config), Turn::Asked) {
+            Step::Open => {
+                if !self.guard_intact() {
+                    return Err(FailureCode::ProtectionLost);
+                }
+                self.window
+                    .insert(Window::new(Computer::new(config.other_vpns.clone())))
+                    .open(request.sites, request.ends, boot_time)
+                    .await
+                    // Time that ran out meanwhile is no fault of the window.
+                    .map_err(|code| {
+                        if sign_in.expired() {
+                            FailureCode::SignInTimedOut
+                        } else {
+                            code
+                        }
+                    })?;
+                if !self.guard_intact() {
+                    return Err(FailureCode::ProtectionLost);
+                }
+            }
+            Step::Answer => {}
+            Step::End(code) => return Err(code),
+            _ => return Ok(()),
+        }
+        sign_in.opened(request.reply);
+        Ok(())
+    }
+
+    /// The server holds the attempt no longer: no sign-in may be left when the
+    /// tunnel is made.
+    async fn leave_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        match step(self.standing(config), Turn::Released) {
+            Step::Close => self.close_sign_in(config).await,
+            Step::End(code) => Err(code),
+            _ => Ok(()),
+        }
+    }
+
+    /// Ends the sign-in and its window. The guard is the ordinary one,
+    /// verified, once this returns.
+    async fn close_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        if let Some(sign_in) = config.sign_in() {
+            sign_in.end();
+        }
+        if self.window.is_none() {
+            return Ok(());
+        }
+        self.close_window().await.map_err(|error| {
+            crate::log_error!("dns", "The sign-in window could not be closed: {error}");
+            FailureCode::PolicyVerificationFailed
+        })?;
+        if self.guard_intact() {
+            Ok(())
+        } else {
+            Err(FailureCode::ProtectionLost)
+        }
+    }
+
+    /// Kept after an error, so that cleanup tries again.
+    async fn close_window(&mut self) -> std::io::Result<()> {
+        if let Some(window) = &mut self.window {
+            window.close().await?;
+            self.window = None;
+        }
+        Ok(())
+    }
+
+    /// However the attempt ended, its sign-in ends too.
+    async fn end_sign_in(
+        &mut self,
+        config: &OpenVpnConfiguration,
+        result: Result<Event, FailureCode>,
+    ) -> Result<Event, FailureCode> {
+        let result = result.map_err(
+            |code| match step(self.standing(config), Turn::Ended(code)) {
+                Step::End(code) => code,
+                _ => code,
+            },
+        );
+        self.held = None;
+        self.held_checked = None;
+        self.close_sign_in(config).await?;
+        result
     }
 
     /// Bind a pending transport socket to the interface that reaches the
@@ -642,7 +863,8 @@ impl WindowsOpenVpn {
         config: &OpenVpnConfiguration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        let deadline = tokio::time::Instant::now() + attempt_limit(config.profile());
+        let limit = attempt_limit(config.profile());
+        let mut deadline = tokio::time::Instant::now() + limit;
         loop {
             let observation = match self.progress(config).await? {
                 Progress::Observed(observation) => observation,
@@ -660,6 +882,10 @@ impl WindowsOpenVpn {
                     protection: ProtectionState::Enforcing,
                     statistics: observation.statistics(),
                 }));
+            }
+            if config.sign_in().is_some_and(|sign_in| sign_in.waiting()) {
+                // It has its own limit; what follows starts anew.
+                deadline = tokio::time::Instant::now() + limit;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(FailureCode::PeerUnreachable);
@@ -732,6 +958,7 @@ impl WindowsOpenVpn {
         // handle is dropped with its challenge.
         let protection = self
             .reconcile(false)
+            .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
         if protection != ProtectionState::Blocking {
             return Err(FailureCode::PolicyVerificationFailed);
@@ -773,6 +1000,7 @@ impl WindowsOpenVpn {
             username: "",
             password: "",
             response: "",
+            web_sign_in: config.sign_in().is_some(),
         };
         let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input)
             .map_err(|_| FailureCode::UnsupportedConfiguration)?;
@@ -802,9 +1030,11 @@ impl WindowsOpenVpn {
     }
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
-    fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         // A kept challenge goes with any cleanup.
         self.pending = None;
+        // Before the guard its filters are beside.
+        self.close_window().await?;
         // Join the engine before its session ends and its adapter closes.
         self.engine = None;
         self.tunnel = None;
@@ -875,6 +1105,10 @@ impl crate::executor::Platform for WindowsOpenVpn {
         config.retry_policy()
     }
 
+    fn sign_in(config: &OpenVpnConfiguration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
+    }
+
     async fn execute(
         &mut self,
         effect: &Effect,
@@ -882,7 +1116,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         if let Action::CancelAndReconcile { release_protection } = effect.action {
-            return match self.reconcile(release_protection) {
+            return match self.reconcile(release_protection).await {
                 Ok(protection) => Event::Reconciled {
                     resources_removed: true,
                     protection,
@@ -903,7 +1137,10 @@ impl crate::executor::Platform for WindowsOpenVpn {
             }
             Action::ArmProtection => self.arm(config),
             Action::StartTunnel => self.start(),
-            Action::VerifyPolicy => self.verify(config, cancel).await,
+            Action::VerifyPolicy => {
+                let result = self.verify(config, cancel).await;
+                self.end_sign_in(config, result).await
+            }
             // The executor owns timers and response dispatch.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
@@ -1078,6 +1315,7 @@ mod tests {
             username: session.username(),
             password: session.password(),
             response: &response,
+            web_sign_in: false,
         };
         let mut engine = Engine::create(library, &input).unwrap();
         assert_eq!(engine.transport_offer().unwrap().state, 0);

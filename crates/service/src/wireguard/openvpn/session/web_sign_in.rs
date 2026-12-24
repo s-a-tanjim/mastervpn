@@ -2,11 +2,8 @@
 //! Nothing opens before the user asks for it: until then, and after it ends,
 //! the guard is the attempt's ordinary one.
 use super::*;
-use crate::sign_in::late;
+use crate::sign_in::{PAGE_WAIT, late};
 use mastervpn_core::openvpn::web_sign_in::{PageRefusal, SignInRequest};
-
-/// A server names the page at once after it says to wait.
-const PAGE_WAIT: Duration = Duration::from_secs(10);
 
 fn ended(code: FailureCode) -> EngineError {
     EngineError::OpenVpnFailure(code)

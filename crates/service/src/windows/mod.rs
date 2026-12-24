@@ -32,7 +32,8 @@
 //! with a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
 //! Name rules, split DNS and Block app DNS run the shared forwarder
-//! ([`names`]). Not built: OpenVPN web authentication. Records go to
+//! ([`names`]). A web sign-in for OpenVPN opens a window in the guard
+//! ([`sign_in`]). Records go to
 //! `service.log` in the data directory and to the Event Log ([`event_log`]).
 //! See `docs/windows.md`.
 

@@ -1,5 +1,5 @@
 //! One owner, pinned configuration, and one awaited platform operation at a time.
-use crate::sign_in::SignIn;
+use crate::{Account, sign_in::SignIn};
 use mastervpn_core::connection::{
     Action, Attempt, ChallengeOffer, ConnectionManager, ControlError, CounterSample, Effect, Event,
     ProfileRef, RetryPolicy, Time,
@@ -110,7 +110,7 @@ enum Command<C> {
     },
     OpenSignIn {
         owner: u32,
-        user: u32,
+        user: Account,
         session: String,
         host: String,
         approve: bool,
@@ -177,7 +177,7 @@ impl<C> Handle<C> {
     pub async fn open_sign_in(
         &self,
         owner: u32,
-        user: u32,
+        user: impl Into<Account>,
         session: String,
         host: String,
         approve: bool,
@@ -186,7 +186,7 @@ impl<C> Handle<C> {
         self.commands
             .send(Command::OpenSignIn {
                 owner,
-                user,
+                user: user.into(),
                 session,
                 host,
                 approve,

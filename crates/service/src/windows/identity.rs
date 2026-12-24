@@ -21,9 +21,10 @@ use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
     Security::{
-        Authorization::ConvertSidToStringSidW, GetSidSubAuthority, GetSidSubAuthorityCount,
-        GetTokenInformation, PSID, RevertToSelf, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-        TokenIntegrityLevel, TokenIsAppContainer, TokenSessionId, TokenUser,
+        Authorization::ConvertSidToStringSidW, GetLengthSid, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, PSID, RevertToSelf, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenSessionId,
+        TokenUser,
     },
     System::{
         Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient},
@@ -37,6 +38,7 @@ const NO_CONSOLE_SESSION: u32 = u32::MAX;
 
 pub struct Caller {
     pub facts: CallerFacts,
+    pub sid: crate::Sid,
     pub pid: u32,
     /// Last sub-authority of the user SID. Used only as a log label in
     /// [`crate::Peer::uid`]; it is not unique across domains.
@@ -91,17 +93,18 @@ pub fn identify(pipe: &impl AsRawHandle) -> io::Result<Caller> {
         }
         Handle(token)
     };
-    let user_sid = token_user_sid(&token)?;
+    let user = token_user(&token)?;
     let facts = CallerFacts {
-        user_sid: user_sid.0,
+        user_sid: user.text,
         session_id: token_u32(&token, TokenSessionId)?,
         integrity_rid: integrity_rid(&token)?,
         app_container: token_u32(&token, TokenIsAppContainer)? != 0,
     };
     Ok(Caller {
         facts,
+        sid: user.sid,
         pid,
-        rid: user_sid.1,
+        rid: user.rid,
     })
 }
 
@@ -119,10 +122,10 @@ pub fn console() -> Option<ConsoleFacts> {
         return None;
     }
     let token = Handle(token);
-    let (user_sid, _) = token_user_sid(&token).ok()?;
+    let user = token_user(&token).ok()?;
     Some(ConsoleFacts {
         session_id,
-        user_sid,
+        user_sid: user.text,
     })
 }
 
@@ -170,12 +173,24 @@ fn token_u32(token: &Handle, class: i32) -> io::Result<u32> {
     Ok(value)
 }
 
-/// The user SID as a string and its last sub-authority.
-fn token_user_sid(token: &Handle) -> io::Result<(String, u32)> {
+/// A token's user: the whole SID, as text too, and its last sub-authority.
+struct User {
+    sid: crate::Sid,
+    text: String,
+    rid: u32,
+}
+
+fn token_user(token: &Handle) -> io::Result<User> {
     let buffer = token_information(token, TokenUser)?;
     // SAFETY: GetTokenInformation(TokenUser) wrote a TOKEN_USER at the start.
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    Ok((sid_string(sid)?, last_sub_authority(sid)))
+    // SAFETY: `sid` is a valid SID of that length inside `buffer`.
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) };
+    Ok(User {
+        sid: crate::Sid::new(bytes).ok_or(io::ErrorKind::InvalidData)?,
+        text: sid_string(sid)?,
+        rid: last_sub_authority(sid),
+    })
 }
 
 fn integrity_rid(token: &Handle) -> io::Result<u32> {

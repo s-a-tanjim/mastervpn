@@ -52,9 +52,11 @@ const LOCKDOWN: Owner = Owner {
     persistent: true,
 };
 
-/// Only LocalSystem passes the access check: `CC` is the right WFP checks
-/// (`FWP_ACTRL_MATCH_FILTER`).
-const LOCAL_SYSTEM_ONLY: &str = "O:SYD:(A;;CC;;;SY)";
+/// The security descriptor that only the account `sid` passes: `CC` is the
+/// right WFP checks (`FWP_ACTRL_MATCH_FILTER`).
+fn only(sid: &str) -> String {
+    format!("O:SYD:(A;;CC;;;{sid})")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandingPolicy {
@@ -119,9 +121,15 @@ fn standing_rules(policy: &StandingPolicy, application: &[u8], system: &[u8]) ->
     rules
 }
 
+/// A security descriptor that only the account `sid` passes, given as text or
+/// by its two-letter SDDL name.
+pub(crate) fn account(sid: &str) -> io::Result<Vec<u8>> {
+    security_descriptor(&only(sid))
+}
+
 /// A security descriptor that only LocalSystem passes.
 pub(crate) fn local_system() -> io::Result<Vec<u8>> {
-    security_descriptor(LOCAL_SYSTEM_ONLY)
+    account("SY")
 }
 
 /// `sddl` as a self-relative security descriptor.
@@ -155,7 +163,7 @@ pub struct StandingGuard {
     engine: Engine,
     /// The service's WFP application ID.
     application: Vec<u8>,
-    /// [`LOCAL_SYSTEM_ONLY`] as a security descriptor.
+    /// The security descriptor only LocalSystem passes.
     system: Vec<u8>,
     /// What the last install put in place, and its filters' IDs, sorted.
     installed: Option<(StandingPolicy, Vec<u64>)>,

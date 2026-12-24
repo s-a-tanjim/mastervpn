@@ -112,6 +112,7 @@ fn policy(
                     address: SocketAddr::new(server, port),
                     transport,
                     application: application.map(<[u8]>::to_vec),
+                    account: None,
                 }
             })
             .collect(),
@@ -870,11 +871,13 @@ mod tests {
                     address: "192.0.2.1:1723".parse().unwrap(),
                     transport: Transport::Tcp,
                     application: None,
+                    account: None,
                 },
                 Endpoint {
                     address: "192.0.2.1:0".parse().unwrap(),
                     transport: Transport::Ip(47),
                     application: None,
+                    account: None,
                 },
             ]
         );
@@ -911,6 +914,7 @@ mod tests {
                 address: "192.0.2.1:443".parse().unwrap(),
                 transport: Transport::Tcp,
                 application: svchost,
+                account: None,
             }]
         );
     }

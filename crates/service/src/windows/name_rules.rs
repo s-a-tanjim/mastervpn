@@ -8,12 +8,16 @@
 //! neither the tunnel's DNS server does, which is the forwarder; with theirs
 //! the guard blocks the query, since it is not the service's.
 //!
+//! A web sign-in's window has a rule of its own, for its sites alone, before
+//! the tunnel exists.
+//!
 //! The rules outlive a reboot, so they are removed with a session's other
 //! leftovers and when the service starts without one.
 use super::{
     names::LISTEN,
     registry::{self, Key, Value},
 };
+use crate::sign_in_windows::{RULE as SIGN_IN, Stored, rule_values};
 use mastervpn_core::other_vpn::windows::{NAME_RULES, NameRule, POLICY_NAME_RULES};
 use std::io;
 
@@ -24,13 +28,81 @@ const OWN: [&str; 3] = [
     "{5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a03}",
 ];
 const NAMES_PER_RULE: usize = 50;
-/// The rule names DNS servers (`ConfigOptions`).
-const NAMES_SERVERS: u32 = 8;
 
 const _: () = assert!(OWN.len() * NAMES_PER_RULE >= crate::other_vpns::MAX_DOMAINS);
 
 fn is_own(rule: &str) -> bool {
-    OWN.iter().any(|own| rule.eq_ignore_ascii_case(own))
+    OWN.iter()
+        .chain([&SIGN_IN])
+        .any(|own| rule.eq_ignore_ascii_case(own))
+}
+
+/// Windows ignores every other rule, ours included, while a group policy has
+/// one.
+pub(super) fn policy_has_rules() -> io::Result<bool> {
+    match Key::open(POLICY_NAME_RULES)? {
+        Some(policy) => Ok(!policy.subkeys()?.is_empty()),
+        None => Ok(false),
+    }
+}
+
+/// Makes the rule `own` send `names` to [`LISTEN`].
+fn write(own: &str, names: &[String]) -> io::Result<()> {
+    let rule = Key::create(&format!(r"{NAME_RULES}\{own}"))?;
+    for (name, value) in rule_values(names, &LISTEN.to_string()) {
+        rule.set(
+            name,
+            &match value {
+                Stored::Number(number) => Value::Number(number),
+                Stored::Text(text) => Value::Text(text),
+                Stored::List(items) => Value::List(items),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the rule `own` in `table` is as [`write`] made it.
+fn written(table: &Key, own: &str, names: &[String]) -> io::Result<bool> {
+    for (name, value) in rule_values(names, &LISTEN.to_string()) {
+        let same = match value {
+            Stored::Number(number) => table.number(own, name) == Some(number),
+            Stored::Text(text) => table.text(own, name)?.as_deref() == Some(text),
+            Stored::List(items) => {
+                table.list(own, name)?.as_deref() == Some(items.join("\0").as_str())
+            }
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Sends a web sign-in's `names` to the service.
+pub(super) fn claim_sign_in(names: &[String]) -> io::Result<()> {
+    remove_sign_in()?;
+    write(SIGN_IN, names)
+}
+
+/// Whether the sign-in's rule sends exactly `names`, or is not there for none.
+pub(super) fn verify_sign_in(names: &[String]) -> io::Result<bool> {
+    let Some(table) = Key::open(NAME_RULES)? else {
+        return Ok(names.is_empty());
+    };
+    let there = table
+        .subkeys()?
+        .iter()
+        .any(|rule| rule.eq_ignore_ascii_case(SIGN_IN));
+    if names.is_empty() || !there {
+        return Ok(names.is_empty() && !there);
+    }
+    written(&table, SIGN_IN, names)
+}
+
+/// Removing what is already gone is success.
+pub(super) fn remove_sign_in() -> io::Result<()> {
+    registry::delete(&format!(r"{NAME_RULES}\{SIGN_IN}"))
 }
 
 /// Every rule of other programs that names DNS servers. Windows ignores the
@@ -66,20 +138,14 @@ pub(super) fn claim(domains: &[String]) -> io::Result<()> {
     if domains.is_empty() {
         return Ok(());
     }
-    if let Some(policy) = Key::open(POLICY_NAME_RULES)?
-        && !policy.subkeys()?.is_empty()
-    {
+    if policy_has_rules()? {
         crate::log_warn!(
             "tunnel",
             "A group policy holds this computer's name rules: names it sends to another VPN's DNS have no answer while connected."
         );
     }
     for (own, names) in OWN.iter().zip(rules(domains)) {
-        let rule = Key::create(&format!(r"{NAME_RULES}\{own}"))?;
-        rule.set("Version", &Value::Number(2))?;
-        rule.set("Name", &Value::List(&names))?;
-        rule.set("GenericDNSServers", &Value::Text(&LISTEN.to_string()))?;
-        rule.set("ConfigOptions", &Value::Number(NAMES_SERVERS))?;
+        write(own, &names)?;
     }
     Ok(())
 }
@@ -94,10 +160,7 @@ pub(super) fn verify(domains: &[String]) -> io::Result<bool> {
         return Ok(false);
     }
     for (own, names) in OWN.iter().zip(&wanted) {
-        if table.list(own, "Name")?.as_deref() != Some(&names.join("\0"))
-            || table.text(own, "GenericDNSServers")?.as_deref() != Some(&LISTEN.to_string())
-            || table.number(own, "ConfigOptions") != Some(NAMES_SERVERS)
-        {
+        if !written(&table, own, names)? {
             return Ok(false);
         }
     }
@@ -106,6 +169,7 @@ pub(super) fn verify(domains: &[String]) -> io::Result<bool> {
 
 /// Removing what is already gone is success.
 pub(super) fn remove() -> io::Result<()> {
+    remove_sign_in()?;
     for own in OWN {
         registry::delete(&format!(r"{NAME_RULES}\{own}"))?;
     }

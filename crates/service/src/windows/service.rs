@@ -237,6 +237,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         runtime.block_on(async {
             // First: a pass left by a crashed run must not outlive it.
             super::lockdown::start(directory.clone());
+            super::sign_in::remove_left().await?;
             let journal = Journal::in_directory(&directory);
             let recovered = recover(&journal)?;
             // OpenVPN is offered only when its engine and Wintun load; the

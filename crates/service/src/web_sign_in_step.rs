@@ -10,19 +10,16 @@
 //!   starts anew when the sign-in ends.
 //! - Once the server has held the attempt, the engine's latest event can still
 //!   be the request for this sign-in, which is then no failure.
-#![allow(
-    dead_code,
-    reason = "the Windows and macOS engines refuse a web sign-in so far"
+#![cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the macOS engine refuses a web sign-in so far")
 )]
-use crate::sign_in::{SignIn, late};
+use crate::sign_in::{PAGE_WAIT, SignIn, late};
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInRequest},
 };
 use std::time::Duration;
-
-/// A server names the page at once after it says to wait.
-pub(crate) const PAGE_WAIT: Duration = Duration::from_secs(10);
 
 /// What happened to the attempt.
 #[derive(Clone, Copy, Debug)]
@@ -146,7 +143,6 @@ mod tests {
     use tokio::sync::oneshot;
 
     const URL: &str = "https://login.example.com/start?code=synthetic";
-    const LINUX: &str = include_str!("wireguard/openvpn/session/web_sign_in.rs");
 
     fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
@@ -175,13 +171,6 @@ mod tests {
             page,
             expired,
         }
-    }
-
-    #[test]
-    fn linux_waits_as_long_for_a_page() {
-        let seconds = PAGE_WAIT.as_secs();
-        let line = format!("const PAGE_WAIT: Duration = Duration::from_secs({seconds});");
-        assert!(LINUX.contains(&line));
     }
 
     /// The cases of `wireguard/openvpn/tests/web_sign_in.rs`, with what the

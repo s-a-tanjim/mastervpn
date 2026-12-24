@@ -57,6 +57,11 @@ const MAX_SERVERS: usize = 16;
 /// At most this many of this computer's search domains, as on Linux.
 const MAX_NAMES: usize = 256;
 
+/// The two commands of [`reread_rules`] end at once.
+const COMMAND_LIMIT: Duration = Duration::from_secs(10);
+/// How long [`listener_gone`] waits.
+const LISTENER_LIMIT: Duration = Duration::from_secs(3);
+
 /// What the name sets hold, kept whole: each change replaces the filters.
 #[derive(Default)]
 struct Sets {
@@ -513,7 +518,7 @@ pub(super) async fn check(
 
 /// This computer's own DNS servers and search domains: those of the
 /// interface that holds the physical default route, IPv4's first.
-fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
+pub(super) fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
     let adapters = ras::adapters()?;
     for ipv6 in [false, true] {
         let Some((luid, _)) = net::physical_default(ipv6, exclude)? else {
@@ -618,18 +623,61 @@ fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
 /// Drops cached answers, so names looked up before the session are resolved
 /// again under its rules.
 fn flush_caches() -> io::Result<()> {
+    run("ipconfig.exe", &["/flushdns"])
+}
+
+/// Runs one of Windows' own programs to its end.
+fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let status = std::process::Command::new(system.join(r"System32\ipconfig.exe"))
-        .arg("/flushdns")
+    let status = std::process::Command::new(system.join("System32").join(program))
+        .args(arguments)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other("ipconfig /flushdns failed"))
+        Err(io::Error::other(format!(
+            "{program} {} failed",
+            arguments.join(" ")
+        )))
+    }
+}
+
+/// Makes Windows read the name rules again and forget what it looked up
+/// under the earlier ones.
+pub(super) async fn reread_rules() -> io::Result<()> {
+    let both = tokio::task::spawn_blocking(|| {
+        if let Err(error) = run("sc.exe", &["control", "Dnscache", "paramchange"]) {
+            crate::log_warn!(
+                "dns",
+                "Windows was not told that the name rules changed: {error}"
+            );
+        }
+        flush_caches()
+    });
+    tokio::time::timeout(COMMAND_LIMIT, both)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(io::Error::other)?
+}
+
+/// Waits until [`LISTEN`]'s DNS port is free: an answer under way holds the
+/// socket of a listener that ended.
+pub(super) async fn listener_gone() -> io::Result<()> {
+    let limit = tokio::time::Instant::now() + LISTENER_LIMIT;
+    loop {
+        match tokio::net::UdpSocket::bind((LISTEN, 53)).await {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < limit =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            bound => return bound.map(drop),
+        }
     }
 }
 

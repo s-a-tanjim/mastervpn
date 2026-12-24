@@ -32,11 +32,13 @@
 //! | 13 | permit | Tailscale's LUID and networks, port 53, UDP or TCP, `tailscaled.exe` as LocalSystem | connect v4/v6 |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 12 | block | name sets: learned tunnel-ruled addresses | all four |
+//! | 13 | permit | sign-in window: this network's DNS servers, port 53, UDP or TCP, the service as LocalSystem only | all four |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
 //! | 11 | permit | a reachable VPN's LUID and the networks pinned at connect | all four |
 //! | 10 | block | the LUID of every other VPN found | all four |
 //! | 9 | permit | remote address in a local network the user left off the tunnel | connect + recv |
 //! | 9 | permit | name sets: learned direct-ruled addresses | all four |
+//! | 9 | permit | sign-in window: the sites' looked-up addresses, TCP port 443, any program | connect v4/v6 |
 //! | 9 | permit | UDP or TCP of `tailscaled.exe` as LocalSystem, while Tailscale is kept reachable | connect v4/v6 |
 //! | 1 | block | remote address in the protected set (split mode) | connect + recv |
 //! | 0 | block | everything (full tunnel) | all four |
@@ -58,6 +60,9 @@
 //! change replaces exactly them; releasing the guard removes them with the
 //! rest.
 //!
+//! A web sign-in's window ([`SignInPasses`]) has a dynamic session of its
+//! own, so its filters go with the service even when the guard stays.
+//!
 //! # Lifetime: the important decision
 //!
 //! [`Persistence::UntilReboot`] (the default here) opens a **non-dynamic**
@@ -74,7 +79,10 @@
 //! guarantee. Which one ships is a qualification decision (docs/windows.md).
 
 use super::net;
-use crate::other_vpns::Reachable;
+use crate::{
+    other_vpns::Reachable,
+    sign_in_windows::{self, Pass},
+};
 use ipnet::IpNet;
 use std::{
     collections::BTreeSet,
@@ -235,6 +243,9 @@ pub struct Endpoint {
     /// [`application_id`]) may reach the server. WireGuardNT's sockets are
     /// kernel sockets with no application, so WireGuard leaves this unset.
     pub application: Option<Vec<u8>>,
+    /// When set, only sockets of this account, as a security descriptor only
+    /// it passes ([`standing::account`]).
+    pub account: Option<Vec<u8>>,
 }
 
 impl Endpoint {
@@ -243,6 +254,7 @@ impl Endpoint {
             address,
             transport: Transport::Udp,
             application: None,
+            account: None,
         }
     }
 }
@@ -321,6 +333,8 @@ unsafe impl Send for Engine {}
 
 /// Provider data that marks a name-set filter.
 const NAMES_MARK: u8 = b'N';
+/// Provider data that marks a sign-in window's filter.
+const WINDOW_MARK: u8 = b'W';
 
 impl Engine {
     fn open(persistence: Persistence) -> io::Result<Self> {
@@ -474,13 +488,13 @@ impl Engine {
         self.owned_by(&SESSION, |_| true)
     }
 
-    /// IDs of a session guard's filters that are a name set's.
-    fn marked(&self) -> io::Result<Vec<u64>> {
+    /// IDs of a session guard's filters that carry `mark`.
+    fn marked(&self, mark: u8) -> io::Result<Vec<u64>> {
         self.owned_by(&SESSION, |filter| {
             filter.providerData.size == 1
                 && !filter.providerData.data.is_null()
                 // SAFETY: one byte, as `size` says.
-                && unsafe { *filter.providerData.data } == NAMES_MARK
+                && unsafe { *filter.providerData.data } == mark
         })
     }
 
@@ -834,6 +848,9 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
             conditions.push(Condition::Protocol(protocol));
             if let Some(application) = &endpoint.application {
                 conditions.push(Condition::Application(application.clone()));
+            }
+            if let Some(account) = &endpoint.account {
+                conditions.push(Condition::User(account.clone()));
             }
             rules.push(Rule {
                 name: "MasterVPN permit VPN server",
@@ -1210,7 +1227,7 @@ impl NameSets {
     pub fn replace(&mut self, sets: &crate::names::state::GuardSets) -> io::Result<()> {
         let rules = name_rules(sets, &self.application);
         self.engine.transaction(|engine| {
-            for id in engine.marked()? {
+            for id in engine.marked(NAMES_MARK)? {
                 engine.delete(id)?;
             }
             for rule in &rules {
@@ -1225,9 +1242,100 @@ impl NameSets {
     /// The name sets' filters are all still there.
     pub fn verify(&self) -> bool {
         self.engine
-            .marked()
+            .marked(NAMES_MARK)
             .is_ok_and(|ids| ids.len() == self.installed)
     }
+}
+
+/// The filters for `pass`, in the layers of its addresses' families.
+fn pass_rules(pass: &Pass, service: &[u8], system: &[u8]) -> Vec<Rule> {
+    let addresses = hosts(&pass.addresses);
+    let mut rules = Vec::new();
+    for layer in LAYERS {
+        // As for an endpoint: TCP is authorized once, outbound.
+        if !pass.udp && !layer.connect {
+            continue;
+        }
+        let mut conditions = remote_networks(layer, &addresses);
+        if conditions.is_empty() {
+            continue;
+        }
+        conditions.push(Condition::RemotePort(pass.port));
+        conditions.push(Condition::Protocol(IPPROTO_TCP as u8));
+        if pass.udp {
+            conditions.push(Condition::Protocol(IPPROTO_UDP as u8));
+        }
+        if pass.service_only {
+            conditions.push(Condition::Application(service.to_vec()));
+            conditions.push(Condition::User(system.to_vec()));
+        }
+        rules.push(Rule {
+            name: if pass.service_only {
+                "MasterVPN permit sign-in lookups to the service"
+            } else {
+                "MasterVPN permit sign-in sites"
+            },
+            layer,
+            weight: pass.weight,
+            action: FWP_ACTION_PERMIT,
+            conditions,
+        });
+    }
+    rules
+}
+
+/// The filters of an open sign-in window, beside the session's guard. They
+/// are dynamic, unlike the guard's: gone when this is dropped or the service
+/// ends, however it does.
+pub struct SignInPasses {
+    engine: Engine,
+    service: Vec<u8>,
+    system: Vec<u8>,
+    installed: BTreeSet<u64>,
+}
+
+impl SignInPasses {
+    /// Lets the service ask `servers`. `service` is its WFP application ID.
+    pub fn open(servers: &[IpAddr], service: Vec<u8>) -> io::Result<Self> {
+        let mut passes = Self {
+            engine: Engine::open(Persistence::Dynamic)?,
+            service,
+            system: local_system()?,
+            installed: BTreeSet::new(),
+        };
+        passes.add(&sign_in_windows::lookups(servers))?;
+        Ok(passes)
+    }
+
+    fn add(&mut self, pass: &Pass) -> io::Result<()> {
+        let rules = pass_rules(pass, &self.service, &self.system);
+        let added = self.engine.transaction(|engine| {
+            rules
+                .iter()
+                .map(|rule| engine.add_filter(&SESSION, rule, Some(WINDOW_MARK), false))
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        self.installed.extend(added);
+        Ok(())
+    }
+}
+
+impl sign_in_windows::Filters for SignInPasses {
+    fn admit(&mut self, addresses: &[IpAddr]) -> io::Result<()> {
+        self.add(&sign_in_windows::pages(addresses))
+    }
+
+    fn intact(&self) -> bool {
+        self.engine
+            .marked(WINDOW_MARK)
+            .is_ok_and(|ids| ids.into_iter().collect::<BTreeSet<_>>() == self.installed)
+    }
+}
+
+/// Whether a sign-in window's filter is there, whoever's window it is.
+pub fn sign_in_passes_left() -> io::Result<bool> {
+    let engine = Engine::open(Persistence::Dynamic)?;
+    Ok(!engine.marked(WINDOW_MARK)?.is_empty())
 }
 
 /// Removes every filter `owner` has, then its sublayer and provider.
@@ -1316,6 +1424,7 @@ mod tests {
             address: "[2001:db8::1]:443".parse().unwrap(),
             transport: Transport::Tcp,
             application: Some(application.clone()),
+            account: None,
         }]));
         // TCP: outbound authorization only, IPv6 layer only.
         assert_eq!(tcp.len(), 1);
@@ -1330,6 +1439,7 @@ mod tests {
             address: "198.51.100.1:1194".parse().unwrap(),
             transport: Transport::Udp,
             application: Some(application.clone()),
+            account: None,
         }]));
         assert_eq!(udp.len(), 2);
         assert!(udp.iter().all(|rule| {
@@ -1339,11 +1449,38 @@ mod tests {
     }
 
     #[test]
+    fn an_endpoint_can_be_one_programs_run_by_one_account() {
+        let user = standing::account("S-1-5-21-1-2-3-1001").unwrap();
+        assert_ne!(user, standing::account("S-1-5-21-9-2-3-1001").unwrap());
+        assert_ne!(user, standing::local_system().unwrap());
+        let endpoint = Endpoint {
+            address: "192.0.2.10:443".parse().unwrap(),
+            transport: Transport::Tcp,
+            application: Some(vec![1, 2]),
+            account: Some(user.clone()),
+        };
+        let rules = endpoint_rules(&policy(vec![endpoint]));
+        assert_eq!(rules.len(), 1);
+        // Each on a field of its own, so all of them must hold.
+        assert_eq!(
+            rules[0].2,
+            vec![
+                Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap()),
+                Condition::RemotePort(443),
+                Condition::Protocol(IPPROTO_TCP as u8),
+                Condition::Application(vec![1, 2]),
+                Condition::User(user),
+            ]
+        );
+    }
+
+    #[test]
     fn ip_protocol_endpoints_match_no_port_in_both_directions() {
         let rules = endpoint_rules(&policy(vec![Endpoint {
             address: "192.0.2.10:0".parse().unwrap(),
             transport: Transport::Ip(47),
             application: None,
+            account: None,
         }]));
         assert_eq!(rules.len(), 2);
         assert!(rules.iter().any(|rule| rule.1) && rules.iter().any(|rule| !rule.1));
@@ -1403,6 +1540,59 @@ mod tests {
                     .contains(&Condition::Application(vec![1, 2, 3]))
         }));
         assert!(name_rules(&Default::default(), &[1]).is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_window_opens_https_to_its_sites_and_lookups_to_the_service() {
+        let address = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let (service, system) = (vec![1, 2], vec![3, 4]);
+        let sites = [address("203.0.113.9"), address("2001:db8::9")];
+        let pages = pass_rules(&sign_in_windows::pages(&sites), &service, &system);
+        // Outbound only, each family in its own layer.
+        assert_eq!(pages.len(), 2);
+        for (rule, site) in pages.iter().zip(sites) {
+            assert!(rule.layer.connect && rule.layer.v6 == site.is_ipv6());
+            assert_eq!(rule.action, FWP_ACTION_PERMIT);
+            assert_eq!(
+                rule.conditions,
+                vec![
+                    Condition::RemoteNetwork(IpNet::from(site)),
+                    Condition::RemotePort(443),
+                    Condition::Protocol(IPPROTO_TCP as u8),
+                ]
+            );
+        }
+        let lookups = pass_rules(
+            &sign_in_windows::lookups(&[address("192.0.2.53")]),
+            &service,
+            &system,
+        );
+        assert_eq!(lookups.len(), 2);
+        for rule in &lookups {
+            assert!(!rule.layer.v6);
+            assert_eq!(
+                rule.conditions,
+                vec![
+                    Condition::RemoteNetwork("192.0.2.53/32".parse().unwrap()),
+                    Condition::RemotePort(53),
+                    Condition::Protocol(IPPROTO_TCP as u8),
+                    Condition::Protocol(IPPROTO_UDP as u8),
+                    Condition::Application(service.clone()),
+                    Condition::User(system.clone()),
+                ]
+            );
+        }
+        // The guard's own order: other VPNs and DNS stay blocked for a page,
+        // the final block does not hold it; a lookup passes the DNS block.
+        let mut full = policy(Vec::new());
+        full.others = others(None, false);
+        for rule in base_rules(&full) {
+            if rule.action == FWP_ACTION_BLOCK {
+                assert_eq!(rule.weight > pages[0].weight, rule.weight > 1);
+                assert!(rule.weight < lookups[0].weight);
+            }
+        }
+        assert!(pass_rules(&sign_in_windows::pages(&[]), &service, &system).is_empty());
     }
 
     fn others(tailscaled: Option<Vec<u8>>, open: bool) -> Others {

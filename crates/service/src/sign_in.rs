@@ -1,9 +1,8 @@
 //! One connection's web sign-in, shared by its engine, which learns the page
 //! and opens the window, and the executor, which shows it and passes on that
-//! the user wants it opened. Only Linux opens windows: the Windows and macOS
-//! engines refuse the sign-in.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-use crate::{clock::boot_time, executor::Error};
+//! the user wants it opened. The macOS engine refuses the sign-in.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+use crate::{Account, clock::boot_time, executor::Error};
 use mastervpn_core::{
     connection::{
         ControlError,
@@ -18,12 +17,15 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot};
 
+/// A server names the page at once after it says to wait.
+pub(crate) const PAGE_WAIT: Duration = Duration::from_secs(10);
+
 type Reply = oneshot::Sender<Result<SignInPage, Error>>;
 
 pub(crate) struct SignIn {
     /// Who started the session. Only that user approves a host for it, and only
     /// they get the page's address, which can hold a one-time code.
-    user: OnceLock<u32>,
+    user: OnceLock<Account>,
     /// The profile's sites.
     sites: Vec<DomainPattern>,
     /// The longest a sign-in may take, and how long one does when the server
@@ -59,6 +61,7 @@ impl Sites {
     /// The domains whose lookups the window takes; it answers fewer. The
     /// system's resolver asks only the link with the longest one, so those
     /// the local network advertised below a listed site are taken as well.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn domains(&self, advertised: &[String]) -> Vec<String> {
         let mut domains: Vec<String> = self.listed.iter().map(|site| site.name().into()).collect();
         domains.push(self.host.clone());
@@ -73,6 +76,7 @@ impl Sites {
 /// The user wants the page opened.
 pub(crate) struct Request {
     /// It is open already.
+    #[cfg_attr(windows, allow(dead_code))]
     pub open: bool,
     pub sites: Sites,
     pub ends: Duration,
@@ -104,8 +108,8 @@ impl SignIn {
     }
 
     /// Set once, when the session is requested.
-    pub fn started_by(&self, user: u32) {
-        let _ = self.user.set(user);
+    pub fn started_by(&self, user: impl Into<Account>) {
+        let _ = self.user.set(user.into());
     }
 
     fn state(&self) -> MutexGuard<'_, Option<Waiting>> {
@@ -163,7 +167,8 @@ impl SignIn {
 
     /// `user` asks for the page on `host`. The engine answers through `reply`
     /// once the window is open.
-    pub fn ask(&self, user: u32, host: &str, approve: bool, reply: Reply) {
+    pub fn ask(&self, user: impl Into<Account>, host: &str, approve: bool, reply: Reply) {
+        let user = user.into();
         let refusal = match self.state().as_mut() {
             _ if self.user.get() != Some(&user) => Error::Control(ControlError::PermissionDenied),
             Some(waiting) if waiting.page.host() == host => {
@@ -250,6 +255,43 @@ mod tests {
             assert_eq!(sign_in.covered(name), listed, "{name}");
         }
         assert!(sites.cover("page.example.net") && !sites.cover("a.page.example.net"));
+    }
+
+    /// The user SID of account `rid` in the domain or computer `authority`.
+    fn sid(authority: u32, rid: u32) -> Account {
+        let mut bytes = vec![1, 5, 0, 0, 0, 0, 0, 5];
+        for part in [21, authority, 2, 3, rid] {
+            bytes.extend(part.to_le_bytes());
+        }
+        Account::Sid(crate::Sid::new(&bytes).unwrap())
+    }
+
+    /// A local account and a domain's can end in the same number.
+    #[test]
+    fn an_account_that_shares_the_last_part_of_the_sid_is_another_user() {
+        let (local, domain) = (sid(1, 1001), sid(9, 1001));
+        for (starter, others) in [
+            (local, [domain, Account::Uid(1001), sid(1, 1002)]),
+            (domain, [local, Account::Uid(1001), sid(9, 1002)]),
+        ] {
+            let sign_in =
+                SignIn::new(&["login.example.com".into()], Duration::from_secs(60), None).unwrap();
+            sign_in.started_by(starter);
+            let page = SignInPage::from_url("https://login.example.com/start").unwrap();
+            sign_in.begin(page, None).unwrap();
+            for other in others {
+                let (reply, mut answer) = oneshot::channel();
+                sign_in.ask(other, "login.example.com", true, reply);
+                assert!(matches!(
+                    answer.try_recv(),
+                    Ok(Err(Error::Control(ControlError::PermissionDenied)))
+                ));
+                assert!(sign_in.requested().is_none());
+            }
+            let (reply, _answer) = oneshot::channel();
+            sign_in.ask(starter, "login.example.com", false, reply);
+            assert!(sign_in.requested().is_some());
+        }
     }
 
     #[test]

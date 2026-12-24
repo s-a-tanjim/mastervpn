@@ -62,6 +62,9 @@ mod session_config;
 mod session_journal;
 #[cfg(networked)]
 mod sign_in;
+/// Decisions of `windows/sign_in.rs`, compiled on every host for its tests.
+#[cfg(any(windows, test))]
+mod sign_in_windows;
 mod slots;
 /// The SSTP engine of the Linux and macOS controllers.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -106,10 +109,62 @@ type RemoteAccessConfiguration = remote_access::Request;
 /// Identity from the transport's peer credentials, never from a request field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
+    /// Names the caller in logs, and on Unix is who they are. On Windows it is
+    /// only the last part of the user's SID.
     pub uid: u32,
+    /// Who the caller is, where [`Self::uid`] does not say.
+    #[cfg(windows)]
+    pub account: Account,
     /// Absent when the transport cannot name the process; shared access then
     /// refuses every command that changes networking.
     pub pid: Option<u32>,
+}
+
+impl Peer {
+    /// Who the caller is, for what only one user may do.
+    #[cfg(networked)]
+    fn account(&self) -> Account {
+        #[cfg(windows)]
+        return self.account;
+        #[cfg(not(windows))]
+        Account::Uid(self.uid)
+    }
+}
+
+/// Who a caller is, whole, to tell callers apart by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Account {
+    Uid(u32),
+    Sid(Sid),
+}
+
+/// On Windows a number names no account: two domains can use the same.
+#[cfg(any(not(windows), test))]
+impl From<u32> for Account {
+    fn from(uid: u32) -> Self {
+        Self::Uid(uid)
+    }
+}
+
+/// The bytes of a Windows security identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sid {
+    bytes: [u8; Sid::MAX_BYTES],
+    length: usize,
+}
+
+impl Sid {
+    /// `SECURITY_MAX_SID_SIZE`.
+    pub const MAX_BYTES: usize = 68;
+
+    pub fn new(sid: &[u8]) -> Option<Self> {
+        let mut bytes = [0; Self::MAX_BYTES];
+        bytes.get_mut(..sid.len())?.copy_from_slice(sid);
+        (!sid.is_empty()).then_some(Self {
+            bytes,
+            length: sid.len(),
+        })
+    }
 }
 
 /// Decides whether a peer may change networking. Status needs no decision.
@@ -393,7 +448,7 @@ impl Networks {
     async fn open_sign_in(
         &self,
         owner: u32,
-        caller: u32,
+        caller: Account,
         session: String,
         host: String,
         approve: bool,
@@ -457,6 +512,8 @@ impl Controller {
         self.handle_peer(
             Peer {
                 uid: peer_uid,
+                #[cfg(windows)]
+                account: Account::Uid(peer_uid),
                 pid: None,
             },
             request,
@@ -489,16 +546,16 @@ impl Controller {
             self.host_network(peer, request).await
         } else {
             match self.access {
-                Access::User(uid) => self.command(uid, peer.uid, request.command).await,
+                Access::User(uid) => self.command(uid, peer, request.command).await,
                 Access::Shared(authorize) => {
                     if matches!(request.command, Command::Status {}) {
-                        self.command(SHARED_OWNER, peer.uid, request.command).await
+                        self.command(SHARED_OWNER, peer, request.command).await
                     } else if authorize(peer).await {
                         // Log reads repeat every second while someone watches.
                         if !matches!(request.command, Command::Logs { .. }) {
                             log_debug!("request", "{}", CALLERS.decision(true, name, peer.uid));
                         }
-                        self.command(SHARED_OWNER, peer.uid, request.command).await
+                        self.command(SHARED_OWNER, peer, request.command).await
                     } else {
                         log_warn!("request", "{}", CALLERS.decision(false, name, peer.uid));
                         Err(ErrorCode::PermissionDenied)
@@ -557,8 +614,13 @@ impl Controller {
         false
     }
 
-    /// `owner` is whose session it is, `caller` the user who asks.
-    async fn command(&self, owner: u32, caller: u32, command: Command) -> Result<Reply, ErrorCode> {
+    /// `owner` is whose session it is, `caller` who asks.
+    async fn command(
+        &self,
+        owner: u32,
+        caller: Peer,
+        command: Command,
+    ) -> Result<Reply, ErrorCode> {
         if let Command::Logs { after } = command {
             return Ok(Reply::Logs(logging::read(after)));
         }
@@ -592,7 +654,7 @@ impl Controller {
                         Vec::new()
                     };
                     let app_rules = app_rules
-                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
                     log_info!(
                         "request",
@@ -650,7 +712,7 @@ impl Controller {
                     };
                     let app_rules = configuration
                         .app_rules
-                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
                     log_info!(
                         "request",
@@ -670,12 +732,11 @@ impl Controller {
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
                     );
-                    let config = parse_openvpn(configuration, &local, caller, app_rules).map_err(
-                        |error| {
+                    let config = parse_openvpn(configuration, &local, caller.account(), app_rules)
+                        .map_err(|error| {
                             log_warn!("request", "Refused the OpenVPN profile: {error}");
                             ErrorCode::InvalidProfile
-                        },
-                    )?;
+                        })?;
                     let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
                     handle
                         .connect(owner, profile, ProtectionMode::WhileActive, config)
@@ -700,13 +761,14 @@ impl Controller {
                     };
                     let app_rules = configuration
                         .app_rules
-                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
-                    let request = parse_remote_access(configuration, &local, caller, app_rules)
-                        .map_err(|error| {
-                            log_warn!("request", "Refused the remote-access profile: {error}");
-                            ErrorCode::InvalidProfile
-                        })?;
+                    let request =
+                        parse_remote_access(configuration, &local, caller.account(), app_rules)
+                            .map_err(|error| {
+                                log_warn!("request", "Refused the remote-access profile: {error}");
+                                ErrorCode::InvalidProfile
+                            })?;
                     let protocol = request.protocol().model();
                     if !networks
                         .remote_protocols
@@ -789,7 +851,7 @@ impl Controller {
                     approve,
                 } => {
                     let page = networks
-                        .open_sign_in(owner, caller, session_id, host, approve)
+                        .open_sign_in(owner, caller.account(), session_id, host, approve)
                         .await
                         .map_err(control_error)?;
                     return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
@@ -806,7 +868,7 @@ impl Controller {
                     networks.current()?
                 }
                 Command::EnsureAppRules {} => {
-                    ensure_app_rules(caller)?;
+                    ensure_app_rules(caller.uid)?;
                     networks.current()?
                 }
                 Command::HostNetwork { .. } => return Err(ErrorCode::NetworkingUnavailable),
@@ -1063,7 +1125,7 @@ fn local_networks() -> Vec<ipnet::IpNet> {
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
-    caller: u32,
+    caller: Account,
     app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
     let mut config = openvpn::Configuration::parse_excluding(input, local)?;
@@ -1078,7 +1140,7 @@ fn parse_openvpn(
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
-    caller: u32,
+    caller: Account,
     app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
     let _ = app_rules;
@@ -1135,7 +1197,7 @@ fn parse_wireguard(
 fn parse_remote_access(
     input: mastervpn_ipc::RemoteAccessInput,
     local: &[ipnet::IpNet],
-    caller: u32,
+    caller: Account,
     app_rules: Option<SessionApps>,
 ) -> Result<RemoteAccessConfiguration, remote_access::RequestError> {
     let request = remote_access::Request::parse(
@@ -1238,6 +1300,8 @@ mod tests {
         let allow: Authorize = |_| Box::pin(async { true });
         let peer = Peer {
             uid: 1000,
+            #[cfg(windows)]
+            account: Account::Uid(1000),
             pid: Some(1),
         };
         assert!(matches!(

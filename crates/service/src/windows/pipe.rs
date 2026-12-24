@@ -245,6 +245,7 @@ async fn handle(
     let request: Request = frame::decode(&body)?;
     let peer = Peer {
         uid: caller.rid,
+        account: crate::Account::Sid(caller.sid),
         pid: Some(caller.pid),
     };
     let response = DECISION
