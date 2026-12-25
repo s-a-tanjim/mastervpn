@@ -8,24 +8,51 @@ import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
+import java.lang.ref.WeakReference
 
 /** A rebuilt window whose renderer ends within this time is not rebuilt again. */
 internal const val REBUILD_PAUSE_MILLIS = 60_000L
 
-/** Whether a window whose renderer ended is rebuilt without the user. */
-internal fun mayRebuild(nowMillis: Long, lastRebuildMillis: Long?): Boolean =
-    lastRebuildMillis == null || nowMillis - lastRebuildMillis >= REBUILD_PAUSE_MILLIS
+/** What becomes of a window whose renderer ended. */
+internal enum class LostWindow {
+    REBUILD,
+
+    /** When the user comes back to it: nobody sees it, and it would take memory. */
+    REBUILD_WHEN_SHOWN,
+    CLOSE,
+}
+
+/** Without a limit, a page that kills its renderer would be rebuilt for ever. */
+internal fun afterLoss(visible: Boolean, nowMillis: Long, lastRebuildMillis: Long?): LostWindow =
+    when {
+        !visible -> LostWindow.REBUILD_WHEN_SHOWN
+        lastRebuildMillis == null || nowMillis - lastRebuildMillis >= REBUILD_PAUSE_MILLIS ->
+            LostWindow.REBUILD
+        else -> LostWindow.CLOSE
+    }
 
 /**
  * A WebView draws in a process of its own, its renderer. When that crashes, or
  * Android ends it to free memory, Android also ends an app that does not handle
- * it, and here the VPN with it. This gives up the window instead.
+ * it, and here the VPN with it. This gives up the window's content instead, and
+ * the activity only if it must: wry can end the process when one is destroyed
+ * (docs/android.md, "Known gaps").
  *
  * All of it runs on the main thread.
  */
 internal object LostRenderer {
     /** Outlives the activity: the rebuilt one must know of it. */
     private var lastRebuildMillis: Long? = null
+
+    /** An activity without a WebView, which is hidden. */
+    private var emptied = WeakReference<AppCompatActivity>(null)
+
+    /** The user comes back to [activity]. */
+    fun shown(activity: Activity) {
+        if (emptied.get() !== activity) return
+        emptied.clear()
+        rebuild(activity)
+    }
 
     /**
      * Handles the loss for each WebView that [activity] will show. Tauri's own
@@ -66,19 +93,31 @@ internal object LostRenderer {
             Log.w(TAG, "The renderer $cause; its window was closed already")
             return
         }
-        val now = SystemClock.elapsedRealtime()
         val visible = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        if (visible && mayRebuild(now, lastRebuildMillis)) {
-            lastRebuildMillis = now
-            Log.w(TAG, "The renderer $cause; rebuilding the window")
-            // As after a change of configuration: Rust keeps its window, and wry
-            // makes a new WebView for it.
-            activity.recreate()
-        } else {
-            Log.w(TAG, "The renderer $cause; closing the window")
-            // The next activity opens a new one (`open_window` in `phone.rs`).
-            activity.finish()
+        when (afterLoss(visible, SystemClock.elapsedRealtime(), lastRebuildMillis)) {
+            LostWindow.REBUILD -> {
+                Log.w(TAG, "The renderer $cause; rebuilding the window")
+                rebuild(activity)
+            }
+            LostWindow.REBUILD_WHEN_SHOWN -> {
+                Log.w(TAG, "The renderer $cause; rebuilding the window when it is shown")
+                emptied = WeakReference(activity)
+            }
+            LostWindow.CLOSE -> {
+                Log.w(TAG, "The renderer $cause again; closing the window")
+                // The next activity opens a new one (`open_window` in `phone.rs`).
+                activity.finish()
+            }
         }
+    }
+
+    /**
+     * As after a change of configuration: Rust keeps its window, and wry makes a
+     * new WebView for it.
+     */
+    private fun rebuild(activity: Activity) {
+        lastRebuildMillis = SystemClock.elapsedRealtime()
+        activity.recreate()
     }
 
     private const val TAG = "MasterVPN"

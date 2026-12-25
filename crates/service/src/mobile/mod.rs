@@ -15,6 +15,7 @@
 //! leads here.
 mod controller;
 mod host;
+mod last_session;
 mod socket;
 mod tun;
 mod tunnel;
@@ -22,6 +23,7 @@ mod tunnel;
 pub(crate) use controller::Phone;
 pub use controller::{answer_without_controller, idle_status};
 pub use host::{HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying};
+pub use last_session::LastSession;
 
 use mastervpn_ipc::ControllerFeature;
 

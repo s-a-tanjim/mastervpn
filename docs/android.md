@@ -16,7 +16,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
 | Backups | Off, also from device to device |
 | Notification | "Connecting" or "Connected", never a profile, server or address |
-| Logs | The controller's, in memory; what the app prints goes to logcat |
+| Logs | The controller's, in memory. Its records, which carry no secret, and what else the app prints also go to logcat |
 
 ## Process
 
@@ -24,7 +24,8 @@ The app, its window and the VPN controller are one process. The window is the de
 - `crates/mobile-plugin` (`tauri-plugin-mastervpn`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
 - `MasterVpnService` is a foreground service while a session holds a TUN. Closing the window leaves it and the process running; opening the app again makes a new window in that process.
-- When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place. One that is hidden, or whose renderer ends within a minute of a rebuild, is closed; opening the app makes a new one.
+- When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place, and a hidden one when the user comes back to it. One that loses its renderer within a minute of a rebuild is closed; opening the app makes a new one.
+- Rust sends a hidden window no events of its own; it learns of a change when it is shown again.
 - When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
 - The app reads the controller's status every 2 seconds while it has a window or a session, otherwise not at all.
 - Settings shows "Always-on VPN" and "Block connections without VPN" while the VPN runs, the only time Android tells them, and opens the system's page to change them.
@@ -55,7 +56,12 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 
 ## Known gaps
 
-- wry can panic, and so end the process, when a script meant for a window arrives just after its activity was destroyed (`get_webview` in wry 0.57.1). Any closing of the window has this race; rebuilding it in place does not.
+- wry panics, and so ends the process, when a script for a window arrives just after its activity was destroyed (`get_webview` in wry 0.57.1). Rebuilding a window in place does not have this race; closing one does, for the answer of a command that is still running and for scripts of Tauri's own. Tauri offers no way to hold those back.
+- The end of the process, by that panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
+- `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
+- The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
+- Screenshots and the list of recent apps can show a profile while it is pasted (no `FLAG_SECURE`).
+- The build pins Gradle by its checksum, but not the plugins and libraries Gradle downloads: there is no dependency verification.
 
 ## Not built
 

@@ -92,6 +92,7 @@ Use `--target aarch64-apple-ios` for an inventory.
 
 | Dependency | Version | Licence | Used for |
 | --- | --- | --- | --- |
+| `core-foundation` (crate) | 0.10, `mac_os_10_8_features` | MIT OR Apache-2.0 | Leaving the app's directory out of backups |
 | `keyring` (crate) | 3.6.3, `apple-native` | MIT OR Apache-2.0 | The app's keychain, through `security-framework` 2 |
 | `libc` (crate) | 0.2 | MIT OR Apache-2.0 | Finding the extension's `utun` |
 | `swift-rs` (Swift package) | 1.0.9 or a later 1.x | MIT OR Apache-2.0 | Tauri's plugin API. Swift's package manager fetches it from GitHub during the build, by version and without a pinned hash |

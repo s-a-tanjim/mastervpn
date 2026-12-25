@@ -14,10 +14,16 @@ final class ControllerHost {
   /// How long iOS has to apply or remove settings.
   private static let settingsSeconds = 10
 
+  /// Off the provider's own queue, on which iOS reports that settings are in
+  /// force. One request at a time and in order, the first one being Connect.
+  let requests = DispatchQueue(label: "app.mastervpn.mobile.tunnel.requests")
+
   private let network = UnderlyingNetwork()
   private let lock = NSLock()
   // Guarded by `lock`.
   private weak var provider: NEPacketTunnelProvider?
+  /// Completes the start that iOS waits for, once.
+  private var starting: ((Error?) -> Void)?
   private var isAccepting = false
   private var applied: Data?
 
@@ -25,18 +31,22 @@ final class ControllerHost {
 
   // MARK: For the provider
 
-  /// Starts the controller, if this process has none yet, for a new session.
-  func begin(_ provider: NEPacketTunnelProvider) throws {
+  /// Prepares the controller for a new session. `completion` is called when it
+  /// is known how the start went, but not if this throws.
+  func begin(_ provider: NEPacketTunnelProvider, _ completion: @escaping (Error?) -> Void) throws {
     network.watch()
-    locked {
-      self.provider = provider
-      applied = nil
-    }
     var host = Self.calls
     var failure = MasterVpnBytes()
+    // First: it ends a session that an earlier provider left, whose end must
+    // not be taken for the new one's.
     guard mastervpn_start(&host, &failure) else {
       let message = Self.take(failure).map { String(decoding: $0, as: UTF8.self) }
       throw StartError.failed(message ?? "The controller could not start.")
+    }
+    locked {
+      self.provider = provider
+      starting = completion
+      applied = nil
     }
   }
 
@@ -48,12 +58,30 @@ final class ControllerHost {
 
   var accepting: Bool { locked { isAccepting } }
 
-  /// The tunnel is ending: nothing is in force any more, and nothing will be.
-  func finish() {
+  /// Ends the tunnel: fails its start, or cancels it if that is complete.
+  func finish(_ error: Error?) {
+    let provider = locked { self.provider }
+    if let fail = close() {
+      fail(error ?? StartError.failed("Disconnected."))
+    } else {
+      provider?.cancelTunnelWithError(error)
+    }
+  }
+
+  /// iOS ends the tunnel.
+  func stop() {
+    close()?(StartError.failed("Disconnected."))
+  }
+
+  /// Nothing is in force any more, and nothing will be. Returns what completes
+  /// a start that iOS still waits for.
+  private func close() -> ((Error?) -> Void)? {
     locked {
       provider = nil
       isAccepting = false
       applied = nil
+      defer { starting = nil }
+      return starting
     }
   }
 
@@ -92,11 +120,24 @@ final class ControllerHost {
     }
   }
 
-  private func end() {
-    let provider = locked { self.provider }
-    // First: a request that comes now would go down with the process.
-    finish()
-    provider?.cancelTunnelWithError(nil)
+  private func started() {
+    let complete: ((Error?) -> Void)? = locked {
+      defer { starting = nil }
+      return starting
+    }
+    complete?(nil)
+  }
+
+  /// `reason` is a `FailureCode`, or empty. On the queue of the requests, so
+  /// that the app has got the answers given so far; the caller must not wait
+  /// for it.
+  private func end(_ reason: String) {
+    guard let ending = locked({ self.provider }) else { return }
+    requests.async {
+      // Not the next session's.
+      guard self.locked({ self.provider === ending }) else { return }
+      self.finish(reason.isEmpty ? nil : StartError.sessionFailed(reason))
+    }
   }
 
   /// Waits for iOS, on a thread of Rust's.
@@ -143,7 +184,11 @@ final class ControllerHost {
       ControllerHost.give(try? JSONEncoder().encode(ControllerHost.of(context).network.current()))
     },
     release: { context in ControllerHost.of(context).release() },
-    end: { context in ControllerHost.of(context).end() }
+    started: { context in ControllerHost.of(context).started() },
+    end: { context, reason, length in
+      let code = String(decoding: UnsafeBufferPointer(start: reason, count: length), as: UTF8.self)
+      ControllerHost.of(context).end(code)
+    }
   )
 
   private static func of(_ context: UnsafeMutableRawPointer?) -> ControllerHost {

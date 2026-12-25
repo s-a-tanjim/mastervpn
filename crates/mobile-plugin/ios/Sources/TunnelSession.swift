@@ -7,7 +7,8 @@ final class TunnelSession {
   /// `Answer` of `crates/mobile-plugin/src/ios.rs`. Neither: nothing runs.
   struct Answer: Encodable {
     var reply: String?
-    var refused: String?
+    /// The code of the error that the last extension ended with.
+    var ended: String?
 
     static let notRunning = Answer()
   }
@@ -23,11 +24,17 @@ final class TunnelSession {
   /// The bundle identifier in `native/ios/extension.yml`.
   private static let extensionIdentifier = "app.mastervpn.mobile.tunnel"
   /// `StartError` of `native/ios/Shared/StartReply.swift`.
-  private static let refusalDomain = "app.mastervpn.mobile.tunnel"
-  private static let refusalCodeKey = "errorCode"
+  private static let errorDomain = "app.mastervpn.mobile.tunnel"
+  private static let errorCodeKey = "errorCode"
 
-  /// Less than `deadline` of `crates/ipc/src/client.rs` gives a Connect.
-  private static let startSeconds: TimeInterval = 15
+  /// Until the extension's first answer. That can come at once, but if iOS
+  /// carries no message before the start is complete, only after the lookup of
+  /// the server (10 seconds) and iOS's own work on the settings (another 10, and
+  /// as many to take them back). Less than `deadline` of
+  /// `crates/ipc/src/client.rs` gives a Connect.
+  private static let startSeconds: TimeInterval = 40
+  /// For an answer to one message. Less than the same gives a Disconnect.
+  private static let answerSeconds: TimeInterval = 3
   /// How long iOS may still call a tunnel disconnected that it was told to
   /// start.
   private static let settleSeconds: TimeInterval = 2
@@ -106,16 +113,24 @@ final class TunnelSession {
 
   // MARK: Requests
 
-  /// Sends a request to the controller, if one runs.
-  func send(_ request: Data, _ completion: @escaping Completion) {
+  /// Sends a request to the controller, if one runs. With `stops`, iOS stops a
+  /// tunnel that does not answer.
+  func send(_ request: Data, stops: Bool, _ completion: @escaping Completion) {
     session { session in
-      guard let session = session, Self.isActive(session.status) else {
+      guard let session = session else {
         completion(.success(.notRunning))
         return
       }
-      self.message(request, to: session) { reply in
+      guard Self.isActive(session.status) else {
+        self.end(of: session) { completion(.success(Answer(ended: Self.code(of: $0)))) }
+        return
+      }
+      self.message(request, to: session, within: Self.answerSeconds) { reply in
         if let reply = reply {
           completion(.success(Answer(reply: reply)))
+        } else if stops {
+          session.stopVPNTunnel()
+          completion(.success(.notRunning))
         } else if session.status == .connected || session.status == .reasserting {
           completion(.failure(Failure("The tunnel extension did not answer.")))
         } else {
@@ -145,23 +160,24 @@ final class TunnelSession {
 
   private func start(_ session: NETunnelProviderSession, _ start: Start) {
     if session.status == .disconnecting {
-      again(start) { self.start(session, start) }
+      again(session, start) { self.start(session, start) }
       return
     }
     if Self.isActive(session.status) {
-      message(start.request, to: session) { reply in
+      let left = start.deadline.timeIntervalSinceNow
+      message(start.request, to: session, within: left) { reply in
         if let reply = reply {
           start.completion(.success(Answer(reply: reply)))
         } else {
           // Its session is over, and so is the extension soon.
-          self.again(start) { self.start(session, start) }
+          self.again(session, start) { self.start(session, start) }
         }
       }
       return
     }
     do {
-      // The only way in for a request before the extension runs. iOS hands the
-      // options over and does not store them.
+      // The only way in for a request before the extension runs. Whether iOS
+      // stores or logs the options is UNVERIFIED.
       try session.startVPNTunnel(options: ["request": start.request as NSData])
     } catch {
       start.completion(.failure(error))
@@ -173,58 +189,80 @@ final class TunnelSession {
   private func awaitAnswer(_ session: NETunnelProviderSession, _ start: Start, since: Date) {
     let settled = Date().timeIntervalSince(since) > Self.settleSeconds
     if settled && !Self.isActive(session.status) {
-      refusal(of: session, start.completion)
+      failure(of: session, start.completion)
       return
     }
-    message(start.status, to: session) { reply in
+    message(start.status, to: session, within: Self.answerSeconds) { reply in
       if let reply = reply {
         start.completion(.success(Answer(reply: reply)))
       } else {
-        self.again(start) { self.awaitAnswer(session, start, since: since) }
+        self.again(session, start) { self.awaitAnswer(session, start, since: since) }
       }
     }
   }
 
   /// Why the extension ended before it answered.
-  private func refusal(
+  private func failure(
     of session: NETunnelProviderSession, _ completion: @escaping Completion
   ) {
-    let unknown = Failure("The tunnel extension did not start.")
-    guard #available(iOS 16.0, *) else {
-      completion(.failure(unknown))
-      return
-    }
-    session.fetchLastDisconnectError { error in
-      let error = error as NSError?
-      if let error = error, error.domain == Self.refusalDomain,
-        let code = error.userInfo[Self.refusalCodeKey] as? String
-      {
-        completion(.success(Answer(refused: code)))
+    end(of: session) { error in
+      if let code = Self.code(of: error) {
+        completion(.success(Answer(ended: code)))
       } else {
-        completion(.failure(error ?? unknown))
+        completion(.failure(error ?? Failure("The tunnel extension did not start.")))
       }
     }
   }
 
-  private func again(_ start: Start, _ work: @escaping () -> Void) {
+  /// The error the last extension ended with. iOS 15 tells none.
+  private func end(
+    of session: NETunnelProviderSession, _ completion: @escaping (Error?) -> Void
+  ) {
+    guard #available(iOS 16.0, *) else {
+      completion(nil)
+      return
+    }
+    session.fetchLastDisconnectError { completion($0) }
+  }
+
+  private static func code(of error: Error?) -> String? {
+    guard let error = error as NSError?, error.domain == errorDomain else { return nil }
+    return error.userInfo[errorCodeKey] as? String
+  }
+
+  private func again(
+    _ session: NETunnelProviderSession, _ start: Start, _ work: @escaping () -> Void
+  ) {
     if Date() > start.deadline {
+      // Reported as failed, so it must not come up later.
+      session.stopVPNTunnel()
       start.completion(.failure(Failure("The tunnel extension did not answer in time.")))
     } else {
       queue.asyncAfter(deadline: .now() + Self.poll, execute: work)
     }
   }
 
-  /// `nil` also when the extension cannot be reached.
+  /// Calls `completion` once: with `nil` also when the extension cannot be
+  /// reached, or does not answer in time.
   private func message(
-    _ request: Data, to session: NETunnelProviderSession,
+    _ request: Data, to session: NETunnelProviderSession, within seconds: TimeInterval,
     _ completion: @escaping (String?) -> Void
   ) {
+    // Only used on the queue.
+    var waiting = true
+    let answer: (String?) -> Void = { reply in
+      if waiting {
+        waiting = false
+        completion(reply)
+      }
+    }
+    queue.asyncAfter(deadline: .now() + seconds) { answer(nil) }
     do {
       try session.sendProviderMessage(request) { reply in
-        self.queue.async { completion(reply.map { String(decoding: $0, as: UTF8.self) }) }
+        self.queue.async { answer(reply.map { String(decoding: $0, as: UTF8.self) }) }
       }
     } catch {
-      queue.async { completion(nil) }
+      queue.async { answer(nil) }
     }
   }
 

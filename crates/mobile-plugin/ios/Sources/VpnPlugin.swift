@@ -11,6 +11,7 @@ final class VpnPlugin: Plugin {
   private struct Exchange: Decodable {
     let request: String
     let status: String?
+    let stops: Bool
   }
   private struct Address: Decodable { let url: String }
 
@@ -33,7 +34,7 @@ final class VpnPlugin: Plugin {
     if let status = exchange.status {
       tunnel.start(with: request, status: Data(status.utf8), answered)
     } else {
-      tunnel.send(request, answered)
+      tunnel.send(request, stops: exchange.stops, answered)
     }
   }
 

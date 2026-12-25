@@ -27,6 +27,7 @@ object NativeBridge {
     @JvmStatic private external fun vpnRevoked()
     @JvmStatic private external fun networkChanged()
     @JvmStatic private external fun activityStarted()
+    @JvmStatic private external fun activitiesHidden()
 
     /** The process can run without a window, and then without Rust's library. */
     private inline fun tell(notice: () -> Unit) {
@@ -36,6 +37,7 @@ object NativeBridge {
     internal fun tellVpnRevoked() = tell { vpnRevoked() }
     internal fun tellNetworkChanged() = tell { networkChanged() }
     internal fun tellActivityStarted() = tell { activityStarted() }
+    internal fun tellActivitiesHidden() = tell { activitiesHidden() }
 
     @JvmStatic
     fun permitted(): Boolean = VpnService.prepare(ProcessStart.context) == null

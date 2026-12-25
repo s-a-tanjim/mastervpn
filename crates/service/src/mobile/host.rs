@@ -9,6 +9,9 @@ use std::{
     sync::Arc,
 };
 
+/// IPv6 does not work on an interface with a smaller MTU (RFC 8200, section 5).
+pub(super) const IPV6_MINIMUM_MTU: u16 = 1280;
+
 /// The system's VPN API, implemented by the app: over JNI on `VpnService`
 /// (Android), over C callbacks on `NEPacketTunnelProvider` (iOS).
 ///
@@ -19,6 +22,11 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// Whether the user lets this app run a VPN now. It only looks: asking the
     /// user is the app's, before it sends Connect.
     fn permitted(&self) -> bool;
+
+    /// Whether the TUN gets IPv6 for these settings, which takes an MTU of
+    /// [`IPV6_MINIMUM_MTU`]. Android refuses a family it carries nothing of by
+    /// itself; iOS needs an address of it also to block it.
+    fn configures_ipv6(&self, settings: &TunnelSettings) -> bool;
 
     /// Brings the TUN up with exactly these settings, replacing one that is
     /// up. On an error nothing of these settings is in force.
@@ -61,6 +69,18 @@ pub struct TunnelSettings {
 }
 
 impl TunnelSettings {
+    /// Whether the tunnel carries some of IPv6.
+    pub fn carries_ipv6(&self) -> bool {
+        let networks = self.addresses.iter().chain(&self.routes);
+        networks.map(IpNet::addr).any(|address| address.is_ipv6())
+            || self.dns_servers.iter().any(IpAddr::is_ipv6)
+    }
+
+    /// Whether the tunnel keeps some of IPv6 from leaving around it.
+    pub fn blocks_ipv6(&self) -> bool {
+        self.blocked.iter().any(|network| network.addr().is_ipv6())
+    }
+
     pub(super) fn of(session: &Session) -> Self {
         Self {
             addresses: session.wireguard.addresses().to_vec(),

@@ -503,6 +503,13 @@ async fn open_sign_in(
     network::web_sign_in::open(state.inner().clone(), session_id, host, approve).await
 }
 
+/// A phone's controller is part of the app.
+const CONTROLLER: &str = if cfg!(mobile) {
+    "controller"
+} else {
+    "system controller"
+};
+
 fn controller_status(
     result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
 ) -> RuntimeStatus {
@@ -534,7 +541,7 @@ fn controller_status(
                 "VPN controller",
                 CheckState::Detected,
                 format!(
-                    "Connected to controller {}. {}",
+                    "Connected to {CONTROLLER} {}. {}",
                     status.version,
                     if available {
                         "Connection controls are enabled."
@@ -573,8 +580,11 @@ fn controller_status(
         lockdown,
         app_rules,
         checks,
-        message: if available { "MasterVPN can connect through the controller." }
-            else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
+        message: if available {
+            format!("MasterVPN can connect through the {CONTROLLER}.")
+        } else {
+            "VPN connections are not available from this controller. You can securely prepare your profiles.".into()
+        },
     }
 }
 
@@ -619,6 +629,10 @@ pub fn run() {
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(target_os = "ios")]
+            if let Err(error) = phone::exclude_from_backups(&directory) {
+                eprintln!("Profiles' details stay in backups: {error}");
             }
             let profiles = ProfileStore::open(&directory, SystemKeychain::new(&directory))
                 .map_err(std::io::Error::other)?;

@@ -41,6 +41,10 @@ struct System {
     protects: bool,
     /// The system goes on reporting the VPN after `release`.
     keeps_vpn: bool,
+    /// The system refuses the next settings.
+    refuses: bool,
+    /// Blocking IPv6 takes an address of it, as on iOS.
+    blocks_ipv6_itself: bool,
     applied: Option<TunnelSettings>,
     established: Vec<TunnelSettings>,
     /// The apps' end of the last TUN.
@@ -62,6 +66,8 @@ impl FakeHost {
             permitted: true,
             protects: true,
             keeps_vpn: false,
+            refuses: false,
+            blocks_ipv6_itself: true,
             applied: None,
             established: Vec::new(),
             apps: None,
@@ -92,7 +98,13 @@ impl TunnelHost for FakeHost {
     fn permitted(&self) -> bool {
         self.system().permitted
     }
+    fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
+        settings.carries_ipv6() || (settings.blocks_ipv6() && !self.system().blocks_ipv6_itself)
+    }
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
+        if self.system().refuses {
+            return Err(HostFailure::System("refused".into()));
+        }
         let (apps, controller) = std::os::unix::net::UnixDatagram::pair().unwrap();
         apps.set_nonblocking(true).unwrap();
         let mut system = self.system();
@@ -518,6 +530,114 @@ async fn without_permission_no_vpn_is_established() {
     assert!(host.system().established.is_empty());
 }
 
+/// An attempt that ended before anything was in force: the user reads why, and
+/// has nothing to restore.
+fn assert_failed_cleanly(failed: &ConnectionSnapshot, reason: FailureCode) {
+    assert_eq!(failed.phase, ConnectionPhase::Failed);
+    assert_eq!(failed.failure, Some(reason));
+    assert_eq!(failed.protection, ProtectionState::Off);
+    assert!(!failed.cleanup_required);
+}
+
+fn failed(snapshot: &ConnectionSnapshot) -> bool {
+    snapshot.phase == ConnectionPhase::Failed
+}
+
+/// Connects are spaced out.
+async fn pause_between_connects() {
+    tokio::time::sleep(Duration::from_millis(510)).await;
+}
+
+#[tokio::test]
+async fn settings_the_system_refuses_fail_the_attempt_and_the_next_one_can_succeed() {
+    let host = FakeHost::new();
+    host.system().refuses = true;
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source.clone(), None, false))
+        .await
+        .unwrap();
+    let snapshot = wait_for(&controller, failed).await;
+    assert_failed_cleanly(&snapshot, FailureCode::ProtectionLost);
+
+    // The user clears the failed attempt, as on a desktop, and connects again.
+    host.system().refuses = false;
+    disconnect(&controller).await;
+    wait_for(&controller, idle).await;
+    pause_between_connects().await;
+    ask(&controller, connect(source.clone(), None, false))
+        .await
+        .unwrap();
+    let snapshot = wait_for(&controller, connected).await;
+    assert_eq!(snapshot.failure, None);
+    assert_eq!(snapshot.protection, ProtectionState::Enforcing);
+
+    // And refused again after a session that worked.
+    disconnect(&controller).await;
+    wait_for(&controller, idle).await;
+    host.system().refuses = true;
+    pause_between_connects().await;
+    ask(&controller, connect(source, None, false))
+        .await
+        .unwrap();
+    let snapshot = wait_for(&controller, failed).await;
+    assert_failed_cleanly(&snapshot, FailureCode::ProtectionLost);
+    assert_eq!(host.system().established.len(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_that_leaves_settings_in_force_still_demands_a_cleanup() {
+    let host = FakeHost::new();
+    {
+        let mut system = host.system();
+        system.refuses = true;
+        system.keeps_vpn = true;
+        system.applied = Some(settings(profile(BOTH_FAMILIES, 51820), None, &[]));
+    }
+    let controller = controller(&host);
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, 51820), None, false),
+    )
+    .await
+    .unwrap();
+    let snapshot = wait_for(&controller, failed).await;
+    assert_eq!(snapshot.failure, Some(FailureCode::CleanupIncomplete));
+    assert_eq!(snapshot.protection, ProtectionState::Degraded);
+    assert!(snapshot.cleanup_required);
+}
+
+#[tokio::test]
+async fn ipv6_on_a_small_mtu_is_refused_before_the_system_is_asked() {
+    let small =
+        |addresses| profile(addresses, 51820).replace("[Interface]", "[Interface]\nMTU = 1279");
+    let ipv4: Option<&[&str]> = Some(&["0.0.0.0/0"]);
+    // Carried, on every system; blocked, where that takes an address of it.
+    for (source, destinations, blocks_ipv6_itself) in [
+        (small(BOTH_FAMILIES), None, true),
+        (small("10.8.0.2/32"), ipv4, false),
+    ] {
+        let host = FakeHost::new();
+        host.system().blocks_ipv6_itself = blocks_ipv6_itself;
+        let controller = controller(&host);
+        ask(&controller, connect(source, destinations, false))
+            .await
+            .unwrap();
+        let snapshot = wait_for(&controller, failed).await;
+        assert_failed_cleanly(&snapshot, FailureCode::UnsupportedConfiguration);
+        assert!(host.system().established.is_empty());
+    }
+    // Blocked by the system itself: no address, and no limit.
+    let host = FakeHost::new();
+    let controller = controller(&host);
+    ask(&controller, connect(small("10.8.0.2/32"), ipv4, false))
+        .await
+        .unwrap();
+    wait_for(&controller, |s| s.protection == ProtectionState::Blocking).await;
+    assert_eq!(host.system().established[0].mtu, 1279);
+}
+
 #[tokio::test]
 async fn a_vpn_the_system_keeps_is_not_reported_off() {
     let host = FakeHost::new();
@@ -890,7 +1010,10 @@ fn the_host_speaks_the_json_that_the_apps_do() {
     // The extension of iOS reads only these two from a reply.
     let text = include_str!("../../../../tests/fixtures/mobile/start-accepted.json");
     let accepted: Response = serde_json::from_str(text).unwrap();
-    assert!(matches!(accepted.result, Ok(Reply::Status(_))));
+    let Ok(Reply::Status(status)) = accepted.result else {
+        panic!("a Connect is answered with a status");
+    };
+    assert!(status.connection.session.is_some());
     let text = include_str!("../../../../tests/fixtures/mobile/start-refused.json");
     let refused: Response = serde_json::from_str(text).unwrap();
     assert!(matches!(

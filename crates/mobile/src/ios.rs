@@ -10,18 +10,20 @@ mod utun;
 
 use crate::{
     bytes::{Bytes, lent},
-    controller::{self, StartError},
+    controller::{self, PhoneController, StartError},
+    lifetime::{Extension, Lifetime},
 };
-pub use mastervpn_service::mobile::answer_without_controller;
+use mastervpn_core::connection::model::FailureCode;
 use mastervpn_service::mobile::{
     HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
+pub use mastervpn_service::mobile::{LastSession, answer_without_controller};
 use serde::de::DeserializeOwned;
 use std::{
     ffi::c_void,
     os::fd::RawFd,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -35,7 +37,8 @@ pub struct HostCalls {
     applied: extern "C" fn(*mut c_void) -> Bytes,
     underlying: extern "C" fn(*mut c_void) -> Bytes,
     release: extern "C" fn(*mut c_void),
-    end: extern "C" fn(*mut c_void),
+    started: extern "C" fn(*mut c_void),
+    end: extern "C" fn(*mut c_void, *const u8, usize),
 }
 
 // SAFETY: the header has Swift keep the context for the life of the process
@@ -44,9 +47,16 @@ unsafe impl Send for HostCalls {}
 // SAFETY: as above.
 unsafe impl Sync for HostCalls {}
 
-impl HostCalls {
-    fn end(&self) {
-        (self.end)(self.context);
+impl Extension for HostCalls {
+    fn started(&self) {
+        (self.started)(self.context);
+    }
+
+    fn end(&self, reason: Option<FailureCode>) {
+        // A code is a name in JSON.
+        let reason = reason.and_then(|code| serde_json::to_value(code).ok());
+        let name = reason.as_ref().and_then(|name| name.as_str()).unwrap_or("");
+        (self.end)(self.context, name.as_ptr(), name.len());
     }
 }
 
@@ -61,6 +71,11 @@ impl TunnelHost for IosHost {
     /// extension without one.
     fn permitted(&self) -> bool {
         true
+    }
+
+    /// As `planTunnel` in `TunnelPlan.swift` decides.
+    fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
+        settings.carries_ipv6() || settings.blocks_ipv6()
     }
 
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
@@ -125,18 +140,43 @@ fn guarded<T>(otherwise: T, work: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(otherwise)
 }
 
-fn start(calls: HostCalls) -> Result<(), StartError> {
-    if controller::running().is_some() {
-        return Ok(());
-    }
+/// How long a new start waits for the end of a session that an earlier one
+/// left.
+const LEFTOVER: Duration = Duration::from_secs(5);
+
+static LIFETIME: OnceLock<Lifetime<HostCalls>> = OnceLock::new();
+
+/// `None` before the first start.
+fn running() -> Option<(&'static PhoneController, &'static Lifetime<HostCalls>)> {
+    controller::running().zip(LIFETIME.get())
+}
+
+fn launch(
+    calls: HostCalls,
+) -> Result<(&'static PhoneController, &'static Lifetime<HostCalls>), StartError> {
     mastervpn_ipc::crash::disable_dumps();
     let released = Arc::new(Notify::new());
     let controller = controller::start(IosHost {
         calls,
         released: released.clone(),
     })?;
-    controller.end_when_over(released, move || calls.end());
-    Ok(())
+    let lifetime = LIFETIME.get_or_init(|| Lifetime::new(calls, released));
+    controller.spawn(lifetime.watch(controller.ask()));
+    Ok((controller, lifetime))
+}
+
+/// Starts the controller unless it runs, and opens it for one session. Swift
+/// makes these calls one at a time.
+fn start(calls: HostCalls) -> Result<(), StartError> {
+    let (controller, lifetime) = match running() {
+        Some(running) => running,
+        None => launch(calls)?,
+    };
+    if controller.block_on(lifetime.begin(controller.ask(), LEFTOVER)) {
+        Ok(())
+    } else {
+        Err(StartError::LeftoverSession)
+    }
 }
 
 /// # Safety
@@ -163,8 +203,11 @@ unsafe extern "C" fn mastervpn_answer(request: *const u8, length: usize) -> Byte
     guarded(Bytes::NONE, || {
         // SAFETY: the caller's promise.
         let request = unsafe { lent(request, length) };
-        controller::running()
-            .and_then(|controller| controller.answer(request))
+        running()
+            .and_then(|(controller, lifetime)| {
+                let answer = async |request| controller.answer(request).await;
+                controller.block_on(lifetime.answer(request, answer))
+            })
             .map_or(Bytes::NONE, |reply| Bytes::copy(&reply))
     })
 }
@@ -173,7 +216,9 @@ unsafe extern "C" fn mastervpn_answer(request: *const u8, length: usize) -> Byte
 extern "C" fn mastervpn_disconnect(milliseconds: u32) -> bool {
     guarded(false, || {
         let limit = Duration::from_millis(milliseconds.into());
-        controller::running().is_none_or(|controller| controller.disconnect(limit))
+        running().is_none_or(|(controller, lifetime)| {
+            controller.block_on(lifetime.stop(controller.ask(), limit))
+        })
     })
 }
 

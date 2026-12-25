@@ -11,10 +11,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// asking, and takes the settings with it either way.
   private static let stopMilliseconds: UInt32 = 3_000
 
-  /// Off the provider's own queue, on which iOS reports that settings are in
-  /// force. One request at a time and in order, the first one being Connect.
-  private let requests = DispatchQueue(label: "app.mastervpn.mobile.tunnel.requests")
+  private let host = ControllerHost.shared
 
+  /// Completes when the session's settings are in force for the first time, or
+  /// when it is over before that (`ControllerHost`). Until then iOS shows
+  /// "connecting", and the app's messages are answered.
   override func startTunnel(
     options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
   ) {
@@ -24,25 +25,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       completionHandler(StartError.failed("Open MasterVPN and connect a profile there."))
       return
     }
-    requests.async {
+    host.requests.async {
       do {
-        try ControllerHost.shared.begin(self)
-        guard let reply = ControllerHost.answer(request as Data).flatMap(StartReply.init(json:))
-        else { throw StartError.failed("The controller did not understand the request.") }
-        if case .refused(let code) = reply { throw StartError.refused(code) }
-        ControllerHost.shared.accept()
-        completionHandler(nil)
+        try self.host.begin(self, completionHandler)
       } catch {
-        ControllerHost.shared.finish()
         completionHandler(error)
+        return
+      }
+      switch ControllerHost.answer(request as Data).flatMap(StartReply.init(json:)) {
+      case .some(.accepted): self.host.accept()
+      case .some(.refused(let code)): self.host.finish(StartError.refused(code))
+      case .none:
+        self.host.finish(StartError.failed("The controller did not understand the request."))
       }
     }
   }
 
   override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-    requests.async {
+    host.requests.async {
       // Without a session the app is told that nothing runs.
-      let reply = ControllerHost.shared.accepting ? ControllerHost.answer(messageData) : nil
+      let reply = self.host.accepting ? ControllerHost.answer(messageData) : nil
       completionHandler?(reply)
     }
   }
@@ -51,9 +53,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     with reason: NEProviderStopReason, completionHandler: @escaping () -> Void
   ) {
     // Before the queue: it fails an attempt that a request may wait for.
-    ControllerHost.shared.finish()
-    requests.async {
+    host.stop()
+    host.requests.async {
       _ = mastervpn_disconnect(Self.stopMilliseconds)
+      // Also a start that still waited for the queue.
+      self.host.stop()
       completionHandler()
     }
   }
