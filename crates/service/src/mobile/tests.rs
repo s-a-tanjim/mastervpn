@@ -561,8 +561,13 @@ async fn settings_the_system_refuses_fail_the_attempt_and_the_next_one_can_succe
     let snapshot = wait_for(&controller, failed).await;
     assert_failed_cleanly(&snapshot, FailureCode::ProtectionLost);
 
-    // The user clears the failed attempt, as on a desktop, and connects again.
+    // Refused until the user clears the failed attempt, as on a desktop.
     host.system().refuses = false;
+    pause_between_connects().await;
+    assert!(matches!(
+        ask(&controller, connect(source.clone(), None, false)).await,
+        Err(ErrorCode::RecoveryRequired)
+    ));
     disconnect(&controller).await;
     wait_for(&controller, idle).await;
     pause_between_connects().await;
