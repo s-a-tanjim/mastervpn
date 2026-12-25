@@ -10,7 +10,7 @@ use mastervpn_core::{
     import::ImportedProfile,
     model::{
         AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings, KnownVpn,
-        NetworkState, ProfileRecord, StorageMode,
+        NetworkState, ProfileRecord, Protocol, StorageMode,
     },
     remote_access::Platform,
 };
@@ -49,7 +49,10 @@ pub(crate) fn block<V: CredentialStore>(
                 profile.requires_password()
             }
             ImportedProfile::RemoteAccess(profile) => {
-                if profile.unsupported_on(Platform::current()).is_some() {
+                // A phone's own client is not the app's VPN service, which is
+                // what the system starts and holds traffic for.
+                let system_client = cfg!(mobile) && record.summary.protocol == Protocol::IKEv2;
+                if system_client || profile.unsupported_on(Platform::current()).is_some() {
                     return Some(AutoConnectBlock::Unsupported);
                 }
                 // Only the user opens a browser or has the code of the moment.

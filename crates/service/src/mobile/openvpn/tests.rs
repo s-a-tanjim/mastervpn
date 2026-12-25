@@ -14,7 +14,7 @@ use fake::{Attempt, Office, Step};
 use mastervpn_core::{
     app_rules::PackageRules,
     connection::model::ConnectionPhase,
-    model::{DnsChoice, OpenVpnWebSignIn, Protocol, UnavailableReason},
+    model::{DnsChoice, OpenVpnWebSignIn, Protocol, UnavailableProtocol, UnavailableReason},
     openvpn::abi,
 };
 use mastervpn_ipc::{AppMode, Command, DomainSelection, ErrorCode, OpenVpnInput, Reply};
@@ -658,7 +658,8 @@ async fn status_says_whether_the_app_has_the_engine() {
         status.supported_protocols,
         [Protocol::WireGuard, Protocol::OpenVPN, Protocol::SSTP]
     );
-    assert!(status.unavailable_protocols.is_empty());
+    let mut unavailable = status.unavailable_protocols.iter();
+    assert!(unavailable.all(|one| one.protocol != Protocol::OpenVPN));
 
     for reason in [
         UnavailableReason::NotInBuild,
@@ -667,13 +668,10 @@ async fn status_says_whether_the_app_has_the_engine() {
         let without = Controller::in_app_with(FakeHost::new(), OWNER, Err(reason.clone())).unwrap();
         let status = ask(&without, Command::Status {}).await.unwrap();
         assert!(!status.supported_protocols.contains(&Protocol::OpenVPN));
-        let [unavailable] = &status.unavailable_protocols[..] else {
-            panic!("{:?}", status.unavailable_protocols);
-        };
-        assert_eq!(
-            (&unavailable.protocol, &unavailable.reason),
-            (&Protocol::OpenVPN, &reason)
-        );
+        assert!(status.unavailable_protocols.contains(&UnavailableProtocol {
+            protocol: Protocol::OpenVPN,
+            reason,
+        }));
         let refused = ask(&without, command(input(FIXTURE, EVERYTHING))).await;
         assert_eq!(refused.unwrap_err(), ErrorCode::NetworkingUnavailable);
     }

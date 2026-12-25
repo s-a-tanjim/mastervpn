@@ -949,6 +949,7 @@ async fn the_start_ends_with_the_systems_hold_and_for_a_session_of_the_users() {
 #[cfg(all(target_os = "linux", feature = "phone-controller"))]
 mod controller {
     use super::*;
+    use mastervpn_core::remote_access::Platform;
     use mastervpn_service::{
         Controller,
         mobile::{HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying},
@@ -962,6 +963,9 @@ mod controller {
     }
 
     impl TunnelHost for Host {
+        fn profile_platform(&self) -> Platform {
+            Platform::Android
+        }
         fn permitted(&self) -> bool {
             true
         }

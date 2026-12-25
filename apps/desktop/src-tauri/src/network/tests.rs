@@ -773,3 +773,47 @@ fn an_unreadable_status_never_keeps_a_session_up() {
         assert!(client.snapshot.lock().unwrap().session.is_none());
     });
 }
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows, mobile),
+    feature = "network"
+))]
+#[test]
+fn deleting_a_profile_ends_the_session_that_the_phones_system_runs() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let mut record = state.lock().unwrap().profiles.record(&id).unwrap();
+        let running = |profile_id: &str| {
+            let client = Fake::new(true);
+            *client.snapshot.lock().unwrap() = ConnectionSnapshot {
+                phase: ConnectionPhase::Connected,
+                session: Some(SessionIdentity {
+                    id: Uuid::new_v4().to_string(),
+                    profile_id: profile_id.into(),
+                    profile_revision: 1,
+                }),
+                ..Default::default()
+            };
+            client
+        };
+        // The app's own tunnel holds nothing outside the app.
+        let own = running(&id);
+        end_system_session(&record, &own).await.unwrap();
+        assert!(own.calls.lock().unwrap().is_empty());
+
+        record.summary.protocol = Protocol::IKEv2;
+        let system = running(&id);
+        end_system_session(&record, &system).await.unwrap();
+        assert_eq!(*system.calls.lock().unwrap(), ["status", "disconnect"]);
+
+        let other = running(&Uuid::new_v4().to_string());
+        end_system_session(&record, &other).await.unwrap();
+        assert_eq!(*other.calls.lock().unwrap(), ["status"]);
+
+        let unreadable = Fake {
+            unreadable: true,
+            ..running(&id)
+        };
+        assert!(end_system_session(&record, &unreadable).await.is_err());
+    });
+}

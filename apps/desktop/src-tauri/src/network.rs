@@ -1,4 +1,6 @@
 use super::{SharedState, access, controller_status};
+#[cfg(any(target_os = "android", test))]
+use mastervpn_core::model::{ProfileRecord, Protocol};
 use mastervpn_core::{
     connection::{ProfileRef, model::ConnectionPhase},
     domain::{DomainPattern, DomainRules},
@@ -320,6 +322,33 @@ async fn disconnect_using(
     result
         .map(|status| controller_status(Ok(status)))
         .map_err(|error| error.to_string())
+}
+
+/// Ends the session of a profile that is about to be deleted if the phone's
+/// system runs it: the system holds its sign-in as long. An error keeps the
+/// profile, whose session can be disconnected again.
+#[cfg(any(target_os = "android", test))]
+async fn end_system_session(
+    record: &ProfileRecord,
+    client: &impl ControllerClient,
+) -> Result<(), String> {
+    if record.summary.protocol != Protocol::IKEv2 {
+        return Ok(());
+    }
+    let status = available(client).await?;
+    match status.connection.session {
+        Some(session) if session.profile_id == record.id => {
+            disconnect_using(session.id, client).await.map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) async fn forget_system_session(state: &SharedState, id: &str) -> Result<(), String> {
+    let id = id.to_owned();
+    let record = access(state.clone(), move |state| state.profiles.record(&id)).await?;
+    end_system_session(&record, &SystemController).await
 }
 
 #[cfg(test)]

@@ -354,6 +354,8 @@ async fn cleanup_profile_credentials(state: State<'_, SharedState>) -> Result<()
 async fn delete_profile(id: String, state: State<'_, SharedState>) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     phone::forget_on_demand(&state, &id).await?;
+    #[cfg(target_os = "android")]
+    network::forget_system_session(&state, &id).await?;
     access(state.inner().clone(), move |s| s.profiles.delete(&id)).await?;
     #[cfg(mobile)]
     phone::system_start_changed(&state).await;

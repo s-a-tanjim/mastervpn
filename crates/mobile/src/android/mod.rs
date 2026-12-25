@@ -4,6 +4,7 @@
 mod bridge;
 mod exports;
 mod host;
+mod ikev2;
 pub mod system_start;
 pub mod vault;
 

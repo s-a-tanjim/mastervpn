@@ -1,6 +1,7 @@
 //! The whole phone controller on this computer: a fake system hands it one end
 //! of a socket pair as its TUN, and a second gotatun on loopback is the server.
 use super::{
+    ikev2::tests::FakeClient,
     tun::{OpenTun, TunReader, TunWriter},
     *,
 };
@@ -16,6 +17,7 @@ use mastervpn_core::{
     app_rules::PackageRules,
     connection::model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState},
     model::{DnsChoice, Protocol, UnavailableProtocol, UnavailableReason},
+    remote_access::Platform,
 };
 use mastervpn_ipc::{
     AppMode, Command, ControllerFeature, ControllerStatus, DomainSelection, ErrorCode,
@@ -75,13 +77,15 @@ pub(super) struct System {
     pub(super) authority: Option<Vec<u8>>,
     /// DNS servers outside the tunnel, and where they really listen.
     pub(super) whereabouts: Vec<(IpAddr, SocketAddr)>,
+    /// Why the system runs no IKEv2 by itself.
+    pub(super) no_ikev2: Option<UnavailableReason>,
 }
 
-pub(super) struct FakeHost(Mutex<System>);
+pub(super) struct FakeHost(Mutex<System>, pub(super) FakeClient);
 
 impl FakeHost {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(System {
+        let system = Mutex::new(System {
             permitted: true,
             protects: true,
             keeps_vpn: false,
@@ -107,7 +111,9 @@ impl FakeHost {
             at_protect: Vec::new(),
             authority: None,
             whereabouts: Vec::new(),
-        })))
+            no_ikev2: Some(UnavailableReason::NotOnThisDevice),
+        });
+        Arc::new(Self(system, FakeClient::default()))
     }
 
     pub(super) fn system(&self) -> MutexGuard<'_, System> {
@@ -199,6 +205,19 @@ impl TunnelHost for FakeHost {
         system.released += 1;
         if !system.keeps_vpn {
             system.applied = None;
+        }
+    }
+    fn profile_platform(&self) -> Platform {
+        if self.system().sets_apps_apart {
+            Platform::Android
+        } else {
+            Platform::Ios
+        }
+    }
+    fn system_ikev2(&self) -> Result<&dyn SystemIkev2, UnavailableReason> {
+        match &self.system().no_ikev2 {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(&self.1),
         }
     }
 }
@@ -1021,10 +1040,16 @@ async fn status_and_the_one_session_rule_are_the_desktops() {
     );
     assert_eq!(
         status.unavailable_protocols,
-        [UnavailableProtocol {
-            protocol: Protocol::OpenVPN,
-            reason: UnavailableReason::NotInBuild,
-        }]
+        [
+            UnavailableProtocol {
+                protocol: Protocol::OpenVPN,
+                reason: UnavailableReason::NotInBuild,
+            },
+            UnavailableProtocol {
+                protocol: Protocol::IKEv2,
+                reason: UnavailableReason::NotOnThisDevice,
+            },
+        ]
     );
     assert!(status.supported_features.is_empty());
     assert!(status.lockdown.is_none() && status.app_rules.is_none());
@@ -1294,6 +1319,24 @@ fn the_host_speaks_the_json_that_the_apps_do() {
     let text = include_str!("../../../../tests/fixtures/mobile/underlying.json");
     let underlying: Underlying = serde_json::from_str(text).unwrap();
     same_text(text, serde_json::to_value(underlying).unwrap());
+    for text in [
+        include_str!("../../../../tests/fixtures/mobile/ikev2-connected.json"),
+        include_str!("../../../../tests/fixtures/mobile/ikev2-failed.json"),
+    ] {
+        let state: SystemVpn = serde_json::from_str(text).unwrap();
+        same_text(text, serde_json::to_value(state).unwrap());
+    }
+    let text = include_str!("../../../../tests/fixtures/mobile/ikev2-session.json");
+    let session: SystemSession = serde_json::from_str(text).unwrap();
+    same_text(text, serde_json::to_value(session).unwrap());
+    for text in [
+        include_str!("../../../../tests/fixtures/mobile/ikev2-settings-password.json"),
+        include_str!("../../../../tests/fixtures/mobile/ikev2-settings-key.json"),
+    ] {
+        let settings: Ikev2Settings = serde_json::from_str(text).unwrap();
+        let written = settings.to_json().unwrap();
+        same_text(text, serde_json::from_str(&written).unwrap());
+    }
     // The extension of iOS reads only these two from a reply.
     let text = include_str!("../../../../tests/fixtures/mobile/start-accepted.json");
     let accepted: Response = serde_json::from_str(text).unwrap();

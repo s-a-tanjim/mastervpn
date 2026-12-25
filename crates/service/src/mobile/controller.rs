@@ -1,8 +1,16 @@
 //! The controller as a phone app holds it: its engines on the system's VPN
 //! API, one at a time, asked by function calls.
 use super::{
-    TunnelHost, features, host::ask, names::unsupported, openvpn::PhoneOpenVpn, openvpn_library,
-    sstp::PhoneSstp, tunnel::PhoneTunnel,
+    TunnelHost, features,
+    host::ask,
+    ikev2::{self, PhoneIkev2},
+    names::unsupported,
+    openvpn::PhoneOpenVpn,
+    openvpn_library,
+    remote::{PhoneRemote, protection_mode},
+    sstp::PhoneSstp,
+    system_ikev2,
+    tunnel::PhoneTunnel,
 };
 use crate::{
     Account, Availability, Controller, Engine, Networks, RemoteProtocols,
@@ -23,7 +31,7 @@ use mastervpn_core::{
     },
     logs::LogBuffer,
     model::{Protocol, UnavailableProtocol, UnavailableReason},
-    remote_access::Platform as ProfilePlatform,
+    remote_access::RemoteProtocol,
 };
 use mastervpn_ipc::{
     AppMode, AppRulesStatus, Command, ControllerFeature, ControllerStatus, ErrorCode, OpenVpnInput,
@@ -46,14 +54,22 @@ fn no_openvpn(reason: UnavailableReason) -> UnavailableProtocol {
     }
 }
 
-/// The remote-access protocols that a phone runs. None of the reasons there
-/// are fits the others; the app shows a protocol in neither list as
-/// unavailable.
-fn remote_protocols() -> Availability {
-    Availability {
+/// The remote-access protocols that a phone runs, with why its system has no
+/// IKEv2. None of the reasons there are fits the others; the app shows a
+/// protocol in neither list as unavailable.
+fn remote_protocols(no_ikev2: Option<UnavailableReason>) -> Availability {
+    let mut protocols = Availability {
         available: vec![Protocol::SSTP],
         unavailable: Vec::new(),
+    };
+    match no_ikev2 {
+        None => protocols.available.push(Protocol::IKEv2),
+        Some(reason) => protocols.unavailable.push(UnavailableProtocol {
+            protocol: Protocol::IKEv2,
+            reason,
+        }),
     }
+    protocols
 }
 
 pub(crate) struct Phone {
@@ -107,9 +123,17 @@ impl Phone {
             }
             Err(reason) => (None, vec![no_openvpn(reason)]),
         };
-        let remote = PhoneSstp::new(host.clone(), network_changes.subscribe(), ended);
+        let (recovered, no_ikev2) = match host.system_ikev2() {
+            Ok(client) => (ikev2::recover(client, owner), None),
+            Err(reason) => (None, Some(reason)),
+        };
+        let (left, manager) = recovered.unzip();
+        let remote = PhoneRemote::new(
+            PhoneSstp::new(host.clone(), network_changes.subscribe(), ended.clone()),
+            PhoneIkev2::new(host.clone(), ended, left),
+        );
         let (remote, call) =
-            Executor::with_manager(owner, remote, ConnectionManager::default()).map_err(refused)?;
+            Executor::with_manager(owner, remote, manager.unwrap_or_default()).map_err(refused)?;
         tokio::spawn(tunnel.run_with_notices(network_changes.subscribe(), vpn_changes.subscribe()));
         tokio::spawn(call.run_with_notices(network_changes.subscribe(), vpn_changes.subscribe()));
         let networks = Arc::new(PhoneNetworks {
@@ -117,7 +141,7 @@ impl Phone {
             openvpn,
             unavailable,
             remote: Some(remote),
-            remote_protocols: RemoteProtocols::Fixed(remote_protocols()),
+            remote_protocols: RemoteProtocols::Fixed(remote_protocols(no_ikev2)),
             changes: Some(NetworkCounter::of(network_changes.subscribe())),
             ..Default::default()
         });
@@ -156,7 +180,7 @@ impl Phone {
             .connect(
                 self.owner,
                 profile,
-                ProtectionMode::WhileActive,
+                protection_mode(request.protocol()),
                 Arc::new(request),
             )
             .await
@@ -226,8 +250,26 @@ impl Phone {
             false,
         )
         .map_err(|error| refused(error.to_string()))?;
-        let request = remote_access::Request::parse(input, &local, ProfilePlatform::current())
+        // The system's own client takes no app rules and no resolver of ours.
+        let beyond_ikev2 = refuse_unsupported(
+            &[],
+            input.domains.as_ref(),
+            input.dns.as_ref(),
+            &input.other_vpns,
+            false,
+        )
+        .map_err(|error| error.to_string());
+        let request = remote_access::Request::parse(input, &local, self.host.profile_platform())
             .map_err(|error| refused(error.to_string()))?;
+        if request.protocol() == RemoteProtocol::Ikev2 {
+            if packages.is_some() {
+                return Err(ErrorCode::AppRulesUnavailable);
+            }
+            beyond_ikev2.map_err(refused)?;
+            if let Some(reason) = system_ikev2::unsupported(&request) {
+                return Err(refused(reason.into()));
+            }
+        }
         if let Some(state) = &request.names {
             let known = request.requested_dns();
             if let Some(reason) = unsupported(state, packages.as_ref(), &local, known) {
@@ -341,7 +383,7 @@ pub(super) fn idle_with(connection: ConnectionSnapshot) -> ControllerStatus {
         Ok(_) => protocols.available.push(Protocol::OpenVPN),
         Err(reason) => protocols.unavailable.push(no_openvpn(reason)),
     }
-    let remote = remote_protocols();
+    let remote = remote_protocols(Some(UnavailableReason::NotOnThisDevice));
     protocols.available.extend(remote.available);
     protocols.unavailable.extend(remote.unavailable);
     status(protocols, &[], connection, 0)
@@ -386,10 +428,10 @@ async fn disconnect_ended(
 }
 
 impl Controller {
-    /// The controller of a phone app, for WireGuard, SSTP and, where the app is
-    /// linked with its engine, OpenVPN. The app keeps it for as long as its
-    /// process runs, and must call this inside a Tokio runtime with I/O and time
-    /// enabled.
+    /// The controller of a phone app: for WireGuard and SSTP, for OpenVPN where
+    /// the app is linked with its engine, and for IKEv2 where the system has a
+    /// client. The app keeps it for as long as its process runs, and must call
+    /// this inside a Tokio runtime with I/O and time enabled.
     pub fn in_app(host: Arc<dyn TunnelHost>) -> Result<Self, &'static str> {
         // SAFETY: getuid has no arguments and cannot fail.
         Self::in_app_with(host, unsafe { libc::getuid() }, openvpn_library::linked())
@@ -630,7 +672,7 @@ impl Controller {
                     .connect(
                         phone.owner,
                         profile,
-                        ProtectionMode::WhileActive,
+                        protection_mode(protocol),
                         Arc::new(request),
                     )
                     .await
