@@ -159,4 +159,6 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 
 ## Not built
 
+IKEv2: iOS's own client does not tell the app whether the server proved itself, nor which routes and DNS servers are in force.
+
 Always-on VPN (iOS has it for managed devices only), trusted networks for Connect On Demand, protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, split DNS and domain rules, rules per app, a signed release.

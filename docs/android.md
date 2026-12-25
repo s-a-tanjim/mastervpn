@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
+In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 13 or later. App ID `app.mastervpn.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -9,6 +9,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the TUN that `VpnService` hands over |
 | OpenVPN | The desktops' [engine](linux-controller.md#openvpn-engine), built for phones and linked into the app; see [OpenVPN](#openvpn) |
 | SSTP | Our own [client](remote-access.md#sstp-client); see [SSTP](#sstp) |
+| IKEv2 | Android's own client, outside the app and without the guard below; see [IKEv2](#ikev2) |
 | Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration (`TunnelPlan.kt`), with OpenVPN and SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Apps with their own exit | The builder's list of allowed or of disallowed apps (`Apps.kt`); see [Apps](#apps) |
 | Names and lookups | The desktops' DNS forwarder behind an address inside the TUN, only for sessions that need it; see [Names](#names) |
@@ -84,6 +85,26 @@ The server assigns the address here too, so the session starts behind the placeh
 
 A build without the engine shows OpenVPN as "Not in this build".
 
+## IKEv2
+
+Android's own client (`VpnManager`) runs the session, from a profile the app hands it for that session (`mobile/ikev2.rs`, `SystemVpn.kt`). Its packets, keys and routes never reach the app, so the session has **no traffic protection**: it shows "Protection off" and no traffic figures. The protocol needs Android 13 and a device with IPsec tunnels, else it is tagged "Needs Android 13" or "Not on this device".
+
+- **Connected** is shown while Android says so for this session and its VPN network carries every selected network, leaves the other family out or refuses it, and has a DNS server that a carried network holds. A server that grants less, or no such DNS server, fails the session. The first connection has 45 seconds.
+- **A lost connection** is Android's to repair and shown as "Reconnecting". On Android 13 it tries again only when the network changes. A final error, or the VPN turned off in the system's settings, ends the session.
+- **The server** is the address found at Connect; Android gets the name only as the identity that the server must prove. It proves it with a certificate, from the profile's one CA or an authority of Android's, or with the pre-shared key. With a key and no client identity in the profile, the client names itself by the device's address.
+- **The profile**, with the password or key, is stopped and then deleted on Disconnect, after a failure and before the app deletes the connection. One that does not stop stays, as an unfinished cleanup: Android turns its always-on VPN off when a running one is deleted. If the app's process ends, the session goes on; the next start of the app shows it as failed until Disconnect, or removes it at once if it is over.
+- **Android's events** reach `VpnEventService`, which is not exported. Those of another session are dropped.
+- **Not beside another session** of the app, and not while MasterVPN is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs, so a session that finds it on ends.
+
+Refused with a reason:
+
+| What | Why |
+| --- | --- |
+| Client certificate, more than one CA, DNS servers, legacy algorithms, ECP groups, an MTU below 1280 | Not taken by Android's client, or not used by MasterVPN |
+| A server identity that is neither name nor address | Cannot be given exactly |
+| Apps, names, resolvers and Block app DNS of the routing map | They need the app's own TUN |
+| Networks that need more than 16 address ranges | Servers take few |
+
 ## Address families
 
 Android blocks an address family that a VPN names nothing of, unless the VPN lets it pass. For each family of a session:
@@ -115,7 +136,7 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 
 ## Names
 
-Hostnames on the [routing map](routing-map.md), this network's DNS, added resolvers and Block app DNS work with all three protocols (`crates/service/src/mobile/names.rs`). Android fixes a VPN's routes when it is established, so an address that a name resolves to later cannot get a route. Instead:
+Hostnames on the [routing map](routing-map.md), this network's DNS, added resolvers and Block app DNS work with WireGuard, OpenVPN and SSTP (`crates/service/src/mobile/names.rs`). Android fixes a VPN's routes when it is established, so an address that a name resolves to later cannot get a route. Instead:
 
 1. The session declares one DNS server, `198.18.0.1` (`fdb3:5c1e:9a47:1::1` where the tunnel has no IPv4 address), and routes that address's range: `198.18.0.0/15`, and `fdb3:5c1e:9a47:1::/64` where the tunnel has IPv6.
 2. The controller reads the queries from the TUN and answers them with the desktops' [forwarder](ARCHITECTURE.md#7-dns-and-domain-rules). A lookup through the tunnel is a packet it gives to the engine. One around the tunnel uses a socket that Android has protected.
@@ -175,6 +196,10 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 - An image from **Choose files** belongs to the user and is not deleted.
 - The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
+- An [IKEv2](#ikev2) session blocks nothing while it connects, and after a final error traffic goes outside at once, unless "Block connections without VPN" is on.
+- Android reports a refused IKEv2 sign-in and a certificate it did not accept with the same code. The app says that it was one of the two.
+- An IKEv2 session for IPv4 networks only blocks all IPv6, also with a split selection.
+- Android takes the IKEv2 password only as a Java `String`, which nothing can wipe, and keeps the profile in its own store for the session.
 - With [names](#names), an app that asks a DNS server of its own is not caught: outside the tunnel unless the session carries that server's address. Nor is an address that an app knew before.
 - The resolver answers over UDP only. An answer that does not fit loses addresses, or fails.
 - A translated address that an app still holds after Disconnect leads nowhere, for up to 60 s.
@@ -182,4 +207,4 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Not built
 
-Protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, direct names in a full tunnel, replacements for the DNS servers a server assigns, trusted networks for the always-on profile (their names need the location permission), a release signature.
+IKEv2 with a client certificate or in the app's own TUN, protocols other than WireGuard, OpenVPN, SSTP and IKEv2 (their profiles can be imported and read, but not made), sign-ins at a web page, direct names in a full tunnel, replacements for the DNS servers a server assigns, trusted networks for the always-on profile (their names need the location permission), a release signature.
