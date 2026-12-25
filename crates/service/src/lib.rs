@@ -20,14 +20,14 @@ mod event_log;
 #[cfg(networked)]
 mod executor;
 /// The macOS guard's pure parts, tested on every host.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, desktop)))]
 mod guard_macos;
 /// How the Windows and macOS engines carry out a web sign-in.
 #[cfg(any(windows, target_os = "macos", test))]
 mod held_sign_in;
 #[cfg(target_os = "linux")]
 mod host_network;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod hosts_windows;
 #[cfg(any(windows, test))]
 mod interface_end;
@@ -59,13 +59,13 @@ pub mod openconnect_report;
 /// What the Windows and macOS OpenConnect engines decide alike.
 #[cfg(any(windows, target_os = "macos", test))]
 mod openconnect_session;
-#[cfg(any(desktop, test))]
+#[cfg(desktop)]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "openvpn-native")),
     allow(dead_code, reason = "only the engine binding reads the pin")
 )]
 mod openvpn_server;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", all(test, desktop)))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
 #[cfg_attr(
@@ -74,7 +74,7 @@ mod openvpn_session_config;
 )]
 mod other_vpns;
 /// How the Windows pipe takes connections, tested on every host.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod pipe_windows;
 #[cfg(all(unix, desktop))]
 mod private_file;
@@ -88,13 +88,13 @@ mod remote_access_macos;
 /// The Windows remote-access engine's pure parts, tested on every host.
 #[cfg(any(windows, test))]
 mod remote_access_windows;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod restore_windows;
 #[cfg(any(windows, test))]
 mod routes_windows;
 #[cfg(any(windows, target_os = "macos", mobile, test))]
 mod session_config;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", all(test, desktop)))]
 mod session_journal;
 #[cfg(networked)]
 #[cfg_attr(
@@ -103,14 +103,14 @@ mod session_journal;
 )]
 mod sign_in;
 /// Decisions of `windows/sign_in.rs`, compiled on every host for its tests.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod sign_in_windows;
 #[cfg(desktop)]
 mod slots;
 /// The SSTP engine of the Linux and macOS controllers.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sstp;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod store_windows;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod strongswan_vici;
@@ -1407,7 +1407,7 @@ fn control_error(error: executor::Error) -> ErrorCode {
 #[cfg(all(test, target_os = "linux"))]
 mod controller_tests;
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
 

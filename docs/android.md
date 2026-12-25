@@ -1,0 +1,56 @@
+# Android app
+
+In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard only, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
+
+The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
+
+| Concern | Mechanism |
+| --- | --- |
+| WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the TUN that `VpnService` hands over |
+| Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration per session (`TunnelPlan.kt`); see [Address families](#address-families) |
+| Guard | The TUN: from `establish` on, the session's networks enter it or go nowhere. It stays open between attempts |
+| WireGuard's own packets | `VpnService.protect` on each UDP socket before its first datagram |
+| Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
+| Permission | Android's own question, before Connect is sent; without it nothing is sent |
+| Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
+| Backups | Off, also from device to device |
+| Notification | "Connecting" or "Connected", never a profile, server or address |
+| Logs | The controller's, in memory; what the app prints goes to logcat |
+
+## Process
+
+- `crates/mobile` (`mastervpn-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
+- `crates/mobile-plugin` (`tauri-plugin-mastervpn`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
+- `NativeBridge` is the only class with calls in either direction.
+- `MasterVpnService` is a foreground service while a session holds a TUN. Closing the window leaves it and the process running; opening the app again makes a new window in that process.
+- When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
+- After Android has ended the process nothing reconnects. An always-on VPN is started by Android without a session and stops at once; "Block connections without VPN" then keeps blocking.
+
+## Address families
+
+Android blocks an address family that a VPN names nothing of, unless the VPN lets it pass. For each family of a session:
+
+| The session | Its packets |
+| --- | --- |
+| carries some of it | The carried networks go through the tunnel, the blocked ones into the TUN, where the controller drops them, and the rest outside |
+| only blocks some of it | All of it is blocked, by Android |
+| names nothing of it | All of it stays outside (`allowFamily`) |
+
+IPv6 through the tunnel needs an MTU of 1280 or more; Connect fails with less.
+
+## Build
+
+Needs the [Android prerequisites](development.md#prerequisites).
+
+```sh
+cd apps/desktop
+npx tauri android init --ci   # once, and after a change of the app ID
+npx tauri android build --debug --apk --target aarch64 --target x86_64
+(cd src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug)
+```
+
+`src-tauri/gen/android` is generated and not committed. Settings are in `tauri.android.conf.json`.
+
+## Not built
+
+Other protocols (their profiles can be imported and read), split DNS and domain rules, rules per app, auto-connect, connecting from always-on VPN, a release signature, a CI job.

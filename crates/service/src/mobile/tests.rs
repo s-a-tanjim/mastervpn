@@ -785,6 +785,7 @@ async fn what_a_phone_cannot_do_is_refused() {
     assert!(host.system().established.is_empty());
 }
 
+#[cfg(desktop)]
 #[tokio::test]
 async fn no_socket_leads_to_an_apps_controller_and_no_call_to_a_services() {
     let app = controller(&FakeHost::new());
@@ -821,4 +822,21 @@ async fn the_log_is_the_shared_one_and_holds_no_key() {
             .iter()
             .all(|record| !record.message.contains(&text(&CLIENT_KEY)))
     );
+}
+
+/// Kotlin reads and writes the same files (`TunnelPlanTest.kt`).
+#[test]
+fn the_host_speaks_the_json_that_kotlin_does() {
+    let same_text = |text: &str, value: serde_json::Value| {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            value
+        );
+    };
+    let text = include_str!("../../../../tests/fixtures/mobile/tunnel-settings.json");
+    let settings: TunnelSettings = serde_json::from_str(text).unwrap();
+    same_text(text, serde_json::to_value(settings).unwrap());
+    let text = include_str!("../../../../tests/fixtures/mobile/underlying.json");
+    let underlying: Underlying = serde_json::from_str(text).unwrap();
+    same_text(text, serde_json::to_value(underlying).unwrap());
 }

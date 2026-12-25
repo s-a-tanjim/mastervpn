@@ -1,0 +1,135 @@
+package app.mastervpn.vpn
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.SystemClock
+import java.net.InetAddress
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** One network under the VPN. */
+internal data class KnownNetwork(
+    val id: Long,
+    /** Android reached the Internet over it. */
+    val validated: Boolean,
+    val kind: Kind,
+    /** The device's own, with their prefix lengths. */
+    val addresses: List<String>,
+) {
+    /** In the order Android prefers them. */
+    enum class Kind { ETHERNET, WIFI, OTHER, CELLULAR }
+}
+
+/**
+ * The one apps use without a VPN. Android tells an app under a VPN only of the
+ * VPN, so this follows its order.
+ */
+internal fun preferred(networks: Collection<KnownNetwork>): KnownNetwork? =
+    networks.minWithOrNull(
+        compareByDescending<KnownNetwork> { it.validated }.thenBy { it.kind }.thenBy { it.id },
+    )
+
+/** `Underlying` of `crates/service/src/mobile/host.rs`. */
+internal data class Underlying(val addresses: List<String>, val online: Boolean) {
+    fun toJson(): String =
+        JSONObject().put("addresses", JSONArray(addresses)).put("online", online).toString()
+}
+
+/** Watches the networks under the VPN for as long as the process runs. */
+internal object Networks : ConnectivityManager.NetworkCallback() {
+    private const val GONE_MILLIS = 3_000L
+    private const val GONE_POLL_MILLIS = 50L
+
+    private val capabilities = HashMap<Network, NetworkCapabilities>()
+    private val links = HashMap<Network, LinkProperties>()
+    private var current: KnownNetwork? = null
+    private lateinit var connectivity: ConnectivityManager
+
+    fun watch(context: Context) {
+        connectivity = context.getSystemService(ConnectivityManager::class.java)
+        // A request leaves VPNs out unless it says otherwise.
+        val request =
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+        connectivity.registerNetworkCallback(request, this)
+    }
+
+    @Synchronized
+    fun underlying(): Underlying =
+        Underlying(current?.addresses.orEmpty(), online = current != null)
+
+    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+        update { this.capabilities[network] = capabilities }
+
+    override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) =
+        update { links[network] = link }
+
+    override fun onLost(network: Network) = update {
+        capabilities.remove(network)
+        links.remove(network)
+    }
+
+    private fun update(change: () -> Unit) {
+        val moved =
+            synchronized(this) {
+                change()
+                val before = current
+                current = preferred(capabilities.keys.mapNotNull(::known))
+                before?.id != current?.id || before?.addresses != current?.addresses
+            }
+        if (moved) NativeBridge.tellNetworkChanged()
+    }
+
+    private fun known(network: Network): KnownNetwork? {
+        val capabilities = capabilities[network] ?: return null
+        val link = links[network] ?: return null
+        val kind =
+            when {
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                    KnownNetwork.Kind.ETHERNET
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+                    KnownNetwork.Kind.WIFI
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                    KnownNetwork.Kind.CELLULAR
+                else -> KnownNetwork.Kind.OTHER
+            }
+        return KnownNetwork(
+            network.networkHandle,
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            kind,
+            link.linkAddresses.map { "${literal(it.address)}/${it.prefixLength}" },
+        )
+    }
+
+    /** Without the interface that Java adds to a link-local address. */
+    private fun literal(address: InetAddress): String =
+        address.hostAddress.orEmpty().substringBefore('%')
+
+    /** Waits, not forever, until no VPN has one of these [addresses]. */
+    fun awaitGone(addresses: List<Prefix>) {
+        val ours = addresses.map { InetAddress.getByName(it.address) }.toSet()
+        val deadline = SystemClock.elapsedRealtime() + GONE_MILLIS
+        while (vpnHas(ours) && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(GONE_POLL_MILLIS)
+        }
+    }
+
+    // A callback would have to be registered, and awaited, for every release.
+    @Suppress("DEPRECATION")
+    private fun vpnHas(addresses: Set<InetAddress>): Boolean =
+        connectivity.allNetworks.any { network ->
+            connectivity
+                .getNetworkCapabilities(network)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
+                connectivity
+                    .getLinkProperties(network)
+                    ?.linkAddresses
+                    .orEmpty()
+                    .any { it.address in addresses }
+        }
+}

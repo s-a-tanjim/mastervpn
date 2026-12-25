@@ -2637,6 +2637,7 @@ dependencies = [
  "libloading 0.8.9",
  "mastervpn-core",
  "mastervpn-ipc",
+ "mastervpn-mobile",
  "rtnetlink",
  "rusqlite",
  "serde",
@@ -2645,6 +2646,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
+ "tauri-plugin-mastervpn",
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tokio",
@@ -2679,6 +2681,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "mastervpn-mobile"
+version = "0.2.1"
+dependencies = [
+ "jni",
+ "mastervpn-ipc",
+ "mastervpn-service",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "zeroize",
 ]
 
@@ -4750,6 +4765,15 @@ dependencies = [
  "tauri",
  "tauri-plugin",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tauri-plugin-mastervpn"
+version = "0.2.1"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

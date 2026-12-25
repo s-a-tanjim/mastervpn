@@ -245,9 +245,9 @@ pub(super) async fn notify_auto_connect(app: tauri::AppHandle, notice: AutoConne
     notify(&app, notice::auto_connect(notice));
 }
 
-pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {
+pub(super) fn readiness(app: &tauri::AppHandle) -> Option<ReadinessCheck> {
     let ready = app.state::<TrayState>().ready.load(Ordering::Relaxed);
-    mastervpn_core::readiness::check(
+    Some(mastervpn_core::readiness::check(
         "desktop-tray",
         "Desktop tray",
         if ready {
@@ -260,7 +260,7 @@ pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {
         } else {
             "The tray could not be registered. Use the main window for connection controls and Settings to quit."
         },
-    )
+    ))
 }
 
 #[tauri::command]

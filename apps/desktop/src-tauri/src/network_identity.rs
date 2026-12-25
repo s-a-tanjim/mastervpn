@@ -29,6 +29,23 @@ mod platform;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "network_identity/wlan_profile.rs"]
 mod wlan_profile;
+/// A phone names its networks only to apps that may know where it is.
+#[cfg(mobile)]
+mod platform {
+    use super::*;
+
+    pub(super) fn links() -> Option<Vec<Link>> {
+        None
+    }
+
+    pub(super) fn describe(_: &Link) -> (Medium, Option<(String, String)>) {
+        (Medium::Unknown, None)
+    }
+
+    pub(super) fn hardware_address(_: &Link, _: Ipv4Addr) -> Option<HardwareAddress> {
+        None
+    }
+}
 
 const MAX_NAME: usize = 60;
 /// How often, and how far apart, a missing hardware address is read again.

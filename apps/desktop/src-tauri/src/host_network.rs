@@ -19,6 +19,13 @@ use macos as platform;
 #[cfg(windows)]
 #[path = "host_network/windows.rs"]
 mod platform;
+/// Nothing is read on a phone: its system shows an app little of its networks.
+#[cfg(mobile)]
+mod platform {
+    pub(super) fn read() -> Option<super::HostNetwork> {
+        None
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use macos::unscoped_route;

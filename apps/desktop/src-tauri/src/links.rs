@@ -65,7 +65,17 @@ pub(super) fn open(url: &str) -> Result<(), ()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "android")]
+pub(super) fn open(url: &str) -> Result<(), ()> {
+    mastervpn_mobile::android::open_in_browser(url).map_err(|_| ())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+)))]
 pub(super) fn open(_url: &str) -> Result<(), ()> {
     Err(())
 }

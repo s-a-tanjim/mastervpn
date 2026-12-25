@@ -165,7 +165,7 @@ fn build_without_network_refuses_options_and_connect_without_contacting_a_contro
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 mod lab {

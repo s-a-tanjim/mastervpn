@@ -22,7 +22,7 @@ linux-lab = ["network"]
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.5", features = ["tray-icon"] }
+tauri = { version = "2.12.5", features = [] }
 tokio.workspace = true
 mastervpn-core = { path = "../../../crates/core" }
 mastervpn-ipc = { path = "../../../crates/ipc" }
@@ -32,9 +32,16 @@ zeroize.workspace = true
 base64 = "0.22"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.12.5", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+mastervpn-mobile = { path = "../../../crates/mobile" }
+tauri-plugin-mastervpn = { path = "../../../crates/mobile-plugin" }
 
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }

@@ -112,6 +112,9 @@ pub(super) async fn set_auto_connect(
     input: Option<AutoConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
+    if cfg!(mobile) && input.is_some() {
+        return Err("Auto-connect is not available on this system.".into());
+    }
     access(state.inner().clone(), move |s| {
         s.profiles.set_auto_connect(input.as_ref())?;
         settings(&s.profiles)
@@ -202,8 +205,10 @@ pub(super) async fn set_other_vpn(
 #[tauri::command]
 pub(super) fn window_hidden(app: tauri::AppHandle) -> bool {
     use tauri::Manager;
-    app.get_webview_window("main")
-        .is_some_and(|window| !window.is_visible().unwrap_or(true))
+    cfg!(desktop)
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| !window.is_visible().unwrap_or(true))
 }
 
 /// Reads the network, outside the profile lock, then applies `change`.

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mastervpn_channel">VPN</string>
+    <string name="mastervpn_connected">Connected</string>
+    <string name="mastervpn_connecting">Connecting</string>
+</resources>
