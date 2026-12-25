@@ -1,0 +1,24 @@
+[package]
+name = "mastervpn-mobile"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Empty on desktops. The app links the rlib; the static library is for the
+# tunnel extension of iOS, which is not built yet.
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+mastervpn-ipc = { path = "../ipc" }
+mastervpn-service = { path = "../service" }
+thiserror = "2"
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The version Tauri uses.
+jni = "0.21"
+serde_json.workspace = true
+zeroize.workspace = true

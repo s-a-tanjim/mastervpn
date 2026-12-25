@@ -11,8 +11,17 @@ pub enum ClientError {
         "The VPN controller is not running. Start the MasterVPN service, or reinstall the app."
     )]
     NotRunning,
-    #[error(
-        "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios"),
+        error(
+            "MasterVPN is not allowed to set up a VPN on this device. Connect again to allow it."
+        )
+    )]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "ios")),
+        error(
+            "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
+        )
     )]
     PermissionDenied,
     #[error("The controller did not respond in time.")]

@@ -1,0 +1,81 @@
+package app.mastervpn.vpn
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.net.Uri
+import android.os.Bundle
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Android creates a provider before anything else of a process, so the service
+ * has a context and knows the networks without a window. It provides nothing.
+ */
+class ProcessStart : ContentProvider() {
+    override fun onCreate(): Boolean {
+        val application = context?.applicationContext as? Application ?: return false
+        ProcessStart.application = application
+        application.registerActivityLifecycleCallbacks(ActivityWatch)
+        Networks.watch(application)
+        return true
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<String>?,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        sortOrder: String?,
+    ): Cursor? = null
+
+    override fun getType(uri: Uri): String? = null
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?): Int = 0
+
+    override fun update(
+        uri: Uri,
+        values: ContentValues?,
+        selection: String?,
+        selectionArgs: Array<String>?,
+    ): Int = 0
+
+    companion object {
+        // The application lives as long as the process: nothing leaks.
+        @SuppressLint("StaticFieldLeak")
+        private lateinit var application: Application
+
+        val context: Context
+            get() = application
+
+        fun hasActivity(): Boolean = ActivityWatch.count.get() > 0
+    }
+}
+
+/** Tells Rust of a new activity: it needs a window when the last one is gone. */
+private object ActivityWatch : Application.ActivityLifecycleCallbacks {
+    val count = AtomicInteger()
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        count.incrementAndGet()
+    }
+
+    override fun onActivityStarted(activity: Activity) = NativeBridge.tellActivityStarted()
+
+    override fun onActivityDestroyed(activity: Activity) {
+        count.decrementAndGet()
+    }
+
+    override fun onActivityResumed(activity: Activity) {}
+
+    override fun onActivityPaused(activity: Activity) {}
+
+    override fun onActivityStopped(activity: Activity) {}
+
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+}

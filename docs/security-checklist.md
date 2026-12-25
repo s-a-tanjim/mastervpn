@@ -253,6 +253,20 @@ Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The hos
 - **MOB-7** What a phone cannot enforce (lockdown, rules per app or domain, resolver choices, other VPNs, host configuration, other protocols) is refused, never ignored.
 - **MOB-8** Keys stay in zeroizing types. The settings handed to the system hold no key and no endpoint, and the log carries no secret.
 
+**Android**
+
+Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `PreferredNetworkTest` and `SealedTest` run on a computer. What Android itself does is `UNVERIFIED` until it ran on a device; judge the manifest after its merge, in the built APK.
+
+- **AND-1** Profiles and sign-ins are sealed with AES-256-GCM by a key that the Android Keystore generated and does not hand out. Each has a new IV, and its version, purpose and slot are authenticated, so a file moved to another slot does not open. A missing key is an error, never a reason to replace it while opening. A profile that cannot be sealed is not saved.
+- **AND-2** No backup and no device transfer takes the app's data (`allowBackup`, `dataExtractionRules`, `fullBackupContent`).
+- **AND-3** The VPN service is not exported and takes only the system's binding (`BIND_VPN_SERVICE`). The app exports its launcher activity and nothing else of its own; a library's exported component is guarded by a permission that apps cannot get. The release build allows no cleartext traffic.
+- **AND-4** Connect is sent only after Android says that the user allows this app a VPN. A start of the service without a session stops it.
+- **AND-5** A family that a session only blocks is never named to the builder, so that Android blocks all of it. `allowFamily` is called only for a family that the session names nothing of. Carried IPv6 with an MTU below 1280 is refused.
+- **AND-6** The notification shows the state only: no profile, server, address or app.
+- **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose Java copies are wiped on both ways. Each TUN descriptor is detached once and has one owner.
+- **AND-8** The WebView can call no command of the plugin. The browser gets `https` addresses only, and a failure logs none.
+- **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller.
+
 ## 15. Adding a protocol
 
 - **NEW-1** It plugs into the shared controller, state machine, guard, routing, DNS and journal, with no path around them.

@@ -8,6 +8,7 @@
 | Ubuntu 24.04 | `sudo apt-get install build-essential cmake pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf` |
 | Windows | Microsoft C++ Build Tools with CMake, WebView2 |
 | macOS | Xcode with its command-line tools, CMake |
+| Android app | JDK 21, the Android SDK with platform 37 and NDK 29, `ANDROID_HOME` and `NDK_HOME`, `rustup target add aarch64-linux-android x86_64-linux-android`; see [Android](android.md#build) |
 
 See also the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). Linux service tests also use `/bin/sh`, core utilities and `/usr/bin/python3`.
 
@@ -20,6 +21,8 @@ Install JavaScript dependencies with `npm ci` against the committed `package-loc
 | `crates/core` | Profile parsing and validation, route/DNS planning, connection lifecycle, frontend data types |
 | `crates/ipc` | Versioned controller messages and the desktop client |
 | `crates/service` | `mastervpn-service`: the controller (`serve`, `serve-network`, `serve-lab`), `doctor`, adapters |
+| `crates/mobile` | A phone's side of the controller: its one instance in the app's process, and JNI |
+| `crates/mobile-plugin` | Tauri plugin for phones, with the Android app's Kotlin in `android/` |
 | `crates/fuzz-targets` | The fuzz targets' bodies as ordinary functions, and the test that replays their inputs |
 | `fuzz` | cargo-fuzz wrappers with their own Cargo lockfile, seed corpora and regressions |
 | `apps/desktop/src-tauri` | Tauri host: commands, SQLite metadata, keychain access |
@@ -30,7 +33,7 @@ Install JavaScript dependencies with `npm ci` against the committed `package-loc
 | `tests/ui`, `tests/demo` | Playwright suites |
 | `tests/fixtures` | Synthetic, publicly known keys. Never use them for a real VPN |
 
-Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Platform controllers: [Linux](linux-controller.md), [Windows](windows.md), [macOS](macos.md).
+Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Platform controllers: [Linux](linux-controller.md), [Windows](windows.md), [macOS](macos.md), [Android](android.md).
 
 ## Run the app
 
@@ -80,6 +83,7 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Browser | `tests/ui` | `npm run test:e2e` |
 | Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py` | `python3 <file>` |
 | OpenConnect helper | [`helpers/openconnect/tests`](../helpers/openconnect/README.md) | `make -C helpers/openconnect check`; `check-library` needs the built library and Python's `cryptography` |
+| Android Kotlin | `crates/mobile-plugin/android/src/test` | [Android](android.md#build) |
 | Native OpenVPN | `experiments/openvpn` (CTest) | see below |
 | Privileged harnesses | `scripts/linux/*-smoke.sh`, `scripts/macos/*smoke.py` | disposable VM or CI only |
 

@@ -15,7 +15,7 @@ pub(super) mod remote_access;
 pub(super) mod web_sign_in;
 
 pub(super) const ENABLED: bool = cfg!(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ));
 
@@ -47,6 +47,10 @@ trait ControllerClient: Sync {
 struct SystemController;
 impl ControllerClient for SystemController {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        #[cfg(mobile)]
+        if needs_consent(&command) && !tauri_plugin_mastervpn::ask_to_connect().await {
+            return Err(ClientError::PermissionDenied);
+        }
         mastervpn_ipc::client::request(command).await
     }
     async fn authentication(
@@ -63,6 +67,18 @@ impl ControllerClient for SystemController {
     ) -> Result<zeroize::Zeroizing<String>, ClientError> {
         mastervpn_ipc::client::open_sign_in(session, host, approve).await
     }
+}
+
+/// A phone's system asks its user before an app sets up a VPN. Only the window
+/// can show the question, so it comes before the command.
+#[cfg(mobile)]
+fn needs_consent(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Connect { .. }
+            | Command::ConnectOpenVpn { .. }
+            | Command::ConnectRemoteAccess { .. }
+    )
 }
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {

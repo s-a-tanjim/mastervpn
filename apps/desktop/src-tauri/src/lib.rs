@@ -1,18 +1,25 @@
 mod apps;
 mod auto_connect;
+#[cfg_attr(mobile, path = "phone/background.rs")]
 mod background;
 mod controller_watch;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod edit_tests;
+#[cfg_attr(mobile, allow(dead_code))]
 mod host_edit;
+#[cfg_attr(mobile, allow(dead_code))]
 mod host_network;
 #[cfg(test)]
 mod import_tests;
 mod links;
 mod network;
+#[cfg_attr(mobile, allow(dead_code))]
 mod network_identity;
+#[cfg(mobile)]
+mod phone;
+#[cfg_attr(mobile, path = "phone/quit.rs")]
 mod quit;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -21,6 +28,7 @@ mod store;
 #[cfg(target_os = "linux")]
 mod system_bus;
 mod text;
+#[cfg_attr(mobile, path = "phone/tray.rs")]
 mod tray;
 
 #[cfg(test)]
@@ -367,7 +375,7 @@ fn direct_statistics(meter: State<'_, direct::SharedMeter>) -> Option<DirectStat
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
     let result = mastervpn_ipc::client::status().await;
     let mut status = controller_status(result);
-    status.checks.push(tray::readiness(&app));
+    status.checks.extend(tray::readiness(&app));
     status
 }
 
@@ -569,8 +577,11 @@ fn controller_status(
     }
 }
 
-pub fn run() {
-    tauri::Builder::default()
+/// What only a desktop has: one instance, opening at login, notifications, a
+/// tray and a window that asks before it quits.
+#[cfg(desktop)]
+fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    app
         // First, so a second launch exits before opening the profile store; it
         // brings back the running window instead, even one hidden to the tray.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
@@ -587,6 +598,17 @@ pub fn run() {
         .manage(quit::QuitState::default())
         .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
+}
+
+/// The system's own question before the first VPN.
+#[cfg(mobile)]
+fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    app.plugin(tauri_plugin_mastervpn::init())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    system_parts(tauri::Builder::default())
         .manage(direct::SharedMeter::default())
         .manage(auto_connect::SharedTracker::default())
         .setup(|app| {
@@ -603,9 +625,15 @@ pub fn run() {
                 profiles,
                 pending: None,
             })));
-            background::load(&app.state(), &directory);
-            let _ = tray::install(app.handle());
+            #[cfg(desktop)]
+            {
+                background::load(&app.state(), &directory);
+                let _ = tray::install(app.handle());
+            }
+            #[cfg(mobile)]
+            phone::start(app.handle());
             controller_watch::start(app.handle().clone());
+            #[cfg(desktop)]
             background::reveal(app.handle(), std::env::args());
             Ok(())
         })

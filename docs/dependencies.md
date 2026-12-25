@@ -73,6 +73,19 @@ Direct dependencies declared for `cfg(any(target_os = "android", target_os = "io
 
 `nix`, which gotatun uses, must stay at 0.31.4 or later: 0.31.3 does not compile for iOS.
 
+## Android app dependencies
+
+`crates/mobile` and `crates/mobile-plugin` are dependencies of the desktop package for phones only, which leaves out its tray, autostart, single-instance, notification and `keyring` parts. Linux-generated inventories omit them; use `--target aarch64-linux-android`.
+
+| Dependency | Version | Licence | Used for |
+| --- | --- | --- | --- |
+| `jni` (crate) | 0.21 | MIT OR Apache-2.0 | Calls between Rust and Kotlin; Tauri's version |
+| `androidx.appcompat:appcompat` | 1.7.1 | Apache-2.0 | The activity type of Tauri's plugin API; Tauri's app has it anyway |
+| `junit:junit` | 4.13.2 | EPL-1.0 | Kotlin tests only |
+| `org.json:json` | 20240303 | Public domain | Kotlin tests only, for the class that Android has built in |
+
+The Gradle project that Tauri generates adds its own AndroidX, Material, Jackson and Kotlin libraries, which no inventory lists. There is no Google Play service and no analytics.
+
 ## SSTP client
 
 `crates/sstp` runs in the Linux and macOS controllers. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.
