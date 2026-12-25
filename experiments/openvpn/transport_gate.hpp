@@ -1,5 +1,6 @@
 #pragma once
 #include "remote_selection.hpp"
+#include "review_limit.hpp"
 #include "transport_socket.hpp"
 #include <chrono>
 #include <condition_variable>
@@ -35,7 +36,7 @@ public:
 #ifdef MVP_OVPN_TEST_TRANSPORT
     virtual ~TransportGate() = default;
 #endif
-    explicit TransportGate(Socket socket = {}, std::chrono::milliseconds timeout = std::chrono::seconds(10))
+    explicit TransportGate(Socket socket = {}, std::chrono::milliseconds timeout = review_limit)
         : socket_(std::move(socket)), timeout_(timeout) {}
     bool protect(openvpn_io::detail::socket_type fd, const mvp_transport_target &target, const std::string &remote, bool ipv6) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -84,6 +85,14 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (offer_.state != MVP_TRANSPORT_REVIEW || offer_.generation != generation || expired()) return MVP_INVALID_STATE;
         finish(MVP_TRANSPORT_REJECTED); return MVP_OK;
+    }
+    // Phones: a duplicate of the socket under review for the host to protect.
+    // The caller closes it; the original stays held here.
+    int lend(uint64_t generation, int32_t &fd) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (halted_ || offer_.state != MVP_TRANSPORT_REVIEW || offer_.generation != generation || expired()) return MVP_INVALID_STATE;
+        fd = socket_.lend();
+        return fd < 0 ? MVP_ENGINE_ERROR : MVP_OK;
     }
     // `value` is the Linux SO_MARK, or the Windows or macOS interface index (Socket decides).
     int approve(uint64_t generation, uint32_t value) {

@@ -117,6 +117,47 @@ impl InterfaceReview {
     }
 }
 
+/// The phones' review: the same exact-endpoint check. An app has no mark,
+/// namespace or interface to bind, so the offer carries none (all zero). After
+/// this the host borrows the socket, has the system keep it out of the VPN and
+/// then approves this generation. Bind the value to its owning handle and
+/// session.
+pub struct ProtectedReview {
+    generation: u64,
+}
+
+impl ProtectedReview {
+    pub fn compile(
+        offer: &TransportOffer,
+        selected: &TransportTarget,
+    ) -> Result<Self, TransportPolicyError> {
+        if offer.state != 1 || offer.error != 0 || offer.generation == 0 {
+            return Err(TransportPolicyError::NotPending);
+        }
+        if offer.mark != 0
+            || offer.socket_cookie != 0
+            || offer.namespace_device != 0
+            || offer.namespace_inode != 0
+        {
+            return Err(TransportPolicyError::Malformed);
+        }
+        let expected = selected.to_abi();
+        if offer.target.remote.family != expected.remote.family
+            || offer.target.remote.bytes != expected.remote.bytes
+            || offer.target.port != expected.port
+            || offer.target.protocol != expected.protocol
+        {
+            return Err(TransportPolicyError::Endpoint);
+        }
+        Ok(Self {
+            generation: offer.generation,
+        })
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +318,60 @@ mod tests {
                 };
                 assert_eq!(
                     InterfaceReview::compile(&changed, &target, index).err(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phone_review_binds_exact_target_and_refuses_linux_identity() {
+        for (host, proto) in [("198.51.100.1", "udp"), ("2001:db8::1", "tcp6-client")] {
+            let source = include_str!("../../../../experiments/openvpn/fixture.ovpn")
+                .replace("198.51.100.1", host)
+                .replace("proto udp", &format!("proto {proto}"));
+            let profile = OpenVpnProfile::parse(source.into()).unwrap();
+            let target = profile.remotes()[0].numeric_target().unwrap();
+            let offer = TransportOffer {
+                generation: 3,
+                state: 1,
+                target: target.to_abi(),
+                ..Default::default()
+            };
+            assert_eq!(
+                ProtectedReview::compile(&offer, &target)
+                    .unwrap()
+                    .generation(),
+                3
+            );
+            type Change = fn(&mut TransportOffer);
+            let refused: [(Change, TransportPolicyError); 11] = [
+                (|o| o.generation = 0, TransportPolicyError::NotPending),
+                (|o| o.state = 2, TransportPolicyError::NotPending),
+                (|o| o.error = 1, TransportPolicyError::NotPending),
+                (|o| o.mark = 1, TransportPolicyError::Malformed),
+                (|o| o.socket_cookie = 5, TransportPolicyError::Malformed),
+                (|o| o.namespace_device = 6, TransportPolicyError::Malformed),
+                (|o| o.namespace_inode = 7, TransportPolicyError::Malformed),
+                (
+                    |o| o.target.remote.family ^= 4 ^ 6,
+                    TransportPolicyError::Endpoint,
+                ),
+                (
+                    |o| o.target.remote.bytes[15] ^= 1,
+                    TransportPolicyError::Endpoint,
+                ),
+                (|o| o.target.port = 443, TransportPolicyError::Endpoint),
+                (
+                    |o| o.target.protocol ^= 6 ^ 17,
+                    TransportPolicyError::Endpoint,
+                ),
+            ];
+            for (change, expected) in refused {
+                let mut changed = offer;
+                change(&mut changed);
+                assert_eq!(
+                    ProtectedReview::compile(&changed, &target).err(),
                     Some(expected)
                 );
             }

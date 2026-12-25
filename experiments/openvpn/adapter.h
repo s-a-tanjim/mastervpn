@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the Linux lab and the Windows
- * service. Check ABI version 16 before using the interface. All buffers are borrowed
+ * service. Check ABI version 17 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/transport_pin_proxy/start/destroy; cancel and snapshot
@@ -169,9 +169,10 @@ enum mvp_transport_error {
     MVP_TRANSPORT_NO_ERROR = 0, MVP_TRANSPORT_MISMATCH = 1,
     MVP_TRANSPORT_BAD_SOCKET = 2, MVP_TRANSPORT_LIMIT = 3, MVP_TRANSPORT_BAD_ORDER = 4
 };
-/* Only REVIEW exposes metadata. No socket descriptor crosses the ABI. A socket
+/* Only REVIEW exposes metadata. A socket descriptor crosses the ABI only
+ * through mvp_ovpn_transport_lend, on phones. A socket
  * cookie identifies a socket during its lifetime, never authorization by itself.
- * On Windows and macOS mark, socket_cookie and namespace_* are always zero (absent). */
+ * On Windows, macOS and phones mark, socket_cookie and namespace_* are always zero (absent). */
 typedef struct {
     uint64_t generation;
     uint32_t state;
@@ -336,6 +337,27 @@ MVP_OVPN_API int mvp_ovpn_tun_reject(mvp_ovpn *, uint64_t generation);
  * descriptor reported/remembered by another owner. Windows returns UNSUPPORTED.
  * The controller remains responsible for routes/DNS/guard cleanup after join. */
 MVP_OVPN_API int mvp_ovpn_tun_approve(mvp_ovpn *, uint64_t generation, int32_t fd);
+/* Android and iOS, in a library built with MVP_OVPN_PHONE: the only approvals
+ * there, and UNSUPPORTED elsewhere. A review on phones lasts 25 seconds, not 10.
+ *
+ * For each transport offer: check it, lend the socket, have the system keep it
+ * out of the VPN, close the duplicate, then approve.
+ *
+ * transport_lend gives a CLOEXEC duplicate of the socket under review, or -1 on
+ * any error. The caller closes it and sets nothing else on it: it shares the
+ * socket with Core. Callable again within the same review. */
+MVP_OVPN_API int mvp_ovpn_transport_lend(mvp_ovpn *, uint64_t generation, int32_t *fd);
+/* The host kept the lent socket out of the VPN. Rechecks family, type, and that
+ * the socket is unconnected and unbound, then releases Core. A socket that was
+ * never lent, or changed, ends the review (UNSUPPORTED) and nothing is sent. */
+MVP_OVPN_API int mvp_ovpn_transport_approve_protected(mvp_ovpn *, uint64_t generation);
+/* Supply one end of an AF_UNIX SOCK_DGRAM socket pair in place of a TUN: one IP
+ * packet per datagram, on iOS behind the 4-byte address family that a utun has.
+ * The host moves the packets between the other end and the system's VPN, whose
+ * settings from this proposal it has verified. fd is borrowed as in tun_approve;
+ * the host closes its copy of this end. Core writes on its worker and waits
+ * while the socket is full: read the other end until destroy has returned. */
+MVP_OVPN_API int mvp_ovpn_tun_approve_packets(mvp_ovpn *, uint64_t generation, int32_t fd);
 #if defined(_WIN32)
 #define MVP_WINAPI __stdcall
 #else
