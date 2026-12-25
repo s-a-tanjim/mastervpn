@@ -39,12 +39,14 @@ import {
   autoConnectProblem,
   candidateTag,
   firstChoice,
+  mapFits,
   rejectionTag,
   trafficOptions,
   typedDestinations,
 } from "./auto-connect";
 import { AutoConnectRunner, type AutoConnectHost } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
+import { useSystemStart } from "./use-system-start";
 import { useHostNetwork } from "./host-network";
 import {
   loadBlockedVpns,
@@ -496,36 +498,79 @@ export function App() {
   };
   // The runner outlives a render and must see this one's state.
   useLayoutEffect(() => autoConnect.setHost(host));
-  // A phone starts connections by itself in its system settings, if at all.
+  // On a phone the system does, with what this window leaves it.
   const autoConnects = isDesktop() && !phone;
   useEffect(
     () => (autoConnects ? autoConnect.start() : undefined),
     [autoConnect, autoConnects],
   );
 
+  const systemStart = useSystemStart(
+    isDesktop() && phone,
+    (settings) => {
+      const profile = profiles.find((p) => p.id === settings.profileId);
+      if (!profile || !status?.controllerReachable) return undefined;
+      const routing = routingFor(profile);
+      if (settings.traffic === "map" && !mapFits(routing)) return null;
+      // The saved sign-in is added where it is kept.
+      return autoConnectInput(
+        settings,
+        profile,
+        false,
+        routing,
+        dnsFor(profile),
+        [],
+      );
+    },
+    (error) => setError(errorMessage(error)),
+  );
+
   const changeAutoConnect = (change: Promise<void>) => {
     setError("");
     change.catch((err) => setError(errorMessage(err)));
   };
-  const marked = profiles.find((p) => p.id === automatic.settings?.profileId);
-  const saveAutoConnect = (patch: Partial<AutoConnectInput>) => {
-    if (!automatic.settings) return;
-    const { profileId, traffic, destinations, allowLan } = automatic.settings;
+  const choice = phone ? systemStart.settings : automatic.settings;
+  const refused = phone
+    ? (systemStart.state?.refused ?? null)
+    : automatic.rejected;
+  const marked = profiles.find((p) => p.id === choice?.profileId);
+  const storeAutoConnect = (input: AutoConnectInput | null) =>
     changeAutoConnect(
-      autoConnect.save({
-        profileId,
-        traffic,
-        destinations,
-        allowLan,
-        ...patch,
-      }),
+      phone
+        ? systemStart.change(backend.setAutoConnect(input))
+        : autoConnect.save(input),
     );
+  const saveAutoConnect = (patch: Partial<AutoConnectInput>) => {
+    if (!choice) return;
+    const { profileId, traffic, destinations, allowLan } = choice;
+    storeAutoConnect({
+      profileId,
+      traffic,
+      destinations,
+      allowLan,
+      ...patch,
+    });
   };
 
+  useEffect(() => {
+    if (page !== "settings") return;
+    let cancelled = false;
+    backend
+      .autoConnectCandidates()
+      .then((value) => {
+        if (!cancelled) setCandidates(value);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [page]);
   // Read on each visit: on Linux a tray host can appear or go away, and the
   // login entry can be changed outside the app.
   useEffect(() => {
-    // Nothing here is a phone's: no tray, no login, no auto-connect.
+    // Nothing here is a phone's: no tray, no login, no trusted networks.
     if (page !== "settings" || phone) return;
     let cancelled = false;
     backend
@@ -535,14 +580,6 @@ export function App() {
       })
       .catch(() => {
         if (!cancelled) setOpenAtLogin(null);
-      });
-    backend
-      .autoConnectCandidates()
-      .then((value) => {
-        if (!cancelled) setCandidates(value);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
       });
     // Settings stay readable without a network reading.
     if (isDesktop())
@@ -563,6 +600,7 @@ export function App() {
     };
   }, [page, phone, autoConnect]);
 
+  const { readState: readSystemStart } = systemStart;
   // The user changes it in the system's settings, and it can be read only
   // while the VPN runs: read again on the way back and with every change.
   useEffect(() => {
@@ -574,14 +612,15 @@ export function App() {
         .catch(() => null)
         .then((value) => {
           if (!cancelled) setAlwaysOn(value);
-        });
+        })
+        .then(readSystemStart);
     void read();
     const unlisten = onDesktopChange(() => void read());
     return () => {
       cancelled = true;
       unlisten();
     };
-  }, [page, phone]);
+  }, [page, phone, readSystemStart]);
 
   useEffect(() => {
     let cancelled = false;
@@ -792,7 +831,7 @@ export function App() {
       }
     } finally {
       await refreshStorage();
-      void autoConnect.reload().catch(() => {});
+      void (phone ? systemStart : autoConnect).reload().catch(() => {});
       setBusy(false);
     }
   }
@@ -1093,9 +1132,14 @@ export function App() {
                     .catch((err) => setError(errorMessage(err)))
                 }
                 autoConnect={
-                  autoConnects
+                  isDesktop()
                     ? {
-                        settings: automatic.settings,
+                        label: phone
+                          ? status?.platform === "ios"
+                            ? "Connect On Demand"
+                            : "Always-on profile"
+                          : undefined,
+                        settings: choice,
                         candidates: profiles.map((profile) => ({
                           id: profile.id,
                           name: profile.name,
@@ -1109,35 +1153,32 @@ export function App() {
                         traffic: marked
                           ? trafficOptions(
                               marked,
-                              Boolean(routingFor(marked)?.destinations),
-                              automatic.settings ?? undefined,
+                              mapFits(routingFor(marked)),
+                              choice ?? undefined,
                             )
                           : [],
                         problem:
-                          automatic.settings &&
-                          (automatic.rejected
-                            ? rejectionTag(automatic.rejected)
+                          choice &&
+                          (refused
+                            ? rejectionTag(refused)
                             : autoConnectProblem(
-                                automatic.settings,
+                                choice,
                                 marked,
                                 marked ? routingFor(marked) : null,
                                 status,
-                                conflicting,
+                                phone ? null : conflicting,
                               )),
-                        network: automatic.network,
-                        lockdown: status?.lockdown?.enabled === true,
+                        paused: phone && systemStart.state?.paused,
                         pending: connecting || busy,
                         onProfile: (id) => {
                           const profile = profiles.find((p) => p.id === id);
-                          changeAutoConnect(
-                            autoConnect.save(
-                              profile
-                                ? firstChoice(
-                                    profile,
-                                    Boolean(routingFor(profile)?.destinations),
-                                  )
-                                : null,
-                            ),
+                          storeAutoConnect(
+                            profile
+                              ? firstChoice(
+                                  profile,
+                                  mapFits(routingFor(profile)),
+                                )
+                              : null,
                           );
                         },
                         onTraffic: (traffic) =>
@@ -1150,19 +1191,34 @@ export function App() {
                           }),
                         onAllowLan: (allowLan) => saveAutoConnect({ allowLan }),
                         onApproveLookup: () => {
-                          if (automatic.settings)
-                            changeAutoConnect(
-                              autoConnect.approveLookup(automatic.settings),
-                            );
-                        },
-                        onStayOffTrusted: (enabled) =>
+                          if (!choice) return;
                           changeAutoConnect(
-                            autoConnect.setStayOffTrusted(enabled),
-                          ),
-                        onTrustNetwork: () =>
-                          changeAutoConnect(autoConnect.trustNetwork()),
-                        onForgetNetwork: (id) =>
-                          changeAutoConnect(autoConnect.forgetNetwork(id)),
+                            phone
+                              ? systemStart.change(
+                                  backend.approveAutoConnectLookup(
+                                    choice.profileId,
+                                    choice.serverNames,
+                                  ),
+                                )
+                              : autoConnect.approveLookup(choice),
+                          );
+                        },
+                        trusted: phone
+                          ? undefined
+                          : {
+                              network: automatic.network,
+                              lockdown: status?.lockdown?.enabled === true,
+                              onStayOff: (enabled) =>
+                                changeAutoConnect(
+                                  autoConnect.setStayOffTrusted(enabled),
+                                ),
+                              onTrust: () =>
+                                changeAutoConnect(autoConnect.trustNetwork()),
+                              onForget: (id) =>
+                                changeAutoConnect(
+                                  autoConnect.forgetNetwork(id),
+                                ),
+                            },
                       }
                     : undefined
                 }
@@ -1231,7 +1287,7 @@ export function App() {
               current.map((p) => (p.id === profile.id ? profile : p)),
             );
             setSettings(null);
-            void autoConnect.reload().catch(() => {});
+            void (phone ? systemStart : autoConnect).reload().catch(() => {});
             setMessage(
               `Settings saved for ${profile.name}. They apply on the next connection.`,
             );

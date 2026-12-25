@@ -7,6 +7,7 @@ import type {
   LogRecord,
   ProfileRecord,
 } from "../../apps/desktop/src/bindings/models";
+import type { SystemStart } from "../../apps/desktop/src/bridge";
 import { PHONE, quitFixture, type Host } from "./quit-fixture";
 
 declare global {
@@ -27,6 +28,18 @@ declare global {
       alwaysOn: string | null;
       vpnSettingsOpened: number;
       photosDiscarded: number;
+      /** What the system starts by itself, and each request left for it. */
+      systemStart: SystemStart;
+      prepared: Array<{
+        profileId: string;
+        input: {
+          destinations: string[] | null;
+          allowLan: boolean;
+          allowBootstrapDns: boolean;
+          apps?: string[];
+          password?: string;
+        } | null;
+      }>;
     };
   }
 }
@@ -79,6 +92,8 @@ async function phoneFixture(
         alwaysOn: "unknown",
         vpnSettingsOpened: 0,
         photosDiscarded: 0,
+        systemStart: { refused: null, paused: false },
+        prepared: [],
         profiles: [
           {
             id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
@@ -164,6 +179,15 @@ async function phoneFixture(
                 return state.alwaysOn;
               case "open_vpn_settings":
                 state.vpnSettingsOpened += 1;
+                return;
+              case "system_start":
+                return structuredClone(state.systemStart);
+              case "prepare_system_start":
+                state.prepared.push(
+                  structuredClone(
+                    args as Window["__PHONE__"]["prepared"][number],
+                  ),
+                );
                 return;
               case "discard_photos":
                 state.photosDiscarded += 1;
@@ -831,6 +855,114 @@ test("always-on VPN shows its state and opens the system's settings", async ({
     window.dispatchEvent(new Event("focus"));
   });
   await expect(page.getByText("Always-on VPN")).toHaveCount(0);
+});
+
+const prepared = (page: Page) =>
+  page.evaluate(() => window.__PHONE__.prepared.at(-1));
+
+test("the profile that Android connects is chosen beside its setting", async ({
+  page,
+}) => {
+  await phoneFixture(page, { protocol: "SSTP" });
+  await page.evaluate(
+    () => (window.__QUIT__.serverNames = ["vpn.example.com"]),
+  );
+  await visit(page, "Settings");
+  await expect(page.getByText("Connect automatically")).toHaveCount(0);
+  const profile = page.getByLabel("Always-on profile");
+  await profile.selectOption({ index: 1 });
+  await page.getByRole("button", { name: "Allow lookup" }).tap();
+  await expect(page.getByText("Lookup approved")).toBeVisible();
+  await page.getByRole("switch", { name: "Local network access" }).tap();
+  await expect
+    .poll(() => prepared(page))
+    .toMatchObject({
+      profileId: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+      input: { destinations: ["0.0.0.0/0"], allowLan: true, password: "" },
+    });
+  await expect(page.getByText(/trusted networks/i)).toHaveCount(0);
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("always-on.png") });
+
+  // The system's start was refused while the window was away.
+  await page.evaluate(() => {
+    window.__PHONE__.systemStart.refused = "authenticationRejected";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByText("Sign-in rejected")).toBeVisible();
+
+  await profile.selectOption({ label: "Off" });
+  await expect(page.getByText("Lookup approved")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__QUIT__.autoConnect)).toBeNull();
+});
+
+test("what the system connects with follows the routing map", async ({
+  page,
+}) => {
+  await phoneFixture(page, { protocol: "SSTP" });
+  await visit(page, "Routing");
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add app" }).tap();
+  await map
+    .getByRole("group", { name: "Installed apps" })
+    .getByRole("button", { name: "Maps" })
+    .tap();
+  await map
+    .locator(".routing-fallback")
+    .getByRole("button", { name: /Everything else/ })
+    .tap();
+  await map.getByRole("radio", { name: "Direct" }).tap();
+  await map.getByRole("button", { name: "Save routing" }).tap();
+  await visit(page, "Settings");
+  await page.getByLabel("Always-on profile").selectOption({ index: 1 });
+  await expect(page.getByLabel("Traffic")).toHaveValue("map");
+  await expect
+    .poll(() => prepared(page))
+    .toMatchObject({
+      input: {
+        destinations: ["0.0.0.0/0"],
+        appRules: "tunnelOnly",
+        apps: ["org.example.maps"],
+      },
+    });
+
+  // A later change of the map reaches it too.
+  await visit(page, "Routing");
+  await map.locator(".routing-rule .routing-node-face").first().tap();
+  await map.getByLabel("Add app").fill("bro");
+  await map
+    .getByRole("group", { name: "Installed apps" })
+    .getByRole("button", { name: "Browser" })
+    .tap();
+  await map.getByRole("button", { name: "Save routing" }).tap();
+  await expect
+    .poll(async () => (await prepared(page))?.input?.apps)
+    .toEqual(["org.example.maps", "org.example.browser"]);
+
+  // Without the map nothing says which traffic to take.
+  await map.getByRole("button", { name: "Remove saved map" }).tap();
+  await expect.poll(async () => (await prepared(page))?.input).toBeNull();
+  await visit(page, "Settings");
+  await expect(page.getByText("Not on the routing map")).toBeVisible();
+});
+
+test("iOS's Connect On Demand says that a disconnect paused it", async ({
+  page,
+}) => {
+  await phoneFixture(page, { host: { ...PHONE, platform: "ios" } });
+  await page.evaluate(() => (window.__PHONE__.alwaysOn = null));
+  await visit(page, "Settings");
+  await expect(page.getByText("Always-on")).toHaveCount(0);
+  await page.getByLabel("Connect On Demand").selectOption({ index: 1 });
+  await expect(page.getByText("Paused")).toHaveCount(0);
+  await page.evaluate(() => {
+    window.__PHONE__.systemStart.paused = true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByText("Paused")).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("on-demand.png") });
 });
 
 test("a log record's message has the width of the screen", async ({ page }) => {
