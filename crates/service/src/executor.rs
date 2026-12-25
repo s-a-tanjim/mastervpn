@@ -540,6 +540,20 @@ impl<P: Platform> Executor<P> {
         self.run().await
     }
 
+    /// A phone app passes on what its system tells it: a changed network, and
+    /// that the VPN itself may have changed or ended. Each requests an
+    /// immediate full check; the heartbeat covers a notice that never comes.
+    #[cfg(mobile)]
+    pub async fn run_with_notices(
+        mut self,
+        network: watch::Receiver<()>,
+        vpn: watch::Receiver<()>,
+    ) -> ConnectionSnapshot {
+        self.changes = Some(network);
+        self.firewall_changes = Some(vpn);
+        self.run().await
+    }
+
     /// Dropping all handles stops old work and reconciles without releasing protection.
     /// The caller must await this future; aborting it cannot undo OS mutations.
     pub async fn run(self) -> ConnectionSnapshot {

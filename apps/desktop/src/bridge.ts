@@ -4,6 +4,7 @@ import type {
   AutoConnectInput,
   AutoConnectNotice,
   AutoConnectSettings,
+  FailureCode,
   NetworkState,
   ImportPreview,
   ImportStep,
@@ -37,6 +38,17 @@ import type {
 /** What Connect sends: OpenVPN has `remote`, remote access `username`. */
 export type ConnectInput =
   OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
+
+/** Android's "Always-on VPN"; "blocking" with "Block connections without VPN". */
+/** Why a phone's system does not connect the profile chosen for it. */
+export type SystemStart = {
+  /** The server refused the sign-in, and is not asked again. */
+  refused: FailureCode | null;
+  /** iOS: "Connect On Demand" is off. */
+  paused: boolean;
+};
+
+export type AlwaysOnVpn = "unknown" | "off" | "on" | "blocking";
 
 export const isDesktop = () => isTauri();
 const desktopOnly = () =>
@@ -74,6 +86,26 @@ export const backend = {
     isDesktop() ? invoke("open_at_login") : Promise.resolve(null),
   setOpenAtLogin: (enabled: boolean): Promise<void> =>
     isDesktop() ? invoke("set_open_at_login", { enabled }) : desktopOnly(),
+  /** Null where the system has no such setting that an app can read. */
+  alwaysOnVpn: (): Promise<AlwaysOnVpn | null> =>
+    isDesktop() ? invoke("always_on_vpn") : Promise.resolve(null),
+  /** The system's page of VPNs, the only place to change it. */
+  openVpnSettings: (): Promise<void> =>
+    isDesktop() ? invoke("open_vpn_settings") : desktopOnly(),
+  /** Null where the system starts no VPN by itself. */
+  systemStart: (): Promise<SystemStart | null> =>
+    isDesktop() ? invoke("system_start") : Promise.resolve(null),
+  /** Null when the routing map no longer fits the profile. */
+  prepareSystemStart: (
+    profileId: string,
+    input: ConnectInput | null,
+  ): Promise<void> =>
+    isDesktop()
+      ? invoke("prepare_system_start", { profileId, input })
+      : desktopOnly(),
+  /** Deletes what a phone's system kept of the images that the user chose. */
+  discardPhotos: (): Promise<void> =>
+    isDesktop() ? invoke("discard_photos") : Promise.resolve(),
   autoConnectSettings: (): Promise<AutoConnectSettings | null> =>
     isDesktop() ? invoke("auto_connect_settings") : Promise.resolve(null),
   autoConnectCandidates: (): Promise<AutoConnectCandidate[]> =>

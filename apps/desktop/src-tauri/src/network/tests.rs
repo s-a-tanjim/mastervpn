@@ -4,14 +4,14 @@ use crate::{
     store::{ProfileStore, SystemKeychain},
 };
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 use mastervpn_core::app_rules::AppMode;
 use mastervpn_core::import::ProfileSource;
 use mastervpn_core::{
     config::parse_profile,
-    connection::model::{ConnectionSnapshot, SessionIdentity},
+    connection::model::{ConnectionSnapshot, FailureCode, SessionIdentity},
 };
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,7 @@ struct Fake {
     destinations: Mutex<Option<Vec<String>>>,
     other_vpns: Mutex<Vec<String>>,
     app_rules: Mutex<Option<AppMode>>,
+    apps: Mutex<Vec<String>>,
     domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
@@ -38,6 +39,7 @@ impl Fake {
             destinations: Mutex::new(None),
             other_vpns: Mutex::default(),
             app_rules: Mutex::default(),
+            apps: Mutex::default(),
             domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
@@ -80,11 +82,13 @@ impl ControllerClient for Fake {
                 domains,
                 dns: _,
                 app_rules,
+                apps,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
                 *self.other_vpns.lock().unwrap() = other_vpns;
                 *self.app_rules.lock().unwrap() = app_rules;
+                *self.apps.lock().unwrap() = apps;
                 *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
@@ -144,7 +148,7 @@ fn profile() -> (SharedState, String) {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -179,6 +183,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                         allow_lan: false,
                         other_vpns: Vec::new(),
                         app_rules: None,
+                        apps: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -204,6 +209,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             allow_lan: false,
             other_vpns: vec!["wg0".into()],
             app_rules: Some(AppMode::TunnelOnly),
+            apps: vec!["org.example.browser".into()],
             domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
@@ -212,6 +218,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         assert_eq!(*client.destinations.lock().unwrap(), Some(selected.clone()));
         assert_eq!(*client.other_vpns.lock().unwrap(), ["wg0"]);
         assert_eq!(*client.app_rules.lock().unwrap(), Some(AppMode::TunnelOnly));
+        assert_eq!(*client.apps.lock().unwrap(), ["org.example.browser"]);
         // A repeated Connect cannot replace a live session's reviewed choices.
         connect_with_input(
             state.clone(),
@@ -224,6 +231,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             }),
             &client,
@@ -257,7 +265,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -279,6 +287,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             domains: Some(domains),
         };
         let map = || Some(strings(&["10.8.0.0/24"]));
@@ -372,7 +381,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -399,7 +408,7 @@ fn openvpn_never_reaches_the_wireguard_controller() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -465,7 +474,7 @@ fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits()
 }
 
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 )))]
 #[test]
@@ -490,7 +499,7 @@ fn default_build_never_loads_or_sends_connection_input() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -528,7 +537,7 @@ fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() 
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -566,6 +575,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         allow_lan: false,
                         other_vpns: Vec::new(),
                         app_rules: None,
+                        apps: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -593,6 +603,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             }),
             &client,
@@ -608,7 +619,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -673,7 +684,7 @@ fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session()
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -715,7 +726,7 @@ fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -743,7 +754,7 @@ fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
 #[test]
@@ -761,4 +772,130 @@ fn an_unreadable_status_never_keeps_a_session_up() {
         assert_eq!(*client.calls.lock().unwrap(), ["disconnect"]);
         assert!(client.snapshot.lock().unwrap().session.is_none());
     });
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows, mobile),
+    feature = "network"
+))]
+#[test]
+fn deleting_a_profile_ends_the_session_that_the_phones_system_runs() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let mut record = state.lock().unwrap().profiles.record(&id).unwrap();
+        let running = |profile_id: &str| {
+            let client = Fake::new(true);
+            *client.snapshot.lock().unwrap() = ConnectionSnapshot {
+                phase: ConnectionPhase::Connected,
+                session: Some(SessionIdentity {
+                    id: Uuid::new_v4().to_string(),
+                    profile_id: profile_id.into(),
+                    profile_revision: 1,
+                }),
+                ..Default::default()
+            };
+            client
+        };
+        // The app's own tunnel holds nothing outside the app.
+        let own = running(&id);
+        end_system_session(&record, &own).await.unwrap();
+        assert!(own.calls.lock().unwrap().is_empty());
+
+        record.summary.protocol = Protocol::IKEv2;
+        let system = running(&id);
+        end_system_session(&record, &system).await.unwrap();
+        assert_eq!(
+            *system.calls.lock().unwrap(),
+            ["status", "disconnect", "status"]
+        );
+
+        let other = running(&Uuid::new_v4().to_string());
+        end_system_session(&record, &other).await.unwrap();
+        assert_eq!(*other.calls.lock().unwrap(), ["status"]);
+
+        let unreadable = Fake {
+            unreadable: true,
+            ..running(&id)
+        };
+        assert!(end_system_session(&record, &unreadable).await.is_err());
+    });
+}
+
+/// A controller that takes its time to end a session.
+#[cfg(feature = "network")]
+struct Slow {
+    inner: Fake,
+    /// How many statuses still have the session.
+    looks: Mutex<usize>,
+    /// What the session comes to then.
+    end: ConnectionSnapshot,
+}
+
+#[cfg(feature = "network")]
+impl ControllerClient for Slow {
+    async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        let disconnects = matches!(command, Command::Disconnect { .. });
+        let session = self.inner.snapshot.lock().unwrap().session.clone();
+        if !disconnects && self.inner.calls.lock().unwrap().contains(&"disconnect") {
+            let mut looks = self.looks.lock().unwrap();
+            if *looks == 0 {
+                *self.inner.snapshot.lock().unwrap() = self.end.clone();
+            }
+            *looks = looks.saturating_sub(1);
+        }
+        let status = self.inner.request(command).await?;
+        if disconnects {
+            *self.inner.snapshot.lock().unwrap() = ConnectionSnapshot {
+                phase: ConnectionPhase::Disconnecting,
+                session,
+                ..Default::default()
+            };
+        }
+        Ok(status)
+    }
+}
+
+/// The phone's system has the sign-in until then.
+#[cfg(feature = "network")]
+#[tokio::test(start_paused = true)]
+async fn a_profile_stays_until_the_system_has_let_go_of_its_session() {
+    let (state, id) = profile();
+    let mut record = state.lock().unwrap().profiles.record(&id).unwrap();
+    record.summary.protocol = Protocol::IKEv2;
+    let session = Some(SessionIdentity {
+        id: Uuid::new_v4().to_string(),
+        profile_id: id,
+        profile_revision: 1,
+    });
+    let kept = ConnectionSnapshot {
+        phase: ConnectionPhase::Failed,
+        failure: Some(FailureCode::CleanupIncomplete),
+        cleanup_required: true,
+        session: session.clone(),
+        ..Default::default()
+    };
+    for (looks, end, ends) in [
+        (3, ConnectionSnapshot::default(), true),
+        (3, kept, false),
+        (usize::MAX, ConnectionSnapshot::default(), false),
+    ] {
+        let client = Slow {
+            inner: Fake::new(true),
+            looks: Mutex::new(looks),
+            end,
+        };
+        *client.inner.snapshot.lock().unwrap() = ConnectionSnapshot {
+            phase: ConnectionPhase::Connected,
+            session: session.clone(),
+            ..Default::default()
+        };
+        let result = end_system_session(&record, &client).await;
+        assert_eq!(result.is_ok(), ends);
+        let left = client.inner.snapshot.lock().unwrap().session.is_none();
+        assert_eq!(left, ends);
+        if ends {
+            // Before it, three looks at a session that was still there.
+            assert_eq!(*client.looks.lock().unwrap(), 0);
+        }
+    }
 }

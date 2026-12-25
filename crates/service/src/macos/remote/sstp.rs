@@ -3,9 +3,10 @@ use super::{Up, charon::system_authorities};
 use crate::{
     macos::{net, utun::Utun},
     remote_access::Request,
-    sstp::{Client, Settings},
+    sstp::{Client, Device, Framing, Settings, socket},
 };
 use mastervpn_core::connection::model::FailureCode;
+use mastervpn_sstp::tls::Trust;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},
@@ -25,19 +26,23 @@ impl Sstp {
     /// Creates the utun and starts the call. The server must already be
     /// routed around the tunnel and passed by the guard.
     pub fn start(config: &Request, server: Ipv4Addr) -> Result<Self, FailureCode> {
-        let settings = Settings::new(config, system_authorities)?
+        let settings = Settings::new(config, || system_authorities().map(Trust::Authorities))?
             .ok_or(FailureCode::UnsupportedConfiguration)?;
         let failed = |error: io::Error| {
             crate::log_error!("engine", "Starting the link failed: {error}");
             FailureCode::EngineFailed
         };
         let utun = Utun::create().map_err(failed)?;
-        let device = utun.fd().try_clone().map_err(failed)?;
+        let device = Device {
+            descriptor: utun.fd().try_clone().map_err(failed)?,
+            framing: Framing::Utun,
+        };
+        let socket = socket().map_err(failed)?;
         Ok(Self {
             interface: utun.name().to_owned(),
             utun: Some(utun),
             mtu: config.profile.mtu(),
-            client: Client::start(settings, server, None, device).map_err(failed)?,
+            client: Client::start(settings, server, socket, device).map_err(failed)?,
             addressed: false,
         })
     }

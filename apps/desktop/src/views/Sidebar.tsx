@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import logo from "../../app-icon.svg";
 import { isDesktop } from "../bridge";
+import { usePhone } from "../platform";
 import { ProjectLink } from "../ProjectLink";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -47,6 +48,7 @@ export function Sidebar({
   onQuit?: () => void;
 }) {
   const { setOpenMobile } = useSidebar();
+  const phone = usePhone();
   const go = (page: Page) => {
     // On a narrow window the sidebar is a sheet over the page.
     setOpenMobile(false);
@@ -69,9 +71,11 @@ export function Sidebar({
                 <img src={logo} alt="" className="size-8 shrink-0" />
                 <span className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-medium">MasterVPN</span>
-                  <span className="truncate text-xs text-muted-foreground">
-                    Desktop client
-                  </span>
+                  {!phone && (
+                    <span className="truncate text-xs text-muted-foreground">
+                      Desktop client
+                    </span>
+                  )}
                 </span>
               </a>
             </SidebarMenuButton>
@@ -106,7 +110,7 @@ export function Sidebar({
 
       <SidebarFooter>
         {/* An action, not a destination: kept apart from the navigation. */}
-        {isDesktop() && onQuit && (
+        {isDesktop() && !phone && onQuit && (
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton

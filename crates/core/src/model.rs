@@ -529,6 +529,10 @@ pub struct WireGuardConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     /// Only with `destinations` from the same routing map.
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
@@ -610,6 +614,10 @@ pub struct OpenVpnConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -668,6 +676,10 @@ pub struct RemoteAccessConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -1125,10 +1137,16 @@ pub enum UnavailableReason {
     /// Linux: the service was started without capabilities that the protocol
     /// needs, by their names in capabilities(7).
     MissingCapabilities { capabilities: Vec<String> },
-    /// Windows and macOS: the package was built without this protocol.
+    /// The package or the phone app was built without this protocol.
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,
+    /// Android: the protocol runs in the system's own client, which older
+    /// versions do not have.
+    NeedsSystemVersion { version: u32 },
+    /// The device's system has no client for this protocol, or none that
+    /// MasterVPN uses.
+    NotOnThisDevice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -8,6 +8,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import type { LockdownStatus } from "../bindings/models";
+import type { AlwaysOnVpn } from "../bridge";
 import { AutoConnect, type AutoConnectView } from "./AutoConnect";
 export type Theme = "light" | "dark" | "system";
 
@@ -30,6 +31,8 @@ export function Settings({
   openAtLogin,
   onOpenAtLogin,
   autoConnect,
+  alwaysOn,
+  onVpnSettings,
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
@@ -46,6 +49,9 @@ export function Settings({
   openAtLogin?: boolean;
   onOpenAtLogin?: (value: boolean) => void;
   autoConnect?: AutoConnectView;
+  /** Null where the system has no such setting to read; absent until asked. */
+  alwaysOn?: AlwaysOnVpn | null;
+  onVpnSettings?: () => void;
 }) {
   const trayId = useId();
   const lockdownId = useId();
@@ -108,6 +114,27 @@ export function Settings({
             </div>
           </>
         )}
+        {alwaysOn && onVpnSettings && (
+          <>
+            <Separator />
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                Always-on VPN
+                {alwaysOn !== "unknown" && (
+                  <Badge variant="secondary">
+                    {alwaysOn === "off" ? "Off" : "On"}
+                  </Badge>
+                )}
+                {alwaysOn === "blocking" && (
+                  <Badge variant="secondary">Blocks without VPN</Badge>
+                )}
+              </div>
+              <Button variant="outline" size="sm" onClick={onVpnSettings}>
+                Open settings
+              </Button>
+            </div>
+          </>
+        )}
         {autoConnect && (
           <>
             <Separator />
@@ -134,7 +161,7 @@ export function Settings({
                   (autoConnect.settings ? (
                     <Badge variant="secondary">Always-on</Badge>
                   ) : (
-                    <Badge asChild variant="outline">
+                    <Badge asChild variant="outline" className="tap-target">
                       <button
                         type="button"
                         onClick={() => picker.current?.focus()}

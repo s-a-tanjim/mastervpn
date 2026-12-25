@@ -228,7 +228,7 @@ def exact(pipe, size):
 def request(command):
     """The service's answer. OSError: no service is there, or it refuses this program; tokens.Busy: it
     is there and has no end of its pipe free; RuntimeError: it hung up or refused the command."""
-    body = json.dumps({"protocolVersion": 37, "requestId": 19, "command": command}).encode()
+    body = json.dumps({"protocolVersion": 42, "requestId": 19, "command": command}).encode()
     with tokens.owned(tokens.open_when_free(PIPE)) as pipe:
         tokens.write(pipe, struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(pipe, 4))[0]

@@ -1,14 +1,14 @@
 # IKEv2, L2TP, PPTP, SSTP and OpenConnect
 
-One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it.
+One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it. Phones have never reached a server.
 
-| | Linux | Windows | macOS |
-|---|---|---|---|
-| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon |
-| L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
-| PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
-| SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun |
-| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun |
+| | Linux | Windows | macOS | Android | iOS |
+|---|---|---|---|---|---|
+| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon | [Android's client](android.md#ikev2), from Android 14 | – |
+| L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration | – | – |
+| PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun | – | – |
+| SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun | [`crates/sstp`](android.md#sstp) | [`crates/sstp`](ios.md#trust) |
+| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun | – | – |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
@@ -185,7 +185,7 @@ Open: every lab case; GlobalProtect and Fortinet altogether.
 
 ## SSTP client
 
-`crates/sstp` is a sans-IO client for [MS-SSTP] revision 21.0 on the PPP of `crates/pptp`; `crates/service/src/sstp.rs` drives it on Linux and macOS. Its tests run the whole client on loopback against its own server role, without privileges.
+`crates/sstp` is a sans-IO client for [MS-SSTP] revision 21.0 on the PPP of `crates/pptp`; `crates/service/src/sstp.rs` drives it on Linux, macOS and phones. Its tests run the whole client on loopback against its own server role, without privileges.
 
 - **TLS** 1.2 or 1.3 with rustls' default suites, to the pinned address. The certificate must carry the server name entered (a DNS or IP subject alternative name; a common name alone is refused) and allow server use. Revocation is not checked. No session is resumed.
 - **Call.** The HTTPS request must be answered with status 200 (no redirect, no sign-in), then Call Connect with SHA-256; a server that offers only SHA-1 is refused before the sign-in.

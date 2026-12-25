@@ -10,6 +10,9 @@ build = "build.rs"
 # Links the native OpenVPN 3 Core adapter (libmastervpn_openvpn) into the system
 # controller. See build.rs and docs/linux-controller.md.
 openvpn-native = []
+# Builds the phones' controller (src/mobile) on Linux and macOS, for its
+# tests. Android and iOS always build it.
+mobile = ["dep:gotatun", "dep:ipnetwork"]
 
 [dependencies]
 mastervpn-core = { path = "../core" }
@@ -24,19 +27,22 @@ base64 = "0.22"
 ipnet = { version = "2", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+# `all` for the socket mark (Linux) and raw sockets (macOS, PPTP's GRE).
+socket2 = { version = "0.6", features = ["all"] }
 # SSTP, and the PPP client it shares with the macOS PPTP engine; our own
 # sans-IO crates.
 mastervpn-pptp = { path = "../pptp" }
 mastervpn-sstp = { path = "../sstp" }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
-# `all` for the socket mark (Linux) and raw sockets (macOS, PPTP's GRE).
-socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 rtnetlink = "0.24"
 futures-util = "0.3"
 zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+# Only for the feature `mobile`.
+gotatun = { version = "=0.11.0", features = ["device"], optional = true }
+ipnetwork = { version = "0.21", optional = true }
 
 # The Windows service (src/windows, docs/windows.md), declared per target so
 # Linux builds are unchanged.
@@ -83,6 +89,14 @@ core-foundation = "0.10"
 # The caller's code signature, checked against a build-time requirement.
 security-framework = "3"
 
+# The controller inside a phone app (src/mobile). gotatun runs on the TUN the
+# system hands over, so without its own `tun` device support.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+gotatun = { version = "=0.11.0", features = ["device"] }
+ipnetwork = "0.21"
+futures-util = "0.3"
+libc = "0.2"
+
 [target.'cfg(unix)'.dev-dependencies]
 mastervpn-sstp = { path = "../sstp", features = ["test-peer"] }
 
@@ -92,3 +106,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+# The server of the Android smoke test. On a computer gotatun comes with `mobile`.
+[[example]]
+name = "smoke_peer"
+required-features = ["mobile"]

@@ -1,5 +1,5 @@
 //! Endpoint lookup before protection, for profiles that name their server.
-//! Shared by the Windows and macOS controllers; Linux shares only
+//! Shared by the Windows, macOS and phone controllers; Linux shares only
 //! [`ask_servers`]. UNVERIFIED on macOS.
 //!
 //! Runs only when the user approved it for this connection and only while no
@@ -75,7 +75,7 @@ pub async fn resolve(
 
 /// The approved lookup, as `name`, for an OpenVPN remote or proxy: the first
 /// answer the remote's transport family allows, pinned for the session.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, test))]
 pub async fn resolve_remote(
     remote: &mastervpn_core::openvpn::remote::Remote,
     name: &str,
@@ -106,7 +106,7 @@ pub async fn resolve_remote(
 
 /// The approved lookup for an IKEv2, L2TP, PPTP or SSTP server name: the first
 /// answer `accept` allows (all but IKEv2 need IPv4), pinned for the session.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, test))]
 pub async fn resolve_host(
     host: &str,
     accept: impl Fn(IpAddr) -> bool,
@@ -151,6 +151,7 @@ async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Asking this computer's DNS servers directly, under lockdown.
+#[cfg(desktop)]
 mod direct {
     use crate::names::state::DirectServer;
     use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
@@ -252,6 +253,7 @@ mod direct {
         Ok(answers.into_iter().flatten().flatten().take(64).collect())
     }
 }
+#[cfg(desktop)]
 pub(crate) use direct::ask_servers;
 
 /// Reading the hosts file under lockdown, as the system resolver would

@@ -171,11 +171,19 @@ impl Verification {
 pub enum Event {
     Prepared,
     ProtectionArmed,
+    /// Arming failed as a whole: nothing of the guard was ever in force, so the
+    /// attempt ends like a failed preflight. Cleanup still has to confirm it.
+    NotArmed(FailureCode),
     TunnelStarted,
     Verified(Verification),
     Observed(CounterSample),
     StatisticsUnavailable,
     Failed(FailureCode),
+    /// The system's own client, which runs a session without protection of
+    /// ours, lost the server and tries again by itself. Nothing is cleaned up:
+    /// that would stop the client, and what it still blocks would be let out.
+    /// Only `mobile::ikev2` of the controller reports it.
+    Interrupted(FailureCode),
     /// A failed session's guard is not as it should be, and another cleanup
     /// would not put it back.
     GuardDegraded(FailureCode),
@@ -316,6 +324,24 @@ impl ConnectionManager {
             sequence: 1,
             history: History::default(),
         };
+        recovered.snapshot.history = recovered.history.record(&recovered.snapshot);
+        Ok(recovered)
+    }
+
+    /// [`recover`](Self::recover) for a session that the system's own client
+    /// runs, and that never had protection of ours.
+    pub fn recover_unprotected(
+        owner: u32,
+        id: Uuid,
+        profile: ProfileRef,
+    ) -> Result<Self, ControlError> {
+        let mut recovered = Self::recover(owner, id, profile)?;
+        if let Some(session) = &mut recovered.session {
+            session.mode = ProtectionMode::Off;
+        }
+        recovered.snapshot.protection = ProtectionState::Off;
+        // The one entry there is said otherwise.
+        recovered.history = History::default();
         recovered.snapshot.history = recovered.history.record(&recovered.snapshot);
         Ok(recovered)
     }
@@ -472,6 +498,10 @@ impl ConnectionManager {
                 self.changed();
                 Some(self.effect(Action::StartTunnel))
             }
+            (Stage::Arming, Event::NotArmed(code)) => {
+                self.stage = Stage::Preparing;
+                self.fail(code, now)
+            }
             (Stage::Starting, Event::TunnelStarted) => {
                 self.stage = Stage::Verifying;
                 self.changed();
@@ -537,6 +567,17 @@ impl ConnectionManager {
                 self.snapshot.statistics = meter.snapshot();
                 self.changed();
                 None
+            }
+            (Stage::Connected { .. }, Event::Interrupted(code)) => {
+                if mode == ProtectionMode::WhileActive {
+                    return self.fail(code, now);
+                }
+                self.pause_statistics(now);
+                self.stage = Stage::Verifying;
+                self.snapshot.phase = ConnectionPhase::Reconnecting;
+                self.snapshot.failure = Some(code);
+                self.changed();
+                Some(self.effect(Action::VerifyPolicy))
             }
             (
                 Stage::Preparing

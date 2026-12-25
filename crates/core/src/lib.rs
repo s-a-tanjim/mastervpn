@@ -1,5 +1,6 @@
 pub mod app_rules;
 pub mod authentication;
+pub mod auto_connect;
 pub mod config;
 pub mod connection;
 pub mod domain;

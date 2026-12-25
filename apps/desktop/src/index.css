@@ -2,12 +2,19 @@
 @import "tw-animate-css";
 @import "./theme.css";
 @import "./visuals.css";
+@import "./touch.css";
 
 @custom-variant dark (&:is(.dark *));
 
 /* Stock shadcn/ui "neutral" theme. Status colors are the only additions, and
    the dark chart colors are changed. */
 :root {
+  /* What a phone's cutout, status bar and gesture bar cover; 0 elsewhere. */
+  --inset-top: env(safe-area-inset-top, 0px);
+  --inset-right: env(safe-area-inset-right, 0px);
+  --inset-bottom: env(safe-area-inset-bottom, 0px);
+  --inset-left: env(safe-area-inset-left, 0px);
+
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);

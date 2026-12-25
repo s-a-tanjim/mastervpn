@@ -5,6 +5,7 @@ import {
   BLOCKED,
   DIRECT,
   FALLBACK,
+  NETWORK_DNS,
   NO_DNS_ROUTES,
   MAX_APPS,
   MAX_GROUP_TEXT,
@@ -26,6 +27,7 @@ import {
   groupLabel,
   groupSize,
   loadApplied,
+  offersMap,
   loadMap,
   lookedUpThroughTunnel,
   moveRule,
@@ -1793,6 +1795,72 @@ describe("resolver wires", () => {
   });
 });
 
+describe("names on a phone", () => {
+  const work = record("work", "Work");
+  const site = rule("site", "wiki.example.com", TUNNEL);
+  const media = rule("media", "video.test", DIRECT);
+  const net = rule("net", "10.8.0.0/16", TUNNEL);
+  const onPhone = (map: RoutingMap, features = ALL_FEATURES) =>
+    connectRouting(map, work, features, true);
+
+  it("go into the tunnel, looked up by the VPN unless wired otherwise", () => {
+    const map: RoutingMap = { fallback: DIRECT, rules: [site, net, media] };
+    expect(onPhone(map)?.domains).toMatchObject({
+      tunnel: ["wiki.example.com"],
+      direct: ["video.test"],
+    });
+    // The VPN's DNS is what a phone uses without a wire, too.
+    const inside: RoutingMap = { fallback: DIRECT, rules: [site, net] };
+    const vpnDns = withLookup(inside, FALLBACK, TUNNEL);
+    for (const own of [map, vpnDns])
+      expect(onPhone(own)).not.toHaveProperty("lookups");
+    const plain = { split: false, blockAppDns: false, servers: [] };
+    const dns = { ...plain, ...NO_DNS_ROUTES };
+    expect(appliedLookups(dns, ALL_FEATURES, true)).toEqual({});
+    expect(appliedLookups(dns, ALL_FEATURES).lookups?.split).toBe(false);
+    // Blocking a name turns nothing else on.
+    const blocked = withLookup(map, "media", BLOCKED);
+    expect(onPhone(blocked)?.lookups).toMatchObject({
+      split: false,
+      fallback: null,
+    });
+    expect(connectRouting(blocked, work, ALL_FEATURES)?.lookups?.split).toBe(
+      true,
+    );
+    for (const target of [FALLBACK, "media"])
+      expect(
+        onPhone(withLookup(map, target, NETWORK_DNS))?.lookups?.split,
+        target,
+      ).toBe(true);
+  });
+
+  it("do not leave a tunnel that takes the rest", () => {
+    const refused = {
+      destinations: null,
+      domains: null,
+      unsupported: "directNames",
+    };
+    const full: RoutingMap = { fallback: TUNNEL, rules: [media] };
+    const halves = rule("all", "0.0.0.0/1, 128.0.0.0/1", TUNNEL);
+    const family = rule("six", "::/0", TUNNEL);
+    for (const map of [
+      full,
+      { fallback: DIRECT, rules: [media, halves] },
+      { fallback: DIRECT, rules: [media, family] },
+    ]) {
+      expect(onPhone(map)).toEqual(refused);
+      expect(offersMap(onPhone(map))).toBe(false);
+      // A desktop changes its routes as it learns addresses.
+      expect(connectRouting(map, work, ALL_FEATURES)?.domains).not.toBeNull();
+    }
+    expect(onPhone({ ...full, rules: [site] })?.domains?.tunnel).toEqual([
+      "wiki.example.com",
+    ]);
+    // Without name rules, as on iOS, that comes first.
+    expect(onPhone(full, ["appRules"])?.unsupported).toBe("nameRules");
+  });
+});
+
 describe("apps set apart", () => {
   beforeEach(() => {
     const items = new Map<string, string>();
@@ -1836,6 +1904,80 @@ describe("apps set apart", () => {
       destinations: null,
       domains: null,
       unsupported: "appRules",
+    });
+  });
+
+  describe("on a phone", () => {
+    const onPhone = (map: RoutingMap, features = ALL_FEATURES) =>
+      connectRouting(map, record("work", "Work"), features, true);
+    const alone = withApps({ fallback: DIRECT, rules: [] }, [browser]);
+    const own = { destinations: null, domains: null };
+
+    it("are named, as its system goes by them", () => {
+      expect(onPhone(full)).toEqual({ ...sent(full), apps: [browser.id] });
+      expect(sent(full)).not.toHaveProperty("apps");
+      const applied = { session: "session", ...onPhone(full)! };
+      storeApplied(applied);
+      expect(loadApplied()).toEqual(applied);
+      const other = withApps(full, [{ ...browser, id: "org.example.other" }]);
+      expect(sameRouting(applied, onPhone(other)!)).toBe(false);
+    });
+
+    it("alone take the whole VPN, without a destination", () => {
+      const routing = onPhone(alone);
+      expect(routing).toEqual({
+        ...own,
+        appRules: "tunnelOnly",
+        apps: [browser.id],
+      });
+      expect(offersMap(routing)).toBe(true);
+      expect(checkMap(alone, [record("work", "Work")], {}, true)).toMatchObject(
+        { valid: true, issues: [] },
+      );
+      // Elsewhere nothing would be wired to the tunnel.
+      expect(sent(alone)).toBeNull();
+      expect(checkMap(alone, [record("work", "Work")]).valid).toBe(false);
+    });
+
+    it("leave no destination for everything else", () => {
+      expect(onPhone(split)).toEqual(own);
+      expect(offersMap(onPhone(split))).toBe(false);
+      const { issues, valid } = checkMap(
+        split,
+        [record("work", "Work")],
+        {},
+        true,
+      );
+      expect(valid).toBe(false);
+      expect(issues).toContainEqual({
+        target: "lab",
+        message: "Only the apps use the VPN. Wire this to Direct.",
+        blocking: true,
+      });
+    });
+
+    it("keep the VPN's DNS", () => {
+      const wired = (resolver: string) =>
+        checkMap(
+          withLookup(alone, FALLBACK, resolver),
+          [record("work", "Work")],
+          {},
+          true,
+        );
+      expect(wired(TUNNEL).valid).toBe(true);
+      const { issues, valid } = wired(NETWORK_DNS);
+      expect(valid).toBe(false);
+      expect(issues).toMatchObject([
+        {
+          target: FALLBACK,
+          message: "Only the apps use the VPN, and its DNS.",
+          fix: { kind: "followTraffic" },
+        },
+      ]);
+    });
+
+    it("need a system that can tell them apart", () => {
+      expect(onPhone(alone, [])).toEqual({ ...own, unsupported: "appRules" });
     });
   });
 

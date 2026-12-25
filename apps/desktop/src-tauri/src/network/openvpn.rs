@@ -158,7 +158,7 @@ pub(crate) async fn connect(
     connect_using(state, id, input, &SystemController).await
 }
 
-async fn connect_using(
+pub(super) async fn connect_using(
     state: SharedState,
     id: String,
     input: OpenVpnConnectInput,
@@ -181,7 +181,7 @@ async fn connect_using(
         && ((!profile.requires_password() && !proxy_password)
             || record.storage != StorageMode::Keychain)
     {
-        return Err("Keep this profile in your system keychain to remember its password.".into());
+        return Err(crate::store::NOT_KEPT.into());
     }
     // Read only when it matters: to fill a blank password or to forget it.
     let saved = if profile.requires_password()
@@ -274,7 +274,10 @@ async fn connect_using(
             input.password.clone(),
         );
         access(state.clone(), move |state| {
-            state.profiles.remember_login(&id, &username, &password)
+            state.profiles.remember_login(&id, &username, &password)?;
+            #[cfg(any(mobile, test))]
+            automatic::new_login(&mut state.profiles, &id);
+            Ok(())
         })
         .await?;
     } else if !input.remember_credentials && saved.is_some() {
@@ -292,7 +295,10 @@ async fn connect_using(
         access(state, move |state| {
             state
                 .profiles
-                .remember_proxy_login(&id, &endpoint, &username, &password)
+                .remember_proxy_login(&id, &endpoint, &username, &password)?;
+            #[cfg(any(mobile, test))]
+            automatic::new_login(&mut state.profiles, &id);
+            Ok(())
         })
         .await?;
     } else if !input.remember_credentials && saved_proxy.is_some() {
@@ -318,6 +324,7 @@ async fn connect_using(
                 allow_lan: input.allow_lan,
                 other_vpns: input.other_vpns,
                 app_rules: input.app_rules,
+                apps: input.apps,
                 destinations: routes
                     .destinations()
                     .iter()

@@ -596,6 +596,88 @@ fn off_is_never_accepted_as_retained_protection_after_arming_or_a_protected_retr
 }
 
 #[test]
+fn a_guard_that_never_came_up_fails_the_attempt_and_leaves_nothing_to_restore() {
+    // What cleanup finds decides, not the report alone.
+    for (resources_removed, protection, clean) in [
+        (true, ProtectionState::Off, true),
+        (false, ProtectionState::Off, false),
+        (true, ProtectionState::Degraded, false),
+    ] {
+        let mut network = FakeNetwork::new();
+        let prepare = network.begin(ProtectionMode::WhileActive);
+        let arm = network.complete(prepare).unwrap();
+        let cleanup = network
+            .manager
+            .report(
+                arm.attempt,
+                Event::NotArmed(FailureCode::ProtectionLost),
+                network.now,
+            )
+            .unwrap();
+        network.manager.report(
+            cleanup.attempt,
+            Event::Reconciled {
+                resources_removed,
+                protection,
+            },
+            network.now,
+        );
+        let snapshot = network.manager.snapshot();
+        assert_eq!(snapshot.phase, ConnectionPhase::Failed);
+        assert_eq!(snapshot.cleanup_required, !clean);
+        assert_eq!(
+            snapshot.failure,
+            Some(if clean {
+                FailureCode::ProtectionLost
+            } else {
+                FailureCode::CleanupIncomplete
+            })
+        );
+        // As after any failure: Disconnect clears it, then Connect starts anew.
+        let mode = ProtectionMode::WhileActive;
+        let again = network.manager.connect(OWNER, profile(), mode);
+        assert_eq!(again, Err(ControlError::RecoveryRequired));
+        let cleanup = network.disconnect();
+        assert!(network.complete(cleanup).is_none());
+        let again = network.manager.connect(OWNER, profile(), mode);
+        assert!(again.unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_guard_that_was_up_before_is_not_excused_by_a_failed_arming() {
+    let mut network = FakeNetwork::new();
+    let initial = network.begin(ProtectionMode::WhileActive);
+    let attempt = network.finish_setup(initial);
+    let cleanup = network
+        .manager
+        .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+        .unwrap();
+    let waiting = network.complete(cleanup).unwrap();
+    let prepare = network.complete(waiting).unwrap();
+    let arm = network.complete(prepare).unwrap();
+    let cleanup = network
+        .manager
+        .report(
+            arm.attempt,
+            Event::NotArmed(FailureCode::ProtectionLost),
+            network.now,
+        )
+        .unwrap();
+    network.manager.report(
+        cleanup.attempt,
+        Event::Reconciled {
+            resources_removed: true,
+            protection: ProtectionState::Off,
+        },
+        network.now,
+    );
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.failure, Some(FailureCode::CleanupIncomplete));
+    assert!(snapshot.cleanup_required);
+}
+
+#[test]
 fn preflight_cleanup_still_requires_resource_removal_and_retains_any_committed_guard() {
     for (resources_removed, protection) in [
         (false, ProtectionState::Off),
@@ -1111,4 +1193,126 @@ fn out_of_order_callbacks_cannot_skip_preparation_protection_or_verification() {
         }
     }
     assert_eq!(network.manager.snapshot().phase, ConnectionPhase::Connected);
+}
+
+/// A session of the system's own client, without protection of ours.
+#[test]
+fn an_interruption_waits_for_the_systems_client_without_stopping_it() {
+    let mut network = FakeNetwork::new();
+    let prepare = network.begin(ProtectionMode::Off);
+    let attempt = network.finish_setup(prepare);
+    let verify = network
+        .manager
+        .report(
+            attempt,
+            Event::Interrupted(FailureCode::PeerUnreachable),
+            network.now,
+        )
+        .unwrap();
+    // The same attempt goes on: no cleanup, which would stop the client.
+    assert_eq!(verify.attempt, attempt);
+    assert_eq!(verify.action, Action::VerifyPolicy);
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.phase, ConnectionPhase::Reconnecting);
+    assert_eq!(snapshot.failure, Some(FailureCode::PeerUnreachable));
+    assert_eq!(snapshot.protection, ProtectionState::Off);
+    assert_eq!(snapshot.retry_count, 0);
+
+    network.manager.report(
+        attempt,
+        Event::Verified(verified(ProtectionState::Off)),
+        network.now,
+    );
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.phase, ConnectionPhase::Connected);
+    assert_eq!(snapshot.failure, None);
+
+    network.manager.report(
+        attempt,
+        Event::Interrupted(FailureCode::Transport),
+        network.now,
+    );
+    // The client gave up.
+    let cleanup = network
+        .manager
+        .report(
+            attempt,
+            Event::Failed(FailureCode::AuthenticationRejected),
+            network.now,
+        )
+        .unwrap();
+    assert_eq!(
+        cleanup.action,
+        Action::CancelAndReconcile {
+            release_protection: true
+        }
+    );
+}
+
+/// No desktop adapter reports an interruption; one that did would lose nothing
+/// of its protection.
+#[test]
+fn an_interruption_of_a_protected_session_is_a_failure() {
+    let after = |event: Event| {
+        let mut network = FakeNetwork::new();
+        let prepare = network.begin(ProtectionMode::WhileActive);
+        let attempt = network.finish_setup(prepare);
+        let action = network
+            .manager
+            .report(attempt, event, network.now)
+            .unwrap()
+            .action;
+        let snapshot = network.manager.snapshot();
+        assert_eq!(snapshot.protection, ProtectionState::Degraded);
+        (action, snapshot.phase, snapshot.failure)
+    };
+    for code in [
+        FailureCode::Transport,
+        FailureCode::AuthenticationRejected,
+        FailureCode::PolicyVerificationFailed,
+    ] {
+        assert_eq!(after(Event::Interrupted(code)), after(Event::Failed(code)));
+    }
+}
+
+#[test]
+fn an_interruption_means_nothing_before_a_connection() {
+    let mut network = FakeNetwork::new();
+    let prepare = network.begin(ProtectionMode::Off);
+    let before = network.manager.snapshot();
+    let effect = network.manager.report(
+        prepare.attempt,
+        Event::Interrupted(FailureCode::Transport),
+        network.now,
+    );
+    assert!(effect.is_none());
+    assert_eq!(network.manager.snapshot(), before);
+}
+
+#[test]
+fn a_recovered_session_without_protection_claims_none() {
+    let profile = ProfileRef::new(&Uuid::new_v4().to_string(), 2).unwrap();
+    let id = Uuid::new_v4();
+    let mut manager = ConnectionManager::recover_unprotected(OWNER, id, profile.clone()).unwrap();
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.history.events.len(), 1);
+    assert_eq!(snapshot.history.events[0].protection, ProtectionState::Off);
+    assert_eq!(snapshot.phase, ConnectionPhase::Failed);
+    assert_eq!(snapshot.protection, ProtectionState::Off);
+    assert_eq!(snapshot.failure, Some(FailureCode::CleanupIncomplete));
+    assert!(snapshot.cleanup_required);
+    assert_eq!(
+        manager.connect(OWNER, profile, ProtectionMode::Off),
+        Err(ControlError::RecoveryRequired)
+    );
+    let cleanup = manager.disconnect(OWNER, &id.to_string()).unwrap().unwrap();
+    manager.report(
+        cleanup.attempt,
+        Event::Reconciled {
+            resources_removed: true,
+            protection: ProtectionState::Off,
+        },
+        Instant::now(),
+    );
+    assert_eq!(manager.snapshot().phase, ConnectionPhase::Disconnected);
 }

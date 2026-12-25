@@ -1,4 +1,6 @@
 use super::{SharedState, access, controller_status};
+#[cfg(any(target_os = "android", test))]
+use mastervpn_core::model::{ProfileRecord, Protocol};
 use mastervpn_core::{
     connection::{ProfileRef, model::ConnectionPhase},
     domain::{DomainPattern, DomainRules},
@@ -7,21 +9,25 @@ use mastervpn_core::{
 };
 use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
+#[cfg(any(target_os = "android", test))]
+use std::time::Duration;
 use uuid::Uuid;
 pub(super) mod authentication;
+#[cfg(any(mobile, test))]
+pub(super) mod automatic;
 pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
 pub(super) mod web_sign_in;
 
 pub(super) const ENABLED: bool = cfg!(all(
-    any(target_os = "linux", target_os = "macos", windows),
+    any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ));
 
 const DISABLED: &str = "VPN controls are disabled in this build.";
 
-trait ControllerClient: Sync {
+pub(super) trait ControllerClient: Sync {
     fn request(
         &self,
         command: Command,
@@ -47,7 +53,20 @@ trait ControllerClient: Sync {
 struct SystemController;
 impl ControllerClient for SystemController {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
-        mastervpn_ipc::client::request(command).await
+        #[cfg(mobile)]
+        if needs_consent(&command) && !tauri_plugin_mastervpn::ask_to_connect().await {
+            return Err(ClientError::PermissionDenied);
+        }
+        #[cfg(mobile)]
+        let connects = needs_consent(&command);
+        let answer = mastervpn_ipc::client::request(command).await;
+        #[cfg(mobile)]
+        if connects {
+            crate::controller_watch::wake();
+            #[cfg(target_os = "android")]
+            mastervpn_mobile::android::system_start::wake();
+        }
+        answer
     }
     async fn authentication(
         &self,
@@ -63,6 +82,18 @@ impl ControllerClient for SystemController {
     ) -> Result<zeroize::Zeroizing<String>, ClientError> {
         mastervpn_ipc::client::open_sign_in(session, host, approve).await
     }
+}
+
+/// A phone's system asks its user before an app sets up a VPN. Only the window
+/// can show the question, so it comes before the command.
+#[cfg(mobile)]
+fn needs_consent(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Connect { .. }
+            | Command::ConnectOpenVpn { .. }
+            | Command::ConnectRemoteAccess { .. }
+    )
 }
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
@@ -175,7 +206,7 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
-    let (destinations, domains, dns, other_vpns, app_rules) = input
+    let (destinations, domains, dns, other_vpns, app_rules, apps) = input
         .map(|input| {
             (
                 input.destinations,
@@ -183,6 +214,7 @@ async fn connect_with_input(
                 input.dns,
                 input.other_vpns,
                 input.app_rules,
+                input.apps,
             )
         })
         .unwrap_or_default();
@@ -223,6 +255,7 @@ async fn connect_with_input(
             allow_lan,
             other_vpns,
             app_rules,
+            apps,
             domains,
             dns,
         })
@@ -291,6 +324,58 @@ async fn disconnect_using(
     result
         .map(|status| controller_status(Ok(status)))
         .map_err(|error| error.to_string())
+}
+
+/// Longer than the controller waits for the system to end a session.
+#[cfg(any(target_os = "android", test))]
+const SYSTEM_SESSION_END: Duration = Duration::from_secs(15);
+
+/// Ends the session of a profile that is about to be deleted if the phone's
+/// system runs it, and waits until it is gone: the system holds its sign-in as
+/// long. An error keeps the profile, whose session can be disconnected again.
+#[cfg(any(target_os = "android", test))]
+async fn end_system_session(
+    record: &ProfileRecord,
+    client: &impl ControllerClient,
+) -> Result<(), String> {
+    if record.summary.protocol != Protocol::IKEv2 {
+        return Ok(());
+    }
+    let status = available(client).await?;
+    let Some(session) = status.connection.session else {
+        return Ok(());
+    };
+    if session.profile_id != record.id {
+        return Ok(());
+    }
+    // It answers once the session is to end, before the system was told.
+    disconnect_using(session.id.clone(), client).await?;
+    let gone = async {
+        loop {
+            let connection = available(client).await?.connection;
+            if connection.session.is_none_or(|left| left.id != session.id) {
+                return Ok(());
+            }
+            if connection.phase == ConnectionPhase::Failed {
+                return Err(STILL_RUNS.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(SYSTEM_SESSION_END, gone)
+        .await
+        .unwrap_or_else(|_| Err(STILL_RUNS.into()))
+}
+
+#[cfg(any(target_os = "android", test))]
+const STILL_RUNS: &str =
+    "Android still runs this connection. Disconnect it, then delete the profile.";
+
+#[cfg(target_os = "android")]
+pub(super) async fn forget_system_session(state: &SharedState, id: &str) -> Result<(), String> {
+    let id = id.to_owned();
+    let record = access(state.clone(), move |state| state.profiles.record(&id)).await?;
+    end_system_session(&record, &SystemController).await
 }
 
 #[cfg(test)]

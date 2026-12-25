@@ -208,11 +208,14 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['env']['CARGO_NET_OFFLINE'], 'true')
         self.assertNotIn('shell', run.call_args.kwargs)
 
+    def copy_openvpn_pin(self, directory):
+        directory.mkdir(parents=True)
+        for filename in ('source-license.json', 'CMakeLists.txt', 'core_overlay.cmake'):
+            (directory / filename).write_bytes((inventory.ROOT / 'experiments/openvpn' / filename).read_bytes())
+
     def test_openvpn_records_the_pinned_archive_and_refuses_unreviewed_drift(self):
         experiment = self.root / 'experiments/openvpn'
-        experiment.mkdir(parents=True)
-        for filename in ('source-license.json', 'CMakeLists.txt', 'core_overlay.cmake'):
-            (experiment / filename).write_bytes((inventory.ROOT / 'experiments/openvpn' / filename).read_bytes())
+        self.copy_openvpn_pin(experiment)
         bom = self.bom()
         inventory.add_openvpn(bom, self.root)
         inventory.validate_graph(bom)
@@ -225,6 +228,22 @@ class InventoryTests(unittest.TestCase):
                 (experiment / 'source-license.json').write_text(json.dumps({**pin, field: value}))
                 with self.assertRaisesRegex(ValueError, 'pin'):
                     inventory.add_openvpn(self.bom(), self.root)
+
+    def test_a_phone_app_lists_the_engine_and_the_libraries_inside_it(self):
+        self.copy_openvpn_pin(self.root / 'experiments/openvpn')
+        script = self.root / 'packaging/mobile/build-openvpn.sh'
+        script.parent.mkdir(parents=True)
+        source = (inventory.ROOT / 'packaging/mobile/build-openvpn.sh').read_text()
+        script.write_text(source)
+        bom = self.bom()
+        inventory.add_phone_engine(bom, self.root)
+        inventory.validate_graph(bom)
+        core = next(p for p in bom['components'] if p['name'] == 'openvpn3')
+        inside = next(edge for edge in bom['dependencies'] if edge['ref'] == core['bom-ref'])['dependsOn']
+        self.assertEqual([ref.split(':')[-1].split('@')[0] for ref in inside], ['openssl', 'lz4', 'asio'])
+        script.write_text(source.replace('vcpkg_commit=', 'commit='))
+        with self.assertRaisesRegex(ValueError, 'pin'):
+            inventory.add_phone_engine(self.bom(), self.root)
 
 
 if __name__ == '__main__':

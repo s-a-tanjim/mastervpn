@@ -50,6 +50,7 @@ static void check_socket_gate() {
     static_assert(offsetof(mvp_transport_offer, socket_cookie) == 48);
     static_assert(offsetof(mvp_transport_offer, namespace_inode) == 64);
     const mvp_transport_target target{{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
+#ifndef MVP_OVPN_PHONE
     LinuxTransportSocket::Facts facts;
     facts.domain = AF_INET; facts.type = SOCK_DGRAM; facts.protocol = IPPROTO_UDP;
     facts.cookie = 5; facts.device = 6; facts.inode = 7;
@@ -72,6 +73,7 @@ static void check_socket_gate() {
         }
         CHECK(!LinuxTransportSocket::matches(bad, target));
     }
+#endif
     int pipes[2]; CHECK(::pipe2(pipes, O_CLOEXEC) == 0);
     openvpn::ScopedFD reader(pipes[0]), writer(pipes[1]);
     // Ordinary inspection never accepts the test fixture as a socket.

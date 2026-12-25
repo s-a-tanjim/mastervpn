@@ -1,0 +1,13 @@
+{
+  "state": "connected",
+  "alwaysOn": false,
+  "event": { "kind": "network", "code": 2, "recoverable": true },
+  "network": {
+    "addresses": ["198.51.100.7/32"],
+    "routes": [
+      { "network": "0.0.0.0/0", "carried": true },
+      { "network": "::/0", "carried": false }
+    ],
+    "dnsServers": ["10.8.0.1"]
+  }
+}

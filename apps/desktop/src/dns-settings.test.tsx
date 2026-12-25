@@ -62,6 +62,16 @@ describe("DNS settings", () => {
     });
   });
 
+  it("leaves both to the user on a phone", () => {
+    const settings = loadDns(true);
+    expect(settings).toEqual({ ...DEFAULT_DNS, blockAppDns: false });
+    // Any stored value was the user's own choice.
+    expect(storeDns({ ...settings, blockAppDns: true })).toBe(true);
+    expect(loadDns(true).blockAppDns).toBe(true);
+    items.set("mastervpn-routing-dns", "not json");
+    expect(loadDns(true).blockAppDns).toBe(false);
+  });
+
   it("stores beside the routing map and ignores what it cannot read", () => {
     const settings = withServers({ ...DEFAULT_DNS, blockAppDns: false }, "o", [
       "10.8.0.1",

@@ -46,7 +46,7 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 16);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 17);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);
@@ -135,7 +135,26 @@ int main(int argc, char **argv) {
     // Each platform has exactly one socket and one TUN approval path.
     mvp_wintun_io no_session; memset(&no_session, 0, sizeof(no_session));
     no_session.size = sizeof(no_session);
-#if defined(_WIN32)
+    int32_t lent = 0;
+    CHECK(mvp_ovpn_transport_lend(client, 1, NULL) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_lend(client, 0, &lent) == MVP_INVALID_ARGUMENT && lent == -1);
+    CHECK(mvp_ovpn_transport_approve_protected(client, 0) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_tun_approve_packets(client, 1, -1) == MVP_INVALID_ARGUMENT);
+#if defined(MVP_OVPN_PHONE)
+    const int phone_result = MVP_INVALID_STATE;
+#else
+    const int phone_result = MVP_UNSUPPORTED;
+#endif
+    lent = 0;
+    CHECK(mvp_ovpn_transport_lend(client, 1, &lent) == phone_result && lent == -1);
+    CHECK(mvp_ovpn_transport_approve_protected(client, 1) == phone_result);
+    CHECK(mvp_ovpn_tun_approve_packets(client, 1, 0) == phone_result);
+#if defined(MVP_OVPN_PHONE)
+    CHECK(mvp_ovpn_transport_approve(client, 1, 1) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_tun_approve(client, 1, 0) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_UNSUPPORTED);
+#elif defined(_WIN32)
     CHECK(mvp_ovpn_transport_approve(client, 1, 1) == MVP_UNSUPPORTED);
     CHECK(mvp_ovpn_transport_approve_interface(client, 1, 0) == MVP_INVALID_ARGUMENT);
     CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_INVALID_STATE);

@@ -29,7 +29,7 @@ jobs:
     steps:
       - name: Free runner disk space
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -46,6 +46,81 @@ jobs:
       - run: npm run format:check
       - run: cargo fmt --all -- --check
       - run: npm run build
+      # The packages of the phones' OpenVPN engine, as in `windows-packages`: vcpkg
+      # builds them again when anything that made them changed. The
+      # engine itself is built each time.
+      - name: Prepare the vcpkg binary cache for the phones' engine
+        if: runner.os != 'Windows'
+        id: vcpkg
+        run: |
+          mkdir -p "$RUNNER_TEMP/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$RUNNER_TEMP/vcpkg-archives" >> "$GITHUB_ENV"
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os != 'Windows'
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-phone-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/mobile/build-openvpn.sh', 'packaging/mobile/triplets/*') }}
+          restore-keys: vcpkg-phone-${{ steps.vcpkg.outputs.image }}-
+      # The commands of docs/android.md. Lint and tests cover the plugin's
+      # Kotlin; nothing here runs on a device.
+      - name: Install the Android SDK parts and Rust target
+        if: runner.os == 'Linux'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "ndk;$ANDROID_NDK_VERSION" > /dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+          ndk="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$tools/aarch64-linux-android29-clang"
+          {
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "NDK_HOME=$ndk"
+            echo "CC_aarch64_linux_android=$tools/aarch64-linux-android29-clang"
+            echo "CXX_aarch64_linux_android=$tools/aarch64-linux-android29-clang++"
+            echo "AR_aarch64_linux_android=$tools/llvm-ar"
+          } >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+        env:
+          ANDROID_NDK_VERSION: 29.0.14206865
+      - name: Build the OpenVPN engine for Android
+        if: runner.os == 'Linux'
+        run: packaging/mobile/build-openvpn.sh android-arm64
+      # Without the engine too: the app then says that it has no OpenVPN.
+      - name: Check the Rust code for Android
+        if: runner.os == 'Linux'
+        run: |
+          for features in "" mastervpn-desktop/openvpn-native; do
+            cargo clippy -p mastervpn-desktop -p mastervpn-mobile -p tauri-plugin-mastervpn \
+              -p mastervpn-service -p mastervpn-ipc --features "$features" \
+              --target aarch64-linux-android --locked -- -D warnings
+          done
+      - name: Build the Android debug APK, test and lint its Kotlin
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: |
+          ../../scripts/android/build.sh --debug --apk --target aarch64
+          library=../../target/aarch64-linux-android/debug/libmastervpn_desktop.so
+          tools=$(echo "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+          exports=$("$tools/llvm-nm" --dynamic --defined-only --format=just-symbols "$library")
+          needed=$("$tools/llvm-readelf" --dynamic "$library" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          # Nothing of the engine's, for other libraries of the process to meet
+          # or to replace, and nothing that would have to ship beside it.
+          [[ -n $exports && -n $needed ]]
+          if grep -vE '^(Java_|JNI_)' <<< "$exports" || grep -vxE 'lib(android|dl|log|m|c)\.so' <<< "$needed"; then
+            echo "::error::The app's library exports or needs more than it should."
+            exit 1
+          fi
+          cd src-tauri/gen/android
+          ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
+      - name: Free the disk space of the Android build
+        if: runner.os == 'Linux'
+        # The build leaves a Gradle daemon that still writes to ~/.gradle. What
+        # stays behind only costs space, so it does not fail the job.
+        run: |
+          (cd apps/desktop/src-tauri/gen/android && ./gradlew --stop) || true
+          sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android target/openvpn-mobile apps/desktop/src-tauri/gen/android ||
+            echo "::warning::Not all of the Android build could be removed."
       - run: npm run types:check
       - run: npm test
       # The desktop crate's lib unit-test executable cannot load on Windows
@@ -58,6 +133,49 @@ jobs:
           cargo test --workspace --locked --exclude mastervpn-desktop
           cargo test -p mastervpn-desktop --test acl --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The commands of docs/ios.md. A simulator has no packet tunnel, so this
+      # shows that the app and its extension build, not that they connect.
+      - name: Check the Rust code for iOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo clippy -p mastervpn-desktop -p mastervpn-mobile -p tauri-plugin-mastervpn \
+              -p mastervpn-service -p mastervpn-ipc --target "$target" --locked -- -D warnings
+          done
+      - name: Test the Swift that the iOS tunnel extension shares with no system
+        if: runner.os == 'macOS'
+        run: swift test --package-path native/ios
+      - name: Build the OpenVPN engine for the iOS simulator
+        if: runner.os == 'macOS'
+        run: packaging/mobile/build-openvpn.sh ios-sim
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() && runner.os == 'macOS' }}
+        with:
+          name: openvpn-ios-build-logs
+          path: target/openvpn-mobile/vcpkg/buildtrees/*/*.log
+          if-no-files-found: ignore
+      - name: Build the controller library of the iOS tunnel extension
+        if: runner.os == 'macOS'
+        run: cargo build -p mastervpn-mobile --lib --features openvpn-native --target aarch64-apple-ios-sim --locked
+      - name: Generate the Xcode project with the tunnel extension
+        if: runner.os == 'macOS'
+        run: |
+          (cd apps/desktop && npx tauri ios init --ci)
+          native/ios/add-extension.sh
+      # Tauri runs xcodebuild: the app target's build script asks the Tauri
+      # command that started it for its options.
+      - name: Build the unsigned iOS app and tunnel extension for the simulator
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          XCODE_XCCONFIG_FILE: ${{ github.workspace }}/native/ios/unsigned.xcconfig
+        run: npx tauri ios build --debug --target aarch64-sim --features openvpn-native --ci
+      # The Rust cache takes all of target/ and restores only a part of what is
+      # not cargo's.
+      - name: Keep the iOS engine out of the Rust cache
+        if: runner.os == 'macOS'
+        run: rm -rf target/openvpn-mobile
       - name: Check offline dependency inventories
         if: runner.os == 'Linux'
         run: |
@@ -94,11 +212,13 @@ jobs:
                               executables[0], "--ignored", "--exact", test],
                              check=True, timeout=30)
           PY
-      - name: Check opt-in Linux desktop controls
+      # The workspace's tests above have the service as desktops ship it, without
+      # its feature `mobile`; `phone-controller` turns that on.
+      - name: Check the phones' controller and opt-in Linux desktop controls
         if: runner.os == 'Linux'
         run: |
-          cargo test -p mastervpn-desktop --features linux-lab --locked
-          cargo clippy -p mastervpn-desktop --all-targets --features linux-lab --locked -- -D warnings
+          cargo test -p mastervpn-service -p mastervpn-desktop --features linux-lab,phone-controller --locked
+          cargo clippy -p mastervpn-service -p mastervpn-desktop --all-targets --features linux-lab,phone-controller --locked -- -D warnings
       # Root's lab scripts refuse a computer that does not say it is a virtual
       # machine (scripts/linux/lab_machine.py). A hosted runner is thrown away
       # whatever it says.
@@ -118,7 +238,12 @@ jobs:
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" python3 scripts/linux/build_controller_package.py target/release/mastervpn-service target/packages/mastervpn-controller-dev.deb
       - name: Test browser preview and desktop UI contracts
         if: runner.os == 'Linux'
-        run: npm run test:e2e
+        # The Android smoke test's own tests need the browser, the built window and
+        # the example smoke_peer, which the steps above leave.
+        run: |
+          npm run test:e2e
+          python3 scripts/android/test_smoke.py
+          python3 scripts/android/test_webview.py
       - name: Audit production JavaScript dependencies
         run: npm audit --omit=dev --audit-level=high
       # Accepted advisories: .cargo/audit.toml. The Rust cache keeps the program.
@@ -273,6 +398,20 @@ jobs:
           ctest --test-dir target/openvpn --output-on-failure
           cargo fmt --manifest-path experiments/openvpn/Cargo.toml -- --check
           cargo clippy --manifest-path experiments/openvpn/Cargo.toml --all-targets --locked -- -D warnings
+      # The library that the phone apps are linked with, built for this computer.
+      - name: Test the phones' OpenVPN engine and connect it to a real server
+        timeout-minutes: 20
+        env:
+          MASTERVPN_OPENVPN_LIB_DIR_x86_64_unknown_linux_gnu: ${{ github.workspace }}/target/openvpn-phone
+        run: |
+          cmake -S experiments/openvpn -B target/openvpn-phone -DMVP_OVPN_PHONE=ON -DCMAKE_BUILD_TYPE=Debug \
+            -DOPENVPN3_SOURCE_DIR="$PWD/target/openvpn/_deps/openvpn3-src"
+          cmake --build target/openvpn-phone --parallel 2 \
+            --target mastervpn_openvpn openvpn_abi_test openvpn_lifecycle_test openvpn_tun_test
+          ctest --test-dir target/openvpn-phone --output-on-failure -R 'openvpn_(abi|lifecycle|tun)$'
+          tests=$(cargo test -p mastervpn-service --features mobile --lib --no-run --locked --message-format=json |
+            python3 -c 'import json, sys; print(*filter(None, (json.loads(line).get("executable") for line in sys.stdin)))')
+          sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes /bin/bash scripts/linux/openvpn-phone-smoke.sh "$tests"
       - name: Build and package the networking controller with native OpenVPN
         env:
           MASTERVPN_OPENVPN_LIB_DIR: ${{ github.workspace }}/target/openvpn

@@ -851,39 +851,11 @@ fn a_profile_cut_short_by_the_keyring_is_damaged_and_left_as_it_is() {
     ));
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_vault_holds_large_profiles_bound_to_their_slot() {
-    let vault = std::env::temp_dir().join(format!("mastervpn-vault-test-{}", Uuid::new_v4()));
-    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
-    // Over Credential Manager's 2560-byte limit, like an .ovpn with inline certificates.
-    let secret = "client\n".repeat(12 * 1024 / 7);
-    windows_vault::save(&vault, &a, &secret).unwrap();
-    assert_eq!(
-        windows_vault::load(&vault, &a).unwrap().unwrap().as_str(),
-        secret
-    );
-    assert!(windows_vault::load(&vault, &b).unwrap().is_none());
-
-    // A blob moved to another slot does not decrypt.
-    std::fs::copy(
-        vault.join(format!("{a}.bin")),
-        vault.join(format!("{b}.bin")),
-    )
-    .unwrap();
-    assert!(windows_vault::load(&vault, &b).is_err());
-
-    windows_vault::delete(&vault, &a).unwrap();
-    windows_vault::delete(&vault, &a).unwrap();
-    assert!(windows_vault::load(&vault, &a).unwrap().is_none());
-    assert!(windows_vault::load(&vault, "../escape").is_err());
-    std::fs::remove_dir_all(&vault).unwrap();
-}
-
 /// Uses the real Credential Manager, under ids of its own.
 #[cfg(windows)]
 #[test]
 fn windows_logins_of_any_script_fit_wherever_they_fitted_as_utf16() {
+    use super::keychain::{read_login, write_login};
     let id = Uuid::new_v4().to_string();
     let entry = keyring::Entry::new(LOGINS, &id).unwrap();
     // 1280 UTF-16 units are the 2560 bytes a credential holds.

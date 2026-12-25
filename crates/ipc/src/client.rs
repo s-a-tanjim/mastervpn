@@ -1,31 +1,27 @@
-use crate::{Command, ControllerStatus, HostNetworkRequest, Reply};
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use crate::{ErrorCode, PROTOCOL_VERSION, Response};
+use crate::{
+    Command, ControllerStatus, ErrorCode, HostNetworkRequest, PROTOCOL_VERSION, Reply, Response,
+};
 use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 use std::time::Duration;
 use thiserror::Error;
 
+mod words;
+
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error(
-        "The VPN controller is not running. Start the MasterVPN service, or reinstall the app."
-    )]
+    #[error("{}", words::NOT_RUNNING)]
     NotRunning,
-    #[error(
-        "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
-    )]
+    #[error("{}", words::PERMISSION_DENIED)]
     PermissionDenied,
     #[error("The controller did not respond in time.")]
     Timeout,
-    #[error("The controller is not the installed MasterVPN service. The connection was rejected.")]
+    #[error("{}", words::UNTRUSTED_CONTROLLER)]
     UntrustedController,
-    #[error("Desktop and controller protocol versions differ. Install matching versions.")]
+    #[error("{}", words::INCOMPATIBLE_VERSION)]
     IncompatibleVersion,
-    #[error(
-        "The controller connection was rejected or interrupted. Check that the app and controller versions match and that your account may use MasterVPN."
-    )]
+    #[error("{}", words::INVALID_RESPONSE)]
     InvalidResponse,
-    #[error("The native controller for this operating system is not implemented yet.")]
+    #[error("{}", words::UNSUPPORTED_PLATFORM)]
     UnsupportedPlatform,
     #[error("Networking commands are unavailable in this controller.")]
     NetworkingUnavailable,
@@ -43,7 +39,7 @@ pub enum ClientError {
     InvalidAuthenticationResponse,
     #[error("Approve the sign-in page's site first.")]
     SignInNotApproved,
-    #[error("Restore the saved session before connecting.")]
+    #[error("{}", words::RECOVERY_REQUIRED)]
     RecoveryRequired,
     #[error("Too many connection requests. Wait briefly before retrying.")]
     RateLimited,
@@ -81,7 +77,15 @@ pub async fn read_reply(
     validate_response(response, request_id)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+/// As [`read_reply`], for a reply that came as one message without a length.
+pub fn decode_reply(body: &[u8], limit: usize, request_id: u64) -> Result<Reply, ClientError> {
+    if body.len() > limit {
+        return Err(ClientError::InvalidResponse);
+    }
+    let response = crate::frame::decode(body).map_err(|_| ClientError::InvalidResponse)?;
+    validate_response(response, request_id)
+}
+
 fn validate_response(response: Response, request_id: u64) -> Result<Reply, ClientError> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::IncompatibleVersion);
@@ -89,29 +93,35 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
     if response.request_id != request_id {
         return Err(ClientError::InvalidResponse);
     }
-    response.result.map_err(|error| match error {
-        ErrorCode::PermissionDenied => ClientError::PermissionDenied,
-        ErrorCode::UnsupportedVersion => ClientError::IncompatibleVersion,
-        ErrorCode::NetworkingUnavailable => ClientError::NetworkingUnavailable,
-        ErrorCode::InvalidProfile => ClientError::InvalidProfile,
-        ErrorCode::Busy => ClientError::Busy,
-        ErrorCode::StaleSession => ClientError::StaleSession,
-        ErrorCode::StaleChallenge => ClientError::StaleChallenge,
-        ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
-        ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
-        ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
-        ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
-        ErrorCode::RateLimited => ClientError::RateLimited,
-        ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
-        ErrorCode::Locked => ClientError::Locked,
-        ErrorCode::StaleReview => ClientError::StaleReview,
-        ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
-        ErrorCode::HostChangePending => ClientError::HostChangePending,
-        ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
-        ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
-        ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
-        ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
-    })
+    response.result.map_err(ClientError::from)
+}
+
+impl From<ErrorCode> for ClientError {
+    fn from(error: ErrorCode) -> Self {
+        match error {
+            ErrorCode::PermissionDenied => ClientError::PermissionDenied,
+            ErrorCode::UnsupportedVersion => ClientError::IncompatibleVersion,
+            ErrorCode::NetworkingUnavailable => ClientError::NetworkingUnavailable,
+            ErrorCode::InvalidProfile => ClientError::InvalidProfile,
+            ErrorCode::Busy => ClientError::Busy,
+            ErrorCode::StaleSession => ClientError::StaleSession,
+            ErrorCode::StaleChallenge => ClientError::StaleChallenge,
+            ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
+            ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
+            ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
+            ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
+            ErrorCode::RateLimited => ClientError::RateLimited,
+            ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
+            ErrorCode::Locked => ClientError::Locked,
+            ErrorCode::StaleReview => ClientError::StaleReview,
+            ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
+            ErrorCode::HostChangePending => ClientError::HostChangePending,
+            ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
+            ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
+            ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
+            ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
+        }
+    }
 }
 
 pub async fn status() -> Result<ControllerStatus, ClientError> {
@@ -207,9 +217,15 @@ fn validate_authentication(
 /// How long to wait for the reply. NetworkManager answers before a change of
 /// this computer's connections is, and a sign-in page is let through the guard
 /// first, so those outlast the controller's own limit for a request.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn deadline(command: &Command) -> Duration {
+///
+/// On iOS Connect starts the process the controller runs in, looks up the
+/// server and has iOS apply the settings, and a tunnel that leaves Disconnect
+/// unanswered is stopped by iOS. The plugin that does so
+/// (`TunnelSession.swift`) gives up before this does.
+pub(crate) fn deadline(command: &Command) -> Duration {
     match command {
+        Command::Connect { .. } if cfg!(target_os = "ios") => Duration::from_secs(45),
+        Command::Disconnect { .. } if cfg!(target_os = "ios") => Duration::from_secs(5),
         Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
         _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }
@@ -261,7 +277,17 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     {
         windows::exchange(command).await
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        crate::in_process::exchange(command).await
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        windows
+    )))]
     {
         let _ = command;
         Err(ClientError::UnsupportedPlatform)
@@ -472,6 +498,39 @@ mod tests {
                     | ClientError::InvalidAuthenticationResponse)
             ));
         }
+    }
+
+    #[test]
+    fn a_reply_without_a_length_is_checked_like_a_framed_one() {
+        let body = |protocol_version, request_id| {
+            crate::frame::encode_body(&Response {
+                protocol_version,
+                request_id,
+                result: Err(ErrorCode::Busy),
+            })
+            .unwrap()
+        };
+        let good = body(PROTOCOL_VERSION, 1);
+        assert!(matches!(
+            decode_reply(&good, good.len(), 1),
+            Err(ClientError::Busy)
+        ));
+        assert!(matches!(
+            decode_reply(&good, good.len() - 1, 1),
+            Err(ClientError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_reply(&body(PROTOCOL_VERSION, 2), 1024, 1),
+            Err(ClientError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_reply(&body(PROTOCOL_VERSION + 1, 1), 1024, 1),
+            Err(ClientError::IncompatibleVersion)
+        ));
+        assert!(matches!(
+            decode_reply(b"{}", 1024, 1),
+            Err(ClientError::InvalidResponse)
+        ));
     }
 
     #[test]

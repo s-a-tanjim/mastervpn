@@ -36,6 +36,7 @@ fn request(
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         destinations: vec!["0.0.0.0/0".into()],
         domains: None,
         dns: None,

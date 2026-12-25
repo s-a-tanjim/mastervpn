@@ -1,5 +1,6 @@
-//! Settings of the automatic connection. The window decides when to connect;
-//! this side keeps the choice, its lookup approval and the trusted networks.
+//! Settings of the automatic connection. The window decides when to connect, on
+//! a phone the system does; this side keeps the choice, its lookup approval and
+//! the trusted networks.
 use crate::{
     SharedState, access,
     network_identity::{self, Tracker},
@@ -9,7 +10,7 @@ use mastervpn_core::{
     import::ImportedProfile,
     model::{
         AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings, KnownVpn,
-        NetworkState, ProfileRecord, StorageMode,
+        NetworkState, ProfileRecord, Protocol, StorageMode,
     },
     remote_access::Platform,
 };
@@ -35,8 +36,10 @@ pub(crate) fn block<V: CredentialStore>(
             // Its keys are part of the profile.
             ImportedProfile::WireGuard(_) => false,
             ImportedProfile::OpenVpn(profile) => {
-                // Only the user opens a browser.
-                if profile.summary().web_sign_in.is_some() {
+                // Only the user opens a browser. The system starts a phone's
+                // connection, without a window to ask for a code.
+                let code = cfg!(mobile) && profile.has_static_challenge();
+                if code || profile.summary().web_sign_in.is_some() {
                     return Some(AutoConnectBlock::SignInNeeded);
                 }
                 proxy = profile
@@ -46,7 +49,10 @@ pub(crate) fn block<V: CredentialStore>(
                 profile.requires_password()
             }
             ImportedProfile::RemoteAccess(profile) => {
-                if profile.unsupported_on(Platform::current()).is_some() {
+                // A phone's own client is not the app's VPN service, which is
+                // what the system starts and holds traffic for.
+                let system_client = cfg!(mobile) && record.summary.protocol == Protocol::IKEv2;
+                if system_client || profile.unsupported_on(Platform::current()).is_some() {
                     return Some(AutoConnectBlock::Unsupported);
                 }
                 // Only the user opens a browser or has the code of the moment.
@@ -71,7 +77,7 @@ pub(crate) fn block<V: CredentialStore>(
         })
 }
 
-fn settings<V: CredentialStore>(
+pub(crate) fn settings<V: CredentialStore>(
     profiles: &ProfileStore<V>,
 ) -> Result<Option<AutoConnectSettings>, String> {
     let Some(mut settings) = profiles.auto_connect()? else {
@@ -112,11 +118,18 @@ pub(super) async fn set_auto_connect(
     input: Option<AutoConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
-    access(state.inner().clone(), move |s| {
+    let settings = access(state.inner().clone(), move |s| {
+        #[cfg(desktop)]
         s.profiles.set_auto_connect(input.as_ref())?;
+        #[cfg(mobile)]
+        crate::network::automatic::choose(&mut s.profiles, input.as_ref())?;
         settings(&s.profiles)
     })
-    .await
+    .await;
+    // Also after an error, which can have ended the last choice.
+    #[cfg(mobile)]
+    crate::phone::system_start_changed(&state).await;
+    settings
 }
 
 /// The standing approval to look up `names`, which the window showed.
@@ -126,11 +139,14 @@ pub(super) async fn approve_auto_connect_lookup(
     names: Vec<String>,
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
-    access(state.inner().clone(), move |s| {
+    let settings = access(state.inner().clone(), move |s| {
         s.profiles.approve_lookup(&profile_id, &names)?;
         settings(&s.profiles)
     })
-    .await
+    .await?;
+    #[cfg(mobile)]
+    crate::phone::system_start_changed(&state).await;
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -202,8 +218,10 @@ pub(super) async fn set_other_vpn(
 #[tauri::command]
 pub(super) fn window_hidden(app: tauri::AppHandle) -> bool {
     use tauri::Manager;
-    app.get_webview_window("main")
-        .is_some_and(|window| !window.is_visible().unwrap_or(true))
+    cfg!(desktop)
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| !window.is_visible().unwrap_or(true))
 }
 
 /// Reads the network, outside the profile lock, then applies `change`.

@@ -21,13 +21,20 @@ Wires to a deleted profile are ignored; deleting a profile unwires them and move
 
 ## Apps
 
-On Linux, **Add app** puts chosen apps on the map as one row (`views/RoutingApps.tsx`, `RoutingMap.apps`). They leave the other way than Everything else: **Direct** while it uses a VPN, **Tunnel** while it goes direct. The row comes before every destination. How it is enforced: [app rules](linux-controller.md#app-rules).
+On Linux and Android, **Add app** puts chosen apps on the map as one row (`views/RoutingApps.tsx`, `RoutingMap.apps`). They leave the other way than Everything else: **Direct** while it uses a VPN, **Tunnel** while it goes direct. The row comes before every destination. How it is enforced: [Linux](linux-controller.md#app-rules), [Android](android.md#apps).
+
+On Linux:
 
 - Only apps opened with **Open** in the row are covered, and what they start. The exit is that of the saved map. Flatpak and Snap apps are covered however they are opened: saving writes a systemd drop-in for each to `~/.config/systemd/user`, and removing the app removes it.
 - **Restart needed**: the app runs outside its slice. **Not applied**: the controller cannot find the slice. The desktop starts it and asks again at once and then every 5 s; the tag shows only if the first try did not help.
 - An app that hands its work to a process that already runs (a single-instance app, a service started over D-Bus) is not covered while that process runs elsewhere. Entries that only do this, or need a terminal, cannot be opened here and are disabled in the list.
 - Rootless containers (Podman, Docker) are not covered: they make their own units.
 - DNS follows the map, not the app.
+
+On Android apps need no start from here. While Everything else goes direct, a rule wired to a VPN is an error, and the profile's own routing applies to the apps.
+
+On both:
+
 - A profile whose plan sends Everything else the other way than the map does connects without app rules. Without `appRules` from the controller there is no **Add app**, the row of a map with apps only lets them be removed, and such a map is not offered on Connect ("App rules unsupported").
 
 ## This computer

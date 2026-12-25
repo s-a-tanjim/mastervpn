@@ -1,8 +1,9 @@
 use mastervpn_core::connection::model::ConnectionSnapshot;
+#[cfg(desktop)]
 use mastervpn_core::readiness::host_checks;
-use mastervpn_ipc::{
-    Command, ControllerStatus, ErrorCode, PROTOCOL_VERSION, Reply, Request, Response,
-};
+use mastervpn_ipc::{Command, ErrorCode};
+#[cfg(desktop)]
+use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, Reply, Request, Response};
 
 pub mod logging;
 
@@ -19,14 +20,14 @@ mod event_log;
 #[cfg(networked)]
 mod executor;
 /// The macOS guard's pure parts, tested on every host.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, desktop)))]
 mod guard_macos;
 /// How the Windows and macOS engines carry out a web sign-in.
 #[cfg(any(windows, target_os = "macos", test))]
 mod held_sign_in;
 #[cfg(target_os = "linux")]
 mod host_network;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod hosts_windows;
 #[cfg(any(windows, test))]
 mod interface_end;
@@ -39,9 +40,17 @@ mod left_permits;
 pub mod linux;
 #[cfg(networked)]
 mod liveness;
-/// The lockdown setting kept across restarts, enforced on every platform.
+/// The lockdown setting kept across restarts, enforced on every desktop.
+#[cfg(desktop)]
 pub mod lockdown;
+/// The controller inside an Android or iOS app.
+#[cfg(mobile)]
+pub mod mobile;
 /// Name rules and split DNS shared by the Linux and macOS controllers.
+#[cfg_attr(
+    not(desktop),
+    allow(dead_code, reason = "a phone's sessions only carry its types")
+)]
 mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
@@ -50,23 +59,33 @@ pub mod openconnect_report;
 /// What the Windows and macOS OpenConnect engines decide alike.
 #[cfg(any(windows, target_os = "macos", test))]
 mod openconnect_session;
-#[cfg(any(networked, test))]
+/// The OpenVPN engine's binding on macOS and phones.
+#[cfg(any(target_os = "macos", mobile))]
+mod openvpn_engine;
+#[cfg(any(target_os = "macos", mobile))]
+mod openvpn_plan;
+#[cfg(networked)]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "openvpn-native")),
     allow(dead_code, reason = "only the engine binding reads the pin")
 )]
 mod openvpn_server;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, all(test, desktop)))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
+#[cfg_attr(
+    not(desktop),
+    allow(dead_code, reason = "a phone's sessions only carry its types")
+)]
 mod other_vpns;
 /// How the Windows pipe takes connections, tested on every host.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod pipe_windows;
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 mod private_file;
+#[cfg(desktop)]
 mod refusals;
-#[cfg(any(networked, test))]
+#[cfg(networked)]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -74,29 +93,37 @@ mod remote_access_macos;
 /// The Windows remote-access engine's pure parts, tested on every host.
 #[cfg(any(windows, test))]
 mod remote_access_windows;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod restore_windows;
 #[cfg(any(windows, test))]
 mod routes_windows;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, test))]
 mod session_config;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", all(test, desktop)))]
 mod session_journal;
 #[cfg(networked)]
+#[cfg_attr(
+    not(desktop),
+    allow(dead_code, reason = "a phone's sessions only carry its types")
+)]
 mod sign_in;
 /// Decisions of `windows/sign_in.rs`, compiled on every host for its tests.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod sign_in_windows;
+#[cfg(desktop)]
 mod slots;
-/// The SSTP engine of the Linux and macOS controllers.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The SSTP engine of the Linux, macOS and phone controllers.
+#[cfg(any(target_os = "linux", target_os = "macos", mobile))]
 mod sstp;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, desktop)))]
 mod store_windows;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_socket;
+/// gotatun, the userspace WireGuard of the macOS and phone controllers.
+#[cfg(any(target_os = "macos", mobile))]
+mod userspace_wireguard;
 /// What the Windows and macOS engines do next in a web sign-in.
 #[cfg(any(windows, target_os = "macos", test))]
 mod web_sign_in_step;
@@ -126,10 +153,15 @@ type OpenVpnConfiguration = windows::OpenVpnConfiguration;
 #[cfg(target_os = "macos")]
 type OpenVpnConfiguration = macos::OpenVpnConfiguration;
 /// IKEv2, L2TP, PPTP and SSTP share one executor per platform.
-#[cfg(networked)]
+#[cfg(desktop)]
 type RemoteAccessConfiguration = remote_access::Request;
 
+#[cfg(desktop)]
+type SystemNetworks =
+    Networks<WireGuardConfiguration, OpenVpnConfiguration, RemoteAccessConfiguration>;
+
 /// Identity from the transport's peer credentials, never from a request field.
+#[cfg(desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
     /// Names the caller in logs, and on Unix is who they are. On Windows it is
@@ -143,6 +175,7 @@ pub struct Peer {
     pub pid: Option<u32>,
 }
 
+#[cfg(desktop)]
 impl Peer {
     /// Who the caller is, for what only one user may do.
     fn account(&self) -> Account {
@@ -190,29 +223,35 @@ impl Sid {
 }
 
 /// Decides whether a peer may change networking. Status needs no decision.
+#[cfg(desktop)]
 pub type Authorize = fn(Peer) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
 /// How log lines name a caller, and what decides under [`Access::Shared`].
+#[cfg(desktop)]
 struct Callers {
     authority: &'static str,
     /// What [`Peer::uid`] is here.
     label: &'static str,
 }
 
+#[cfg(desktop)]
 const LINUX_CALLERS: Callers = Callers {
     authority: "polkit",
     label: "UID",
 };
 /// `windows::authorization`. The label is the last part of the user's SID.
+#[cfg(desktop)]
 const WINDOWS_CALLERS: Callers = Callers {
     authority: "The rule for the console user and LocalSystem",
     label: "RID",
 };
 /// `macos::authorization`.
+#[cfg(desktop)]
 const MACOS_CALLERS: Callers = Callers {
     authority: "The rule for the console user and root",
     label: "UID",
 };
+#[cfg(desktop)]
 const CALLERS: Callers = if cfg!(windows) {
     WINDOWS_CALLERS
 } else if cfg!(target_os = "macos") {
@@ -221,6 +260,7 @@ const CALLERS: Callers = if cfg!(windows) {
     LINUX_CALLERS
 };
 
+#[cfg(desktop)]
 impl Callers {
     fn decision(&self, authorized: bool, command: &str, caller: u32) -> String {
         let Self { authority, label } = self;
@@ -233,26 +273,38 @@ impl Callers {
 /// requesting user, so any authorized user can disconnect them, as with
 /// NetworkManager's system connections, and a restarted controller recovers
 /// them whoever connected. It is not a real account: 0xFFFFFFFE is (uid_t)-2.
+#[cfg(desktop)]
 pub const SHARED_OWNER: u32 = u32::MAX - 1;
 
+/// Who may reach a controller over a socket or pipe.
+#[cfg(desktop)]
 #[derive(Clone, Copy)]
 enum Access {
     /// One ordinary OS user, chosen by an administrator (lab and headless use).
     User(u32),
     /// Any local user may read status; each change is authorized per request.
     Shared(Authorize),
+    /// Nobody: only the app around the controller asks, by a function call
+    /// (`Controller::handle_in_app`). Sessions belong to this user, the app's.
+    #[cfg(mobile)]
+    App(u32),
 }
 
 pub struct Controller {
+    #[cfg(desktop)]
     access: Access,
+    #[cfg(desktop)]
     refusals: std::sync::Mutex<refusals::Refusals>,
-    #[cfg(networked)]
-    networks: Networks,
+    #[cfg(desktop)]
+    networks: SystemNetworks,
+    #[cfg(mobile)]
+    phone: Option<mobile::Phone>,
     #[cfg(networked)]
     last_connect: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Every way of stopping ends here, once no request is left.
+#[cfg(desktop)]
 impl Drop for Controller {
     fn drop(&mut self) {
         let left = self.refusals().end();
@@ -260,6 +312,7 @@ impl Drop for Controller {
     }
 }
 
+#[cfg(desktop)]
 fn log_counts(counts: Vec<refusals::Count>) {
     for refusals::Count { caller, more } in counts {
         let caller = caller.map_or("other callers".into(), |caller| {
@@ -271,13 +324,15 @@ fn log_counts(counts: Vec<refusals::Count>) {
 
 /// The engines one controller offers. At most one of them holds a session that
 /// owns host networking; the other must be idle before it may connect.
+///
+/// The types are what this system's executors carry for a WireGuard, an
+/// OpenVPN and a remote-access connection.
 #[cfg(networked)]
-#[derive(Default)]
-struct Networks {
-    wireguard: Option<executor::Handle<WireGuardConfiguration>>,
-    openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
+struct Networks<W, O, R> {
+    wireguard: Option<executor::Handle<W>>,
+    openvpn: Option<executor::Handle<O>>,
     /// The remote-access protocols, with those this host can run.
-    remote: Option<executor::Handle<RemoteAccessConfiguration>>,
+    remote: Option<executor::Handle<R>>,
     remote_protocols: RemoteProtocols,
     /// Protocols whose bundled engine did not load, so they have no executor.
     unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
@@ -290,6 +345,24 @@ struct Networks {
     host: Option<host_network::HostNetwork>,
     // Shown while all are idle, so the last outcome (such as a failure) stays visible.
     last: std::sync::Mutex<Option<Engine>>,
+}
+
+#[cfg(networked)]
+impl<W, O, R> Default for Networks<W, O, R> {
+    fn default() -> Self {
+        Self {
+            wireguard: None,
+            openvpn: None,
+            remote: None,
+            remote_protocols: RemoteProtocols::default(),
+            unavailable: Vec::new(),
+            changes: None,
+            connect: Default::default(),
+            #[cfg(target_os = "linux")]
+            host: None,
+            last: Default::default(),
+        }
+    }
 }
 
 /// Which protocols a host can run, and why each of the others is not.
@@ -356,7 +429,7 @@ fn holds(snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>, session: 
 }
 
 #[cfg(networked)]
-impl Networks {
+impl<W, O, R> Networks<W, O, R> {
     fn snapshots(
         &self,
     ) -> impl Iterator<Item = (Engine, &tokio::sync::watch::Receiver<ConnectionSnapshot>)> {
@@ -386,6 +459,7 @@ impl Networks {
         move || snapshots.iter().any(|snapshot| engaged(&snapshot.borrow()))
     }
 
+    #[cfg(desktop)]
     fn any(&self) -> bool {
         self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
     }
@@ -485,6 +559,35 @@ impl Networks {
         }
     }
 
+    /// What an OpenVPN server asks the user before it goes on.
+    async fn authentication(
+        &self,
+        owner: u32,
+        session_id: String,
+    ) -> Result<mastervpn_core::model::AuthenticationPrompt, ErrorCode> {
+        let handle = self
+            .openvpn
+            .as_ref()
+            .ok_or(ErrorCode::NetworkingUnavailable)?;
+        let offer = handle
+            .authentication(owner, session_id.clone())
+            .await
+            .map_err(control_error)?;
+        Ok(mastervpn_core::model::AuthenticationPrompt {
+            session_id,
+            challenge_id: offer.id.to_string(),
+            prompt: offer.challenge.prompt().to_owned().into(),
+            echo: offer.challenge.echo(),
+            response_required: offer.challenge.response_required(),
+            expires_in_millis: offer
+                .expires_in
+                .as_millis()
+                .max(1)
+                .try_into()
+                .map_err(|_| ErrorCode::NetworkingUnavailable)?,
+        })
+    }
+
     async fn open_sign_in(
         &self,
         owner: u32,
@@ -509,6 +612,7 @@ impl Networks {
     }
 }
 
+#[cfg(desktop)]
 impl Controller {
     pub fn new(allowed_uid: u32) -> Result<Self, &'static str> {
         if allowed_uid == 0 || allowed_uid >= SHARED_OWNER {
@@ -527,6 +631,8 @@ impl Controller {
         match self.access {
             Access::User(uid) => uid,
             Access::Shared(_) => SHARED_OWNER,
+            #[cfg(mobile)]
+            Access::App(uid) => uid,
         }
     }
 
@@ -534,9 +640,9 @@ impl Controller {
         Self {
             access,
             refusals: Default::default(),
-            #[cfg(networked)]
             networks: Networks::default(),
-            #[cfg(networked)]
+            #[cfg(mobile)]
+            phone: None,
             last_connect: std::sync::Mutex::new(None),
         }
     }
@@ -546,6 +652,8 @@ impl Controller {
         match self.access {
             Access::User(uid) => peer_uid == uid,
             Access::Shared(_) => true,
+            #[cfg(mobile)]
+            Access::App(_) => false,
         }
     }
 
@@ -633,6 +741,8 @@ impl Controller {
                         Err(ErrorCode::PermissionDenied)
                     }
                 }
+                #[cfg(mobile)]
+                Access::App(_) => Err(ErrorCode::PermissionDenied),
             }
         };
         // Refusals of who and which version are logged where they happen.
@@ -681,7 +791,6 @@ impl Controller {
     }
 
     /// Whether this computer's connections can be edited now.
-    #[cfg(networked)]
     async fn edits_host_network(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(host) = &self.networks.host {
@@ -700,7 +809,6 @@ impl Controller {
         if let Command::Logs { after } = command {
             return Ok(Reply::Logs(logging::read(after)));
         }
-        #[cfg(networked)]
         if self.networks.any() {
             use mastervpn_core::connection::{ProfileRef, model::ProtectionMode};
             let networks = &self.networks;
@@ -715,6 +823,7 @@ impl Controller {
                     allow_lan,
                     other_vpns,
                     app_rules,
+                    apps,
                     domains,
                     dns,
                 } => {
@@ -722,6 +831,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if allow_lan {
@@ -779,6 +891,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !configuration.apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if configuration.allow_lan {
@@ -828,6 +943,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !configuration.apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if configuration.allow_lan {
@@ -885,28 +1003,8 @@ impl Controller {
                         .map_err(control_error)?
                 }
                 Command::Authentication { session_id } => {
-                    let Some(handle) = &networks.openvpn else {
-                        return Err(ErrorCode::NetworkingUnavailable);
-                    };
-                    let offer = handle
-                        .authentication(owner, session_id.clone())
-                        .await
-                        .map_err(control_error)?;
-                    return Ok(Reply::Authentication(
-                        mastervpn_core::model::AuthenticationPrompt {
-                            session_id,
-                            challenge_id: offer.id.to_string(),
-                            prompt: offer.challenge.prompt().to_owned().into(),
-                            echo: offer.challenge.echo(),
-                            response_required: offer.challenge.response_required(),
-                            expires_in_millis: offer
-                                .expires_in
-                                .as_millis()
-                                .max(1)
-                                .try_into()
-                                .map_err(|_| ErrorCode::NetworkingUnavailable)?,
-                        },
-                    ));
+                    let prompt = networks.authentication(owner, session_id).await?;
+                    return Ok(Reply::Authentication(prompt));
                 }
                 Command::AnswerAuthentication {
                     session_id,
@@ -971,7 +1069,17 @@ impl Controller {
         }
     }
 
-    #[cfg(networked)]
+    fn request_limit(&self) -> usize {
+        if self.networks.any() {
+            mastervpn_ipc::frame::MAX_MESSAGE_BYTES
+        } else {
+            mastervpn_ipc::frame::MAX_STATUS_BYTES
+        }
+    }
+}
+
+#[cfg(networked)]
+impl Controller {
     fn throttle(&self) -> Result<(), ErrorCode> {
         // Bound parsing independently of the socket's byte/time limits.
         let mut last = self
@@ -983,15 +1091,6 @@ impl Controller {
         }
         *last = Some(std::time::Instant::now());
         Ok(())
-    }
-
-    #[cfg(networked)]
-    fn request_limit(&self) -> usize {
-        if self.networks.any() {
-            mastervpn_ipc::frame::MAX_MESSAGE_BYTES
-        } else {
-            mastervpn_ipc::frame::MAX_STATUS_BYTES
-        }
     }
 }
 
@@ -1164,6 +1263,7 @@ const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
 #[cfg(any(windows, target_os = "macos"))]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
 
+#[cfg(desktop)]
 fn status(
     connection: ConnectionSnapshot,
     protocols: Availability,
@@ -1284,7 +1384,7 @@ fn parse_wireguard(
     .and_then(|config| config.with_other_vpns(other_vpns))
 }
 
-#[cfg(networked)]
+#[cfg(desktop)]
 fn parse_remote_access(
     input: mastervpn_ipc::RemoteAccessInput,
     local: &[ipnet::IpNet],
@@ -1331,7 +1431,7 @@ fn control_error(error: executor::Error) -> ErrorCode {
 #[cfg(all(test, target_os = "linux"))]
 mod controller_tests;
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
 
@@ -1455,6 +1555,7 @@ mod tests {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             },
             Command::Disconnect {

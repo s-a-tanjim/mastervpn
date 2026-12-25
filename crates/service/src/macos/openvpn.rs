@@ -61,6 +61,7 @@ use crate::{
     executor::Depth,
     held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    openvpn_plan::{carried_routes, plan},
     openvpn_server::attempt_limit,
     other_vpns::{OtherVpn, Pace, Yield},
     session_journal::{Journal, Record},
@@ -75,15 +76,12 @@ use mastervpn_core::{
     domain::Carriable,
     model::Protocol,
     openvpn::{
-        TunPlan, TunPolicyError,
-        abi::TunOffer,
         auth::{AuthState, AuthStatus},
         observation::{EngineObservation, EnginePhase},
         remote::{TransportProtocol, TransportTarget},
         transport::InterfaceReview,
         web_sign_in::SignInRequest,
     },
-    policy::{PolicyError, RoutePlan},
 };
 use std::{net::IpAddr, num::NonZeroU32, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
@@ -908,41 +906,6 @@ impl MacOpenVpn {
     }
 }
 
-/// The server's proposal checked against the user's selection, with the
-/// user's replacement DNS servers in place of the pushed ones.
-fn plan(
-    config: &OpenVpnConfiguration,
-    offer: &TunOffer,
-    target: TransportTarget,
-) -> Result<TunPlan, FailureCode> {
-    let plan = TunPlan::compile_with_dns(
-        offer,
-        config.routes.destinations(),
-        target.address().ip(),
-        &config.dns_servers,
-    )
-    .map_err(|error| match error {
-        TunPolicyError::Policy(PolicyError::DnsRequired) => {
-            crate::log_error!(
-                "engine",
-                "The server assigned no DNS server the tunnel carries."
-            );
-            FailureCode::DnsMissing
-        }
-        error => {
-            crate::log_error!(
-                "engine",
-                "The server's tunnel settings were refused: {error}"
-            );
-            FailureCode::PolicyVerificationFailed
-        }
-    })?;
-    if let Some(note) = plan.unoffered() {
-        crate::log_warn!("engine", "{note}");
-    }
-    Ok(plan)
-}
-
 /// The domains other VPNs claim, sent to the forwarder.
 fn claims(config: &OpenVpnConfiguration) -> Vec<String> {
     config
@@ -950,23 +913,6 @@ fn claims(config: &OpenVpnConfiguration) -> Vec<String> {
         .as_ref()
         .map(|state| state.other_vpn_domains())
         .unwrap_or_default()
-}
-
-/// The selection, less a family the tunnel does not carry (still blocked by
-/// the guard), plus the resolvers' host routes.
-fn carried_routes(config: &OpenVpnConfiguration, plan: &TunPlan) -> Result<RoutePlan, FailureCode> {
-    config
-        .routes
-        .clone()
-        .carried_by(plan.carries(true), plan.carries(false))
-        .and_then(|routes| routes.with_resolvers(plan.dns().servers()))
-        .map_err(|error| {
-            crate::log_error!(
-                "engine",
-                "The server's tunnel settings were refused: {error}"
-            );
-            FailureCode::PolicyVerificationFailed
-        })
 }
 
 impl crate::executor::Platform for MacOpenVpn {
@@ -1176,6 +1122,7 @@ mod tests {
             allow_lan,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
             domains: None,
             dns: None,

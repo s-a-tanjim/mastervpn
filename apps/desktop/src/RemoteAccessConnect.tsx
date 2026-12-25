@@ -33,7 +33,7 @@ import {
   loadAllowLan,
   storeAllowLan,
 } from "./lan-access";
-import type { ConnectRouting } from "./routing-plan";
+import { offersMap, type ConnectRouting } from "./routing-plan";
 import { carriesIpv6, protocolTags } from "./profile";
 
 type Mode = "full" | "ipv4" | "split" | "map";
@@ -45,6 +45,7 @@ export function remoteDestinations(
   mapped: string[] | null,
   typed: string,
 ): string[] {
+  // A map without destinations gives chosen apps the whole VPN.
   if (mode === "map" && mapped) return mapped;
   if (mode === "split") return settingsList(typed);
   return mode === "full" && ipv6 ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"];
@@ -75,7 +76,8 @@ export function RemoteAccessConnect({
   // Ticked to begin with: a server named by hostname cannot connect without it.
   const [allowDns, setAllowDns] = useState(true);
   const mapped = routing?.destinations ?? null;
-  const onMap = mapped !== null || routing?.unsupported !== undefined;
+  const offered = offersMap(routing);
+  const onMap = offered || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(
@@ -88,7 +90,7 @@ export function RemoteAccessConnect({
   const [mode, setMode] = useState<Mode>(
     onMap ? "map" : (last?.mode ?? (ipv6 ? "full" : "ipv4")),
   );
-  const unsent = mode === "map" && !mapped;
+  const unsent = mode === "map" && !offered;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
@@ -123,11 +125,12 @@ export function RemoteAccessConnect({
       allowLan,
       otherVpns,
       destinations: remoteDestinations(mode, ipv6, mapped, destinations),
-      domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
-      appRules: mode === "map" && mapped ? (routing?.appRules ?? null) : null,
+      domains: mode === "map" ? (routing?.domains ?? null) : null,
+      appRules: mode === "map" ? (routing?.appRules ?? null) : null,
+      ...(mode === "map" && routing?.apps ? { apps: routing.apps } : {}),
       dns: {
         ...dns,
-        ...(mode === "map" && mapped ? routing?.lookups : null),
+        ...(mode === "map" ? routing?.lookups : null),
         servers: [...dns.servers],
       },
       username: username.current?.value ?? "",

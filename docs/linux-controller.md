@@ -54,7 +54,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (37). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (42). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -65,10 +65,10 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (37). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":37,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":42,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
 - Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`, `appRules`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
-- The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)), and `appRules`: `direct`, `tunnelOnly` or nothing ([below](#app-rules)).
+- The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)), and `appRules`: `direct`, `tunnelOnly` or nothing ([below](#app-rules)). `apps`, the packages of [Android](android.md#apps), is refused here.
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
 - `hostNetwork {request}` ([requests](host-network.md)): `state`, `unlock`, `lock`, `preview {connections}`, `apply {review}`, `keep {change}`, `revert {change}`, `restoreOriginal`. Replies with `hostNetwork`, or `hostPreview` for a preview; the client waits 6 s.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
@@ -259,7 +259,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ## OpenVPN engine
 
-`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 16 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 17 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`). The phone apps have a static build with other ways to approve a socket and hand over packets ([Android](android.md#openvpn)).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
 - **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) patches seven headers. A changed upstream hash stops the build. The patched copies are build outputs, written again when that file or an upstream header changes, and each carries that file's hash as a marker: [`core_overlays.hpp`](../experiments/openvpn/core_overlays.hpp) stops the compiler on a copy that is stale, unpatched or missing. A new overlay goes into `overlay_headers` and `core_overlays.hpp`.

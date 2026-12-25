@@ -86,6 +86,7 @@ fn connect() -> Request {
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -320,6 +321,7 @@ fn connect_openvpn() -> Request {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
@@ -362,6 +364,62 @@ async fn disconnect(controller: &Controller, session: String) {
 }
 
 #[tokio::test]
+async fn packages_are_a_phones_and_refused_with_openvpn_and_remote_access() {
+    let (remote, executor) = Executor::with_manager(
+        1000,
+        Fake::<remote_access::Request>::default(),
+        ConnectionManager::default(),
+    )
+    .unwrap();
+    let worker = tokio::spawn(executor.run());
+    let (openvpn, openvpn_executor) = Executor::with_manager(
+        1000,
+        Fake::<openvpn::Configuration>::default(),
+        ConnectionManager::default(),
+    )
+    .unwrap();
+    let openvpn_worker = tokio::spawn(openvpn_executor.run());
+    let mut controller = Controller::new(1000).unwrap();
+    controller.networks.remote = Some(remote);
+    controller.networks.openvpn = Some(openvpn);
+    let source = r#"{"format":"mastervpn-remote-access","version":1,"protocol":"SSTP","server":"192.0.2.10","sstp":{"port":443}}"#;
+    let command = request(Command::ConnectRemoteAccess {
+        profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
+        profile_revision: 1,
+        configuration: mastervpn_ipc::RemoteAccessInput {
+            source: source.to_owned().into(),
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
+            apps: vec!["org.example.browser".into()],
+            destinations: vec!["0.0.0.0/0".into()],
+            domains: None,
+            dns: None,
+            username: "alice".to_owned().into(),
+            password: "secret".to_owned().into(),
+            code: Default::default(),
+        },
+    });
+    let mut with_openvpn = connect_openvpn();
+    if let Command::ConnectOpenVpn { configuration, .. } = &mut with_openvpn.command {
+        configuration.apps = vec!["org.example.browser".into()];
+    }
+    for command in [command, with_openvpn] {
+        *controller.last_connect.lock().unwrap() = None;
+        assert!(matches!(
+            controller.handle(1000, command).await.result,
+            Err(ErrorCode::AppRulesUnavailable)
+        ));
+        assert!(status(&controller).await.connection.session.is_none());
+    }
+    drop(controller);
+    worker.await.unwrap();
+    openvpn_worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
     use mastervpn_core::model::Protocol;
     let (wireguard, wireguard_executor) =
@@ -400,7 +458,12 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
     if let Command::Connect { app_rules, .. } = &mut apart.command {
         *app_rules = Some(mastervpn_ipc::AppMode::Direct);
     }
-    for request in [apart, request(Command::EnsureAppRules {})] {
+    let mut named = connect();
+    if let Command::Connect { apps, .. } = &mut named.command {
+        apps.push("org.example.browser".into());
+    }
+    for request in [apart, named, request(Command::EnsureAppRules {})] {
+        *controller.last_connect.lock().unwrap() = None;
         assert!(matches!(
             controller.handle(1000, request).await.result,
             Err(ErrorCode::AppRulesUnavailable)

@@ -502,7 +502,10 @@ function BuiltinNames({
         values={shown}
         more={
           entries.length > shown.length && (
-            <button className="routing-group-more" onClick={() => setAll(true)}>
+            <button
+              className="routing-group-more tap-target"
+              onClick={() => setAll(true)}
+            >
               Show all {entries.length}
             </button>
           )
@@ -543,7 +546,7 @@ export function Overlaps({
   const shown = overrides.slice(0, SHOWN_OVERRIDES);
   return (
     <section
-      className="routing-overlaps grid gap-2"
+      className="routing-overlaps grid grid-cols-1 gap-2"
       aria-labelledby="routing-overlaps"
     >
       <h3

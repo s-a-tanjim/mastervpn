@@ -15,6 +15,9 @@
 //! alone decides there.
 //!
 //! What touches the platform's guard, routes and sockets is a [`Host`].
+//!
+//! On phones no socket leads here: the app's own controller takes the queries
+//! from the TUN and asks [`Forwarder::answer`].
 use super::state::{Change, Chosen, DomainState, Lookup, Ruling};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use mastervpn_core::{
@@ -110,6 +113,13 @@ pub(crate) trait Host: Apply + Send + Sync + 'static {
             }
         }
     }
+
+    /// Whether no client may learn `address` of a name that uses the tunnel,
+    /// though the rules leave it where it is: for a platform on which nothing
+    /// but its routes keeps a packet to it in the tunnel.
+    fn withholds(&self, _address: IpAddr) -> bool {
+        false
+    }
 }
 
 pub(crate) struct Context<H> {
@@ -165,6 +175,12 @@ impl<H> Forwarder<H> {
     pub(crate) fn host(&self) -> &H {
         &self.shared.context.host
     }
+
+    /// Whether all its tasks still run; they never end by themselves.
+    #[cfg(mobile)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.tasks.iter().all(|task| !task.is_finished())
+    }
 }
 
 impl<H: Host> Forwarder<H> {
@@ -175,6 +191,42 @@ impl<H: Host> Forwarder<H> {
         let listener = Listener::bind(context.listen, context.index)
             .await
             .map_err(|_| StartError::Unavailable)?;
+        Ok(Self::run(context, |shared| {
+            Vec::from(listener.serve(shared.clone()))
+        }))
+    }
+
+    /// One that only [`Self::answer`] asks.
+    #[cfg(mobile)]
+    pub fn without_listener(
+        state: Arc<DomainState>,
+        upstream: Vec<IpAddr>,
+        host: H,
+    ) -> Result<Self, StartError> {
+        if upstream.is_empty() {
+            return Err(StartError::InvalidConfiguration);
+        }
+        let context = Context {
+            state,
+            upstream,
+            listen: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            index: 0,
+            host,
+        };
+        Ok(Self::run(context, |_| Vec::new()))
+    }
+
+    /// The reply for one query, or `None` to stay silent (malformed input).
+    #[cfg(mobile)]
+    pub async fn answer(&self, message: &[u8]) -> Option<Vec<u8>> {
+        answer(&self.shared, message, false).await
+    }
+
+    /// `serve` starts the tasks that take queries.
+    fn run(
+        context: Context<H>,
+        serve: impl FnOnce(&Arc<Shared<H>>) -> Vec<JoinHandle<()>>,
+    ) -> Self {
         context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
@@ -185,7 +237,7 @@ impl<H: Host> Forwarder<H> {
         });
         let installer = shared.clone();
         let sweeper = shared.clone();
-        let mut tasks = Vec::from(listener.serve(shared.clone()));
+        let mut tasks = serve(&shared);
         tasks.extend([
             tokio::spawn(async move {
                 installer.installs.run(&installer.context.host).await;
@@ -205,7 +257,7 @@ impl<H: Host> Forwarder<H> {
                 }
             }),
         ]);
-        Ok(Self { tasks, shared })
+        Self { tasks, shared }
     }
 }
 
@@ -875,10 +927,18 @@ async fn finish<H: Host>(
     if !wait(admitted.tickets).await {
         return servfail();
     }
-    if admitted.withheld.is_empty() {
+    let mut withheld = admitted.withheld;
+    if tunneled(&ruling) {
+        let host = &shared.context.host;
+        let kept = addresses
+            .iter()
+            .filter(|found| host.withholds(found.address));
+        withheld.extend(kept.map(|found| found.record));
+    }
+    if withheld.is_empty() {
         return reply.to_vec();
     }
-    without_records(query, reply, answer, &admitted.withheld).unwrap_or_else(|_| servfail())
+    without_records(query, reply, answer, &withheld).unwrap_or_else(|_| servfail())
 }
 
 struct Admitted {

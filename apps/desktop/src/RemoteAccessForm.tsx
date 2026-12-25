@@ -15,7 +15,9 @@ import {
 } from "@/components/app/form-field";
 import { ModalFooter } from "./Modal";
 import { settingsList } from "./ProfileEditor";
+import { usePhone } from "./platform";
 import {
+  MATERIAL_EXTENSIONS,
   MAX_MATERIAL_BYTES,
   isOpenConnect,
   isUntested,
@@ -25,10 +27,16 @@ import {
 import type {
   OpenConnectSettings,
   OpenConnectSignIn,
+  Protocol,
   UnavailableProtocol,
 } from "./bindings/models";
 import { OpenConnectFields } from "./OpenConnectFields";
-import { installPlan, unavailableRemedy, unavailableTag } from "./connection";
+import {
+  installPlan,
+  unavailableRemedy,
+  unavailableTag,
+  usesSystemClient,
+} from "./connection";
 import { MissingPackages } from "@/components/app/install-command";
 
 export type RemoteProtocol =
@@ -53,8 +61,33 @@ export type RemoteAccessDraft = {
   openconnect: OpenConnectSettings;
 };
 
-export const emptyDraft = (): RemoteAccessDraft => ({
-  protocol: "IKEv2",
+/** In the order they are offered. */
+const REMOTE_PROTOCOLS: Record<RemoteProtocol, string> = {
+  IKEv2: "IKEv2/IPsec",
+  L2TP: "L2TP/IPsec",
+  PPTP: "PPTP",
+  SSTP: "SSTP",
+  AnyConnect: "Cisco AnyConnect",
+  GlobalProtect: "GlobalProtect",
+  Fortinet: "Fortinet SSL VPN",
+};
+
+/**
+ * What a new server can speak. A desktop's controller can gain a protocol, so
+ * there all can be saved; a phone's never does, and only its own are offered.
+ */
+export const offeredProtocols = (
+  phone: boolean,
+  supported: Protocol[],
+): RemoteProtocol[] =>
+  (Object.keys(REMOTE_PROTOCOLS) as RemoteProtocol[]).filter(
+    (protocol) => !phone || supported.includes(protocol),
+  );
+
+export const emptyDraft = (
+  protocol: RemoteProtocol = "IKEv2",
+): RemoteAccessDraft => ({
+  protocol,
   server: "",
   port: "443",
   auth: "eapMschapv2",
@@ -173,6 +206,7 @@ function PemFile({
   onChange: (value: string | null) => void;
   onError: (message: string) => void;
 }) {
+  const phone = usePhone();
   return (
     <FormField label={label}>
       {(id) => (
@@ -180,7 +214,7 @@ function PemFile({
           <Input
             id={id}
             type="file"
-            accept=".pem,.crt,.cer,.key,.txt"
+            accept={phone ? undefined : MATERIAL_EXTENSIONS}
             required={required && !value}
             disabled={disabled}
             onChange={async (event) => {
@@ -203,6 +237,7 @@ export function RemoteAccessForm({
   error,
   onBack,
   onContinue,
+  protocols,
   unavailable,
   dtls,
 }: {
@@ -210,21 +245,27 @@ export function RemoteAccessForm({
   error: string;
   onBack: () => void;
   onContinue: (document: string, name: string) => void;
+  /** From `offeredProtocols`, at least one. */
+  protocols: RemoteProtocol[];
   /** Protocols the controller cannot run; such a profile can still be saved. */
   unavailable?: UnavailableProtocol[];
   /** Whether this system can use DTLS. */
   dtls: boolean;
 }) {
-  const [draft, setDraft] = useState(emptyDraft);
+  const phone = usePhone();
+  const [draft, setDraft] = useState(() => emptyDraft(protocols[0]));
   const [localError, setLocalError] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const set = (next: Partial<RemoteAccessDraft>) =>
     setDraft((current) => ({ ...current, ...next }));
   const openconnect = isOpenConnect(draft.protocol) ? draft.protocol : null;
   const { signIn } = draft.openconnect;
+  // Such a client takes no certificate sign-in, DNS server or old algorithm.
+  const systemClient = usesSystemClient(draft.protocol, phone);
   const changeProtocol = (protocol: RemoteProtocol) =>
     set({
       protocol,
+      ...(usesSystemClient(protocol, phone) ? { dnsServers: "" } : {}),
       openconnect: {
         ...draft.openconnect,
         signIn:
@@ -268,19 +309,11 @@ export function RemoteAccessForm({
                 changeProtocol(event.target.value as RemoteProtocol)
               }
             >
-              <NativeSelectOption value="IKEv2">IKEv2/IPsec</NativeSelectOption>
-              <NativeSelectOption value="L2TP">L2TP/IPsec</NativeSelectOption>
-              <NativeSelectOption value="PPTP">PPTP</NativeSelectOption>
-              <NativeSelectOption value="SSTP">SSTP</NativeSelectOption>
-              <NativeSelectOption value="AnyConnect">
-                Cisco AnyConnect
-              </NativeSelectOption>
-              <NativeSelectOption value="GlobalProtect">
-                GlobalProtect
-              </NativeSelectOption>
-              <NativeSelectOption value="Fortinet">
-                Fortinet SSL VPN
-              </NativeSelectOption>
+              {protocols.map((protocol) => (
+                <NativeSelectOption key={protocol} value={protocol}>
+                  {REMOTE_PROTOCOLS[protocol]}
+                </NativeSelectOption>
+              ))}
             </NativeSelect>
           )}
         </FormField>
@@ -400,9 +433,11 @@ export function RemoteAccessForm({
                   <NativeSelectOption value="eapMschapv2">
                     Username and password
                   </NativeSelectOption>
-                  <NativeSelectOption value="certificate">
-                    Certificate
-                  </NativeSelectOption>
+                  {!systemClient && (
+                    <NativeSelectOption value="certificate">
+                      Certificate
+                    </NativeSelectOption>
+                  )}
                   <NativeSelectOption value="psk">
                     Pre-shared key
                   </NativeSelectOption>
@@ -528,22 +563,27 @@ export function RemoteAccessForm({
             )}
           </FormField>
         )}
-        <FormField label="DNS servers" description="Optional. Commas or lines.">
-          {(id) => (
-            <Input
-              id={id}
-              className="font-mono text-[13px]"
-              value={draft.dnsServers}
-              onChange={(event) => set({ dnsServers: event.target.value })}
-              placeholder="Assigned by the server"
-              spellCheck={false}
-              maxLength={512}
-              disabled={busy}
-            />
-          )}
-        </FormField>
+        {!systemClient && (
+          <FormField
+            label="DNS servers"
+            description="Optional. Commas or lines."
+          >
+            {(id) => (
+              <Input
+                id={id}
+                className="font-mono text-[13px]"
+                value={draft.dnsServers}
+                onChange={(event) => set({ dnsServers: event.target.value })}
+                placeholder="Assigned by the server"
+                spellCheck={false}
+                maxLength={512}
+                disabled={busy}
+              />
+            )}
+          </FormField>
+        )}
       </div>
-      {usesIpsec(draft.protocol) && (
+      {usesIpsec(draft.protocol) && !systemClient && (
         <CheckboxCard
           checked={draft.legacyCrypto}
           onCheckedChange={(legacyCrypto) => set({ legacyCrypto })}

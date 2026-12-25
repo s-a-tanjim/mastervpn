@@ -397,7 +397,7 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 16; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 17; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
@@ -426,6 +426,10 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t f
         config.autologinSessions = false;
         config.retryOnAuthFailed = false;
         config.tunPersist = false;
+#if defined(OPENVPN_PLATFORM_ANDROID)
+        // Core would answer an excluded route with other routes than the server's.
+        config.enableRouteEmulation = false;
+#endif
         config.compressionMode = "no";
         if (flags & MVP_CREATE_WEB_SIGN_IN) {
             client->web_sign_in = true;
@@ -671,8 +675,8 @@ extern "C" int mvp_ovpn_transport_reject(mvp_ovpn *client, uint64_t generation) 
 }
 extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation, uint32_t mark) {
     if (!client || !generation || !mark) return MVP_INVALID_ARGUMENT;
-#if defined(_WIN32) || defined(__APPLE__)
-    return MVP_UNSUPPORTED; // Windows and macOS bind an interface instead of a mark.
+#if defined(_WIN32) || defined(__APPLE__) || defined(MVP_OVPN_PHONE)
+    return MVP_UNSUPPORTED; // Windows and macOS bind an interface instead of a mark; phones protect the socket.
 #else
     try { return client->transport.approve(generation, mark); }
     catch (...) { return MVP_ENGINE_ERROR; }
@@ -680,7 +684,7 @@ extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation,
 }
 extern "C" int mvp_ovpn_transport_approve_interface(mvp_ovpn *client, uint64_t generation, uint32_t interface_index) {
     if (!client || !generation || !interface_index) return MVP_INVALID_ARGUMENT;
-#if defined(_WIN32) || defined(__APPLE__)
+#if (defined(_WIN32) || defined(__APPLE__)) && !defined(MVP_OVPN_PHONE)
     try { return client->transport.approve(generation, interface_index); }
     catch (...) { return MVP_ENGINE_ERROR; }
 #else
@@ -694,14 +698,19 @@ extern "C" int mvp_ovpn_tun_reject(mvp_ovpn *client, uint64_t generation) {
 }
 extern "C" int mvp_ovpn_tun_approve(mvp_ovpn *client, uint64_t generation, int32_t fd) {
     if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
+#if defined(MVP_OVPN_PHONE)
+    return MVP_UNSUPPORTED; // Phones lend packets, not the VPN.
+#else
     try { return client->approve_offer(generation, fd); }
     catch (...) { return MVP_ENGINE_ERROR; }
+#endif
 }
 extern "C" int mvp_ovpn_tun_approve_wintun(mvp_ovpn *client, uint64_t generation, const mvp_wintun_io *io) {
     if (!client || !generation || !io) return MVP_INVALID_ARGUMENT;
     try { return client->approve_wintun(generation, *io); }
     catch (...) { return MVP_ENGINE_ERROR; }
 }
+#include "phone_api.hpp"
 #ifdef MVP_OVPN_TEST_TRANSPORT
 extern "C" MVP_OVPN_API int mvp_ovpn_test_approve_pipe(mvp_ovpn *client, uint64_t generation, int32_t fd) {
     if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;

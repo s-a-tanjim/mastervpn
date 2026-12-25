@@ -3,3 +3,9 @@
 # MSI fails to start the service (error 1920, then 1603).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The oldest iOS we support, as in tauri.ios.conf.json and extension.yml, for
+# each cargo command. Without it Tauri compiles the plugin's Swift for iOS 13.
+# A value from the Tauri CLI or Xcode wins. Builds for other systems ignore it.
+[env]
+IPHONEOS_DEPLOYMENT_TARGET = "15.0"

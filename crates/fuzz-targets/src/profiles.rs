@@ -8,7 +8,7 @@ use mastervpn_core::{
     },
     model::{EditableSettings, ProxySignIn},
     openvpn::profile::{Consents, OpenVpnDraft},
-    remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, pem},
+    remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, pem, system_ikev2},
 };
 use std::{net::IpAddr, time::UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -278,8 +278,27 @@ fn check_remote_access(profile: &RemoteAccessProfile) {
         assert!(!section.dtls || profile.protocol() == RemoteProtocol::AnyConnect);
         assert_eq!(section.dtls, profile.summary().legacy_crypto);
     }
-    for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+    for platform in [
+        Platform::Linux,
+        Platform::Windows,
+        Platform::MacOs,
+        Platform::Android,
+        Platform::Ios,
+    ] {
         let _ = profile.unsupported_on(platform);
+    }
+    if profile.protocol() == RemoteProtocol::Ikev2
+        && profile.unsupported_on(Platform::Android).is_none()
+    {
+        // What was not refused can be asked for whole.
+        assert!(system_ikev2::remote_id(profile).is_ok());
+        assert!(system_ikev2::local_id(profile, "alice").is_ok());
+        let proposals = system_ikev2::proposals(profile).unwrap();
+        assert!(!proposals.ike.is_empty() && !proposals.esp.is_empty());
+        for proposal in &proposals.ike {
+            assert!(!proposal.encryption.is_empty() && !proposal.prf.is_empty());
+            assert!(!proposal.groups.is_empty());
+        }
     }
     let identity = profile.remote_identity();
     assert!(displayable(&identity));

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- WebKit's camera for a file input runs in the app. Without this text iOS
+	     ends the app when it opens. -->
+	<key>NSCameraUsageDescription</key>
+	<string>To photograph the QR code of a VPN profile.</string>
+	<!-- The keychain group of the app and its tunnel extension. The code reads its
+	     team from here; an unsigned build has none and shares nothing. -->
+	<key>MasterVPNSharedKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)app.mastervpn.mobile.shared</string>
+</dict>
+</plist>

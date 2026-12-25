@@ -1444,6 +1444,45 @@ button.routing-node-face {
   }
 }
 
+/* Too narrow for the board: the same cards as one list. Each destination's
+   tag names its exit and its editor sets it, so there are no wires or dots. */
+@container main (width < 594px) {
+  .routing-scroll {
+    overflow-x: visible;
+  }
+  .routing-lens,
+  .routing-legend {
+    padding-inline: 12px;
+  }
+  .routing-lens [data-slot="input"] {
+    flex-basis: 100%;
+  }
+  .routing-board {
+    min-width: 0;
+    padding: 12px;
+  }
+  .routing-wires,
+  .routing-board .routing-port,
+  .routing-legend > p:not(.routing-order) {
+    display: none;
+  }
+  .routing-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+  .routing-column-rules,
+  .routing-column-exits {
+    grid-column: 1;
+  }
+  .routing-column-exits .routing-exit + .routing-exit {
+    margin-top: 10px;
+  }
+  .routing-resolver-name strong {
+    flex-shrink: 0;
+    max-width: 70%;
+  }
+}
+
 /* A run of the controller timeline at a glance: one tick per state. */
 .timeline-ticks {
   display: flex;
@@ -1547,6 +1586,18 @@ button.routing-node-face {
   color: var(--muted-foreground);
   font-family: var(--font-sans);
   font-style: italic;
+}
+
+/* Too narrow for four columns: the message goes under what it is about. */
+@container main (width < 480px) {
+  .controller-log li {
+    grid-template-columns: repeat(2, max-content) minmax(0, 1fr);
+    gap: 0 10px;
+    padding-block: 4px;
+  }
+  .controller-log-message {
+    grid-column: 1 / -1;
+  }
 }
 
 /* A day's heading stays in view above that day's records. */

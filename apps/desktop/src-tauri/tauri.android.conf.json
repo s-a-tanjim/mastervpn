@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "app.mastervpn.mobile",
+  "app": {
+    "windows": [{ "label": "main", "title": "MasterVPN", "dragDropEnabled": false }]
+  },
+  "bundle": {
+    "android": { "minSdkVersion": 29 }
+  }
+}

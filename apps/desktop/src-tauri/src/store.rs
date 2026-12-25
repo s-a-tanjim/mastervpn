@@ -13,7 +13,19 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod auto_connect;
+#[cfg(windows)]
+mod dpapi;
+#[cfg_attr(target_os = "android", path = "store/keychain_android.rs")]
+mod keychain;
+#[cfg(test)]
+pub(crate) mod memory_keychain;
 mod secret_text;
+#[cfg(any(mobile, test))]
+mod system_start;
+#[cfg(any(windows, target_os = "android", test))]
+mod vault_files;
+
+pub use keychain::SystemKeychain;
 
 /// Holds each secret as [`ProfileStore`] encodes it: one line of printable
 /// ASCII (see [`secret_text`]). Loading returns what is stored, which can be
@@ -27,271 +39,33 @@ pub trait CredentialStore: Send {
     fn save_login(&self, id: &str, secret: &str) -> Result<(), String>;
     fn delete_login(&self, id: &str) -> Result<(), String>;
 }
-/// Profiles go to the platform keychain. On Windows, Credential Manager holds
-/// at most 2560 bytes per credential, too little for an OpenVPN profile with
-/// inline certificates, so profiles are DPAPI-encrypted files in `vault`
-/// instead (see [`windows_vault`]); logins stay in Credential Manager.
-pub struct SystemKeychain {
-    #[cfg(windows)]
-    vault: std::path::PathBuf,
-}
+
+// The two places of a keychain.
 const PROFILES: &str = "app.mastervpn.profiles";
 const LOGINS: &str = "app.mastervpn.logins";
-const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
-const SAVE_FAILED: &str =
-    "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.";
-const DELETE_FAILED: &str = "Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.";
-
-impl SystemKeychain {
-    /// `directory` is the app data directory; only Windows uses it.
-    pub fn new(directory: &Path) -> Self {
-        #[cfg(not(windows))]
-        let _ = directory;
-        Self {
-            #[cfg(windows)]
-            vault: directory.join("vault"),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn for_tests() -> Self {
-        Self::new(&std::env::temp_dir().join("mastervpn-test-data"))
-    }
-
-    fn delete_keyring_profile(id: &str) -> Result<(), String> {
-        match keyring::Entry::new(PROFILES, id).and_then(|e| e.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(DELETE_FAILED.into()),
-        }
-    }
+#[cfg(desktop)]
+mod words {
+    pub const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
+    pub const SAVE_FAILED: &str = "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.";
+    pub const DELETE_FAILED: &str = "Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.";
+    pub const ENTRIES_REMAIN: &str = "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.";
+    pub const NOT_KEPT: &str =
+        "Keep this profile in your system keychain to remember its password.";
 }
-
-impl CredentialStore for SystemKeychain {
-    fn load(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
-        #[cfg(windows)]
-        match windows_vault::load(&self.vault, id) {
-            Ok(Some(secret)) => return Ok(Some(secret)),
-            // Profiles saved before the vault existed are in Credential Manager.
-            Ok(None) => {}
-            Err(_) => return Err(LOAD_FAILED.into()),
-        }
-        match keyring::Entry::new(PROFILES, id).and_then(|e| e.get_password()) {
-            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(LOAD_FAILED.into()),
-        }
-    }
-    fn save(&self, id: &str, secret: &str) -> Result<(), String> {
-        #[cfg(windows)]
-        let saved = windows_vault::save(&self.vault, id, secret).is_ok();
-        #[cfg(not(windows))]
-        let saved = keyring::Entry::new(PROFILES, id)
-            .and_then(|e| e.set_password(secret))
-            .is_ok();
-        if saved {
-            Ok(())
-        } else {
-            Err(SAVE_FAILED.into())
-        }
-    }
-    fn delete(&self, id: &str) -> Result<(), String> {
-        #[cfg(windows)]
-        windows_vault::delete(&self.vault, id).map_err(|_| DELETE_FAILED.to_owned())?;
-        Self::delete_keyring_profile(id)
-    }
-    fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
-        match keyring::Entry::new(LOGINS, id).and_then(|e| read_login(&e)) {
-            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => {
-                Err("Could not read the saved password. Unlock your keychain and retry.".into())
-            }
-        }
-    }
-    fn save_login(&self, id: &str, secret: &str) -> Result<(), String> {
-        keyring::Entry::new(LOGINS, id).and_then(|e| write_login(&e, secret))
-            .map_err(|_| "Could not save the password to your system keychain. Unlock it and retry, or turn off Remember.".into())
-    }
-    fn delete_login(&self, id: &str) -> Result<(), String> {
-        match keyring::Entry::new(LOGINS, id).and_then(|e| e.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => {
-                Err("Could not remove the saved password. Unlock your keychain and retry.".into())
-            }
-        }
-    }
+/// A phone's storage has no lock of its own.
+#[cfg(mobile)]
+mod words {
+    pub const LOAD_FAILED: &str = "Could not read this profile. Retry, or import it again.";
+    pub const SAVE_FAILED: &str =
+        "Could not save this profile. Retry, or choose session-only storage.";
+    pub const DELETE_FAILED: &str =
+        "Could not remove unused profile credentials. Retry credential cleanup.";
+    pub const ENTRIES_REMAIN: &str =
+        "The profile was removed, but unused credentials remain. Retry credential cleanup.";
+    pub const NOT_KEPT: &str = "Keep this profile on this device to remember its password.";
 }
-
-#[cfg(not(windows))]
-fn write_login(entry: &keyring::Entry, secret: &str) -> keyring::Result<()> {
-    entry.set_password(secret)
-}
-#[cfg(not(windows))]
-fn read_login(entry: &keyring::Entry) -> keyring::Result<String> {
-    entry.get_password()
-}
-
-/// As bytes: `set_password` stores UTF-16, twice the size of this ASCII text,
-/// and a credential holds at most 2560 bytes. A long sign-in outside ASCII can
-/// be shorter in UTF-16 than encoded; Credential Manager keeps any text intact.
-#[cfg(windows)]
-fn write_login(entry: &keyring::Entry, secret: &str) -> keyring::Result<()> {
-    match (
-        entry.set_secret(secret.as_bytes()),
-        secret_text::decode(secret),
-    ) {
-        (Err(keyring::Error::TooLong(..)), Some(plain)) => entry.set_password(&plain),
-        (result, _) => result,
-    }
-}
-/// UTF-16 are the sign-ins too long for the one-line form or older than it.
-#[cfg(windows)]
-fn read_login(entry: &keyring::Entry) -> keyring::Result<String> {
-    let bytes = Zeroizing::new(entry.get_secret()?);
-    match std::str::from_utf8(&bytes) {
-        Ok(text) if text.starts_with(secret_text::PREFIX) => Ok(text.to_owned()),
-        _ => entry.get_password(),
-    }
-}
-
-/// Profile secrets on Windows: one file per credential slot, encrypted with
-/// DPAPI for the signed-in user. Credential Manager is DPAPI-protected per user
-/// too, so this keeps its trust boundary without its size limit.
-#[cfg(windows)]
-pub(crate) mod windows_vault {
-    use std::{
-        fs, io,
-        io::Write,
-        path::{Path, PathBuf},
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
-    };
-    use zeroize::{Zeroize, Zeroizing};
-
-    fn path(vault: &Path, id: &str) -> io::Result<PathBuf> {
-        let id = super::credential_id(id).map_err(io::Error::other)?;
-        Ok(vault.join(format!("{id}.bin")))
-    }
-
-    /// Binds a blob to its slot, so a file copied to another id fails to decrypt.
-    fn entropy(id: &str) -> Vec<u8> {
-        let mut entropy = b"app.mastervpn.profiles\0".to_vec();
-        entropy.extend_from_slice(id.as_bytes());
-        entropy
-    }
-
-    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr().cast_mut(),
-        }
-    }
-
-    /// Copies a DPAPI output buffer, wipes it and frees it.
-    fn take(output: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
-        // SAFETY: DPAPI allocated `cbData` bytes at `pbData` with LocalAlloc.
-        unsafe {
-            let bytes = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
-            let copy = Zeroizing::new(bytes.to_vec());
-            bytes.zeroize();
-            LocalFree(output.pbData.cast());
-            copy
-        }
-    }
-
-    fn protect(id: &str, secret: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-        let entropy = entropy(id);
-        let mut output = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        // SAFETY: the input blobs borrow live slices; DPAPI only reads them.
-        let ok = unsafe {
-            CryptProtectData(
-                &blob(secret),
-                ptr::null(),
-                &blob(&entropy),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(take(output))
-    }
-
-    fn unprotect(id: &str, data: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-        let entropy = entropy(id);
-        let mut output = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        // SAFETY: as in `protect`; no description is requested.
-        let ok = unsafe {
-            CryptUnprotectData(
-                &blob(data),
-                ptr::null_mut(),
-                &blob(&entropy),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(take(output))
-    }
-
-    /// Durable before it returns: the profile row that references this slot
-    /// is committed right after.
-    pub fn save(vault: &Path, id: &str, secret: &str) -> io::Result<()> {
-        let target = path(vault, id)?;
-        fs::create_dir_all(vault)?;
-        let sealed = protect(id, secret.as_bytes())?;
-        let temporary = target.with_extension("tmp");
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(&sealed)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &target)
-    }
-
-    /// `None` when this slot has no vault file.
-    pub fn load(vault: &Path, id: &str) -> io::Result<Option<Zeroizing<String>>> {
-        let sealed = match fs::read(path(vault, id)?) {
-            Ok(sealed) => sealed,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut plain = unprotect(id, &sealed)?;
-        match String::from_utf8(std::mem::take(&mut *plain)) {
-            Ok(text) => Ok(Some(Zeroizing::new(text))),
-            Err(error) => {
-                error.into_bytes().zeroize();
-                Err(io::ErrorKind::InvalidData.into())
-            }
-        }
-    }
-
-    pub fn delete(vault: &Path, id: &str) -> io::Result<()> {
-        let target = path(vault, id)?;
-        let _ = fs::remove_file(target.with_extension("tmp"));
-        match fs::remove_file(target) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    }
-}
+pub(crate) use words::NOT_KEPT;
+use words::{DELETE_FAILED, ENTRIES_REMAIN, LOAD_FAILED, SAVE_FAILED};
 
 /// A username and password remembered for one keychain profile.
 pub struct SavedLogin {
@@ -318,9 +92,11 @@ struct StoredLogin {
     proxy: Option<String>,
 }
 
+const PROXY_SUFFIX: &str = ".proxy";
+
 /// The login slot of a profile's HTTP proxy, beside the profile's own.
 fn proxy_slot(id: &str) -> String {
-    format!("{id}.proxy")
+    format!("{id}{PROXY_SUFFIX}")
 }
 
 pub struct LoadedProfile {
@@ -531,6 +307,8 @@ impl<V: CredentialStore> ProfileStore<V> {
             5 => {},
             _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
         }
+        #[cfg(any(mobile, test))]
+        system_start::create_table(&db)?;
         Ok(Self {
             db,
             vault,
@@ -778,9 +556,7 @@ impl<V: CredentialStore> ProfileStore<V> {
     fn kept(&self, id: &str) -> Result<String, String> {
         let id = valid_id(id)?;
         if self.session.contains_key(&id) {
-            return Err(
-                "Keep this profile in your system keychain to remember its password.".into(),
-            );
+            return Err(NOT_KEPT.into());
         }
         self.metadata(&id)?;
         Ok(id)
@@ -885,7 +661,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         self.db
             .execute("DELETE FROM profiles WHERE id = ?1", [&id])
             .map_err(database_error)?;
-        self.cleanup().map_err(|_| "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.".into())
+        self.cleanup().map_err(|_| ENTRIES_REMAIN.into())
     }
 }
 

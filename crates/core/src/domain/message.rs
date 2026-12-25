@@ -26,6 +26,11 @@ pub const TYPE_OPT: u16 = 41;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
 const CLASS_IN: u16 = 1;
+/// Header flags, in the header's third and fourth byte.
+const TRUNCATED: u8 = 0x02;
+const AUTHENTIC_DATA: u8 = 0x20;
+/// The flag DO in what is the TTL of other records.
+const DNSSEC_OK: u32 = 0x8000;
 const KEY_IPV4HINT: u16 = 4;
 const KEY_IPV6HINT: u16 = 6;
 
@@ -135,6 +140,9 @@ pub struct Answer {
     /// The hostnames the question's CNAME chain leads to, normalized.
     pub aliases: Vec<String>,
     pub strays: Vec<Stray>,
+    /// The addresses that the records of other names than the chain's carry,
+    /// in any section.
+    pub stray_addresses: BTreeSet<IpAddr>,
     /// It holds a DNAME record, which renames every name below its owner.
     pub renames: bool,
     /// Whether the answer section holds a stray's record or a DNAME.
@@ -183,30 +191,13 @@ type Labels = Vec<Vec<u8>>;
 /// resolver cannot place an unrelated name's address by appending it. Their
 /// owners are listed as [`Answer::strays`].
 pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageError> {
-    if message.len() < HEADER || message.len() > MAX_MESSAGE {
-        return Err(MessageError::Malformed);
-    }
-    let flags = u16_at(message, 2)?;
-    if u16_at(message, 0)? != query.id || flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
-        return Err(MessageError::Mismatch);
-    }
-    if u16_at(message, 4)? != 1 {
-        return Err(MessageError::Mismatch);
-    }
-    let (labels, offset) = read_name(message, HEADER, true)?;
-    if labels != query.labels
-        || u16_at(message, offset)? != query.qtype
-        || u16_at(message, offset + 2)? != query.qclass
-    {
-        return Err(MessageError::Mismatch);
-    }
+    let (flags, mut offset) = replied(query, query.id, message)?;
     let answers = usize::from(u16_at(message, 6)?);
     let authority = usize::from(u16_at(message, 8)?);
     let additional = usize::from(u16_at(message, 10)?);
     if answers + authority + additional > MAX_RECORDS {
         return Err(MessageError::Unsupported);
     }
-    let mut offset = offset + 4;
     let mut records = Vec::with_capacity(answers);
     for _ in 0..answers {
         let (record, next) = read_record(message, offset)?;
@@ -286,6 +277,14 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         .collect();
     let found = addresses.iter().map(|found| found.address).collect();
     let strays = strays(message, &chain, &found, records.iter().chain(&others));
+    let stray_addresses = records
+        .iter()
+        .filter(|record| !record.in_chain)
+        .chain(&others)
+        .filter(|record| record.class == CLASS_IN)
+        .filter_map(|record| record_addresses(record, message).ok())
+        .flatten()
+        .collect();
     let renames = |record: &Record| record.kind == TYPE_DNAME;
     let mixed = records
         .iter()
@@ -296,6 +295,7 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         addresses,
         aliases,
         strays,
+        stray_addresses,
         renames: records.iter().chain(&others).any(renames),
         mixed,
         answers_end,
@@ -315,15 +315,20 @@ fn names_a_host(record: &Record) -> bool {
 
 /// The addresses an A, AAAA, HTTPS or SVCB record carries; none for others.
 fn record_addresses(record: &Record, message: &[u8]) -> Result<Vec<IpAddr>, MessageError> {
-    let rdata = &message[record.rdata.0..record.rdata.1];
-    Ok(match record.kind {
+    let spans = address_spans(record.kind, &message[record.rdata.0..record.rdata.1])?;
+    Ok(spans.into_iter().map(|(_, address)| address).collect())
+}
+
+/// The same with the place of each address in the record's data.
+fn address_spans(kind: u16, rdata: &[u8]) -> Result<Vec<(usize, IpAddr)>, MessageError> {
+    Ok(match kind {
         TYPE_A => {
             let octets: [u8; 4] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
-            vec![IpAddr::V4(Ipv4Addr::from(octets))]
+            vec![(0, IpAddr::V4(Ipv4Addr::from(octets)))]
         }
         TYPE_AAAA => {
             let octets: [u8; 16] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
-            vec![IpAddr::V6(Ipv6Addr::from(octets))]
+            vec![(0, IpAddr::V6(Ipv6Addr::from(octets)))]
         }
         TYPE_HTTPS | TYPE_SVCB => service_hints(rdata)?,
         _ => Vec::new(),
@@ -414,6 +419,69 @@ pub fn without_records(
     answer: &Answer,
     drop: &BTreeSet<usize>,
 ) -> Result<Vec<u8>, MessageError> {
+    rebuilt(query, message, answer, |index, record| {
+        let rdata = &message[record.rdata.0..record.rdata.1];
+        (!drop.contains(&index)).then(|| (record.ttl, rdata.to_vec()))
+    })
+}
+
+/// What a relayed answer says instead of an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readdressed {
+    Same,
+    Instead(IpAddr),
+    /// The record that carries it is left out.
+    Withheld,
+}
+
+/// `message` with other addresses for the question's name, or `None` when every
+/// address in it stays the same. Rebuilt as by [`without_records`], with every
+/// TTL at most `longest_ttl`, and no longer claiming to be verified (AD): it is
+/// not what was signed. Where only another name's address would change, what the
+/// message says about other names is left out instead ([`without_strays`]).
+pub fn readdressed(
+    query: &Query,
+    message: &[u8],
+    answer: &Answer,
+    longest_ttl: u32,
+    instead: impl Fn(IpAddr) -> Readdressed,
+) -> Result<Option<Vec<u8>>, MessageError> {
+    let same = |address| instead(address) == Readdressed::Same;
+    if answer.addresses.iter().all(|found| same(found.address)) {
+        return if answer.stray_addresses.iter().copied().all(same) {
+            Ok(None)
+        } else {
+            without_strays(query, message, answer).map(Some)
+        };
+    }
+    let mut output = rebuilt(query, message, answer, |_, record| {
+        let mut rdata = message[record.rdata.0..record.rdata.1].to_vec();
+        for (start, address) in address_spans(record.kind, &rdata).ok()? {
+            match (instead(address), address) {
+                (Readdressed::Same, _) => {}
+                (Readdressed::Instead(IpAddr::V4(new)), IpAddr::V4(_)) => {
+                    rdata[start..start + 4].copy_from_slice(&new.octets());
+                }
+                (Readdressed::Instead(IpAddr::V6(new)), IpAddr::V6(_)) => {
+                    rdata[start..start + 16].copy_from_slice(&new.octets());
+                }
+                (Readdressed::Instead(_) | Readdressed::Withheld, _) => return None,
+            }
+        }
+        Some((record.ttl.min(longest_ttl), rdata))
+    })?;
+    output[3] &= !AUTHENTIC_DATA;
+    Ok(Some(output))
+}
+
+/// A new message of the chain's records that `keep` gives a TTL and data; the
+/// target of a CNAME is written from the record instead.
+fn rebuilt(
+    query: &Query,
+    message: &[u8],
+    answer: &Answer,
+    keep: impl Fn(usize, &Record) -> Option<(u32, Vec<u8>)>,
+) -> Result<Vec<u8>, MessageError> {
     let mut output = Vec::with_capacity(message.len());
     output.extend_from_slice(&message[..4]);
     output.extend_from_slice(&1u16.to_be_bytes());
@@ -423,20 +491,23 @@ pub fn without_records(
     output.extend_from_slice(&query.qclass.to_be_bytes());
     let mut kept = 0u16;
     for (index, record) in answer.records.iter().enumerate() {
-        if !record.in_chain || drop.contains(&index) {
+        if !record.in_chain {
             continue;
         }
+        let Some((ttl, data)) = keep(index, record) else {
+            continue;
+        };
         write_name(&mut output, &record.owner);
         output.extend_from_slice(&record.kind.to_be_bytes());
         output.extend_from_slice(&record.class.to_be_bytes());
-        output.extend_from_slice(&record.ttl.to_be_bytes());
+        output.extend_from_slice(&ttl.to_be_bytes());
         let rdata = match &record.target {
             Some(target) => {
                 let mut name = Vec::new();
                 write_name(&mut name, target);
                 name
             }
-            None => message[record.rdata.0..record.rdata.1].to_vec(),
+            None => data,
         };
         output.extend_from_slice(
             &u16::try_from(rdata.len())
@@ -450,6 +521,136 @@ pub fn without_records(
     append_opt(&mut output, message, answer);
     if output.len() > MAX_MESSAGE {
         return Err(MessageError::Malformed);
+    }
+    Ok(output)
+}
+
+/// What the EDNS record (RFC 6891) of a query says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edns {
+    /// The longest datagram its sender takes.
+    pub size: u16,
+    /// Whether it wants DNSSEC records (DO).
+    dnssec: bool,
+}
+
+/// The EDNS record of `message`, which was read as `query`.
+pub fn query_edns(query: &Query, message: &[u8]) -> Result<Option<Edns>, MessageError> {
+    let mut found = None;
+    let mut offset = query.question_end;
+    for _ in 0..u16_at(message, 10)? {
+        let (record, next) = read_record(message, offset)?;
+        if record.kind == TYPE_OPT {
+            if found.is_some() {
+                return Err(MessageError::Malformed);
+            }
+            found = Some(Edns {
+                size: record.class,
+                dnssec: record.ttl & DNSSEC_OK != 0,
+            });
+        }
+        offset = next;
+    }
+    Ok(found)
+}
+
+/// The question and flags of `message`, which was read as `query`, as a
+/// message of our own: under `id`, and with room for an answer of `size`. The
+/// client's EDNS options are left out.
+pub fn relayed_query(query: &Query, message: &[u8], id: u16, size: u16) -> Vec<u8> {
+    let dnssec = query_edns(query, message)
+        .ok()
+        .flatten()
+        .is_some_and(|edns| edns.dnssec);
+    let mut output = Vec::with_capacity(query.question_end + 11);
+    output.extend_from_slice(&message[..query.question_end]);
+    output[..2].copy_from_slice(&id.to_be_bytes());
+    output[10..12].copy_from_slice(&1u16.to_be_bytes());
+    // The root's name, then the size as the class and the flags as the TTL.
+    output.push(0);
+    output.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    output.extend_from_slice(&size.to_be_bytes());
+    let flags = if dnssec { DNSSEC_OK } else { 0 };
+    output.extend_from_slice(&flags.to_be_bytes());
+    output.extend_from_slice(&0u16.to_be_bytes());
+    output
+}
+
+/// Whether `message` is a reply to `query` as it was sent under `id`.
+pub fn is_reply_to(query: &Query, id: u16, message: &[u8]) -> bool {
+    replied(query, id, message).is_ok()
+}
+
+/// Checks the header and the question of a reply, and returns its flags and
+/// where the question ends.
+fn replied(query: &Query, id: u16, message: &[u8]) -> Result<(u16, usize), MessageError> {
+    if message.len() < HEADER || message.len() > MAX_MESSAGE {
+        return Err(MessageError::Malformed);
+    }
+    let flags = u16_at(message, 2)?;
+    if u16_at(message, 0)? != id || flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
+        return Err(MessageError::Mismatch);
+    }
+    if u16_at(message, 4)? != 1 {
+        return Err(MessageError::Mismatch);
+    }
+    let (labels, offset) = read_name(message, HEADER, true)?;
+    if labels != query.labels
+        || u16_at(message, offset)? != query.qtype
+        || u16_at(message, offset + 2)? != query.qclass
+    {
+        return Err(MessageError::Mismatch);
+    }
+    Ok((flags, offset + 4))
+}
+
+/// `message` as a datagram for a client that takes at most `longest` bytes and
+/// whose query had the EDNS record `edns`. The answer to a question for
+/// addresses loses some of them where it does not fit, and never says that it is
+/// truncated: the client has no other way to ask. Any other one says so.
+pub fn fitted(
+    query: &Query,
+    message: &[u8],
+    edns: Option<Edns>,
+    longest: usize,
+) -> Result<Vec<u8>, MessageError> {
+    let answer = inspect_answer(query, message)?;
+    let addresses = !answer.addresses.is_empty()
+        && matches!(query.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB);
+    let mut output = match answer.additional_opt {
+        // A client without EDNS must get no record of it.
+        Some((start, end)) if edns.is_none() && end == message.len() => {
+            let mut output = message[..start].to_vec();
+            let left = u16_at(message, 10)? - 1;
+            output[10..12].copy_from_slice(&left.to_be_bytes());
+            output
+        }
+        Some(_) if edns.is_none() => {
+            let mut output = message[..answer.answers_end].to_vec();
+            output[8..12].fill(0);
+            output
+        }
+        _ => message.to_vec(),
+    };
+    if addresses && output.len() > longest {
+        let answer = inspect_answer(query, &output)?;
+        let carrying: BTreeSet<usize> = answer.addresses.iter().map(|found| found.record).collect();
+        let mut dropped = BTreeSet::new();
+        let mut shorter = without_records(query, &output, &answer, &dropped)?;
+        for record in carrying.into_iter().skip(1).rev() {
+            if shorter.len() <= longest {
+                break;
+            }
+            dropped.insert(record);
+            shorter = without_records(query, &output, &answer, &dropped)?;
+        }
+        output = shorter;
+    }
+    if output.len() > longest {
+        output = reply_with(query, &[], answer.rcode);
+        output[2] |= TRUNCATED;
+    } else if addresses {
+        output[2] &= !TRUNCATED;
     }
     Ok(output)
 }
@@ -565,8 +766,9 @@ fn read_record(message: &[u8], offset: usize) -> Result<(Record, usize), Message
     ))
 }
 
-/// ipv4hint and ipv6hint values of one SVCB/HTTPS record (RFC 9460).
-fn service_hints(rdata: &[u8]) -> Result<Vec<IpAddr>, MessageError> {
+/// ipv4hint and ipv6hint values of one SVCB/HTTPS record (RFC 9460), each with
+/// its place in the record's data.
+fn service_hints(rdata: &[u8]) -> Result<Vec<(usize, IpAddr)>, MessageError> {
     let priority = u16_at(rdata, 0)?;
     // The target name is never compressed in SVCB rdata.
     let (_, mut offset) = read_name(rdata, 2, false)?;
@@ -585,16 +787,16 @@ fn service_hints(rdata: &[u8]) -> Result<Vec<IpAddr>, MessageError> {
                 if value.is_empty() || value.len() % 4 != 0 {
                     return Err(MessageError::Malformed);
                 }
-                for chunk in value.as_chunks::<4>().0 {
-                    addresses.push(IpAddr::V4((*chunk).into()));
+                for (index, chunk) in value.as_chunks::<4>().0.iter().enumerate() {
+                    addresses.push((offset + 4 + 4 * index, IpAddr::V4((*chunk).into())));
                 }
             }
             KEY_IPV6HINT => {
                 if value.is_empty() || value.len() % 16 != 0 {
                     return Err(MessageError::Malformed);
                 }
-                for chunk in value.as_chunks::<16>().0 {
-                    addresses.push(IpAddr::V6((*chunk).into()));
+                for (index, chunk) in value.as_chunks::<16>().0.iter().enumerate() {
+                    addresses.push((offset + 4 + 16 * index, IpAddr::V6((*chunk).into())));
                 }
             }
             _ => {}
@@ -1099,6 +1301,168 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_replaced_in_records_and_service_hints() {
+        let request = query("www.example.com", TYPE_HTTPS);
+        let parsed = parse_query(&request).unwrap();
+        let mut service = vec![0, 1, 0];
+        service.extend([0, 1, 0, 3, 2, b'h', b'2']);
+        service.extend([0, 4, 0, 8, 203, 0, 113, 5, 203, 0, 113, 6]);
+        let hint = "2001:db8::5".parse::<Ipv6Addr>().unwrap();
+        service.extend([0, 6, 0, 16]);
+        service.extend(hint.octets());
+        let mut reply = Reply::to(&request)
+            .record(&QUESTION_POINTER, TYPE_CNAME, &name("edge.example.net"))
+            .record(&name("edge.example.net"), TYPE_HTTPS, &service)
+            .record(&name("edge.example.net"), TYPE_A, &[203, 0, 113, 7])
+            .record(&name("evil.test"), TYPE_A, &[203, 0, 113, 5])
+            .done();
+        reply[3] |= AUTHENTIC_DATA;
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        let address = |text: &str| text.parse::<IpAddr>().unwrap();
+        let read = |message: &[u8]| {
+            let answer = inspect_answer(&parsed, message).unwrap();
+            assert!(answer.strays.is_empty());
+            assert_eq!(answer.aliases, ["edge.example.net"]);
+            assert!((0..answer.records.len()).all(|record| answer.ttl(record) <= Some(60)));
+            answer
+                .addresses
+                .iter()
+                .map(|found| found.address)
+                .collect::<Vec<_>>()
+        };
+        let replaced = readdressed(&parsed, &reply, &answer, 60, |found| {
+            if found == address("203.0.113.6") {
+                Readdressed::Instead(address("198.18.0.2"))
+            } else if found == address("2001:db8::5") {
+                Readdressed::Instead(address("2001:db8:1::2"))
+            } else {
+                Readdressed::Same
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            read(&replaced),
+            ["203.0.113.5", "198.18.0.2", "2001:db8:1::2", "203.0.113.7"].map(address)
+        );
+        assert_eq!(replaced[3] & AUTHENTIC_DATA, 0);
+        // A record with an address that may not be told goes whole.
+        let withheld = readdressed(&parsed, &reply, &answer, 60, |found| {
+            if found == address("203.0.113.6") {
+                Readdressed::Withheld
+            } else {
+                Readdressed::Same
+            }
+        });
+        assert_eq!(read(&withheld.unwrap().unwrap()), [address("203.0.113.7")]);
+        assert_eq!(
+            readdressed(&parsed, &reply, &answer, 60, |_| Readdressed::Same),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn an_address_told_beside_the_answer_is_left_out_when_it_would_change() {
+        let request = query("example.com", 15);
+        let parsed = parse_query(&request).unwrap();
+        let exchange = [&[0, 10][..], &name("mail.example.com")].concat();
+        let answer_alone = Reply::to(&request)
+            .record(&QUESTION_POINTER, 15, &exchange)
+            .done();
+        let mut reply = Reply::to(&request)
+            .record(&QUESTION_POINTER, 15, &exchange)
+            .record(&name("mail.example.com"), TYPE_A, &[203, 0, 113, 5])
+            .done();
+        (reply[7], reply[11]) = (1, 1);
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        let changed = |last: u8| {
+            readdressed(&parsed, &reply, &answer, 60, |found| {
+                if found == IpAddr::from([203, 0, 113, last]) {
+                    Readdressed::Instead(IpAddr::from([198, 18, 0, 2]))
+                } else {
+                    Readdressed::Same
+                }
+            })
+        };
+        assert_eq!(changed(5), Ok(Some(answer_alone)));
+        assert_eq!(changed(6), Ok(None));
+    }
+
+    #[test]
+    fn a_relayed_query_has_our_id_and_room_and_only_its_reply_matches() {
+        let mut request = query("www.example.com", TYPE_A);
+        let parsed = parse_query(&request).unwrap();
+        assert_eq!(query_edns(&parsed, &request).unwrap().unwrap().size, 1232);
+        // A cookie, which is the client's and its resolver's alone.
+        *request.last_mut().unwrap() = 12;
+        request.extend([0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let relayed = relayed_query(&parsed, &request, 0xbeef, 1000);
+        let read = parse_query(&relayed).unwrap();
+        assert_eq!((read.id, read.name()), (0xbeef, parsed.name()));
+        let edns = query_edns(&read, &relayed).unwrap().unwrap();
+        assert_eq!((edns.size, edns.dnssec), (1000, false));
+        assert!(
+            !relayed
+                .windows(8)
+                .any(|part| part == [1, 2, 3, 4, 5, 6, 7, 8])
+        );
+
+        let reply = Reply::to(&relayed).done();
+        assert!(is_reply_to(&parsed, 0xbeef, &reply));
+        assert!(!is_reply_to(&parsed, 0xbeee, &reply));
+        assert!(!is_reply_to(&parsed, 0xbeef, &relayed));
+        let other = parse_query(&query("www.example.org", TYPE_A)).unwrap();
+        assert!(!is_reply_to(&other, 0xbeef, &reply));
+        let other = parse_query(&query("www.example.com", TYPE_AAAA)).unwrap();
+        assert!(!is_reply_to(&other, 0xbeef, &reply));
+    }
+
+    #[test]
+    fn an_answer_fits_the_client_with_fewer_addresses_or_says_it_is_cut() {
+        let request = query("www.example.com", TYPE_A);
+        let parsed = parse_query(&request).unwrap();
+        let mut reply = Reply::to(&request);
+        for last in 0..100 {
+            reply = reply.record(&QUESTION_POINTER, TYPE_A, &[203, 0, 113, last]);
+        }
+        let mut reply = reply.done();
+        reply[2] |= TRUNCATED;
+        reply.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        reply[11] = 1;
+        let edns = query_edns(&parsed, &request).unwrap();
+        for (edns, longest) in [(edns, 1232), (None, 512)] {
+            let short = fitted(&parsed, &reply, edns, longest).unwrap();
+            assert!(short.len() <= longest);
+            let answer = inspect_answer(&parsed, &short).unwrap();
+            assert!(!answer.truncated && answer.addresses.len() > 10);
+            assert_eq!(answer.addresses[0].address.to_string(), "203.0.113.0");
+            assert_eq!(answer.additional_opt.is_some(), edns.is_some());
+        }
+        // One that fits stays as it is, but for the record nobody asked for.
+        let small = {
+            let mut small = Reply::to(&request)
+                .record(&QUESTION_POINTER, TYPE_A, &[203, 0, 113, 5])
+                .done();
+            small.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+            small[11] = 1;
+            small
+        };
+        assert_eq!(fitted(&parsed, &small, edns, 1232).unwrap(), small);
+        let plain = fitted(&parsed, &small, None, 512).unwrap();
+        assert_eq!(plain.len(), small.len() - 11);
+        assert_eq!(inspect_answer(&parsed, &plain).unwrap().addresses.len(), 1);
+
+        let text = query("www.example.com", 16);
+        let parsed = parse_query(&text).unwrap();
+        let long = Reply::to(&text)
+            .record(&QUESTION_POINTER, 16, &[b'x'; 900])
+            .done();
+        let cut = fitted(&parsed, &long, None, 512).unwrap();
+        let answer = inspect_answer(&parsed, &cut).unwrap();
+        assert!(answer.truncated && answer.records.is_empty());
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic() {
         let request = query("example.com", TYPE_A);
         let parsed = parse_query(&request).unwrap();
@@ -1122,6 +1486,17 @@ mod tests {
                 if let Ok(answer) = inspect_answer(&parsed, &corrupt) {
                     let _ = without_records(&parsed, &corrupt, &answer, &BTreeSet::from([0]));
                     let _ = without_strays(&parsed, &corrupt, &answer);
+                    let _ = readdressed(&parsed, &corrupt, &answer, 60, |_| {
+                        Readdressed::Instead("198.18.0.2".parse().unwrap())
+                    });
+                }
+                let _ = fitted(&parsed, &corrupt, None, 40);
+                let mut asked = request.clone();
+                if let Some(byte) = asked.get_mut(index) {
+                    *byte = value;
+                }
+                if let Ok(query) = parse_query(&asked) {
+                    let _ = relayed_query(&query, &asked, 1, 1232);
                 }
                 let _ = parse_query(&corrupt);
             }

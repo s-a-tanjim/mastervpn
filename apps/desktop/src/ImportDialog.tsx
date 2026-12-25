@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
+  ClipboardPaste,
   FileUp,
   FileCheck2,
   KeyRound,
+  QrCode,
   ArrowLeft,
   ShieldAlert,
 } from "lucide-react";
 import { backend, errorMessage, isDesktop } from "./bridge";
+import { usePhone } from "./platform";
 import type {
   ImportPreview,
   ProfileRecord,
   MaterialKind,
+  Protocol,
   UnavailableProtocol,
 } from "./bindings/models";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
@@ -18,6 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
 import {
   CheckboxCard,
   FormError,
@@ -36,15 +41,19 @@ import {
   readSelectedMaterials,
   isProfileFile,
   protocolTags,
+  withProfileExtension,
+  PROFILE_EXTENSIONS,
   type MaterialFiles,
 } from "./profile";
+import { readQrImage } from "./qr-image";
 import { MaterialPicker } from "./MaterialPicker";
-import { RemoteAccessForm } from "./RemoteAccessForm";
+import { offeredProtocols, RemoteAccessForm } from "./RemoteAccessForm";
 
 export function ImportDialog({
   onClose,
   onSave,
   openVpnAvailable = false,
+  supported = [],
   unavailable,
   dtls,
 }: {
@@ -52,12 +61,20 @@ export function ImportDialog({
   onSave: (profile: ProfileRecord) => void;
   /** Whether the connected controller can start OpenVPN sessions. */
   openVpnAvailable?: boolean;
+  /** Protocols the connected controller runs. */
+  supported?: Protocol[];
   /** Protocols the connected controller cannot run, and why. */
   unavailable?: UnavailableProtocol[];
   /** Whether this system can use DTLS. */
   dtls: boolean;
 }) {
+  const phone = usePhone();
+  const phoneFiles = openVpnAvailable
+    ? "WireGuard .conf or OpenVPN .ovpn"
+    : "WireGuard .conf";
+  const servers = offeredProtocols(phone, supported);
   const input = useRef<HTMLInputElement>(null);
+  const camera = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
   const mounted = useRef(true);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -77,6 +94,10 @@ export function ImportDialog({
   const [dragging, setDragging] = useState(false);
   // Typing a server instead of choosing a file.
   const [manual, setManual] = useState(false);
+  /** Pasted by hand, once the clipboard could not be read; null before. */
+  const [pasted, setPasted] = useState<string | null>(null);
+  /** The ignored option whose reason shows on a phone, which has no tooltip. */
+  const [explained, setExplained] = useState<string | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -86,15 +107,30 @@ export function ImportDialog({
     };
   }, []);
 
-  async function readFiles(selection: File[]) {
-    if (selection.length === 0 || busy) return;
+  // Also a photo that was taken and not used, and on iOS chosen files.
+  useEffect(
+    () =>
+      phone ? () => void backend.discardPhotos().catch(() => {}) : undefined,
+    [phone],
+  );
+
+  async function readFiles(files: File[]) {
+    if (files.length === 0 || busy) return;
     setError("");
+    if (phone && files.length === 1 && files[0].type.startsWith("image/")) {
+      await scan(files[0]);
+      return;
+    }
+    let selection = files;
+    if (phone) selection = await Promise.all(files.map(withProfileExtension));
     const profiles = selection.filter((f) => isProfileFile(f.name));
     if (profiles.length !== 1) {
       if (input.current) input.current.value = "";
       setError(
         profiles.length === 0
-          ? "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
+          ? phone
+            ? `Include one ${phoneFiles} file.`
+            : "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
           : "Select one VPN configuration at a time, together with its certificate and key files.",
       );
       return;
@@ -107,6 +143,44 @@ export function ImportDialog({
       return;
     }
     await start(file, others, false);
+  }
+
+  async function paste() {
+    setError("");
+    let text: string;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      // Refused, or a webview that cannot ask: the user pastes it instead.
+      if (mounted.current) setPasted("");
+      return;
+    }
+    await readText(text, "Pasted profile");
+  }
+
+  /** The image can hold a private key, so no copy of it stays. */
+  async function scan(image: File) {
+    setBusy(true);
+    setError("");
+    const text = await readQrImage(image);
+    const deleted = await backend.discardPhotos().then(
+      () => true,
+      () => false,
+    );
+    for (const { current } of [input, camera]) if (current) current.value = "";
+    if (!mounted.current) return;
+    setBusy(false);
+    if (text === null) setError("No readable QR code in this image.");
+    else await readText(text, "Scanned profile");
+    if (!deleted && mounted.current)
+      setError("The photo of the QR code could not be deleted.");
+  }
+
+  async function readText(text: string, name: string) {
+    const file = await withProfileExtension(new File([text], name));
+    const invalid = validateFile(file);
+    if (invalid) setError(invalid);
+    else await start(file, [], false);
   }
 
   async function start(file: File, others: File[], allowLegacyCrypto: boolean) {
@@ -232,6 +306,7 @@ export function ImportDialog({
       setRequired(null);
       setLegacy(null);
       setManual(false);
+      setPasted(null);
       setError("");
     } catch (err) {
       if (mounted.current) setError(errorMessage(err));
@@ -356,7 +431,7 @@ export function ImportDialog({
               />
             )}
           </FormField>
-          <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-[5fr_6fr]">
+          <dl className="grid grid-cols-1 gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-[5fr_6fr]">
             <Detail
               label="Endpoint"
               className={preview.summary.proxy ? "sm:col-span-2" : undefined}
@@ -405,17 +480,46 @@ export function ImportDialog({
                 <ul className="flex flex-wrap gap-1.5">
                   {preview.ignored.map(({ option, reason }) => (
                     <li key={option} className="flex">
-                      <Badge
-                        variant="secondary"
-                        className="font-mono text-[11px] font-normal"
-                        title={reason}
-                      >
-                        {option}
-                        <span className="sr-only">: {reason}</span>
-                      </Badge>
+                      {phone ? (
+                        <Badge
+                          asChild
+                          variant="secondary"
+                          className="tap-target font-mono text-[11px] font-normal"
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={explained === option}
+                            onClick={() =>
+                              setExplained(explained === option ? null : option)
+                            }
+                          >
+                            {option}
+                            <span className="sr-only">: {reason}</span>
+                          </button>
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="secondary"
+                          className="font-mono text-[11px] font-normal"
+                          title={reason}
+                        >
+                          {option}
+                          <span className="sr-only">: {reason}</span>
+                        </Badge>
+                      )}
                     </li>
                   ))}
                 </ul>
+                {preview.ignored
+                  .filter(({ option }) => option === explained)
+                  .map(({ option, reason }) => (
+                    <p
+                      key={option}
+                      className="mt-1.5 text-xs text-muted-foreground"
+                    >
+                      {reason}
+                    </p>
+                  ))}
               </Detail>
             )}
           </dl>
@@ -427,7 +531,11 @@ export function ImportDialog({
             onCheckedChange={setRemember}
             disabled={busy}
             icon={<KeyRound />}
-            title="Keep this profile in my system keychain"
+            title={
+              phone
+                ? "Keep this profile on this device"
+                : "Keep this profile in my system keychain"
+            }
             description={
               remember
                 ? undefined
@@ -453,6 +561,7 @@ export function ImportDialog({
       ) : manual ? (
         <RemoteAccessForm
           busy={busy}
+          protocols={servers}
           unavailable={unavailable}
           dtls={dtls}
           error={error}
@@ -476,12 +585,27 @@ export function ImportDialog({
             ref={input}
             className="sr-only"
             type="file"
-            accept=".conf,.ovpn,.sswan,.pem,.crt,.cer,.key,.txt"
+            accept={phone ? undefined : PROFILE_EXTENSIONS}
             multiple
             aria-label="Choose VPN configuration"
             onChange={(e) => void readFiles([...(e.target.files ?? [])])}
             disabled={busy || !isDesktop()}
           />
+          {phone && (
+            <input
+              ref={camera}
+              className="sr-only"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              aria-label="Photo of a QR code"
+              onChange={(e) => {
+                const image = e.target.files?.[0];
+                if (image) void scan(image);
+              }}
+              disabled={busy || !isDesktop()}
+            />
+          )}
           <div
             className={cn(
               "grid justify-items-center gap-3 rounded-xl border-2 border-dashed bg-muted/50 px-6 py-8 text-center transition-colors",
@@ -490,7 +614,7 @@ export function ImportDialog({
             data-dragging={dragging || undefined}
             onDragOver={(e) => {
               e.preventDefault();
-              if (isDesktop()) setDragging(true);
+              if (isDesktop() && !phone) setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
@@ -505,11 +629,14 @@ export function ImportDialog({
             <h3 className="text-base font-semibold">
               {busy
                 ? "Checking your profile…"
-                : "Drop your VPN configuration here"}
+                : phone
+                  ? "Add your VPN configuration"
+                  : "Drop your VPN configuration here"}
             </h3>
             <p className="max-w-sm text-sm text-muted-foreground">
-              WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the
-              certificate and key files too if your profile came with them.
+              {phone
+                ? phoneFiles
+                : "WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the certificate and key files too if your profile came with them."}
             </p>
             <div className="flex flex-wrap justify-center gap-2">
               <Button
@@ -518,25 +645,75 @@ export function ImportDialog({
               >
                 Choose files
               </Button>
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setError("");
-                  setManual(true);
-                }}
-                disabled={busy || !isDesktop()}
-              >
-                Add server
-              </Button>
+              {phone && (
+                <>
+                  <Button
+                    variant="outline"
+                    onClick={() => camera.current?.click()}
+                    disabled={busy || !isDesktop()}
+                  >
+                    <QrCode />
+                    Scan QR code
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => void paste()}
+                    disabled={busy}
+                  >
+                    <ClipboardPaste />
+                    Paste
+                  </Button>
+                </>
+              )}
+              {servers.length > 0 && (
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setError("");
+                    setManual(true);
+                  }}
+                  disabled={busy || !isDesktop()}
+                >
+                  Add server
+                </Button>
+              )}
             </div>
           </div>
+          {pasted !== null && (
+            <form
+              className="grid gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void readText(pasted, "Pasted profile");
+              }}
+            >
+              <Textarea
+                aria-label="Configuration text"
+                className="max-h-40 font-mono text-[13px]"
+                placeholder="Paste the configuration here"
+                value={pasted}
+                autoFocus
+                autoCapitalize="off"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(event) => setPasted(event.target.value)}
+              />
+              <Button
+                className="justify-self-end"
+                disabled={busy || !pasted.trim()}
+              >
+                Continue
+              </Button>
+            </form>
+          )}
           {!isDesktop() && (
             <p className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
               File import is available in the desktop app.
             </p>
           )}
           {error && <FormError>{error}</FormError>}
-          {!openVpnAvailable && (
+          {!openVpnAvailable && !phone && (
             <p className="text-xs leading-relaxed text-muted-foreground">
               This controller cannot start OpenVPN connections; you can still
               save an OpenVPN profile.
