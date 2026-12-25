@@ -11,6 +11,10 @@ repository.workspace = true
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# The engine that packaging/mobile/build-openvpn.sh built for the target.
+openvpn-native = ["mastervpn-service/openvpn-native"]
+
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 mastervpn-ipc = { path = "../ipc" }
 mastervpn-service = { path = "../service" }

@@ -19,6 +19,8 @@ network = []
 linux-lab = ["network"]
 # For tests on Linux: a system start against the controller that phones run.
 phone-controller = ["mastervpn-service/mobile"]
+# OpenVPN in a phone app: see crates/service/build.rs.
+openvpn-native = ["mastervpn-mobile/openvpn-native"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
