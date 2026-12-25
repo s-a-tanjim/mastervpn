@@ -106,19 +106,32 @@ pub(crate) fn observe(
     store: &impl Store,
     connection: &ConnectionSnapshot,
 ) -> Result<(), StoreError> {
-    let noted = note(store, connection);
+    let noted = note(store, |sign_ins| sign_ins.observe(connection));
     if noted.is_err() && refusal(connection).is_some() {
         store.delete(Item::Request)?;
     }
     noted
 }
 
-fn note(store: &impl Store, connection: &ConnectionSnapshot) -> Result<(), StoreError> {
+/// Notes that a session of iOS's own start waits for an answer of the user's.
+/// One that cannot be noted leaves iOS nothing to connect with either.
+pub(crate) fn needs_answer(
+    store: &impl Store,
+    connection: &ConnectionSnapshot,
+) -> Result<(), StoreError> {
+    let noted = note(store, |sign_ins| sign_ins.needs_answer(connection));
+    if noted.is_err() {
+        store.delete(Item::Request)?;
+    }
+    noted
+}
+
+fn note(store: &impl Store, change: impl FnOnce(&mut SignIns)) -> Result<(), StoreError> {
     let Some(before) = sign_ins(store)? else {
         return Ok(());
     };
     let mut after = before.clone();
-    after.observe(connection);
+    change(&mut after);
     if after == before {
         return Ok(());
     }
@@ -383,6 +396,22 @@ mod tests {
         }
         observe(&memory, &session(ConnectionPhase::Connected, None)).unwrap();
         assert!(request(&memory, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_question_to_the_user_fails_every_later_start_until_the_profile_connects() {
+        let asked = session(ConnectionPhase::AwaitingAuthentication, None);
+        let memory = Memory::prepared();
+        needs_answer(&memory, &asked).unwrap();
+        let expired = NoRequest::Refused(FailureCode::AuthenticationExpired);
+        assert_eq!(request(&memory, NOW), Err(expired));
+        observe(&memory, &session(ConnectionPhase::Connected, None)).unwrap();
+        assert!(request(&memory, NOW).is_ok());
+
+        let memory = Memory::prepared();
+        memory.read_only.store(true, Ordering::Relaxed);
+        assert!(needs_answer(&memory, &asked).is_err());
+        assert!(!memory.has(Item::Request).unwrap());
     }
 
     #[test]

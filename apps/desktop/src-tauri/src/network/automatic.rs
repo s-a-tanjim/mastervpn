@@ -448,6 +448,16 @@ pub(crate) async fn observe(
     change_sign_ins(state, move |sign_ins| sign_ins.observe(&connection)).await
 }
 
+/// Before the user is asked something in a session of the system's start.
+#[cfg(any(target_os = "android", test))]
+pub(super) async fn needs_answer(
+    state: &SharedState,
+    connection: &ConnectionSnapshot,
+) -> Result<(), String> {
+    let connection = connection.clone();
+    change_sign_ins(state, move |sign_ins| sign_ins.needs_answer(&connection)).await
+}
+
 /// What keeps the system's start from connecting the chosen profile.
 pub(crate) async fn hold(state: &SharedState, now: u64) -> Result<Option<Hold>, String> {
     access(state.clone(), move |state| {

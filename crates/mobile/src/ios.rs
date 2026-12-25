@@ -53,17 +53,25 @@ unsafe impl Send for HostCalls {}
 // SAFETY: as above.
 unsafe impl Sync for HostCalls {}
 
+fn is_noted(result: Result<(), StoreError>) -> bool {
+    match result {
+        // In a build that shares no keychain iOS has nothing to connect with,
+        // now or later.
+        Ok(()) | Err(StoreError::NoGroup) => true,
+        Err(error) => {
+            eprintln!("{error}");
+            false
+        }
+    }
+}
+
 impl Extension for HostCalls {
     fn came_to(&self, connection: &ConnectionSnapshot) -> bool {
-        match on_demand::observe(connection) {
-            // In a build that shares no keychain iOS has nothing to connect
-            // with, now or later.
-            Ok(()) | Err(StoreError::NoGroup) => true,
-            Err(error) => {
-                eprintln!("{error}");
-                false
-            }
-        }
+        is_noted(on_demand::observe(connection))
+    }
+
+    fn asked(&self, connection: &ConnectionSnapshot) -> bool {
+        is_noted(on_demand::needs_answer(connection))
     }
 
     fn started(&self) {
@@ -204,6 +212,8 @@ fn launch(
         calls,
         released: released.clone(),
     })?;
+    let changed = released.clone();
+    controller.on_session_change(move || changed.notify_one());
     let lifetime = LIFETIME.get_or_init(|| Lifetime::new(calls, released));
     controller.spawn(lifetime.watch(controller.ask()));
     Ok((controller, lifetime))
