@@ -268,7 +268,8 @@ mod tests {
         }))
     }
 
-    /// A controller that is in the state a test puts it in.
+    /// A controller that is in the state a test puts it in, and answers the
+    /// app's commands as the real one does.
     #[derive(Default)]
     struct Controller {
         connection: StdMutex<ConnectionSnapshot>,
@@ -300,19 +301,34 @@ mod tests {
         }
 
         fn ask(&self, command: Command) -> std::future::Ready<Result<Reply, ErrorCode>> {
-            if let Command::Disconnect { session_id } = command {
-                assert_eq!(session_id, "session");
-                *self.disconnects.lock().unwrap() += 1;
-                if !self.hangs {
-                    self.is(Disconnecting, Degraded);
+            std::future::ready(self.answer(command))
+        }
+
+        fn answer(&self, command: Command) -> Result<Reply, ErrorCode> {
+            let phase = self.connection().phase;
+            match command {
+                Command::Connect { .. } => match phase {
+                    Failed => return Err(ErrorCode::RecoveryRequired),
+                    Disconnecting => return Err(ErrorCode::Busy),
+                    Disconnected => self.is(Preparing, Off),
+                    _ => {}
+                },
+                Command::Disconnect { session_id } => {
+                    assert_eq!(session_id, "session");
+                    *self.disconnects.lock().unwrap() += 1;
+                    if !self.hangs {
+                        self.is(Disconnecting, Degraded);
+                    }
                 }
-                return std::future::ready(Err(ErrorCode::Busy));
+                // The cleanup ends after one look at it.
+                _ if phase == Disconnecting => {
+                    let cleaning = self.connection().clone();
+                    self.is(Disconnected, Off);
+                    return Ok(status(cleaning));
+                }
+                _ => {}
             }
-            let now = self.connection().clone();
-            if now.phase == Disconnecting {
-                self.is(Disconnected, Off);
-            }
-            std::future::ready(Ok(status(now)))
+            Ok(status(self.connection().clone()))
         }
     }
 
@@ -366,20 +382,58 @@ mod tests {
         async fn connecting() -> Arc<Self> {
             let phone = Self::new(Controller::default());
             assert!(phone.begin().await);
-            phone.controller.is(Preparing, Off);
-            assert!(phone.reads().await);
+            assert_eq!(phone.connects().await, Some(Ok(Preparing)));
             phone
         }
 
-        /// Whether a message of the app's was answered.
-        async fn reads(&self) -> bool {
-            let request = frame::encode_body(&Request::status(1)).unwrap();
+        /// What the app is answered: the session's phase or a refusal, and
+        /// `None` when nothing answers.
+        async fn sends(&self, command: Command) -> Option<Result<ConnectionPhase, ErrorCode>> {
+            let request = Request {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 1,
+                command,
+            };
+            let request = frame::encode_body(&request).unwrap();
             let answer = self.lifetime.answer(&request, async |request| Response {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: request.request_id,
                 result: self.controller.ask(request.command).await,
             });
-            answer.await.is_some()
+            let response: Response = frame::decode(&answer.await?).unwrap();
+            Some(
+                response
+                    .result
+                    .map(|reply| reply.into_status().unwrap().connection.phase),
+            )
+        }
+
+        async fn connects(&self) -> Option<Result<ConnectionPhase, ErrorCode>> {
+            self.sends(Command::Connect {
+                profile_id: "profile".into(),
+                profile_revision: 1,
+                source: String::new().into(),
+                allow_bootstrap_dns: false,
+                destinations: None,
+                allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
+                domains: None,
+                dns: None,
+            })
+            .await
+        }
+
+        /// The user clears the failed attempt.
+        async fn disconnects(&self) {
+            let session_id = "session".into();
+            let answer = self.sends(Command::Disconnect { session_id }).await;
+            assert_eq!(answer, Some(Ok(Disconnecting)));
+        }
+
+        /// The app asks for the status. Whether it was answered.
+        async fn reads(&self) -> bool {
+            self.sends(Command::Status {}).await.is_some()
         }
 
         /// What the extension was told by the end of `time`.
@@ -428,16 +482,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_user_can_connect_again_before_a_failed_start_ends() {
+    async fn a_failed_start_refuses_to_connect_until_the_app_disconnects_it() {
         let phone = Phone::connecting().await;
         phone.controller.is(Failed, Off);
         assert_eq!(phone.told_within(SOON).await, []);
-        phone.controller.is(Preparing, Off);
+        let refused = Some(Err(ErrorCode::RecoveryRequired));
+        assert_eq!(phone.connects().await, refused);
+        // The refusal does not say why the start failed, so the extension
+        // still waits for the app to ask.
+        assert_eq!(phone.told_within(SOON).await, []);
+
+        // Both come before the extension sees that the session is over.
+        phone.disconnects().await;
         assert!(phone.reads().await);
+        assert_eq!(phone.connects().await, Some(Ok(Preparing)));
+        // The start that iOS still waits for is now this session's.
         assert_eq!(phone.told_within(UNREAD * 2).await, []);
         phone.controller.is(Authenticating, Blocking);
-        phone.changed();
         assert_eq!(phone.told_within(SOON).await, [Told::Started]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_that_the_app_disconnects_ends_at_once() {
+        let phone = Phone::connecting().await;
+        phone.controller.is(Failed, Off);
+        assert_eq!(phone.told_within(SOON).await, []);
+        phone.disconnects().await;
+        assert_eq!(phone.told_within(POLL * 3).await, [Told::End(None)]);
+        // Not answered, so the app starts another extension.
+        assert_eq!(phone.connects().await, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -485,16 +558,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connect_accepted_before_the_end_keeps_the_extension() {
         let phone = in_force().await;
-        phone.controller.is(Failed, Off);
+        phone.disconnects().await;
+        assert!(phone.reads().await);
         phone.changed();
         // The message was first: the decision reads the status after it.
-        phone.controller.is(Preparing, Off);
-        assert!(phone.reads().await);
+        assert_eq!(phone.connects().await, Some(Ok(Preparing)));
         assert_eq!(phone.told_within(SOON).await, []);
         // The decision was first: the message is not answered.
         phone.controller.is(Failed, Off);
         assert_eq!(phone.told_within(SOON).await, [LOST]);
-        assert!(!phone.reads().await);
+        assert_eq!(phone.connects().await, None);
     }
 
     #[tokio::test(start_paused = true)]

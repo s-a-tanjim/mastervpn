@@ -30,6 +30,7 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 - While no extension runs, the app answers Status, Logs and Disconnect as an idle controller does.
 - The start is reported to iOS as complete only once the settings are in force, so iOS shows "connecting" until then. An attempt that fails before that fails the start.
 - The extension ends itself as soon as its session is over or failed with nothing in force. A failed start waits up to 10 seconds for the app to read why; after that, and once the extension is gone, the app takes the reason from iOS, which tells it from iOS 16 on.
+- While a failed session waits so, Connect is refused as on a desktop. The window offers "Clear failed attempt", a Disconnect, which ends the extension at once. A Connect that comes before it ended goes to the same extension, a later one starts another.
 - A failed session whose settings iOS did not take back stays, and stays shown, until Disconnect.
 - Disconnect that the extension does not answer, and a start that takes too long, end with `stopVPNTunnel`.
 - `crates/mobile/include/mastervpn_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
