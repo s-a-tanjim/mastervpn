@@ -82,31 +82,40 @@ fn echo(source: &IpAddr, destination: &str, sequence: u8) -> Vec<u8> {
     packet
 }
 
+/// Whether `packet` is the answer to the echo request: from where that went, with
+/// what it sent.
+fn is_reply(packet: &[u8], request: &[u8]) -> bool {
+    packet.len() == request.len()
+        // ICMP: an echo reply.
+        && (packet[9], packet[20], packet[21]) == (1, 0, 0)
+        && packet[12..16] == request[16..20]
+        && packet[16..20] == request[12..16]
+        // The identifier, the sequence number and the data.
+        && packet[24..] == request[24..]
+}
+
 /// Asks the server's tunnel address for an answer until it gives one.
 async fn reaches_server(host: &FakeHost, apps: &UnixDatagram) {
     let own = host.system().applied.clone().unwrap().addresses[0].addr();
     let answered = async {
         for sequence in 1.. {
-            // To nowhere too: the server drops it, or the engine never got it.
-            for destination in [NOWHERE, SERVER] {
-                let request = echo(&own, destination, sequence);
-                apps.send(&request).await.unwrap();
-            }
-            let answer = tokio::time::timeout(Duration::from_secs(1), receive(apps));
-            if let Ok(answer) = answer.await {
-                return answer;
+            // One to nowhere goes ahead and must not disturb the other. A server
+            // that forwards says that it is unreachable, one that does not is silent.
+            apps.send(&echo(&own, NOWHERE, sequence)).await.unwrap();
+            let request = echo(&own, SERVER, sequence);
+            apps.send(&request).await.unwrap();
+            let reply = async { while !is_reply(&receive(apps).await, &request) {} };
+            if tokio::time::timeout(Duration::from_secs(1), reply)
+                .await
+                .is_ok()
+            {
+                return;
             }
         }
-        unreachable!()
     };
-    let answer = tokio::time::timeout(SOON, answered).await.unwrap();
-    let address = |at: usize| IpAddr::from(<[u8; 4]>::try_from(&answer[at..at + 4]).unwrap());
-    assert_eq!(
-        (address(12).to_string().as_str(), address(16)),
-        (SERVER, own)
-    );
-    // An echo reply with what was sent.
-    assert_eq!((answer[9], answer[20], answer.len()), (1, 0, 84));
+    tokio::time::timeout(SOON, answered)
+        .await
+        .expect("the server answers");
 }
 
 #[tokio::test(flavor = "multi_thread")]

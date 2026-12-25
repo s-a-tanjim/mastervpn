@@ -5,8 +5,9 @@
 #
 #   build-openvpn.sh <android-arm64|android-x64|ios|ios-sim>
 #
-# The Android targets need ANDROID_NDK_HOME or NDK_HOME with the NDK pinned below;
-# the iOS targets a Mac with Xcode. UNVERIFIED for iOS: that part has never run.
+# The Android targets need NDK_HOME, or without it ANDROID_NDK_HOME, with the NDK
+# pinned below; the iOS targets a Mac with Xcode. UNVERIFIED for iOS: that part
+# has never run.
 #
 # Everything is under target/openvpn-mobile: vcpkg, its binary cache (or
 # VCPKG_DEFAULT_BINARY_CACHE, which must exist), Core's source and one directory
@@ -41,9 +42,10 @@ mkdir -p "$work"
 
 case "$target" in
 android-*)
-  ndk=${ANDROID_NDK_HOME:-${NDK_HOME:-}}
+  # NDK_HOME first: GitHub's images set ANDROID_NDK_HOME to an NDK of their own.
+  ndk=${NDK_HOME:-${ANDROID_NDK_HOME:-}}
   if ! grep -qx "Pkg.Revision = $ndk_version" "$ndk/source.properties" 2> /dev/null; then
-    echo "ANDROID_NDK_HOME does not name the NDK $ndk_version." >&2
+    echo "NDK_HOME, or without it ANDROID_NDK_HOME, must name the NDK $ndk_version; it is '$ndk'." >&2
     exit 1
   fi
   export ANDROID_NDK_HOME=$ndk # vcpkg's toolchain reads it.
