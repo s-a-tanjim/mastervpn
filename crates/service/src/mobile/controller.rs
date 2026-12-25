@@ -1,8 +1,8 @@
 //! The controller as a phone app holds it: its engines on the system's VPN
 //! API, one at a time, asked by function calls.
 use super::{
-    TunnelHost, features, host::ask, openvpn::PhoneOpenVpn, openvpn_library, sstp::PhoneSstp,
-    tunnel::PhoneTunnel,
+    TunnelHost, features, host::ask, names::unsupported, openvpn::PhoneOpenVpn, openvpn_library,
+    sstp::PhoneSstp, tunnel::PhoneTunnel,
 };
 use crate::{
     Account, Availability, Controller, Engine, Networks, RemoteProtocols,
@@ -228,6 +228,12 @@ impl Phone {
         .map_err(|error| refused(error.to_string()))?;
         let request = remote_access::Request::parse(input, &local, ProfilePlatform::current())
             .map_err(|error| refused(error.to_string()))?;
+        if let Some(state) = &request.names {
+            let known = request.requested_dns();
+            if let Some(reason) = unsupported(state, packages.as_ref(), &local, known) {
+                return Err(refused(reason.into()));
+            }
+        }
         Ok(remote_access::Request {
             packages,
             ..request
@@ -246,13 +252,20 @@ impl Phone {
         } else {
             Vec::new()
         };
+        let refused = |error: Box<dyn Error>| {
+            crate::log_warn!("request", "Refused the OpenVPN profile: {error}");
+            ErrorCode::InvalidProfile
+        };
         let features = features(self.host.as_ref());
-        OpenVpnSession::parse_supported(features, input, &local)
-            .map(|session| session.with_packages(packages))
-            .map_err(|error| {
-                crate::log_warn!("request", "Refused the OpenVPN profile: {error}");
-                ErrorCode::InvalidProfile
-            })
+        let session = OpenVpnSession::parse_supported(features, input, &local)
+            .map_err(refused)?
+            .with_packages(packages);
+        if let Some(state) = &session.domains
+            && let Some(reason) = unsupported(state, session.packages.as_ref(), &local, &[])
+        {
+            return Err(refused(reason.into()));
+        }
+        Ok(session)
     }
 
     /// The app rules in force, by the host's word.
@@ -534,6 +547,14 @@ impl Controller {
                 )
                 .map_err(refused)?
                 .with_packages(apps);
+                if let Some(state) = &config.domains {
+                    let addresses = config.wireguard.addresses().iter().map(IpNet::addr);
+                    let known: Vec<_> = addresses.chain(config.dns.iter().copied()).collect();
+                    let apps = config.packages.as_ref();
+                    if let Some(reason) = unsupported(state, apps, &local, &known) {
+                        return Err(refused(reason.into()));
+                    }
+                }
                 let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                 handle
                     .connect(phone.owner, profile, ProtectionMode::WhileActive, config)

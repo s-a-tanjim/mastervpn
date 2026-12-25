@@ -988,8 +988,8 @@ mod controller {
         }
         fn underlying(&self) -> Underlying {
             Underlying {
-                addresses: Vec::new(),
                 online: true,
+                ..Default::default()
             }
         }
         fn system_trust(&self) -> Result<Trust, HostFailure> {

@@ -6,10 +6,23 @@ final class UnderlyingTests: XCTestCase {
   /// A Rust test and a Kotlin one read the same file.
   func testWritesWhatRustReads() throws {
     let underlying = Underlying(
-      addresses: ["192.0.2.23/24", "2001:db8:1::23/64"], online: true)
+      addresses: ["192.0.2.23/24", "2001:db8:1::23/64"], online: true,
+      dnsServers: ["192.0.2.53", "fe80::53"], searchDomains: ["home.example"],
+      interface: "wlan0")
     let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(underlying))
     let expected = try JSONSerialization.jsonObject(with: fixture("underlying.json"))
     XCTAssertEqual(written as? NSDictionary, expected as? NSDictionary)
+  }
+
+  func testTellsOfNoDnsServers() throws {
+    let written = try JSONEncoder().encode(Underlying.none)
+    let object = try JSONSerialization.jsonObject(with: written) as? NSDictionary
+    XCTAssertEqual(
+      object,
+      [
+        "addresses": [String](), "online": false, "dnsServers": [String](),
+        "searchDomains": [String](), "privateDns": false,
+      ])
   }
 
   func testPrefixLengthsOfNetmasks() {

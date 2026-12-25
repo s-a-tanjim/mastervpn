@@ -13,7 +13,7 @@
 //!    in force and keeps it. The system takes the settings as a whole, so a
 //!    failure leaves nothing in force (`NotArmed`); the cleanup checks that.
 //! 3. `StartTunnel`: start gotatun on the TUN, on a socket the system keeps
-//!    out of it.
+//!    out of it. For a session with names, their resolver too ([`names`]).
 //! 4. `VerifyPolicy`: wait for a handshake while the system still reports the
 //!    session's settings.
 //! 5. `CancelAndReconcile`: stop gotatun. The TUN stays open, and blocks,
@@ -25,6 +25,7 @@
 use super::{
     TunnelHost, TunnelSettings,
     host::ask,
+    names::{self, PhoneNames},
     socket::ProtectedSockets,
     tun::{TunReader, TunWriter},
     vpn::Vpn,
@@ -32,6 +33,7 @@ use super::{
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
+    names::state::DomainState,
     session_config::Session,
     userspace_wireguard::{self, HANDSHAKE_POLL, HANDSHAKE_WAIT},
 };
@@ -56,6 +58,7 @@ struct Running {
 pub(super) struct PhoneTunnel {
     vpn: Vpn,
     running: Option<Running>,
+    names: Option<PhoneNames>,
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
@@ -71,6 +74,7 @@ impl PhoneTunnel {
         Self {
             vpn: Vpn::new(host, ended),
             running: None,
+            names: None,
             handshake: None,
             liveness: Liveness::default(),
             network,
@@ -86,6 +90,9 @@ impl PhoneTunnel {
         self.vpn
             .require_applicable(TunnelSettings::of(config))
             .await?;
+        if config.domains.is_some() {
+            names::usable_network(self.vpn.host()).await?;
+        }
         if config.endpoints.get().is_none() {
             if self.vpn.is_up() {
                 // Never resolve through, or around, an established TUN.
@@ -114,10 +121,22 @@ impl PhoneTunnel {
         let keys = config.keys()?;
         let peers = config.peers()?;
         let public_keys = peers.iter().map(|peer| peer.public_key).collect();
-        let reader = TunReader::new(tun.clone(), settings.routes.clone(), settings.mtu);
+        let path = match &config.domains {
+            Some(state) => {
+                let host = self.vpn.host();
+                let started = PhoneNames::start(state, host, tun, settings, &config.dns);
+                let (names, path) = started.await?;
+                self.names = Some(names);
+                Some(path)
+            }
+            None => None,
+        };
+        let gate = path.as_ref().map(|path| path.gate.clone());
+        let carried = settings.routes.clone();
+        let reader = TunReader::new(tun.clone(), carried, settings.mtu, path);
         let device = gotatun::device::build()
             .with_udp(ProtectedSockets::new(self.vpn.host().clone()))
-            .with_ip_pair(TunWriter(tun.clone()), reader)
+            .with_ip_pair(TunWriter(tun.clone(), gate), reader)
             .with_private_key(StaticSecret::from(*keys.private))
             .with_peers(peers)
             .with_listen_port(config.wireguard.listen_port().unwrap_or(0))
@@ -137,13 +156,16 @@ impl PhoneTunnel {
     async fn verify(&mut self, cancel: watch::Receiver<bool>) -> Result<Event, FailureCode> {
         let sample = self.first_handshake(cancel).await?;
         self.vpn.require_in_force().await?;
+        if let Some(names) = &self.names {
+            names.require_running()?;
+        }
         self.liveness = Liveness::default();
         self.handshake = sample.handshake;
         Ok(Event::Verified(Verification {
             tunnel_established: true,
             // The system took routes, DNS and both address families in one
             // declaration and reports it in force; `TunReader` drops what the
-            // session blocks.
+            // session blocks. A resolver of ours runs.
             routes_verified: true,
             dns_verified: true,
             ipv6_verified: true,
@@ -212,6 +234,9 @@ impl PhoneTunnel {
         if let Some(running) = self.running.take() {
             running.device.stop().await;
         }
+        if let Some(names) = self.names.take() {
+            names.stop().await;
+        }
         self.handshake = None;
     }
 
@@ -234,7 +259,10 @@ impl crate::executor::Platform for PhoneTunnel {
     }
 
     fn routing(config: &Session) -> Option<SessionRouting> {
-        Some(config.routing())
+        Some(match &config.domains {
+            Some(state) => DomainState::session_routing(&config.routes, Some(state), &[]),
+            None => config.routing(),
+        })
     }
 
     async fn execute(
@@ -288,6 +316,9 @@ impl crate::executor::Platform for PhoneTunnel {
         if depth == Depth::Full {
             self.follow_network(config.ok_or(FailureCode::CleanupIncomplete)?)
                 .await?;
+            if let Some(names) = &self.names {
+                names.check().await?;
+            }
         }
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
         let mut sample = userspace_wireguard::sample(&running.device).await;

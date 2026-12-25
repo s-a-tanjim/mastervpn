@@ -1,1 +1,8 @@
-{ "addresses": ["192.0.2.23/24", "2001:db8:1::23/64"], "online": true }
+{
+  "addresses": ["192.0.2.23/24", "2001:db8:1::23/64"],
+  "online": true,
+  "dnsServers": ["192.0.2.53", "fe80::53"],
+  "searchDomains": ["home.example"],
+  "interface": "wlan0",
+  "privateDns": false
+}

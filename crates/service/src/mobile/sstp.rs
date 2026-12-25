@@ -14,7 +14,7 @@
 //!    [`pump`](super::pump) that does not run yet.
 //! 4. `VerifyPolicy`: when PPP is up, establish with the negotiated address,
 //!    DNS servers and MTU. Only when the system reports these in force does the
-//!    pump start.
+//!    pump start, and for a session with names their resolver ([`names`]).
 //! 5. `CancelAndReconcile`: stop the client and the pump. The VPN stays, and
 //!    blocks, unless the state machine releases it. The next attempt keeps the
 //!    settings that are in force and replaces them only if the server
@@ -22,11 +22,13 @@
 use super::{
     TunnelHost, TunnelSettings,
     host::{Underlying, ask, blocked},
+    names::{self, PhoneNames},
     pump::{self, Filter, Pump},
     vpn::{Vpn, placeholder},
 };
 use crate::{
     executor::Depth,
+    names::state::DomainState,
     remote_access::{Request, dns_servers},
     sstp::{Client, Device, Framing, Settings, socket},
 };
@@ -34,8 +36,9 @@ use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
         Action, CounterSample, Effect, Event, RetryPolicy, Verification,
-        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
+        model::{FailureCode, ProtectionState, SessionRouting},
     },
+    domain::Carriable,
     policy::RoutePlan,
     remote_access::{RemoteProtocol, ipv4_server},
 };
@@ -59,6 +62,7 @@ struct Running {
     /// The pump's end, until packets may pass.
     link: Option<OwnedFd>,
     pump: Option<Pump>,
+    names: Option<PhoneNames>,
     /// The device's addresses when the client connected. The connection does
     /// not outlive them.
     from: Vec<Ipv4Addr>,
@@ -99,6 +103,9 @@ impl PhoneSstp {
         let mut settings = first_settings(config)?;
         settings.mtu = config.profile.mtu().unwrap_or(settings.mtu);
         self.vpn.require_applicable(settings).await?;
+        if config.names.is_some() {
+            names::usable_network(self.vpn.host()).await?;
+        }
         if config.server.get().is_none() {
             if self.vpn.is_up() {
                 // Never resolve through, or around, an established VPN.
@@ -171,6 +178,7 @@ impl PhoneSstp {
             client,
             link: Some(link),
             pump: None,
+            names: None,
             from: ipv4_addresses(&underlying),
         });
         Ok(Event::TunnelStarted)
@@ -182,8 +190,11 @@ impl PhoneSstp {
         cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         let link = self.negotiated(cancel).await?;
-        let settings = negotiated_settings(config, &link)?;
+        let (settings, dns) = negotiated_settings(config, &link)?;
         self.vpn.require_applicable(settings.clone()).await?;
+        if let Some(state) = &config.names {
+            state.set_carriable(Carriable::new(&settings.addresses, None));
+        }
         // The TUN is free: no pump runs before this succeeded.
         self.vpn.replace(settings).await?;
         let running = self.running.as_mut().ok_or(FailureCode::EngineFailed)?;
@@ -193,7 +204,16 @@ impl PhoneSstp {
             own: settings.addresses.iter().map(IpNet::addr).collect(),
         };
         let end = running.link.take().ok_or(FailureCode::EngineFailed)?;
-        let pump = Pump::start(tun.clone(), end, false, filter).map_err(|error| {
+        let path = match &config.names {
+            Some(state) => {
+                let host = self.vpn.host();
+                let (names, path) = PhoneNames::start(state, host, tun, settings, &dns).await?;
+                running.names = Some(names);
+                Some(path)
+            }
+            None => None,
+        };
+        let pump = Pump::start(tun.clone(), end, false, filter, path).map_err(|error| {
             crate::log_error!("engine", "Packets cannot be moved: {error}.");
             FailureCode::EngineFailed
         })?;
@@ -202,7 +222,7 @@ impl PhoneSstp {
             tunnel_established: true,
             // The system took routes, DNS and both address families in one
             // declaration and reports it in force; the pump drops what the
-            // session blocks.
+            // session blocks. A resolver of ours was started above.
             routes_verified: true,
             dns_verified: true,
             ipv6_verified: true,
@@ -263,6 +283,9 @@ impl PhoneSstp {
         if let Some(pump) = running.pump {
             pump.stop().await;
         }
+        if let Some(names) = running.names {
+            names.stop().await;
+        }
     }
 }
 
@@ -276,10 +299,19 @@ fn first_settings(config: &Request) -> Result<TunnelSettings, FailureCode> {
     let routes = carried(config)?;
     let apps = config.packages.clone();
     let blocked = blocked(&routes, apps.as_ref(), &config.local);
-    Ok(placeholder(routes.destinations(), blocked, apps))
+    let routes = match config.names {
+        Some(_) => names::held_routes(routes.destinations()),
+        None => routes.destinations().to_vec(),
+    };
+    Ok(placeholder(&routes, blocked, apps))
 }
 
-fn negotiated_settings(config: &Request, link: &Link) -> Result<TunnelSettings, FailureCode> {
+/// With the VPN's own DNS servers, which the system is not told of where names
+/// have their own resolver.
+fn negotiated_settings(
+    config: &Request,
+    link: &Link,
+) -> Result<(TunnelSettings, Vec<IpAddr>), FailureCode> {
     let assigned: Vec<IpAddr> = link.dns.iter().copied().map(IpAddr::V4).collect();
     let dns_servers =
         dns_servers(config.requested_dns(), &assigned, true, false).inspect_err(|_| {
@@ -291,18 +323,23 @@ fn negotiated_settings(config: &Request, link: &Link) -> Result<TunnelSettings, 
     let routes = carried(config)?
         .with_resolvers(&dns_servers)
         .map_err(|_| FailureCode::UnsupportedConfiguration)?;
-    Ok(TunnelSettings {
+    let settings = TunnelSettings {
         addresses: vec![IpAddr::V4(link.address).into()],
         routes: routes.destinations().to_vec(),
         blocked: blocked(&routes, config.packages.as_ref(), &config.local),
-        dns_servers,
+        dns_servers: dns_servers.clone(),
         search_domains: Vec::new(),
         mtu: config
             .profile
             .mtu()
             .map_or(link.mtu, |mtu| mtu.min(link.mtu)),
         apps: config.packages.clone(),
-    })
+    };
+    if config.names.is_none() {
+        return Ok((settings, dns_servers));
+    }
+    names::require_apart(&settings, &dns_servers)?;
+    Ok((names::with_resolver(settings), dns_servers))
 }
 
 fn ipv4_addresses(underlying: &Underlying) -> Vec<Ipv4Addr> {
@@ -333,19 +370,11 @@ impl crate::executor::Platform for PhoneSstp {
     }
 
     fn routing(config: &Arc<Request>) -> Option<SessionRouting> {
-        let requested = config.requested_dns().iter();
-        Some(SessionRouting {
-            dns: Some(SessionDns {
-                tunnel: requested
-                    .map(|address| ResolverActivity {
-                        address: address.to_string(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            }),
-            ..config.routes.summary()
-        })
+        Some(DomainState::session_routing(
+            &config.routes,
+            config.names.as_deref(),
+            config.requested_dns(),
+        ))
     }
 
     fn retry_policy(config: &Arc<Request>) -> RetryPolicy {
@@ -403,6 +432,10 @@ impl crate::executor::Platform for PhoneSstp {
         }
         if depth == Depth::Full {
             self.follow_network().await?;
+            let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
+            if let Some(names) = &running.names {
+                names.check().await?;
+            }
         }
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
         // The client says why the link is gone.

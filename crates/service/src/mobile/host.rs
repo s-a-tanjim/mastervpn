@@ -1,4 +1,5 @@
 //! What the phone's system does for the controller.
+use super::names::with_resolver;
 use crate::{session_config::Session, userspace_wireguard::DEFAULT_MTU};
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -8,6 +9,8 @@ use mastervpn_core::{
 };
 use mastervpn_sstp::tls::Trust;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::{
     net::IpAddr,
     os::fd::{OwnedFd, RawFd},
@@ -56,6 +59,13 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// The networks under the tunnel.
     fn underlying(&self) -> Underlying;
 
+    /// Where a DNS server outside the tunnel really is, in a test: that may
+    /// not listen on port 53.
+    #[cfg(test)]
+    fn whereabouts(&self, server: SocketAddr) -> SocketAddr {
+        server
+    }
+
     /// Whom the system trusts to vouch for a server's certificate. Asked for a
     /// profile that names no authority of its own.
     fn system_trust(&self) -> Result<Trust, HostFailure>;
@@ -101,7 +111,7 @@ impl TunnelSettings {
     }
 
     pub(super) fn of(session: &Session) -> Self {
-        Self {
+        let settings = Self {
             addresses: session.wireguard.addresses().to_vec(),
             routes: session.routes.destinations().to_vec(),
             blocked: blocked(&session.routes, session.packages.as_ref(), &session.local),
@@ -109,6 +119,10 @@ impl TunnelSettings {
             search_domains: session.wireguard.dns_search_domains().to_vec(),
             mtu: session.wireguard.mtu().unwrap_or(DEFAULT_MTU),
             apps: session.packages.clone(),
+        };
+        match session.domains {
+            Some(_) => with_resolver(settings),
+            None => settings,
         }
     }
 }
@@ -174,6 +188,16 @@ pub struct Underlying {
     pub addresses: Vec<IpNet>,
     /// Whether any network is up.
     pub online: bool,
+    /// The DNS servers and search domains of the network that apps use without
+    /// the VPN. iOS tells of none.
+    pub dns_servers: Vec<IpAddr>,
+    pub search_domains: Vec<String>,
+    /// That network's interface, for link-local servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Android sends every lookup to a provider that the user named, encrypted,
+    /// and so past any resolver of the VPN's.
+    pub private_dns: bool,
 }
 
 /// Asks the host off the threads that carry packets. A host that panics gave

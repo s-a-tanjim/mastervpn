@@ -3,7 +3,11 @@
 use super::*;
 use crate::{
     Controller,
-    mobile::tests::{ask, *},
+    mobile::{
+        names::tests::{lookup_from, tunnel_names, vpn_answer},
+        packets::udp,
+        tests::{ask, *},
+    },
     sstp::tests::{CA, HONEST, Server, der},
 };
 use mastervpn_core::{
@@ -168,6 +172,66 @@ async fn a_session_blocks_from_a_placeholder_then_carries_only_what_it_may() {
     assert!(packets.try_recv().is_err());
     let system = host.system();
     assert_eq!((system.released, system.established.len()), (1, 2));
+}
+
+#[tokio::test]
+async fn a_tunnel_name_works_after_a_call_that_took_a_lookup_with_it() {
+    let host = phone();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (packets, mut arrived) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let lost = Server {
+            hangs_up: true,
+            ..HONEST
+        };
+        for server in [lost, HONEST] {
+            server.serve(&listener, |sent| {
+                let reply = vpn_answer(&sent, "192.0.2.53:53".parse().unwrap(), &["203.0.113.5"]);
+                let _ = packets.send(sent);
+                reply.into_iter().collect()
+            });
+        }
+    });
+    let mut named = input(&document(json!({ "port": port })), &["10.0.0.0/8"]);
+    named.domains = tunnel_names(&["example.com"]);
+    let controller = controller(&host);
+    start(&controller, on_loopback(named)).await;
+    wait_for(&controller, connected).await;
+    let range: IpNet = "198.18.0.0/15".parse().unwrap();
+    {
+        let system = host.system();
+        assert!(
+            system
+                .established
+                .iter()
+                .all(|one| one.routes.contains(&range))
+        );
+        let told = &system.established[1].dns_servers;
+        assert_eq!(*told, ["198.18.0.1".parse::<IpAddr>().unwrap()]);
+    }
+    let apps = host.apps();
+    let question = lookup_from(ADDRESS);
+    let service = |address: &str| {
+        let (own, there) = (format!("{ADDRESS}:40000"), format!("{address}:443"));
+        udp(own.parse().unwrap(), there.parse().unwrap(), b"service").unwrap()
+    };
+
+    apps.send(&question).await.unwrap();
+    // The server ends this call instead of passing the lookup on.
+    wait_for(&controller, |snapshot| {
+        connected(snapshot) && snapshot.retry_count == 1
+    })
+    .await;
+    for _ in 0..2 {
+        apps.send(&question).await.unwrap();
+        arrival(&mut arrived).await;
+        let told = receive(&apps).await;
+        assert!(told.ends_with(&[198, 18, 0, 2]), "{told:?}");
+    }
+    apps.send(&service("198.18.0.2")).await.unwrap();
+    assert_eq!(arrival(&mut arrived).await, service("203.0.113.5"));
+    assert_eq!(host.system().established.len(), 2);
 }
 
 #[tokio::test]
@@ -512,10 +576,11 @@ async fn what_the_command_cannot_hold_is_refused() {
             |input| input.other_vpns = vec!["tun9".into()],
             ErrorCode::InvalidProfile,
         ),
+        // It would have to leave a tunnel that takes everything.
         (
             |input| {
                 input.domains = Some(DomainSelection {
-                    tunnel: vec!["example.com".into()],
+                    direct: vec!["example.com".into()],
                     ..Default::default()
                 });
             },
@@ -601,7 +666,7 @@ fn the_settings_follow_the_profile_and_the_server() {
     own["dnsServers"] = json!(["10.0.0.53"]);
     own["mtu"] = 1300.into();
     let own = on_loopback(input(&own, &["10.0.0.0/8"]));
-    let settings = negotiated_settings(&own, &link(vec![DNS.parse().unwrap()])).unwrap();
+    let (settings, _) = negotiated_settings(&own, &link(vec![DNS.parse().unwrap()])).unwrap();
     assert_eq!(
         settings.dns_servers,
         ["10.0.0.53".parse::<IpAddr>().unwrap()]

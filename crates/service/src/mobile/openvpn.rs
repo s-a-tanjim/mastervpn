@@ -14,7 +14,8 @@
 //!    nothing sent. A proxy's sign-in takes more than one socket. The settings
 //!    the server pushes are checked against the user's selection, which is the
 //!    only source of routes. Only once the system reports them in force does
-//!    the engine get packets, through a [`pump`](super::pump) that filters them.
+//!    the engine get packets, through a [`pump`](super::pump) that filters them;
+//!    a session with names gets their resolver ([`names`]) with it.
 //! 5. `CancelAndReconcile`: end the engine while the pump still takes what it
 //!    writes, then stop the pump. The VPN stays, and blocks, unless the state
 //!    machine releases it.
@@ -31,11 +32,13 @@
 use super::{
     TunnelHost, TunnelSettings,
     host::{ask, blocked},
+    names::{self, PhoneNames},
     pump::{self, Filter, Pump},
     vpn::{Vpn, placeholder},
 };
 use crate::{
     executor::Depth,
+    names::state::DomainState,
     openvpn_engine::{Engine, Library, Start},
     openvpn_plan::{carried_routes, plan},
     openvpn_server::attempt_limit,
@@ -47,7 +50,7 @@ use mastervpn_core::{
         Action, CounterSample, Effect, Event, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, SessionRouting},
     },
-    domain::AutomaticNames,
+    domain::{AutomaticNames, Carriable},
     openvpn::{
         TunPlan,
         auth::{AuthState, AuthStatus},
@@ -80,6 +83,7 @@ const TUN_HANDED_OFF: u32 = 9;
 /// The engine has the packets of the tunnel it proposed.
 struct Tunnel {
     pump: Pump,
+    names: Option<PhoneNames>,
     generation: u64,
 }
 
@@ -144,6 +148,9 @@ impl PhoneOpenVpn {
         if clean {
             self.authentication_seen = false;
         }
+        if config.domains.is_some() {
+            names::usable_network(self.vpn.host()).await?;
+        }
         config.prepare_target(clean, cancel).await?;
         // A fresh, unstarted handle for every attempt.
         self.stop_engine().await;
@@ -164,8 +171,13 @@ impl PhoneOpenVpn {
     }
 
     async fn arm(&mut self, session: Uuid, config: &OpenVpnSession) -> Result<Event, FailureCode> {
+        let routes = config.routes.destinations();
+        let routes = match config.domains {
+            Some(_) => names::held_routes(routes),
+            None => routes.to_vec(),
+        };
         let settings = placeholder(
-            config.routes.destinations(),
+            &routes,
             blocked_by(config, &config.routes),
             config.packages.clone(),
         );
@@ -315,6 +327,16 @@ impl PhoneOpenVpn {
         };
         let settings = pushed_settings(config, &plan)?;
         self.vpn.require_applicable(settings.clone()).await?;
+        let dns = plan.dns().servers();
+        let settings = match &config.domains {
+            Some(state) => {
+                names::require_apart(&settings, dns)?;
+                state.set_carriable(Carriable::new(&settings.addresses, None));
+                state.set_vpn_names(plan.domains().to_vec());
+                names::with_resolver(settings)
+            }
+            None => settings,
+        };
         // The TUN is free: no pump runs before this succeeded.
         self.vpn.replace(settings).await?;
         let (tun, settings) = self.vpn.current()?;
@@ -327,10 +349,19 @@ impl PhoneOpenVpn {
             FailureCode::EngineFailed
         };
         let (link, end) = pump::link().map_err(failed)?;
-        let pump = Pump::start(tun.clone(), link, FAMILY_HEADER, filter).map_err(failed)?;
+        let (names, path) = match &config.domains {
+            Some(state) => {
+                let host = self.vpn.host();
+                let started = PhoneNames::start(state, host, tun, settings, dns).await?;
+                (Some(started.0), Some(started.1))
+            }
+            None => (None, None),
+        };
+        let pump = Pump::start(tun.clone(), link, FAMILY_HEADER, filter, path).map_err(failed)?;
         // Recorded at once, so that a failure below still stops the pump.
         self.tunnel = Some(Tunnel {
             pump,
+            names,
             generation: plan.generation(),
         });
         engine
@@ -354,11 +385,14 @@ impl PhoneOpenVpn {
             };
             self.vpn.require_in_force().await?;
             if observation.connected() {
+                if let Some(names) = self.names() {
+                    names.require_running()?;
+                }
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     // The system took routes, DNS and both address families in
                     // one declaration and reports it in force; the pump drops
-                    // what the session blocks.
+                    // what the session blocks. A resolver of ours runs.
                     routes_verified: true,
                     dns_verified: true,
                     ipv6_verified: true,
@@ -374,6 +408,10 @@ impl PhoneOpenVpn {
         }
     }
 
+    fn names(&self) -> Option<&PhoneNames> {
+        self.tunnel.as_ref()?.names.as_ref()
+    }
+
     /// One look at a connected session.
     async fn look(
         &mut self,
@@ -384,6 +422,9 @@ impl PhoneOpenVpn {
         if depth == Depth::Full {
             self.vpn.require_in_force().await?;
             self.follow_network().await?;
+            if let Some(names) = self.names() {
+                names.check().await?;
+            }
         }
         let observation = match self.progress(config).await? {
             Progress::Observed(observation) => observation,
@@ -554,6 +595,9 @@ impl PhoneOpenVpn {
         }
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.pump.stop().await;
+            if let Some(names) = tunnel.names {
+                names.stop().await;
+            }
         }
     }
 }
@@ -633,7 +677,10 @@ impl crate::executor::Platform for PhoneOpenVpn {
     }
 
     fn routing(config: &OpenVpnSession) -> Option<SessionRouting> {
-        Some(config.routes.summary())
+        Some(match &config.domains {
+            Some(state) => DomainState::session_routing(&config.routes, Some(state), &[]),
+            None => config.routes.summary(),
+        })
     }
 
     fn retry_policy(config: &OpenVpnSession) -> RetryPolicy {
