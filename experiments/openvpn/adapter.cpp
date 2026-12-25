@@ -192,6 +192,8 @@ struct mvp_ovpn : NegotiatingClient {
     uint32_t test_tun = 0;
     uint32_t test_auth = 0;
     bool test_socket = false;
+    // Stands in for the network when set.
+    std::function<openvpn::TransportClientFactory *(const openvpn::ExternalTransport::Config &)> test_server;
     TransportGate<FixtureTransportSocket> transport;
 #else
     TransportGate<> transport;
@@ -312,6 +314,16 @@ struct mvp_ovpn : NegotiatingClient {
             kind = MVP_EVENT_ENGINE_ERROR;
             if (!cause) fail_locked(MVP_FAILURE_ENGINE, label);
         }
+        // Core connects again by itself when a connection ends without a cause.
+        // That would repeat a sign-in the server left unanswered, as often as it
+        // likes; the host's retries are few and spaced.
+        if (state && state->creds) {
+            if (event.name == "CONNECTED") state->creds->password_accepted();
+            else if (event.name == "RECONNECTING" && state->creds->password_unanswered()) {
+                fail_locked(signing_in ? MVP_FAILURE_SIGN_IN_ENDED : MVP_FAILURE_TRANSPORT, "RECONNECTING after an unanswered sign-in");
+                stop();
+            }
+        }
         if (kind == MVP_EVENT_ENGINE_ERROR && auth.state() == MVP_AUTH_INVALID)
             fail_locked(MVP_FAILURE_UNSUPPORTED, "invalid challenge (" + label + ")");
         if (event.error || event.fatal || event.name == "DISCONNECTED" || event.name == "RECONNECTING"
@@ -345,6 +357,7 @@ struct mvp_ovpn : NegotiatingClient {
             && password == (fixture == 1 ? "CRV1::test-state::123456" : "CRV1::test-state::");
     }
     openvpn::TransportClientFactory *new_transport_factory(const openvpn::ExternalTransport::Config &config) override {
+        if (test_server) return test_server(config);
         std::function<void()> negotiate;
         if (test_tun) negotiate = [this] {
             configure_test_tun(*this, test_tun_source(test_tun));
@@ -384,7 +397,7 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 15; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 16; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};

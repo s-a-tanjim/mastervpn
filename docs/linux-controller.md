@@ -259,7 +259,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ## OpenVPN engine
 
-`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 15 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 16 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
 - **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) patches seven headers. A changed upstream hash stops the build. The patched copies are build outputs, written again when that file or an upstream header changes, and each carries that file's hash as a marker: [`core_overlays.hpp`](../experiments/openvpn/core_overlays.hpp) stops the compiler on a copy that is stale, unpatched or missing. A new overlay goes into `overlay_headers` and `core_overlays.hpp`.

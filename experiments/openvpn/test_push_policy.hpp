@@ -23,6 +23,16 @@ struct ControlPolicyTest {
         session.client_auth(buffer);
         CHECK(buffer.size() > 0);
     }
+    static openvpn::ClientCreds &credentials(openvpn::ClientProto::Session &session) {
+        CHECK(session.creds);
+        return *session.creds;
+    }
+    static openvpn::ClientProto::Session *of(openvpn::TransportClientParent *parent) {
+        return static_cast<openvpn::ClientProto::Session *>(parent);
+    }
+    static void lose_connection(openvpn::ClientProto::Session &session) {
+        session.transport_error(openvpn::Error::UNDEF, "synthetic");
+    }
 };
 }
 

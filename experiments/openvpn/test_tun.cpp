@@ -44,6 +44,7 @@ static void check_linux_sockets();
 #include "test_socket_linux.hpp"
 #include "test_connection.hpp"
 #include "test_failure.hpp"
+#include "test_refused_sign_in.hpp"
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "--linux-lab") == 0) return tun_lab::run();
@@ -56,6 +57,7 @@ int main(int argc, char **argv) {
     check_socket_gate();
     check_auth_exchange(argv[1]);
     check_control_policy(argv[1]);
+    check_refused_sign_in(argv[1]);
     tun_lab::check_packets();
     check_linux_tun_format();
     check_descriptor_handoff();
