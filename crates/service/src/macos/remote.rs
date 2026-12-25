@@ -969,22 +969,26 @@ impl MacRemote {
             guard.revoke_tunnel().await?;
         }
         self.link = None;
-        self.stop_engine().await?;
+        let mut steps = Steps::default();
+        steps.note("engine", self.stop_engine().await);
         if release_protection {
             // The whole anchor goes below, its tables with it.
             self.window = None;
-        } else if sign_in::close_window(&mut self.window, &mut self.guard)
-            .await
-            .is_err()
-        {
-            return Err(std::io::Error::other("the sign-in window is still open"));
+        } else {
+            let closed = sign_in::close_window(&mut self.window, &mut self.guard).await;
+            steps.note("sign-in window", closed.map_err(|_| "it is still open"));
         }
         // Includes what a killed controller recorded before this one started.
-        remove_leftovers(&self.directory).await?;
+        let leftovers = remove_leftovers(&self.directory).await;
+        steps.note("remote-access helpers", leftovers);
         self.endpoint_routes.clear();
-        net::delete_recorded_endpoint_routes(&self.directory).await?;
-        net::remove_dns()?;
-        names::remove_owned(&self.directory).await?;
+        let routes = net::delete_recorded_endpoint_routes(&self.directory).await;
+        steps.note("server routes", routes);
+        steps.note("DNS entry", net::remove_dns());
+        let names = names::remove_owned(&self.directory).await;
+        steps.note("name rules", names);
+        // The guard outlives whatever is left.
+        steps.finish()?;
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;

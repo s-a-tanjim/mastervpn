@@ -54,6 +54,7 @@ use super::{
     openvpn_engine::{self, Engine, Library},
     other_vpns,
     sign_in::{self, Window},
+    steps::Steps,
     utun::Utun,
 };
 use crate::{
@@ -858,23 +859,29 @@ impl MacOpenVpn {
         // Join the engine before its utun closes.
         self.engine = None;
         self.bound = None;
+        let mut steps = Steps::default();
         if release_protection {
             // The whole anchor goes below, its tables with it.
             self.window = None;
-        } else if sign_in::close_window(&mut self.window, &mut self.guard)
-            .await
-            .is_err()
-        {
-            return Err(std::io::Error::other("the sign-in window is still open"));
+        } else {
+            let closed = sign_in::close_window(&mut self.window, &mut self.guard).await;
+            steps.note("sign-in window", closed.map_err(|_| "it is still open"));
         }
-        net::remove_dns()?;
-        names::remove_owned(&self.directory).await?;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel().await?;
-        }
+        steps.note("DNS entry", net::remove_dns());
+        let names = names::remove_owned(&self.directory).await;
+        steps.note("name rules", names);
+        let revoked = match self.guard.as_mut() {
+            Some(guard) => guard.revoke_tunnel().await,
+            None => Ok(()),
+        };
         // Closed only once the permit is gone, so no other program can get
         // the same utun name while pf still passes it.
-        self.tunnel = None;
+        if revoked.is_ok() {
+            self.tunnel = None;
+        }
+        steps.note("tunnel permit", revoked);
+        // The guard outlives whatever is left.
+        steps.finish()?;
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;

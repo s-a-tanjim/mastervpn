@@ -31,6 +31,7 @@ use super::{
     guard::{self, Guard, GuardError, Names, Policy, Scope, Tunnel},
     names::{self, MacHost},
     net, other_vpns,
+    steps::Steps,
 };
 use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
@@ -420,13 +421,8 @@ impl MacTunnel {
         })
     }
 
-    /// Every filter we loaded is still there. After a controller restart the
-    /// guard object is gone, so only the presence of our rules can be read.
     async fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify().await,
-            None => guard::retained().await.unwrap_or(false),
-        }
+        guard::intact(self.guard.as_ref()).await
     }
 
     /// Guard, routes and DNS, as asked of the live session.
@@ -558,9 +554,14 @@ impl MacTunnel {
         self.handshake = None;
         // Includes routes a killed controller recorded before this one started.
         self.endpoint_routes.clear();
-        net::delete_recorded_endpoint_routes(&self.directory).await?;
-        net::remove_dns()?;
-        names::remove_owned(&self.directory).await?;
+        let mut steps = Steps::default();
+        let routes = net::delete_recorded_endpoint_routes(&self.directory).await;
+        steps.note("server routes", routes);
+        steps.note("DNS entry", net::remove_dns());
+        let names = names::remove_owned(&self.directory).await;
+        steps.note("name rules", names);
+        // The guard outlives whatever is left.
+        steps.finish()?;
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;

@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn what_stands_without_the_policy_passes_no_more_than_the_basics() {
         let text = render(&BLOCKING);
-        assert_eq!(text, super::super::block_everything());
+        assert_eq!(text, crate::guard_macos::block_everything());
         assert!(!text.contains("pass out quick all") && !text.contains("port 53 "));
     }
 

@@ -16,6 +16,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+pub(crate) mod left;
 /// Its sockets are Unix ones; Windows compiles this module for its tests only.
 #[cfg(unix)]
 pub(crate) mod sign_in;

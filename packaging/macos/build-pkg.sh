@@ -12,7 +12,8 @@
 #
 # MASTERVPN_MACOS_CLIENT_REQUIREMENT is the code requirement the controller
 # checks callers against (crates/service/src/macos/authorization.rs). A signed
-# package requires it; an empty value is dropped, as if unset.
+# package requires it, and the app must satisfy it; an empty value is dropped,
+# as if unset.
 #
 # With MASTERVPN_BUNDLE_STRONGSWAN=1 the package also carries strongSwan's
 # charon for IKEv2 (build-strongswan.sh), as its own component
@@ -27,7 +28,7 @@
 set -eu
 
 if [ -z "${MASTERVPN_MACOS_CLIENT_REQUIREMENT:-}" ]; then
-  # An empty value would build a controller that refuses every caller but root.
+  # The controller does not build with an empty value.
   unset MASTERVPN_MACOS_CLIENT_REQUIREMENT
   if [ -n "${MASTERVPN_INSTALLER_IDENTITY:-}" ]; then
     echo "A signed package needs MASTERVPN_MACOS_CLIENT_REQUIREMENT, so the controller checks its callers' code signature." >&2
@@ -40,6 +41,21 @@ out="$root/target/release-artifacts"
 stage="$root/target/macos-pkg"
 case "$(uname -m)" in arm64) arch=arm64 ;; x86_64) arch=x86_64 ;; *) echo "Unsupported architecture." >&2; exit 1 ;; esac
 version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$root/apps/desktop/src-tauri/tauri.conf.json")"
+
+# The controller answers only an app that satisfies its requirement, and the
+# hardened runtime keeps other code out of one only without these entitlements.
+check_signed_app() {
+  codesign --verify --strict -R="$MASTERVPN_MACOS_CLIENT_REQUIREMENT" "$1" ||
+    { echo "$1 does not satisfy MASTERVPN_MACOS_CLIENT_REQUIREMENT." >&2; exit 1; }
+  entitlements="$(codesign --display --entitlements - --xml "$1")" ||
+    { echo "The entitlements of $1 cannot be read." >&2; exit 1; }
+  for entitlement in com.apple.security.cs.disable-library-validation \
+    com.apple.security.cs.allow-dyld-environment-variables com.apple.security.get-task-allow; do
+    case "$entitlements" in
+      *"$entitlement"*) echo "$1 has the entitlement $entitlement, which lets other code into it." >&2; exit 1 ;;
+    esac
+  done
+}
 
 rm -rf "$stage"
 mkdir -p "$stage/controller/Library/PrivilegedHelperTools" "$stage/controller/Library/LaunchDaemons" "$out"
@@ -105,6 +121,9 @@ pkgbuild --root "$stage/controller" --identifier com.mastervpn.controller --vers
 # under a payload root and turn relocation off.
 mkdir -p "$stage/app/Applications"
 ditto "$app" "$stage/app/Applications/MasterVPN.app"
+if [ -n "${MASTERVPN_INSTALLER_IDENTITY:-}" ]; then
+  check_signed_app "$stage/app/Applications/MasterVPN.app"
+fi
 pkgbuild --analyze --root "$stage/app" "$stage/app.plist"
 /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$stage/app.plist"
 pkgbuild --root "$stage/app" --component-plist "$stage/app.plist" --identifier app.mastervpn.desktop \

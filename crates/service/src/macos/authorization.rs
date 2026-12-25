@@ -14,10 +14,10 @@
 //! user, who can start a process inside their screen session from SSH.
 //!
 //! A build with `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set to a code requirement
-//! (for a release: `anchor apple generic and identifier "app.mastervpn.desktop"
-//! and certificate leaf[subject.OU] = "<team>"`) also requires every caller but
-//! root to satisfy it, and to run with the hardened runtime and without a
-//! debugger's access: code injected into the client could act in its name.
+//! (for a release, the one in `docs/macos.md`) also requires every caller but
+//! root to satisfy it, which keeps programs of other signers out, and to run
+//! with the hardened runtime and without a debugger's access, which keeps other
+//! code out of the client. A requirement that names no team does not build.
 use super::dynamic_store::{self, Value};
 use crate::Peer;
 use core_foundation::{
@@ -33,7 +33,81 @@ use security_framework::os::macos::code_signing::{
 use std::{ffi::c_void, future::Future, io, os::fd::AsRawFd, pin::Pin};
 
 const CONSOLE_USER: &str = "State:/Users/ConsoleUser";
-const CLIENT_REQUIREMENT: Option<&str> = option_env!("MASTERVPN_MACOS_CLIENT_REQUIREMENT");
+const CLIENT_REQUIREMENT: Option<&str> = match option_env!("MASTERVPN_MACOS_CLIENT_REQUIREMENT") {
+    Some(text) => {
+        assert!(
+            demands_a_team(text),
+            "MASTERVPN_MACOS_CLIENT_REQUIREMENT must hold `anchor apple generic` and `certificate leaf[subject.OU] = \"<team ID>\"`, joined by `and` alone, without parentheses, `!` or comments"
+        );
+        Some(text)
+    }
+    None => None,
+};
+
+/// Whether only programs signed with a certificate that Apple issued to one
+/// team can satisfy the requirement `text`. Every part must hold: what could
+/// make one optional (`or`, `!`, parentheses) or not count (a comment) is
+/// refused.
+const fn demands_a_team(text: &str) -> bool {
+    const TEAM: &str = "certificate leaf[subject.OU] = ";
+    if find(text, "anchor apple generic").is_none() {
+        return false;
+    }
+    let mut other = 0;
+    while other < NOT_PLAIN.len() {
+        if find(text, NOT_PLAIN[other]).is_some() {
+            return false;
+        }
+        other += 1;
+    }
+    match find(text, TEAM) {
+        Some(at) => starts_with_team_id(text.as_bytes(), at + TEAM.len()),
+        None => false,
+    }
+}
+
+const NOT_PLAIN: [&str; 9] = [" or ", "!", "(", ")", "/", "#", "\t", "\n", "\r"];
+
+/// Whether a team ID, ten capital letters and digits, stands at `at`, quoted or
+/// not, and nothing is attached to it.
+const fn starts_with_team_id(text: &[u8], at: usize) -> bool {
+    const LENGTH: usize = 10;
+    let quoted = at < text.len() && text[at] == b'"';
+    let start = if quoted { at + 1 } else { at };
+    let end = start + LENGTH;
+    if end > text.len() {
+        return false;
+    }
+    let mut position = start;
+    while position < end {
+        if !(text[position].is_ascii_uppercase() || text[position].is_ascii_digit()) {
+            return false;
+        }
+        position += 1;
+    }
+    if quoted {
+        end < text.len() && text[end] == b'"'
+    } else {
+        end == text.len() || text[end] == b' '
+    }
+}
+
+/// [`str::find`], which a constant cannot call.
+const fn find(text: &str, part: &str) -> Option<usize> {
+    let (text, part) = (text.as_bytes(), part.as_bytes());
+    let mut start = 0;
+    while start + part.len() <= text.len() {
+        let mut matched = 0;
+        while matched < part.len() && text[start + matched] == part[matched] {
+            matched += 1;
+        }
+        if matched == part.len() {
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
+}
 
 /// The kernel's flags of a running process's signature, from `cs_blobs.h`.
 mod signature {
@@ -43,6 +117,9 @@ mod signature {
     pub const GET_TASK_ALLOW: u32 = 0x0000_0004;
     /// The hardened runtime.
     pub const RUNTIME: u32 = 0x0001_0000;
+    /// An ad hoc signature that the linker made, which does not carry
+    /// [`AD_HOC`].
+    pub const LINKER_SIGNED: u32 = 0x0002_0000;
     /// It was debugged and may run code that is not signed.
     pub const DEBUGGED: u32 = 0x1000_0000;
 }
@@ -153,11 +230,11 @@ fn console_sessions() -> Vec<ConsoleSession> {
 }
 
 /// Whether nobody but the program's signer decides what a process with these
-/// flags runs.
+/// flags runs. Who that is, only the requirement says.
 fn keeps_others_out(status: u32) -> bool {
     use signature::*;
     status & (VALID | RUNTIME) == VALID | RUNTIME
-        && status & (AD_HOC | GET_TASK_ALLOW | DEBUGGED) == 0
+        && status & (AD_HOC | LINKER_SIGNED | GET_TASK_ALLOW | DEBUGGED) == 0
 }
 
 /// The flags of a running process, as the kernel has them.
@@ -301,20 +378,52 @@ mod tests {
         for missing in [VALID, RUNTIME] {
             assert!(!keeps_others_out(release & !missing));
         }
-        for refused in [AD_HOC, GET_TASK_ALLOW, DEBUGGED] {
+        for refused in [AD_HOC, LINKER_SIGNED, GET_TASK_ALLOW, DEBUGGED] {
             assert!(!keeps_others_out(release | refused));
         }
     }
 
     #[test]
+    fn a_requirement_must_name_apples_anchor_and_a_team_and_leave_neither_open() {
+        // The one in docs/macos.md.
+        let release = "anchor apple generic and identifier \"app.mastervpn.desktop\" \
+             and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+             and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+             and certificate leaf[subject.OU] = \"ABCDE12345\"";
+        assert!(release.parse::<SecRequirement>().is_ok());
+        assert!(demands_a_team(release));
+        assert!(demands_a_team(
+            &release.replace("\"ABCDE12345\"", "ABCDE12345")
+        ));
+        for refused in [
+            String::new(),
+            "identifier \"app.mastervpn.desktop\"".into(),
+            release.replace("anchor apple generic and ", ""),
+            release.replace("ABCDE12345", "<TEAMID>"),
+            release.replace("ABCDE12345", ""),
+            release.replace("ABCDE12345", "ABCDE123456"),
+            release.replace("\"ABCDE12345\"", "ABCDE12345*"),
+            release.replace(
+                "and certificate leaf[subject",
+                "or certificate leaf[subject",
+            ),
+            release.replace("certificate leaf[subject", "!certificate leaf[subject"),
+            release.replace("exists", "/* exists */"),
+            format!("({release})"),
+        ] {
+            assert!(!demands_a_team(&refused), "{refused}");
+        }
+    }
+
+    #[test]
     fn the_kernels_flags_of_a_running_process_are_read() {
-        // This test: signed by the linker, so valid, and nothing of a release.
-        // The kernel does not report such a signature as ad hoc, so that flag
-        // alone would not tell it from a release; the missing runtime does.
+        // This test: on Apple silicon signed by the linker, so valid, and
+        // nothing of a release.
         let own = SecCode::for_self(Flags::NONE).unwrap();
         let status = signature_status(&own).unwrap();
         if cfg!(target_arch = "aarch64") {
-            assert_eq!(status & signature::VALID, signature::VALID, "{status:#x}");
+            let linked = signature::VALID | signature::LINKER_SIGNED;
+            assert_eq!(status & linked, linked, "{status:#x}");
         }
         assert_eq!(status & signature::RUNTIME, 0, "{status:#x}");
         assert!(!keeps_others_out(status), "{status:#x}");

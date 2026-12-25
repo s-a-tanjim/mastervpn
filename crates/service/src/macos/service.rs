@@ -165,6 +165,16 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
     Ok(())
 }
 
+/// Removes what a session left outside pf, and tries every step.
+async fn remove_leftovers(directory: &Path, steps: &mut Steps) {
+    let helpers = remote::remove_leftovers(directory).await;
+    steps.note("remote-access helpers", helpers);
+    let routes = net::delete_recorded_endpoint_routes(directory).await;
+    steps.note("server routes", routes);
+    steps.note("name rules", names::remove_owned(directory).await);
+    steps.note("DNS entry", net::remove_dns());
+}
+
 /// The recovered session's manager and the protocol whose engine owned it.
 async fn recover(
     journal: &Journal,
@@ -174,25 +184,27 @@ async fn recover(
     match Startup::decide(left, journal.read()) {
         Startup::Idle => {
             // No guard: whatever an earlier session left is no longer protected
-            // traffic, only clutter. Remove it before forgetting the session.
-            net::delete_recorded_endpoint_routes(directory).await?;
-            net::remove_dns()?;
-            names::remove_owned(directory).await?;
-            if let Err(error) = remote::remove_leftovers(directory).await {
-                crate::log_warn!(
+            // traffic, only clutter. What cannot be removed is tried again by
+            // the next session's cleanup and at the next start.
+            let mut steps = Steps::default();
+            remove_leftovers(directory, &mut steps).await;
+            steps.note("guard records", guard::forget_records(directory));
+            steps.note("session journal", journal.clear());
+            if let Err(error) = steps.finish() {
+                crate::log_error!(
                     "service",
-                    "An earlier IKEv2 or L2TP session's helpers could not be removed: {error}"
+                    "Not everything an earlier session left could be removed: {error}"
                 );
             }
-            journal.clear()?;
             Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
-            // Nothing here would try it again, so the start fails: launchd
-            // starts the daemon anew, and the rest of the guard stays loaded.
+            // A guard that does not block is not reported as protection: the
+            // start fails, launchd starts the daemon anew, and what is loaded
+            // stays.
             guard::revoke_left(directory).await.map_err(|error| {
                 format!(
-                    "The last session's tunnels could not be taken out of the traffic guard: {error}"
+                    "The last session's traffic guard could not be closed and enforced: {error}"
                 )
             })?;
             let record = match startup {
@@ -380,12 +392,7 @@ pub fn restore_networking() -> io::Result<()> {
         steps.note("data directory", store::ensure_directory().map(drop));
         let setting = super::lockdown::forget_setting(&directory);
         steps.note("lockdown setting", setting);
-        let leftovers = remote::remove_leftovers(&directory).await;
-        steps.note("remote-access helpers", leftovers);
-        let routes = net::delete_recorded_endpoint_routes(&directory).await;
-        steps.note("server routes", routes);
-        steps.note("name rules", names::remove_owned(&directory).await);
-        steps.note("DNS entry", net::remove_dns());
+        remove_leftovers(&directory, &mut steps).await;
         // It names the session of a guard that is left.
         if released {
             let journal = Journal::in_directory(&directory).clear();

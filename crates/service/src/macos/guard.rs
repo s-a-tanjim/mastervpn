@@ -18,8 +18,10 @@ use super::{
     store::{remove_file, write_private},
 };
 use crate::guard_macos::{
-    Anchor, SIGN_IN_TABLE, block_everything, evaluates_anchor, family, holds_rules,
-    hosts_with_state, normalise, passed_links, render, sign_in::Passes, without_tunnels,
+    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, holds_rules, hosts_with_state,
+    left::{self, LeftGuard},
+    normalise, passed_links, render,
+    sign_in::Passes,
     write_basic_rules, write_bonjour_rules,
 };
 pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
@@ -33,7 +35,10 @@ use std::{
     io,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(super) mod standing;
@@ -49,6 +54,10 @@ const RULES_FILE: &str = "guard.rules";
 const SIGN_IN_FILE: &str = "sign-in.rules";
 const TOKEN_FILE: &str = "pf-token";
 
+/// The reference on record was taken by this run for a guard it found. One of
+/// an earlier run may be from before a reboot and name nothing.
+static HAS_REFERENCE: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug)]
 pub(super) enum GuardError {
     /// A guard from an earlier session is still loaded.
@@ -63,11 +72,11 @@ impl From<io::Error> for GuardError {
 }
 
 /// The guard as armed; without a guard object (a restarted daemon), that its
-/// rules remain.
+/// rules remain and pf enforces them.
 pub(super) async fn intact(guard: Option<&Guard>) -> bool {
     match guard {
         Some(guard) => guard.verify().await,
-        None => retained().await.unwrap_or(false),
+        None => retained().await.unwrap_or(false) && enforced().await.is_ok(),
     }
 }
 
@@ -86,17 +95,14 @@ pub(super) async fn retained() -> io::Result<bool> {
     Ok(!listing().await?.trim().is_empty())
 }
 
-/// Whether an earlier run's guard is loaded, or may be: when pf does not say,
-/// the record decides. It is there from before a guard is loaded until pf has
-/// dropped it.
+/// Whether an earlier run's guard is loaded, or may be ([`left::may_stand`]).
 pub(super) async fn left(directory: &Path) -> bool {
-    match retained().await {
-        Ok(retained) => retained,
-        Err(error) => {
-            crate::log_warn!("guard", "pf did not list the traffic guard: {error}");
-            directory.join(RULES_FILE).try_exists().unwrap_or(true)
-        }
+    let listing = listing().await;
+    if let Err(error) = &listing {
+        crate::log_warn!("guard", "pf did not list the traffic guard: {error}");
     }
+    let recorded = directory.join(RULES_FILE).try_exists().unwrap_or(true);
+    left::may_stand(&listing, recorded)
 }
 
 /// The main ruleset still evaluates `com.apple/*`, and no earlier rule decides
@@ -113,6 +119,20 @@ async fn pf_enabled() -> io::Result<bool> {
         .stdout
         .lines()
         .any(|line| line.trim_start().starts_with("Status:") && line.contains("Enabled")))
+}
+
+/// pf is on, and its main ruleset reaches the anchor: without either, rules
+/// that are listed block nothing.
+async fn enforced() -> io::Result<()> {
+    if !pf_enabled().await? {
+        return Err(io::Error::other("pf is off"));
+    }
+    if !anchor_evaluated().await? {
+        return Err(io::Error::other(
+            "pf's main ruleset does not evaluate the com.apple anchors",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) struct Guard {
@@ -484,8 +504,7 @@ impl Guard {
         shown.success
             && !self.loaded.is_empty()
             && normalise(&shown.stdout) == self.loaded
-            && pf_enabled().await.unwrap_or(false)
-            && anchor_evaluated().await.unwrap_or(false)
+            && enforced().await.is_ok()
             && match &self.domains {
                 Some(state) => self.tables_match(state).await,
                 None => true,
@@ -530,59 +549,59 @@ pub(super) fn forget_window(directory: &Path) -> io::Result<()> {
     remove_file(&directory.join(SIGN_IN_FILE))
 }
 
-/// The recorded anchor of a killed daemon without the passes on any tunnel,
-/// and the session's own links. Without the record, one that blocks everything.
-fn recorded_ordinary(directory: &Path) -> (String, BTreeSet<String>) {
-    match std::fs::read_to_string(directory.join(RULES_FILE)) {
-        Ok(text) if !text.trim().is_empty() => without_tunnels(&text),
-        unusable => {
-            let reason = unusable.err().map(|error| format!(": {error}"));
-            crate::log_warn!(
-                "guard",
-                "The last session's traffic guard is not on record{}; blocking everything until Disconnect.",
-                reason.unwrap_or_default()
-            );
-            (block_everything(), BTreeSet::new())
-        }
-    }
-}
-
 /// Loads the ordinary anchor of a session whose daemon was killed.
 pub(super) async fn reload_ordinary(directory: &Path) -> io::Result<()> {
-    load_rules(ANCHOR, &recorded_ordinary(directory).0).await?;
+    let recorded = std::fs::read_to_string(directory.join(RULES_FILE));
+    load_rules(ANCHOR, &left::ordinary(recorded).0).await?;
     Ok(())
 }
 
-/// Takes what a stopped daemon let through out of the guard it left: an open
-/// sign-in window, and the passes on the tunnel and on other VPNs' links. Its
-/// utun went with it and nobody watched theirs: each number may be another's.
-pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
-    let window = if directory.join(SIGN_IN_FILE).try_exists().unwrap_or(true) {
-        super::sign_in::end_left(directory).await
-    } else {
-        Ok(())
-    };
-    let path = directory.join(RULES_FILE);
-    let recorded = std::fs::read_to_string(&path).unwrap_or_default();
-    let (rules, links) = recorded_ordinary(directory);
-    // The record can be ahead of pf, and pf may not say what it holds.
-    let listed = listing().await;
-    let passes = |text: &String| !passed_links(text).is_empty();
-    if recorded.trim().is_empty() || passes(&recorded) || listed.as_ref().map_or(true, passes) {
-        let loaded = load_rules(ANCHOR, &rules).await?;
-        if passes(&loaded) {
-            return Err(io::Error::other("the guard differs after the change"));
+/// The guard an earlier run left, or one whose own object cannot change it.
+struct Left<'a>(&'a Path);
+
+impl LeftGuard for Left<'_> {
+    async fn enforce(&mut self) -> io::Result<()> {
+        if !HAS_REFERENCE.load(Ordering::Relaxed) || !pf_enabled().await.unwrap_or(false) {
+            renew_reference(&self.0.join(TOKEN_FILE)).await?;
+            HAS_REFERENCE.store(true, Ordering::Relaxed);
         }
-        end_link_states(&links).await;
-        let mut hosts = hosts_with_state(&recorded);
-        hosts.extend(hosts_with_state(&listed.unwrap_or_default()));
-        end_host_states(hosts.difference(&hosts_with_state(&rules))).await;
-        if let Err(error) = write_private(&path, &rules) {
-            // The next start does the same again.
-            crate::log_warn!("guard", "The guard is loaded but not recorded: {error}");
+        enforced().await
+    }
+
+    async fn end_window(&mut self) -> io::Result<()> {
+        if self.0.join(SIGN_IN_FILE).try_exists().unwrap_or(true) {
+            super::sign_in::end_left(self.0).await
+        } else {
+            Ok(())
         }
     }
-    window
+
+    async fn listing(&mut self) -> io::Result<String> {
+        listing().await
+    }
+
+    async fn load(&mut self, rules: &str) -> io::Result<String> {
+        load_rules(ANCHOR, rules).await
+    }
+
+    async fn end_states(&mut self, links: &BTreeSet<String>, hosts: &BTreeSet<IpAddr>) {
+        end_link_states(links).await;
+        end_host_states(hosts).await;
+    }
+
+    fn recorded(&self) -> io::Result<String> {
+        std::fs::read_to_string(self.0.join(RULES_FILE))
+    }
+
+    fn record(&mut self, rules: &str) -> io::Result<()> {
+        write_private(&self.0.join(RULES_FILE), rules)
+    }
+}
+
+/// Closes the guard that a stopped daemon left and has pf enforce it
+/// ([`left::revoke`]).
+pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
+    left::revoke(&mut Left(directory)).await
 }
 
 /// Takes the passes on every link out of the guard of a session that nobody
@@ -672,6 +691,27 @@ fn recorded_token(path: &Path) -> Option<String> {
     plain_token(&std::fs::read_to_string(path).ok()?)
 }
 
+/// Puts a new pf reference on record in place of the one of an earlier run.
+async fn renew_reference(path: &Path) -> io::Result<()> {
+    // The new one first, so pf never turns off in between.
+    let Some(token) = take_pf_reference().await? else {
+        return Ok(());
+    };
+    let earlier = recorded_token(path);
+    if let Err(error) = write_private(path, &token) {
+        crate::log_warn!(
+            "guard",
+            "pf's reference is not recorded, so pf stays on after Disconnect: {error}"
+        );
+    }
+    if let Some(earlier) = earlier
+        && earlier != token
+    {
+        return_pf_reference(&earlier).await;
+    }
+    Ok(())
+}
+
 /// Gives a pf reference back: pf turns off when nobody else holds one.
 async fn return_pf_reference(token: &str) {
     let _ = run(PFCTL, &["-X", token]).await;
@@ -685,6 +725,13 @@ async fn return_recorded_reference(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Removes the records of a guard that pf does not hold. One of them would be
+/// loaded when pf does not answer at a later start.
+pub(super) fn forget_records(directory: &Path) -> io::Result<()> {
+    let rules = remove_file(&directory.join(RULES_FILE));
+    rules.and(forget_window(directory))
+}
+
 /// Flush the session anchor and return its pf reference. Touches nothing
 /// else, lockdown's anchor included.
 pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
@@ -692,12 +739,10 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     if !flushed.success {
         return Err(commands::failed("pfctl -F", &flushed));
     }
-    let rules = directory.join(RULES_FILE);
-    if let Ok(rules) = std::fs::read_to_string(&rules) {
+    if let Ok(rules) = std::fs::read_to_string(directory.join(RULES_FILE)) {
         end_host_states(&hosts_with_state(&rules)).await;
     }
     return_recorded_reference(&directory.join(TOKEN_FILE)).await;
-    let _ = std::fs::remove_file(rules);
-    let _ = std::fs::remove_file(directory.join(SIGN_IN_FILE));
+    let _ = forget_records(directory);
     Ok(())
 }

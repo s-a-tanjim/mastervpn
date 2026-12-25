@@ -538,6 +538,31 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
     note("lockdown: off", "anchor empty, pf restored")
 
 
+def start_beside_a_bad_record():
+    """With no guard left, one record that cannot be read neither ends the start
+    nor keeps the rest of a dead session on this Mac."""
+    routes = f"{STATE}/endpoint-routes"
+    stale = [f"{STATE}/guard.rules", f"{STATE}/sign-in.rules"]
+    # Not UTF-8.
+    sudo("sh", "-c", 'printf "\\377" > "$1"', "sh", routes)
+    for path in stale:
+        sudo("tee", path, stdin="block drop out quick all\n")
+    sudo("ifconfig", "lo0", "alias", FORWARDER, "255.255.255.255")
+    sudo("scutil", stdin=f"d.init\nd.add ServerAddresses * {FORWARDER}\nset {DNS_KEY}\nquit\n")
+    try:
+        start_daemon()
+        state = snapshot()
+        require(state["phase"] == "disconnected" and state["protection"] == "off", f"Start beside a bad record: {state}")
+        require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The dead session's DNS entry remains.")
+        require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The dead session's lo0 alias remains.")
+        for path in stale:
+            require("No such file" in sudo("ls", path, check=False), f"{path} outlived its anchor.")
+        stop_daemon(daemon_pid, "TERM")
+    finally:
+        sudo("rm", "-f", routes)
+    note("start", "a dead session's DNS entry, lo0 alias and guard records go although its routes cannot be read")
+
+
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
     require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
@@ -629,7 +654,16 @@ def main():
                 require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic leaked after the daemon was killed.")
             require(session_active() == 1, "The installer check does not see the retained guard.")
             note("sigkill", "the guard survives and still blocks")
+            # Rules that pf only lists block nothing. Not where another program
+            # had pf on: this also ends its reference.
+            if baseline_state == "Disabled":
+                sudo("pfctl", "-d", check=False)
+                require(pf_state() == "Disabled", f"pf did not turn off: {pf_status()}")
             pid = start_daemon()
+            require(pf_state() == "Enabled", f"The restarted daemon left pf as it was: {pf_status()}")
+            require("block drop out quick all" in anchor_rules(), "The restarted daemon lost the guard.")
+            if leak_before:
+                require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic leaked after the restart.")
             state = snapshot()
             require(state["cleanupRequired"] and state["phase"] == "failed" and state["protection"] == "degraded"
                     and state.get("failure") == "cleanupIncomplete", f"After restart: {state}")
@@ -657,6 +691,7 @@ def main():
     stop_daemon(daemon_pid, "TERM")
     require(not SOCKET.exists(), "The socket was left behind.")
     note("shutdown", "SIGTERM removes the socket")
+    start_beside_a_bad_record()
 
 
 try:

@@ -535,7 +535,6 @@ mod tests {
     #[test]
     fn a_started_daemon_ends_a_left_window_before_it_has_a_socket() {
         const SERVICE: &str = include_str!("../macos/service.rs");
-        const GUARD: &str = include_str!("../macos/guard.rs");
         let (_, recover) = SERVICE.split_once("async fn recover(").unwrap();
         in_order(
             recover,
@@ -556,7 +555,5 @@ mod tests {
                 "serve(controller, listener)",
             ],
         );
-        let (_, revoke) = GUARD.split_once("async fn revoke_left(").unwrap();
-        in_order(revoke, &["sign_in::end_left(directory).await"]);
     }
 }
