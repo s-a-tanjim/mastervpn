@@ -202,15 +202,48 @@ pub(super) fn login_rejected(dir: &Path) -> bool {
 /// table, which would take that one host into the tunnel whatever the user
 /// selected. An address without another peer has no such route
 /// (`fib_add_ifaddr`), and setting the peer removes the one there was.
-fn drop_peer(link: &str, address: Ipv4Addr) -> std::io::Result<()> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    set_peer(&socket, link, address)?;
-    for request in [libc::SIOCGIFADDR, libc::SIOCGIFDSTADDR] {
-        if link_address(&socket, link, request)? != address {
-            return Err(std::io::Error::other("the link has another address"));
-        }
+fn drop_peer(kernel: &impl LinkAddresses, link: &str, address: Ipv4Addr) -> std::io::Result<()> {
+    kernel.set_peer(link, address)?;
+    if kernel.address(link)? != address || kernel.peer(link)? != address {
+        return Err(std::io::Error::other("the link has another address"));
     }
     Ok(())
+}
+
+/// A link's address and its peer's, behind a trait so that a test can stand in
+/// for the kernel.
+trait LinkAddresses {
+    fn set_peer(&self, link: &str, peer: Ipv4Addr) -> std::io::Result<()>;
+    fn address(&self, link: &str) -> std::io::Result<Ipv4Addr>;
+    fn peer(&self, link: &str) -> std::io::Result<Ipv4Addr>;
+}
+
+/// The kernel, by requests on any socket.
+struct Kernel(UdpSocket);
+
+impl Kernel {
+    fn new() -> std::io::Result<Self> {
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map(Self)
+    }
+}
+
+impl LinkAddresses for Kernel {
+    fn set_peer(&self, link: &str, peer: Ipv4Addr) -> std::io::Result<()> {
+        let request = peer_request(link, peer)?;
+        // SAFETY: the descriptor is live and the kernel reads one ifreq.
+        let result =
+            unsafe { libc::ioctl(self.0.as_raw_fd(), libc::SIOCSIFDSTADDR, &raw const request) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn address(&self, link: &str) -> std::io::Result<Ipv4Addr> {
+        link_address(&self.0, link, libc::SIOCGIFADDR)
+    }
+    fn peer(&self, link: &str) -> std::io::Result<Ipv4Addr> {
+        link_address(&self.0, link, libc::SIOCGIFDSTADDR)
+    }
 }
 
 /// A request about `link`'s address, all zero but for the name.
@@ -227,7 +260,8 @@ fn link_request(link: &str) -> std::io::Result<libc::ifreq> {
     Ok(request)
 }
 
-fn set_peer(socket: &UdpSocket, link: &str, peer: Ipv4Addr) -> std::io::Result<()> {
+/// What `SIOCSIFDSTADDR` takes to make `peer` the link's peer.
+fn peer_request(link: &str, peer: Ipv4Addr) -> std::io::Result<libc::ifreq> {
     let mut request = link_request(link)?;
     let address = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
@@ -237,18 +271,13 @@ fn set_peer(socket: &UdpSocket, link: &str, peer: Ipv4Addr) -> std::io::Result<(
         },
         sin_zero: [0; 8],
     };
-    // SAFETY: a sockaddr_in is as large as the sockaddr it is written over;
-    // the descriptor is live and the kernel reads one ifreq.
-    let result = unsafe {
+    // SAFETY: a sockaddr_in is as large as the sockaddr it is written over.
+    unsafe {
         (&raw mut request.ifr_ifru)
             .cast::<libc::sockaddr_in>()
             .write_unaligned(address);
-        libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFDSTADDR, &raw const request)
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(request)
 }
 
 fn link_address(socket: &UdpSocket, link: &str, which: libc::Ioctl) -> std::io::Result<Ipv4Addr> {
@@ -308,7 +337,8 @@ impl Link {
                 .iter()
                 .find_map(|address| ipv4_server(*address))
                 .ok_or(EngineError::InvalidConfiguration)?;
-            drop_peer(&self.name, address).map_err(|error| {
+            let dropped = Kernel::new().and_then(|kernel| drop_peer(&kernel, &self.name, address));
+            dropped.map_err(|error| {
                 crate::log_error!(
                     "engine",
                     "The server's address could not be taken off the link: {error}."
@@ -541,24 +571,107 @@ async fn dial(control: &Path) -> Result<(), EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
-    #[test]
-    fn a_link_without_a_peer_keeps_its_address() {
-        // Loopback's address is its own peer: what `drop_peer` leaves.
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        for which in [libc::SIOCGIFADDR, libc::SIOCGIFDSTADDR] {
-            assert_eq!(
-                link_address(&socket, "lo", which).unwrap(),
-                Ipv4Addr::LOCALHOST
-            );
+    const LINK: &str = "mvpp0123456789a";
+    const OWN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+    const SERVERS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+
+    /// One link as the kernel keeps it: while its peer is another address than
+    /// its own, there is a route to the peer.
+    struct OneLink {
+        address: Ipv4Addr,
+        peer: Cell<Ipv4Addr>,
+        /// Takes the request without doing it.
+        ignores: bool,
+        refuses: bool,
+    }
+
+    impl OneLink {
+        fn new(address: Ipv4Addr) -> Self {
+            Self {
+                address,
+                peer: Cell::new(SERVERS),
+                ignores: false,
+                refuses: false,
+            }
+        }
+        fn route(&self) -> Option<Ipv4Addr> {
+            Some(self.peer.get()).filter(|peer| *peer != self.address)
+        }
+    }
+
+    impl LinkAddresses for OneLink {
+        fn set_peer(&self, link: &str, peer: Ipv4Addr) -> std::io::Result<()> {
+            assert_eq!(link, LINK);
+            if self.refuses {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if !self.ignores {
+                self.peer.set(peer);
+            }
+            Ok(())
+        }
+        fn address(&self, _: &str) -> std::io::Result<Ipv4Addr> {
+            Ok(self.address)
+        }
+        fn peer(&self, _: &str) -> std::io::Result<Ipv4Addr> {
+            Ok(self.peer.get())
         }
     }
 
     #[test]
+    fn the_route_to_the_servers_address_goes_or_the_link_is_not_used() {
+        let link = OneLink::new(OWN);
+        assert_eq!(link.route(), Some(SERVERS));
+        drop_peer(&link, LINK, OWN).unwrap();
+        assert_eq!(link.route(), None);
+
+        for link in [
+            OneLink {
+                refuses: true,
+                ..OneLink::new(OWN)
+            },
+            OneLink {
+                ignores: true,
+                ..OneLink::new(OWN)
+            },
+            // The link got another address than the one reported.
+            OneLink::new(Ipv4Addr::new(192, 0, 2, 8)),
+        ] {
+            assert!(drop_peer(&link, LINK, OWN).is_err());
+        }
+    }
+
+    #[test]
+    fn the_request_names_the_link_and_the_new_peer() {
+        let request = peer_request(LINK, OWN).unwrap();
+        let name: Vec<u8> = request.ifr_name.iter().map(|byte| *byte as u8).collect();
+        assert_eq!(name, format!("{LINK}\0").into_bytes());
+        // SAFETY: the union was zeroed and holds a sockaddr_in.
+        let address = unsafe {
+            (&raw const request.ifr_ifru)
+                .cast::<libc::sockaddr_in>()
+                .read_unaligned()
+        };
+        assert_eq!(i32::from(address.sin_family), libc::AF_INET);
+        assert_eq!(address.sin_port, 0);
+        assert_eq!(address.sin_addr.s_addr.to_ne_bytes(), OWN.octets());
+    }
+
+    #[test]
+    fn a_link_without_a_peer_keeps_its_address() {
+        // Loopback's address is its own peer: what `drop_peer` leaves.
+        let kernel = Kernel::new().unwrap();
+        assert_eq!(kernel.address("lo").unwrap(), Ipv4Addr::LOCALHOST);
+        assert_eq!(kernel.peer("lo").unwrap(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
     fn a_link_that_is_gone_or_misnamed_is_refused() {
-        let address = Ipv4Addr::new(192, 0, 2, 7);
+        let kernel = Kernel::new().unwrap();
         for name in ["", "mvpp0123456789ab", "mvppnotthere"] {
-            assert!(drop_peer(name, address).is_err(), "{name}");
+            assert!(drop_peer(&kernel, name, OWN).is_err(), "{name}");
         }
     }
 }

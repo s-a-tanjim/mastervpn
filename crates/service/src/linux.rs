@@ -305,18 +305,26 @@ mod tests {
     }
 }
 
-/// The links that attach this computer to a local network, by index; none when
-/// they cannot be read. The callers are inside a runtime and cannot wait on it.
+/// The links that attach this computer to a local network, by index.
 fn local_links() -> Vec<u32> {
+    links_or_none(crate::wireguard::lockdown::lan_links)
+}
+
+/// What `read` finds; no link when it finds out nothing. The callers are inside
+/// a runtime and cannot wait on it.
+fn links_or_none<F>(read: impl FnOnce() -> F + Send) -> Vec<u32>
+where
+    F: Future<Output = Option<Vec<u32>>>,
+{
     std::thread::scope(|scope| {
-        let read = scope.spawn(|| {
+        let links = scope.spawn(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .ok()?;
-            runtime.block_on(crate::wireguard::lockdown::lan_links())
+            runtime.block_on(read())
         });
-        read.join().ok().flatten()
+        links.join().ok().flatten()
     })
     .unwrap_or_default()
 }
@@ -391,6 +399,16 @@ mod interface_tests {
         let addresses = super::addresses_on(&[LOOPBACK]);
         assert!(addresses.contains(&loopback), "{addresses:?}");
         assert!(super::addresses_on(&[]).is_empty());
+    }
+
+    #[test]
+    fn links_that_cannot_be_read_make_no_network_local() {
+        let found = super::links_or_none(|| async { Some(vec![LOOPBACK]) });
+        assert_eq!(found, [LOOPBACK]);
+        let unread = super::links_or_none(|| async { None });
+        assert!(super::addresses_on(&unread).is_empty());
+        let crashed = super::links_or_none(|| async { panic!("the reading failed") });
+        assert!(super::addresses_on(&crashed).is_empty());
     }
 
     #[tokio::test]

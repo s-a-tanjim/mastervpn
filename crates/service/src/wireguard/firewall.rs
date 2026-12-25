@@ -7,7 +7,9 @@ use mastervpn_core::app_rules::{
 };
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::openvpn::remote::{TransportProtocol, TransportTarget};
-use mastervpn_core::other_vpn::{OtherVpnProgram, TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK};
+use mastervpn_core::other_vpn::{
+    LAN_KINDS, OtherVpnProgram, TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK,
+};
 use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,12 +71,6 @@ const UNCARRIED_DROPPED: &str = "uncarried_dropped";
 const HELPER_DROPPED: &str = "helper_dropped";
 /// Where openconnect waits for the browser's answer, on `::1`.
 const BROWSER_ANSWER_PORT: u16 = 29786;
-/// The kinds of link that [`mastervpn_core::other_vpn::lan_link`] lets pass a
-/// local network on; a real adapter has none.
-const LAN_KINDS: [&str; 11] = [
-    "bond", "bridge", "dsa", "ipvlan", "ipvtap", "macsec", "macvlan", "macvtap", "team", "veth",
-    "vlan",
-];
 /// The interval set of `GuardPolicy::uncarried`.
 const UNCARRIED_SET: &str = "uncarried4";
 const COUNTERS: [&str; 4] = [
@@ -1035,7 +1031,8 @@ impl GuardPolicy {
 
     /// openconnect's user sends to its server, by the transports before these
     /// rules, and nothing else: whatever the map leaves outside the tunnel,
-    /// inside it, by any protocol, and to this computer's own programs. It may
+    /// inside it, by any protocol, and on loopback. What passes no network
+    /// interface is its filter's to refuse (`process::Role::User`). It may
     /// only answer the browser that brings it the result of a sign-in; by the
     /// flow's direction, since a port alone would let it connect from there.
     fn helper_confinement(&self) -> Vec<Vec<Value>> {
@@ -1894,8 +1891,9 @@ fn other_vpn_links(vpn: &OtherVpn) -> [Value; 2] {
 /// fails for a link without one, so a real adapter is never matched.
 fn off_local_links() -> [Vec<Value>; 2] {
     let kinds = LAN_KINDS.map(|kind| differs(meta("oifkind"), json!(kind)));
-    let ipsec = json!({"ipsec": {"key": "reqid", "dir": "out"}});
-    [kinds.to_vec(), vec![differs(ipsec, json!(0))]]
+    // Any IPsec: a match on a value of its SA would miss one without that value.
+    let ipsec = equal(json!({"rt": {"key": "ipsec"}}), json!(true));
+    [kinds.to_vec(), vec![ipsec]]
 }
 
 /// The set of one VPN's pinned networks, by its place in the policy: an

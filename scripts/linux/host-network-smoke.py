@@ -416,6 +416,29 @@ def check_changes(client, before):
     step("a change is in use at once, holds off a second one, and reverts on request")
 
 
+def check_memory(client, before):
+    """A user's changes in memory alone, which NetworkManager marks as unsaved, during the 30 s."""
+    change = client.apply(routes=[route(metric=77)])
+    run("nmcli", "connection", "modify", "--temporary", UUID, "ipv4.dhcp-timeout", "20")
+    client.ok("revert", change=change)
+    original_is_back(before, 10, "Revert with another setting changed in memory")
+    require(client.ok("state")["notRestored"] == [], "A reverted connection was named as not restored.")
+    run("nmcli", "connection", "modify", UUID, "ipv4.dhcp-timeout", "0")
+    step("a change reverts though another setting was changed in memory")
+
+    change = client.apply(routes=[route(metric=77)])
+    run("nmcli", "connection", "modify", "--temporary", UUID, "ipv4.routes", f"{FAR_NET} {GATEWAY} 78")
+    client.ok("revert", change=change)
+    wait(lambda: not journal().exists(), 10, "The end of a change that cannot be reverted")
+    state = client.ok("state")
+    require(state["notRestored"] == [NAME] and state["pending"] is None, f"Not named as not restored: {state}")
+    # Any change that is saved writes what memory holds to disk.
+    run("nmcli", "connection", "modify", UUID, "ipv4.dhcp-timeout", "0")
+    run(SERVICE, "restore-host-network")
+    original_is_back(before, 5, "restore-host-network once the connection is saved")
+    step("one whose settings were changed again in memory is named, and its original stays for a restore")
+
+
 def check_cut(client, before):
     client.apply(routes=[route(DEAD)])
     require(not reachable(), "The change did not cut the test link.")
@@ -520,6 +543,7 @@ def run_all():
     client = check_authorization()
     check_validation(client)
     check_changes(client, before)
+    check_memory(client, before)
     client = check_cut(client, before)
     check_session(client, before)
     check_keep_and_restore(client, before)

@@ -252,6 +252,23 @@ pub struct Controller {
     last_connect: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
+/// Every way of stopping ends here, once no request is left.
+impl Drop for Controller {
+    fn drop(&mut self) {
+        let left = self.refusals().end();
+        log_counts(left);
+    }
+}
+
+fn log_counts(counts: Vec<refusals::Count>) {
+    for refusals::Count { caller, more } in counts {
+        let caller = caller.map_or("other callers".into(), |caller| {
+            format!("{} {caller}", CALLERS.label)
+        });
+        log_warn!("request", "{more} more refused or failed from {caller}.");
+    }
+}
+
 /// The engines one controller offers. At most one of them holds a session that
 /// owns host networking; the other must be idle before it may connect.
 #[cfg(networked)]
@@ -561,15 +578,11 @@ impl Controller {
         }
     }
 
-    /// Logs the counts that are due. Every request asks, so no timer has to.
+    /// Logs the counts that are due. Every request asks, so no timer has to;
+    /// what is not due when the controller stops, its drop logs.
     fn log_refusal_counts(&self) {
         let due = self.refusals().due(std::time::Instant::now());
-        for refusals::Count { caller, more } in due {
-            let caller = caller.map_or("other callers".into(), |caller| {
-                format!("{} {caller}", CALLERS.label)
-            });
-            log_warn!("request", "{more} more refused or failed from {caller}.");
-        }
+        log_counts(due);
     }
 
     fn refusals(&self) -> std::sync::MutexGuard<'_, refusals::Refusals> {
@@ -628,12 +641,16 @@ impl Controller {
                 code,
                 ErrorCode::PermissionDenied
                     | ErrorCode::UnsupportedVersion
-                    | ErrorCode::AdministratorRequired
                     // How the desktop learns that editing is locked.
                     | ErrorCode::Locked
             )
         {
-            self.log_refusal(peer, format_args!("The {name} request failed: {code:?}."));
+            if *code == ErrorCode::AdministratorRequired {
+                let refused = CALLERS.decision(false, name, peer.uid);
+                self.log_refusal(peer, format_args!("{refused}"));
+            } else {
+                self.log_refusal(peer, format_args!("The {name} request failed: {code:?}."));
+            }
         }
         Response {
             protocol_version: PROTOCOL_VERSION,

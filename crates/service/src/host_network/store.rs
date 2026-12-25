@@ -33,17 +33,24 @@ pub(super) struct Journal {
     pub(super) id: String,
     /// By connection UUID, exactly the settings that were changed.
     pub(super) before: BTreeMap<String, Fields>,
+    /// What the change made of them, to tell its settings from later ones.
+    #[serde(default)]
+    pub(super) after: BTreeMap<String, Fields>,
 }
 
 impl Journal {
     pub(super) fn new(id: String, steps: &[Step]) -> Self {
+        let each = |fields: fn(&Step) -> &Fields| {
+            steps
+                .iter()
+                .map(|step| (step.connection.clone(), fields(step).clone()))
+                .collect()
+        };
         Self {
             version: VERSION,
             id,
-            before: steps
-                .iter()
-                .map(|step| (step.connection.clone(), step.before.clone()))
-                .collect(),
+            before: each(|step| &step.before),
+            after: each(|step| &step.after),
         }
     }
 }

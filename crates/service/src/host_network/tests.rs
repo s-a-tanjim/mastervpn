@@ -1,7 +1,7 @@
 use super::{
     fields::{Section, Settings, Wire},
     gate::Permit,
-    manager::{Pending, Profile},
+    manager::{Origin, Pending, Profile},
     *,
 };
 use crate::linux::polkit::CALLER_START;
@@ -146,7 +146,7 @@ struct Saved {
     wire: Wire,
     /// What its device runs with, while it is active.
     applied: Option<Wire>,
-    foreign: bool,
+    origin: Origin,
 }
 
 #[derive(Default)]
@@ -205,7 +205,7 @@ impl Fake {
 fn profile_of(saved: &Saved) -> Profile {
     Profile {
         settings: Settings::new(copy(&saved.wire)),
-        foreign: saved.foreign,
+        origin: saved.origin,
     }
 }
 
@@ -260,6 +260,7 @@ impl Manager for Fake {
             world.updates += 1;
             let saved = world.connections.get_mut(id).ok_or(HostError::Gone)?;
             saved.wire = settings.into_wire();
+            saved.origin = Origin::Disk;
             Ok(())
         })
     }
@@ -346,7 +347,7 @@ impl Lab {
                 Saved {
                     applied: Some(copy(&wire)),
                     wire,
-                    foreign: false,
+                    origin: Origin::Disk,
                 },
             );
         }
@@ -895,10 +896,10 @@ async fn a_preview_names_what_it_refuses() {
             Saved {
                 applied: Some(copy(&wire)),
                 wire,
-                foreign: false,
+                origin: Origin::Disk,
             },
         );
-        world.connections.get_mut(LAB).unwrap().foreign = true;
+        world.connections.get_mut(LAB).unwrap().origin = Origin::Program;
     }
     let state = lab.state(HostNetworkRequest::State {}).await.unwrap();
     let listed: Vec<_> = state.connections.iter().map(|c| c.id.as_str()).collect();
@@ -1294,6 +1295,183 @@ async fn an_unkept_change_is_not_reverted_on_a_programs_interface() {
     assert!(!lab.directory.file("pending.json").exists());
 }
 
+/// `nmcli connection modify --temporary`, by a user during the trial.
+fn change_in_memory(world: &mut World, id: &str, metric: Option<i64>) {
+    if let Some(metric) = metric {
+        world.set(id, |ipv4| {
+            ipv4.insert("route-metric".into(), value(metric));
+        });
+    }
+    world.set(id, |ipv4| {
+        ipv4.insert("dhcp-timeout".into(), value(20i32));
+    });
+    world.connections.get_mut(id).unwrap().origin = Origin::Memory;
+}
+
+fn metric_of(id: &str, metric: u32) -> HostConnectionChange {
+    let mut change = route_to(id, "10.8.0.0/16");
+    change.ipv4.as_mut().unwrap().metric = Some(metric);
+    change
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unkept_change_reverts_though_another_setting_was_changed_in_memory() {
+    let lab = Lab::new();
+    let before = lab.manager.world().fields(LAB);
+    lab.unlock().await;
+    lab.apply(vec![metric_of(LAB, 77)]).await;
+    change_in_memory(&mut lab.manager.world(), LAB, None);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(lab.manager.world().fields(LAB), before);
+    assert_eq!(lab.manager.world().applied(LAB), before);
+    assert!(!lab.directory.file("pending.json").exists());
+    let state = lab.state(HostNetworkRequest::State {}).await.unwrap();
+    assert!(state.pending.is_none() && state.not_restored.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_cannot_be_reverted_is_named_and_holds_up_no_other() {
+    for (metric, origin) in [
+        // One of the settings that were written is another's now.
+        (Some(88), Origin::Memory),
+        // Never written, whatever it holds.
+        (None, Origin::Program),
+    ] {
+        let lab = Lab::new();
+        let office = lab.manager.world().fields(OFFICE);
+        let original = lab.manager.world().fields(LAB);
+        lab.unlock().await;
+        lab.apply(vec![metric_of(OFFICE, 77), metric_of(LAB, 77)])
+            .await;
+        change_in_memory(&mut lab.manager.world(), LAB, metric);
+        lab.manager.world().connections.get_mut(LAB).unwrap().origin = origin;
+        let changed = lab.manager.world().fields(LAB);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+
+        assert_eq!(lab.manager.world().fields(OFFICE), office);
+        assert_eq!(lab.manager.world().fields(LAB), changed);
+        assert!(!lab.directory.file("pending.json").exists());
+        assert!(!lab.host.blocks_connect());
+        let state = lab.state(HostNetworkRequest::State {}).await.unwrap();
+        assert_eq!(state.not_restored, ["Lab"]);
+        // It takes no new edit, while the others do.
+        let preview = lab.preview(vec![route_to(LAB, "10.9.0.0/16")]).await;
+        assert_eq!(preview.problems[0].reason, HostEditReason::NotEditable);
+        let next = lab.apply(vec![route_to(OFFICE, "10.9.0.0/16")]).await;
+        lab.state(HostNetworkRequest::Revert { change: next.id })
+            .await
+            .unwrap();
+        // Its original stays, and serves once the connection is saved.
+        let backup = lab.directory.store().backup().unwrap().unwrap();
+        assert_eq!(backup.connections.keys().collect::<Vec<_>>(), [LAB]);
+        lab.manager.world().connections.get_mut(LAB).unwrap().origin = Origin::Disk;
+        let restored = restore_unattended(&lab.manager, &lab.directory.store()).await;
+        assert_eq!(restored, Ok(Vec::new()));
+        assert_eq!(lab.manager.world().fields(LAB), original);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_without_a_controller_end_or_name_what_memory_holds() {
+    for (metric, reverts) in [(None, true), (Some(88), false)] {
+        let lab = Lab::new();
+        let store = lab.directory.store();
+        let before = lab.manager.world().fields(LAB);
+        lab.unlock().await;
+        lab.apply(vec![metric_of(LAB, 77)]).await;
+        change_in_memory(&mut lab.manager.world(), LAB, metric);
+
+        // Package removal: the way back stays on disk with what it names.
+        let reverted = revert_unattended(&lab.manager, &store).await;
+        assert_eq!(reverted.is_ok(), reverts);
+        assert_eq!(store.journal().unwrap().is_none(), reverts);
+        if let Err(error) = reverted {
+            assert!(error.contains("Lab"), "{error}");
+            let restored = restore_unattended(&lab.manager, &store).await;
+            assert_eq!(restored, Ok(vec!["Lab".to_owned()]));
+            assert!(store.journal().unwrap().is_none());
+            assert!(store.backup().unwrap().is_some());
+        } else {
+            assert_eq!(lab.manager.world().fields(LAB), before);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn originals_that_only_memory_holds_are_not_restored() {
+    let lab = Lab::new();
+    let store = lab.directory.store();
+    lab.unlock().await;
+    let kept = lab.apply(vec![metric_of(LAB, 77)]).await;
+    lab.state(HostNetworkRequest::Keep { change: kept.id })
+        .await
+        .unwrap();
+    // The disk keeps the edit, which comes back with the next start.
+    let original = captured(LAB, "Lab");
+    if let Some(saved) = lab.manager.world().connections.get_mut(LAB) {
+        (saved.wire, saved.origin) = (original, Origin::Memory);
+    }
+    assert_eq!(
+        restore_unattended(&lab.manager, &store).await,
+        Ok(vec!["Lab".to_owned()])
+    );
+    assert!(store.backup().unwrap().is_some());
+}
+
+/// Any user can ask for an unlock, as often as they like.
+#[tokio::test(start_paused = true)]
+async fn refused_unlocks_take_only_a_callers_share_of_the_log() {
+    let lab = Lab::new();
+    lab.gate.allows.store(false, Ordering::SeqCst);
+    let mut controller = crate::Controller::shared(|_| Box::pin(async { false }));
+    controller.networks.host = Some(lab.host.clone());
+    // No other test's caller.
+    const UID: u32 = 64_321;
+    let peer = Peer {
+        uid: UID,
+        pid: Some(10),
+    };
+    for _ in 0..50 {
+        let request = mastervpn_ipc::Request {
+            protocol_version: mastervpn_ipc::PROTOCOL_VERSION,
+            request_id: 1,
+            command: mastervpn_ipc::Command::HostNetwork {
+                request: HostNetworkRequest::Unlock {},
+            },
+        };
+        let response = CALLER_START
+            .scope(Some(7), controller.handle_peer(peer, request))
+            .await;
+        assert!(matches!(
+            response.result,
+            Err(ErrorCode::AdministratorRequired)
+        ));
+        // The log itself only counts a line that repeats the last one.
+        crate::log_info!("elsewhere", "Between two refusals.");
+    }
+    let logged = || {
+        let mut lines = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = crate::logging::read(after);
+            after = Some(batch.next.parse().unwrap());
+            lines.extend(batch.records.into_iter().map(|record| record.message));
+            if !batch.more {
+                break;
+            }
+        }
+        lines.retain(|line| line.contains(&UID.to_string()));
+        lines
+    };
+    let lines = logged();
+    assert_eq!(lines.len(), 10, "{lines:?}");
+    assert!(lines.iter().all(|line| line.contains("host-network")));
+    // Stopping tells of the rest.
+    drop(controller);
+    let last = logged().pop().unwrap();
+    assert!(last.starts_with("40 more refused or failed"), "{last}");
+}
+
 /// Purging the package leaves this directory for the next installation.
 #[test]
 fn a_directory_left_by_an_earlier_installation_must_be_private_to_be_used() {
@@ -1358,7 +1536,7 @@ async fn the_largest_state_fits_the_clients_reply_limit() {
             Saved {
                 applied: Some(copy(&wire)),
                 wire,
-                foreign: false,
+                origin: Origin::Disk,
             },
         );
     }

@@ -245,11 +245,11 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
   | `nft`, `ip`, `wg` | `CAP_NET_ADMIN` | No |
   | `xl2tpd` and its `pppd` | `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW` | No |
   | charon; PPTP's `pppd` and `pptp` | The same | Yes: VICI, and pptp's call manager |
-  | `openconnect` and its relay | None | Yes |
+  | `openconnect` and its relay | None | No: their channel is inherited |
 
   Permitted and effective start as the bounding set, inheritable and ambient empty. charon gives up all but `CAP_NET_ADMIN` itself and makes that one inheritable, so it and its hook show less than the table.
 
-  A seccomp filter also refuses, with `EPERM`: `bpf`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`, `io_uring_setup`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter.
+  A seccomp filter also refuses, with `EPERM`: `bpf`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`, `io_uring_setup`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter, which leaves it and its relay only `AF_INET`, `AF_INET6` and `AF_NETLINK` sockets of the default protocol, TCP or UDP, and no TCP upper layer (`TCP_ULP`): the kernel sends for MPTCP and SMC from sockets that `meta skuid` may not match. `socketpair` stays, since `openconnect` hands its packets to the relay on one; such a datagram socket can still send to a local program's datagram address, such as the log's.
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.

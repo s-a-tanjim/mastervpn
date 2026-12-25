@@ -55,16 +55,31 @@ const REFUSED: [libc::c_long; 7] = [
     libc::SYS_kcmp,
     libc::SYS_io_uring_setup,
 ];
+/// What [`Sockets::Internet`] leaves: netlink is how the C library asks for
+/// this computer's addresses.
+const FAMILIES: [u32; 3] = [
+    libc::AF_INET as u32,
+    libc::AF_INET6 as u32,
+    libc::AF_NETLINK as u32,
+];
+/// The family's own choice, TCP and UDP. For others, MPTCP (262) and SMC (256)
+/// among them, the kernel opens sockets that belong to no user, so the guard
+/// could not tell whose packets they send.
+const PROTOCOLS: [u32; 3] = [0, libc::IPPROTO_TCP as u32, libc::IPPROTO_UDP as u32];
+
 const FIRST_REFUSED: usize = 4;
 const FIRST_ID_CALL: usize = FIRST_REFUSED + REFUSED.len();
 /// Where the filter reads a call's ids: from its third, second or first
 /// argument on, down to the first.
-const THREE_IDS: usize = FIRST_ID_CALL + 10;
+const THREE_IDS: usize = FIRST_ID_CALL + 11;
 const TWO_IDS: usize = THREE_IDS + 3;
 const ONE_ID: usize = TWO_IDS + 3;
 const GROUPS: usize = ONE_ID + 3;
-const FAMILY: usize = GROUPS + 2;
-const ALLOW: usize = FAMILY + 2;
+const LOCAL: usize = GROUPS + 2;
+const FAMILY: usize = LOCAL + 2;
+const PROTOCOL: usize = FAMILY + 1 + FAMILIES.len();
+const OPTION: usize = PROTOCOL + 1 + PROTOCOLS.len();
+const ALLOW: usize = OPTION + 4;
 const REFUSE: usize = ALLOW + 1;
 const LENGTH: usize = REFUSE + 1;
 
@@ -91,11 +106,44 @@ const fn id(filter: &mut [libc::sock_filter; LENGTH], at: usize, argument: usize
     filter[at + 2] = equal(at + 2, u32::MAX, next, REFUSE);
 }
 
+/// The argument `index` must be one of `values`.
+const fn one_of(
+    filter: &mut [libc::sock_filter; LENGTH],
+    at: usize,
+    index: usize,
+    values: &[u32],
+    next: usize,
+) {
+    filter[at] = load_argument(index);
+    let mut n = 0;
+    while n < values.len() {
+        let this = at + 1 + n;
+        let no = if n + 1 < values.len() {
+            this + 1
+        } else {
+            REFUSE
+        };
+        filter[this] = equal(this, values[n], next, no);
+        n += 1;
+    }
+}
+
+/// Which sockets a helper may open. The ones it was given and pairs of its own
+/// are not affected.
+#[derive(Clone, Copy)]
+enum Sockets {
+    Any,
+    /// None that connects to the programs of this computer, the system bus and
+    /// systemd among them.
+    NotLocal,
+    /// Those of [`FAMILIES`] and [`PROTOCOLS`] alone.
+    Internet,
+}
+
 /// Refuses the calls in `REFUSED`; a change to a user or group other than
 /// root's; every call of another architecture, whose numbers mean something
-/// else; and, without `local`, sockets that reach the programs of this
-/// computer, the system bus and systemd among them.
-const fn helper_filter(local: bool) -> [libc::sock_filter; LENGTH] {
+/// else; and every socket that is not one of `sockets`.
+const fn helper_filter(sockets: Sockets) -> [libc::sock_filter; LENGTH] {
     let mut filter = [answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32); LENGTH];
     filter[0] = load(std::mem::offset_of!(libc::seccomp_data, arch));
     filter[1] = equal(1, NATIVE, 2, REFUSE);
@@ -122,26 +170,36 @@ const fn helper_filter(local: bool) -> [libc::sock_filter; LENGTH] {
         filter[FIRST_ID_CALL + n] = call(FIRST_ID_CALL + n, calls[n].0, calls[n].1);
         n += 1;
     }
+    let (socket, option) = match sockets {
+        Sockets::Any => (ALLOW, ALLOW),
+        Sockets::NotLocal => (LOCAL, ALLOW),
+        Sockets::Internet => (FAMILY, OPTION),
+    };
     let last = FIRST_ID_CALL + calls.len();
-    filter[last] = equal(last, libc::SYS_socket as u32, FAMILY, ALLOW);
+    filter[last] = call(last, libc::SYS_socket, socket);
+    filter[last + 1] = equal(last + 1, libc::SYS_setsockopt as u32, option, ALLOW);
     id(&mut filter, THREE_IDS, 2, TWO_IDS);
     id(&mut filter, TWO_IDS, 1, ONE_ID);
     id(&mut filter, ONE_ID, 0, ALLOW);
     // How many groups: only a call that drops them all.
     filter[GROUPS] = load_argument(0);
     filter[GROUPS + 1] = equal(GROUPS + 1, 0, ALLOW, REFUSE);
-    filter[FAMILY] = load_argument(0);
-    filter[FAMILY + 1] = if local {
-        equal(FAMILY + 1, libc::AF_UNIX as u32, ALLOW, ALLOW)
-    } else {
-        equal(FAMILY + 1, libc::AF_UNIX as u32, REFUSE, ALLOW)
-    };
+    filter[LOCAL] = load_argument(0);
+    filter[LOCAL + 1] = equal(LOCAL + 1, libc::AF_UNIX as u32, REFUSE, ALLOW);
+    one_of(&mut filter, FAMILY, 0, &FAMILIES, PROTOCOL);
+    one_of(&mut filter, PROTOCOL, 2, &PROTOCOLS, ALLOW);
+    // TCP's upper layers: one of them turns a socket into SMC's.
+    filter[OPTION] = load_argument(1);
+    filter[OPTION + 1] = equal(OPTION + 1, libc::IPPROTO_TCP as u32, OPTION + 2, ALLOW);
+    filter[OPTION + 2] = load_argument(2);
+    filter[OPTION + 3] = equal(OPTION + 3, libc::TCP_ULP as u32, REFUSE, ALLOW);
     filter[ALLOW] = answer(libc::SECCOMP_RET_ALLOW);
     filter
 }
 
-static HELPER_FILTER: [libc::sock_filter; LENGTH] = helper_filter(true);
-static SECLUDED_FILTER: [libc::sock_filter; LENGTH] = helper_filter(false);
+static HELPER_FILTER: [libc::sock_filter; LENGTH] = helper_filter(Sockets::Any);
+static SECLUDED_FILTER: [libc::sock_filter; LENGTH] = helper_filter(Sockets::NotLocal);
+static INTERNET_FILTER: [libc::sock_filter; LENGTH] = helper_filter(Sockets::Internet);
 
 /// What a program is started for, and so what it is left with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +212,10 @@ pub(crate) enum Role {
     /// charon, which serves its VICI socket, and pppd with pptp, whose two
     /// processes meet on one.
     Daemon,
-    /// Another user and group, without groups or any capability.
+    /// openconnect and its relay: another user and group, without groups or
+    /// any capability. Their channel is given to them, and openconnect's own to
+    /// the relay is a pair. The pair is of datagrams, which such a socket can
+    /// also send to a local program's address: the log's, at least.
     User(u32, u32),
 }
 
@@ -242,7 +303,8 @@ impl Role {
     fn filter(self) -> &'static [libc::sock_filter] {
         match self {
             Self::Tool | Self::Dialer => &SECLUDED_FILTER,
-            Self::Daemon | Self::User(..) => &HELPER_FILTER,
+            Self::Daemon => &HELPER_FILTER,
+            Self::User(..) => &INTERNET_FILTER,
         }
     }
 }
@@ -669,7 +731,8 @@ mod tests {
         }
     }
 
-    const EVERY_FILTER: [&[libc::sock_filter]; 2] = [&HELPER_FILTER, &SECLUDED_FILTER];
+    const EVERY_FILTER: [&[libc::sock_filter]; 3] =
+        [&HELPER_FILTER, &SECLUDED_FILTER, &INTERNET_FILTER];
     const FORBIDDEN: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
 
     #[test]
@@ -686,12 +749,17 @@ mod tests {
         .map(|nr| nr as u32);
         for filter in EVERY_FILTER {
             for nr in 0..1024 {
+                let family = [libc::AF_INET as u64, 0, 0, 0, 0, 0];
                 let expected = if calls.contains(&nr) {
                     FORBIDDEN
                 } else {
                     libc::SECCOMP_RET_ALLOW
                 };
-                assert_eq!(verdict(filter, NATIVE, nr), expected, "{nr}");
+                if nr == libc::SYS_socket as u32 {
+                    assert_eq!(verdict_on(filter, NATIVE, nr, family), expected);
+                } else {
+                    assert_eq!(verdict(filter, NATIVE, nr), expected, "{nr}");
+                }
                 assert_eq!(verdict(filter, NATIVE, nr | X32), FORBIDDEN);
                 // i386, where 357 is bpf, and arm.
                 for foreign in [0x4000_0003, 0x4000_0028] {
@@ -702,12 +770,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_daemon_and_another_user_open_local_sockets() {
+    fn only_a_daemon_opens_local_sockets() {
         for (role, local) in [
             (Role::Tool, false),
             (Role::Dialer, false),
             (Role::Daemon, true),
-            (Role::User(990, 990), true),
+            (Role::User(990, 990), false),
         ] {
             let answer = |nr: libc::c_long, family: i32| {
                 let family = u64::try_from(family).unwrap();
@@ -728,6 +796,92 @@ mod tests {
                 libc::SECCOMP_RET_ALLOW
             );
         }
+    }
+
+    /// Whether another user's program may make the call.
+    fn user_may(nr: libc::c_long, arguments: [i32; 3]) -> bool {
+        // The kernel reads the low half of each.
+        let [first, second, third] = arguments.map(|argument| 7 << 32 | argument as u64);
+        let arguments = [first, second, third, 0, 0, 0];
+        verdict_on(Role::User(990, 990).filter(), NATIVE, nr as u32, arguments)
+            == libc::SECCOMP_RET_ALLOW
+    }
+
+    #[test]
+    fn another_user_opens_no_socket_that_the_kernel_would_send_for() {
+        const SMC_FAMILY: i32 = 43;
+        const SMC: i32 = 256;
+        const MPTCP: i32 = 262;
+        let socket =
+            |family, protocol| user_may(libc::SYS_socket, [family, libc::SOCK_STREAM, protocol]);
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            for protocol in [0, libc::IPPROTO_TCP, libc::IPPROTO_UDP] {
+                assert!(socket(family, protocol), "{family} {protocol}");
+            }
+            for protocol in [SMC, MPTCP, libc::IPPROTO_SCTP, libc::IPPROTO_ICMP, -1] {
+                assert!(!socket(family, protocol), "{family} {protocol}");
+            }
+        }
+        assert!(socket(libc::AF_NETLINK, libc::NETLINK_ROUTE));
+        for family in [
+            SMC_FAMILY,
+            libc::AF_UNIX,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+            libc::AF_ALG,
+        ] {
+            assert!(!socket(family, 0), "{family}");
+        }
+        let option = |level, name| user_may(libc::SYS_setsockopt, [3, level, name]);
+        assert!(!option(libc::IPPROTO_TCP, libc::TCP_ULP));
+        assert!(option(libc::IPPROTO_TCP, libc::TCP_NODELAY));
+        assert!(option(libc::SOL_SOCKET, libc::TCP_ULP));
+    }
+
+    /// As this test's own user, since only root can become another.
+    #[tokio::test]
+    async fn a_program_of_another_user_keeps_its_channel_but_opens_no_local_socket() {
+        use std::os::fd::AsRawFd;
+        const TRY: &str = "import socket, sys
+channel = socket.socket(fileno=int(sys.argv[1]))
+near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+near.send(b'packet')
+channel.send(far.recv(9))
+def tried(what, *arguments):
+    try: what(*arguments); print('yes')
+    except PermissionError: print('refused')
+tried(socket.socket, socket.AF_UNIX, socket.SOCK_STREAM)
+tried(socket.socket, socket.AF_UNIX, socket.SOCK_DGRAM)
+tried(socket.socket, socket.AF_INET, socket.SOCK_STREAM, 256)
+tried(socket.socket, socket.AF_INET6, socket.SOCK_STREAM, 262)
+tcp = socket.create_server(('127.0.0.1', 0))
+tried(tcp.setsockopt, socket.IPPROTO_TCP, 31, b'smc')
+tried(socket.getaddrinfo, '192.0.2.1', '443')
+";
+        // SAFETY: no arguments.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let channel = far.as_raw_fd();
+        let mut child = command(Path::new("/usr/bin/python3"), Role::User(uid, gid));
+        // SAFETY: one system call, on a descriptor that is open until the end.
+        unsafe {
+            child.pre_exec(move || done(libc::fcntl(channel, libc::F_SETFD, 0).into()));
+        }
+        let output = child
+            .args(["-I", "-c", TRY, &channel.to_string()])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "refused\nrefused\nrefused\nrefused\nrefused\nyes\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut packet = [0; 9];
+        near.set_nonblocking(true).unwrap();
+        let length = near.recv(&mut packet).unwrap();
+        assert_eq!(&packet[..length], b"packet");
     }
 
     /// A process that notes what is taken from it.

@@ -473,7 +473,10 @@ fn passes(
                     continue;
                 }
                 // No packet here is IPsec's, or answers another.
-                if left.get("ipsec").is_some() || *condition == answers()["match"] {
+                if left.get("ipsec").is_some()
+                    || left.get("rt").is_some()
+                    || *condition == answers()["match"]
+                {
                     matched = false;
                     continue;
                 }
@@ -3169,10 +3172,47 @@ fn set_apart(mode: AppMode, local: &[&str], destinations: &[&str]) -> GuardPolic
 #[test]
 fn local_links_are_the_kinds_that_pass_a_local_network_on() {
     use mastervpn_core::other_vpn::lan_link;
-    for kind in LAN_KINDS {
-        assert!(lan_link(true, Some(kind)), "{kind}");
-    }
+    // What leaves encrypted by another program's IPsec goes to its server.
+    let id = Uuid::new_v4();
+    let dropped = |local: &[&str]| -> Vec<Value> {
+        set_apart(AppMode::TunnelOnly, local, &["10.0.0.0/8"])
+            .objects(id, Some(42))
+            .iter()
+            .filter(|object| object["rule"]["comment"] == format!("mastervpn:{id}:app-other-link"))
+            .map(|object| object["rule"]["expr"].clone())
+            .collect()
+    };
+    assert!(dropped(&[]).is_empty());
+    let dropped = dropped(&["192.168.1.0/24"]);
+    // `rt ipsec exists`: also for an SA whose reqid is 0.
+    assert_eq!(
+        dropped[1],
+        json!([
+            equal(meta("mark"), json!(TUNNEL_ONLY_MARK)),
+            {"match": {"op": "==", "left": {"rt": {"key": "ipsec"}}, "right": true}},
+            {"drop": null}
+        ])
+    );
+    // The kinds the rule spares are the ones that count as local elsewhere.
+    let spared: Vec<&str> = dropped[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["match"]["left"] == meta("oifkind"))
+        .map(|part| part["match"]["right"].as_str().unwrap())
+        .collect();
     for kind in [
+        "bond",
+        "bridge",
+        "dsa",
+        "ipvlan",
+        "ipvtap",
+        "macsec",
+        "macvlan",
+        "macvtap",
+        "team",
+        "veth",
+        "vlan",
         "dummy",
         "geneve",
         "gre",
@@ -3186,27 +3226,8 @@ fn local_links_are_the_kinds_that_pass_a_local_network_on() {
         "wireguard",
         "xfrm",
     ] {
-        assert!(!lan_link(true, Some(kind)), "{kind}");
+        assert_eq!(spared.contains(&kind), lan_link(true, Some(kind)), "{kind}");
     }
-    // What leaves encrypted by another program's IPsec goes to its server.
-    let id = Uuid::new_v4();
-    let dropped = |local: &[&str]| -> Vec<Value> {
-        set_apart(AppMode::TunnelOnly, local, &["10.0.0.0/8"])
-            .objects(id, Some(42))
-            .iter()
-            .filter(|object| object["rule"]["comment"] == format!("mastervpn:{id}:app-other-link"))
-            .map(|object| object["rule"]["expr"].clone())
-            .collect()
-    };
-    assert!(dropped(&[]).is_empty());
-    assert_eq!(
-        dropped(&["192.168.1.0/24"])[1],
-        json!([
-            equal(meta("mark"), json!(TUNNEL_ONLY_MARK)),
-            differs(json!({"ipsec": {"key": "reqid", "dir": "out"}}), json!(0)),
-            {"drop": null}
-        ])
-    );
 }
 
 fn from_app(destination: &str, interface: u32, mark: u32, flow: u32) -> Packet {

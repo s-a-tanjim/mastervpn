@@ -220,8 +220,9 @@ pub struct Link {
     pub tunnel: bool,
 }
 
-/// The kinds of virtual Ethernet device that pass a local network on.
-const LAN_KINDS: [&str; 11] = [
+/// The kinds of virtual Ethernet device that pass a local network on. The Linux
+/// guard matches the same ones.
+pub const LAN_KINDS: [&str; 11] = [
     "bond", "bridge", "dsa", "ipvlan", "ipvtap", "macsec", "macvlan", "macvtap", "team", "veth",
     "vlan",
 ];

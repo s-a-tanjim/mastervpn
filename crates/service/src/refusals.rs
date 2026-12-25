@@ -61,18 +61,23 @@ impl Refusals {
 
     /// Ends the windows that are over and returns what they left out.
     pub(crate) fn due(&mut self, now: Instant) -> Vec<Count> {
-        let mut counts = Vec::new();
-        self.0.retain(|_, window| {
-            let open = now.saturating_duration_since(window.since) < WINDOW;
-            if !open && window.more > 0 {
-                counts.push(Count {
-                    caller: window.caller,
-                    more: window.more,
-                });
-            }
-            open
-        });
-        counts
+        self.take(|window| now.saturating_duration_since(window.since) >= WINDOW)
+    }
+
+    /// Ends every window: nothing is logged after this.
+    pub(crate) fn end(&mut self) -> Vec<Count> {
+        self.take(|_| true)
+    }
+
+    fn take(&mut self, over: impl Fn(&Window) -> bool) -> Vec<Count> {
+        self.0
+            .extract_if(|_, window| over(window))
+            .filter(|(_, window)| window.more > 0)
+            .map(|(_, window)| Count {
+                caller: window.caller,
+                more: window.more,
+            })
+            .collect()
     }
 }
 
@@ -100,6 +105,21 @@ mod tests {
         );
         assert_eq!(refusals.due(start + WINDOW), []);
         assert!(refusals.admit(Some((Account::Uid(1000), 1000)), start + WINDOW));
+    }
+
+    #[test]
+    fn a_stop_takes_the_counts_of_windows_that_are_not_over() {
+        let mut refusals = Refusals::default();
+        let start = Instant::now();
+        for (uid, times) in [(1000, LINES + 3), (1001, LINES)] {
+            for _ in 0..times {
+                refusals.admit(Some((Account::Uid(uid), uid)), start);
+            }
+        }
+        assert_eq!(refusals.due(start), []);
+        let (caller, more) = (Some(1000), 3);
+        assert_eq!(refusals.end(), [Count { caller, more }]);
+        assert_eq!(refusals.end(), []);
     }
 
     #[test]

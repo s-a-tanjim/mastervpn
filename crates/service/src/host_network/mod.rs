@@ -13,13 +13,14 @@ use crate::{Peer, linux::polkit::Caller};
 use fields::Fields;
 use gate::{Administrators, Gate};
 use grants::Grants;
-use manager::{Active, HostError, Manager, NetworkManager};
+use manager::{Active, HostError, Manager, NetworkManager, Origin};
 use mastervpn_core::host_edit::{
     HostConnection, HostConnectionChange, HostEditPreview, HostEditProblem, HostEditReason,
     HostEditState, KEEP_SECONDS, MAX_CONNECTIONS, PendingHostEdit, rows, validate,
 };
 use mastervpn_ipc::{ErrorCode, HostNetworkRequest, Reply};
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -300,7 +301,7 @@ fn encoded_size(value: &impl serde::Serialize) -> usize {
 fn change_error(error: HostError) -> ErrorCode {
     match error {
         HostError::Changed | HostError::Gone => ErrorCode::StaleReview,
-        HostError::Unavailable | HostError::Refused | HostError::Storage => {
+        HostError::Unavailable | HostError::Refused | HostError::NotSaved | HostError::Storage => {
             ErrorCode::HostChangeFailed
         }
     }
@@ -322,11 +323,7 @@ impl Shared {
             crate::log_info!("host-network", "UID {} unlocked editing.", caller.uid);
             Ok(())
         } else {
-            crate::log_warn!(
-                "host-network",
-                "Refused to unlock editing for UID {}.",
-                caller.uid
-            );
+            // Any user can ask, so the log of it is the controller's to limit.
             Err(ErrorCode::AdministratorRequired)
         }
     }
@@ -549,9 +546,10 @@ impl Shared {
             }
             Err(Failed {
                 error,
-                undone: true,
+                undone: Some(not_restored),
             }) => {
                 state.trial = None;
+                state.not_restored = not_restored;
                 crate::log_warn!("host-network", "The change was not applied: {error}.");
                 Err(change_error(error))
             }
@@ -672,8 +670,10 @@ impl Shared {
             return false;
         }
         match go_back(self.manager.as_ref(), &self.store).await {
-            Ok(()) => {
-                self.state().trial = None;
+            Ok(not_restored) => {
+                let mut state = self.state();
+                state.trial = None;
+                state.not_restored = not_restored;
                 true
             }
             Err(error) => {
@@ -749,23 +749,43 @@ fn plan(
     (step, (current, active.interface.clone()))
 }
 
+/// Why a connection is written, and what of its settings that depends on.
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    /// They must still be these.
+    Edit(&'a Fields),
+    /// Someone may have changed the connection in memory only since. While it
+    /// still has what the change wrote, taking that back is ours to do.
+    Revert { written: Option<&'a Fields> },
+}
+
 /// Writes `target` into a connection and onto its devices, touching neither
-/// when they have it already. `expected` is what its settings must still be.
+/// when they have it already.
 async fn write(
     manager: &dyn Manager,
     id: &str,
-    expected: Option<&Fields>,
+    purpose: Purpose<'_>,
     target: &Fields,
 ) -> Result<(), HostError> {
     let profile = manager.profile(id).await?;
-    if !profile.writable(&manager.active().await?) {
+    let current = profile.settings.fields();
+    let ours = match (purpose, profile.origin) {
+        (_, Origin::Disk) => true,
+        (Purpose::Revert { written }, Origin::Memory) => {
+            written.is_some_and(|written| written.holds_in(&current))
+        }
+        _ => false,
+    };
+    if !ours {
+        return Err(HostError::NotSaved);
+    }
+    if !profile.left_to_us(&manager.active().await?) {
         return Err(HostError::Refused);
     }
-    let mut settings = profile.settings;
-    let current = settings.fields();
-    if expected.is_some_and(|expected| !expected.holds_in(&current)) {
+    if matches!(purpose, Purpose::Edit(expected) if !expected.holds_in(&current)) {
         return Err(HostError::Changed);
     }
+    let mut settings = profile.settings;
     if !target.holds_in(&current) {
         settings.set(target).ok_or(HostError::Refused)?;
         manager.update(id, settings).await?;
@@ -778,8 +798,9 @@ async fn write(
 
 struct Failed {
     error: HostError,
-    /// Everything is as it was before.
-    undone: bool,
+    /// Everything is as it was before, but for the connections named. `None`
+    /// while the way back is still to be tried.
+    undone: Option<Vec<String>>,
 }
 
 fn storage(error: std::io::Error) -> HostError {
@@ -795,7 +816,7 @@ async fn apply_all(
 ) -> Result<(), Failed> {
     let untouched = |error| Failed {
         error,
-        undone: true,
+        undone: Some(Vec::new()),
     };
     back_up(manager, store, steps).await.map_err(untouched)?;
     let journal = Journal::new(id.to_owned(), steps);
@@ -806,38 +827,83 @@ async fn apply_all(
         untouched(storage(error))
     })?;
     for step in steps {
-        if let Err(error) = write(manager, &step.connection, Some(&step.before), &step.after).await
+        if let Err(error) = write(
+            manager,
+            &step.connection,
+            Purpose::Edit(&step.before),
+            &step.after,
+        )
+        .await
         {
             return Err(Failed {
                 error,
-                undone: go_back(manager, store).await.is_ok(),
+                undone: go_back(manager, store).await.ok(),
             });
         }
     }
     Ok(())
 }
 
-/// Puts the journaled settings back and removes the journal. A connection
-/// deleted since has nothing to put back.
-async fn go_back(manager: &dyn Manager, store: &Store) -> Result<(), HostError> {
+/// Puts the journaled settings back and removes the journal. Returns the names
+/// of the connections that keep the change.
+async fn go_back(manager: &dyn Manager, store: &Store) -> Result<Vec<String>, HostError> {
     let Some(journal) = store.journal().map_err(storage)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let kept = put_back(manager, &journal).await?;
+    finish_going_back(manager, store, &journal, &kept).await?;
+    Ok(kept.into_values().collect())
+}
+
+/// Puts the journaled settings back. Returns the connections, with their names,
+/// that are no longer the ones that were changed, so that waiting would not
+/// help: see [`Purpose::Revert`]. One deleted since has nothing to put back.
+async fn put_back(
+    manager: &dyn Manager,
+    journal: &Journal,
+) -> Result<BTreeMap<String, String>, HostError> {
+    let mut kept = BTreeMap::new();
     let mut result = Ok(());
     for (connection, before) in &journal.before {
-        match write(manager, connection, None, before).await {
+        let purpose = Purpose::Revert {
+            written: journal.after.get(connection),
+        };
+        match write(manager, connection, purpose, before).await {
             Ok(()) => crate::log_info!(
                 "host-network",
                 "{}",
                 change_line("Reverted", &journal.id, connection, before)
             ),
             Err(HostError::Gone) => {}
+            Err(HostError::NotSaved) => match manager.profile(connection).await {
+                Ok(profile) => {
+                    crate::log_warn!(
+                        "host-network",
+                        "{}",
+                        change_line("Could not revert", &journal.id, connection, before)
+                    );
+                    kept.insert(connection.clone(), profile.settings.name());
+                }
+                Err(HostError::Gone) => {}
+                Err(error) => result = Err(error),
+            },
             Err(error) => result = Err(error),
         }
     }
-    result?;
+    result.map(|()| kept)
+}
+
+/// The change is over: nothing of it is left to put back but what `kept` names,
+/// whose originals stay for a restore.
+async fn finish_going_back(
+    manager: &dyn Manager,
+    store: &Store,
+    journal: &Journal,
+    kept: &BTreeMap<String, String>,
+) -> Result<(), HostError> {
     store.clear_journal().map_err(storage)?;
-    if let Err(error) = forget_reverted(manager, store, &journal).await {
+    let reverted = journal.before.keys().filter(|id| !kept.contains_key(*id));
+    if let Err(error) = forget_reverted(manager, store, reverted).await {
         crate::log_warn!(
             "host-network",
             "The change was reverted, but a copy of the original settings stays: {error}."
@@ -851,13 +917,13 @@ async fn go_back(manager: &dyn Manager, store: &Store) -> Result<(), HostError> 
 async fn forget_reverted(
     manager: &dyn Manager,
     store: &Store,
-    journal: &Journal,
+    reverted: impl Iterator<Item = &String>,
 ) -> Result<(), HostError> {
     let Some(mut backup) = store.backup().map_err(storage)? else {
         return Ok(());
     };
     let saved = backup.connections.len();
-    for id in journal.before.keys() {
+    for id in reverted {
         let Some(original) = backup.connections.get(id) else {
             continue;
         };
@@ -942,7 +1008,9 @@ async fn restoration(
             Some(profile) => {
                 let current = profile.settings.fields();
                 let (before, after) = Fields::difference(&current, &original.fields);
-                let restored = after.is_empty() || profile.writable(&active);
+                // What memory holds does not tell what is on disk.
+                let restored =
+                    profile.writable(&active) || after.is_empty() && profile.origin == Origin::Disk;
                 if restored && !after.is_empty() {
                     restoration.steps.push(Step {
                         connection: id,
@@ -998,7 +1066,21 @@ fn failed(error: HostError) -> String {
 /// Reverts the change that nobody kept, under the same conditions as
 /// [`restore_directly`].
 pub(crate) async fn revert_directly(state: &Path) -> Result<(), String> {
-    go_back(&NetworkManager, &Store::new(state, 0))
+    revert_unattended(&NetworkManager, &Store::new(state, 0)).await
+}
+
+/// The previous settings of a connection that keeps the change stay on disk:
+/// after this no controller may be there to tell of it.
+async fn revert_unattended(manager: &dyn Manager, store: &Store) -> Result<(), String> {
+    let Some(journal) = store.journal().map_err(|error| failed(storage(error)))? else {
+        return Ok(());
+    };
+    let kept = put_back(manager, &journal).await.map_err(failed)?;
+    if !kept.is_empty() {
+        let names: Vec<String> = kept.into_values().collect();
+        return Err(format!("Not restored: {}.", names.join(", ")));
+    }
+    finish_going_back(manager, store, &journal, &kept)
         .await
         .map_err(failed)
 }
@@ -1012,13 +1094,15 @@ pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String
 async fn restore_unattended(manager: &dyn Manager, store: &Store) -> Result<Vec<String>, String> {
     // An unreadable change is replaced by the backup's settings below.
     let unkept = matches!(store.journal(), Ok(Some(_)));
-    if unkept {
-        go_back(manager, store).await.map_err(failed)?;
-    }
+    let mut not_restored = if unkept {
+        go_back(manager, store).await.map_err(failed)?
+    } else {
+        Vec::new()
+    };
     let Some(restoration) = restoration(manager, store).await.map_err(failed)? else {
         // Reverting the only edit there was restored everything.
         return if unkept {
-            Ok(Vec::new())
+            Ok(not_restored)
         } else {
             Err("MasterVPN has not edited this computer's connections.".into())
         };
@@ -1032,7 +1116,12 @@ async fn restore_unattended(manager: &dyn Manager, store: &Store) -> Result<Vec<
         .map_err(|error| failed(storage(error)))?;
     log_steps("Restored", &id, &restoration.steps);
     forget_restored(store, &restoration);
-    Ok(restoration.missing)
+    for name in restoration.missing {
+        if !not_restored.contains(&name) {
+            not_restored.push(name);
+        }
+    }
+    Ok(not_restored)
 }
 
 #[cfg(test)]

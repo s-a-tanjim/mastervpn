@@ -38,7 +38,7 @@ The saved connection is written with `Update`, and the device takes it over with
 1. **Preview** validates the wanted settings and answers with the lines that change and a review ID.
 2. **Apply** takes only that ID. It works once, for the process it was given to, and is refused (`staleReview`) when an editable setting or the interface changed since, and when less than 35 s of the unlock are left.
 3. The previous values are on disk before the first write. A change to several connections applies to all or none.
-4. **Keep** within 30 s, or the controller reverts: also with the app closed, and after a crash, restart or reset of the computer, when it starts again. Stopping the controller reverts at once.
+4. **Keep** within 30 s, or the controller reverts: also with the app closed, and after a crash, restart or reset of the computer, when it starts again. Stopping the controller reverts at once. A connection changed only in memory meanwhile (`nmcli connection modify --temporary`) is still reverted while it holds what was written, which also saves its other in-memory changes; otherwise it is named as not restored, keeps its original, and the change ends.
 
 One change waits at a time. No change is made while a session, its retained guard or its recovery exists (`busy`). Connect is refused (`hostChangePending`) while a change waits, and for up to 30 s while a revert fails; the controller goes on trying after that, but not beside a session.
 

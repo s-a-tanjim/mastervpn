@@ -23,10 +23,12 @@ const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 
 /// NM_ACTIVE_CONNECTION_STATE_ACTIVATED.
 const ACTIVATED: u32 = 2;
-/// NM_SETTINGS_CONNECTION_FLAG_UNSAVED, _VOLATILE and _EXTERNAL: the connection,
-/// or a change to it, is in memory only, and `Update` would write that to disk;
-/// or another program made it, or its interface, and NetworkManager only follows.
-const NEVER_EDITED_FLAGS: u32 = 0x1 | 0x4 | 0x8;
+/// NM_SETTINGS_CONNECTION_FLAG_UNSAVED: the connection, or a change to it, is in
+/// memory only, and `Update` would write that to disk.
+const UNSAVED: u32 = 0x1;
+/// _VOLATILE and _EXTERNAL: it goes with its device, or another program made it,
+/// or its interface, and NetworkManager only follows.
+const FOREIGN: u32 = 0x4 | 0x8;
 /// Active connections looked at, and saved ones read for the backup.
 const MAX_ACTIVE: usize = 64;
 const MAX_PROFILES: usize = 1024;
@@ -41,6 +43,8 @@ pub(super) enum HostError {
     Changed,
     #[error("the connection is gone")]
     Gone,
+    #[error("the connection was changed in memory only, or is another program's")]
+    NotSaved,
     #[error("the controller's own files could not be written")]
     Storage,
 }
@@ -54,39 +58,57 @@ impl From<Failure> for HostError {
     }
 }
 
-/// A saved connection.
+/// Where NetworkManager has a connection's settings from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Disk,
+    /// In memory only, or changed there.
+    Memory,
+    /// Made or followed for another program.
+    Program,
+}
+
+/// A connection NetworkManager knows.
 pub(super) struct Profile {
     pub(super) settings: Settings,
-    /// In memory only, or made or followed for another program.
-    pub(super) foreign: bool,
+    pub(super) origin: Origin,
 }
 
 impl Profile {
     /// `flags` are NetworkManager's own of the connection.
     fn new(settings: Settings, flags: u32) -> Self {
-        Self {
-            settings,
-            foreign: flags & NEVER_EDITED_FLAGS != 0,
-        }
-    }
-
-    /// Of a kind MasterVPN never edits, not saved, or made for another program.
-    pub(super) fn never_edited(&self) -> bool {
-        self.foreign || !self.settings.editable()
+        let origin = if flags & FOREIGN != 0 {
+            Origin::Program
+        } else if flags & UNSAVED != 0 {
+            Origin::Memory
+        } else {
+            Origin::Disk
+        };
+        Self { settings, origin }
     }
 
     pub(super) fn editable(&self) -> bool {
-        !self.never_edited() && !self.settings.interface().is_some_and(belongs_to_a_program)
+        self.origin == Origin::Disk && self.of_this_computer()
     }
 
-    /// Whether it may be written now: `active` tells the interface of one that
-    /// does not name it.
+    /// Of a kind MasterVPN edits, and for no interface of a program's.
+    fn of_this_computer(&self) -> bool {
+        self.settings.editable() && !self.settings.interface().is_some_and(belongs_to_a_program)
+    }
+
+    /// Whether it may be edited now: see [`left_to_us`](Self::left_to_us).
     pub(super) fn writable(&self, active: &[Active]) -> bool {
+        self.editable() && self.left_to_us(active)
+    }
+
+    /// Whether neither its kind nor its interface, which `active` tells of one
+    /// that does not name it, makes it another program's.
+    pub(super) fn left_to_us(&self, active: &[Active]) -> bool {
         let id = self.settings.id();
         let mut uses = active
             .iter()
             .filter(|active| active.profile.settings.id() == id);
-        self.editable() && uses.all(Active::editable)
+        self.of_this_computer() && uses.all(|active| !belongs_to_a_program(&active.interface))
     }
 }
 
@@ -393,20 +415,28 @@ async fn routing_dump() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::zvariant::Value;
 
     #[test]
     fn a_connection_in_memory_or_of_another_program_is_never_edited() {
+        let wifi = || {
+            let value = OwnedValue::try_from(Value::from("802-11-wireless")).unwrap();
+            let connection = Section::from([("type".to_owned(), value)]);
+            Settings::new(Wire::from([("connection".to_owned(), connection)]))
+        };
         // 0x2 comes with 0x1: NetworkManager made the connection itself.
-        for (flags, refused) in [
-            (0x0, false),
-            (0x1, true),
-            (0x3, true),
-            (0x4, true),
-            (0x8, true),
-            (0xf, true),
+        for (flags, origin) in [
+            (0x0, Origin::Disk),
+            (0x1, Origin::Memory),
+            (0x3, Origin::Memory),
+            (0x4, Origin::Program),
+            (0x5, Origin::Program),
+            (0x8, Origin::Program),
+            (0xf, Origin::Program),
         ] {
-            let profile = Profile::new(Settings::new(Wire::new()), flags);
-            assert_eq!(profile.foreign, refused, "{flags:#x}");
+            let profile = Profile::new(wifi(), flags);
+            assert_eq!(profile.origin, origin, "{flags:#x}");
+            assert_eq!(profile.editable(), flags == 0, "{flags:#x}");
         }
     }
 
