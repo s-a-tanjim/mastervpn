@@ -127,7 +127,7 @@ pub(super) fn foreign() -> io::Result<NameRules> {
                 restriction: table.text(&rule, "IPSECCARestriction")?,
                 values: table.values(&rule)?,
             };
-            rules.add(&format!(r"{path}\{rule}"), &stored);
+            rules.add(path, &rule, &stored);
         }
     }
     Ok(rules)

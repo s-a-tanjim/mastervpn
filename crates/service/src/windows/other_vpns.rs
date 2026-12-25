@@ -188,7 +188,7 @@ fn read(seen: Seen, link: Option<u64>) -> io::Result<Snapshot> {
         .collect();
     let rules = name_rules::foreign()?;
     Ok(Snapshot {
-        found: windows::find(&adapters, &routes, &rules.read),
+        found: windows::find(&adapters, &routes, &rules),
         rules,
         adapters: known,
         unidentified,
@@ -212,7 +212,7 @@ pub(super) fn pin_found(
     let seen = Seen::read().map_err(unread)?;
     withdraw(others, &seen.present(), guard)?;
     let snapshot = read(seen, None).map_err(unread)?;
-    if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules.read) {
+    if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules) {
         return Err(conflict.into());
     }
     if others.pinned().is_some() {
@@ -339,7 +339,7 @@ pub(super) fn check(
     let listed = seen.servers();
     // SAFETY: reading the integer view of the LUID union.
     let snapshot = read(seen, Some(unsafe { link.Value })).map_err(unread)?;
-    let conflict = windows::conflict(&snapshot.found, &snapshot.rules.read);
+    let conflict = windows::conflict(&snapshot.found, &snapshot.rules);
     if let Some(guard) = guard.as_deref_mut() {
         let lookups = match state {
             Some(state) if conflict.is_none() => {
@@ -347,7 +347,7 @@ pub(super) fn check(
             }
             _ => Vec::new(),
         };
-        permit_lookups(pinned, guard, lookups, &snapshot.rules.unclear)?;
+        permit_lookups(pinned, guard, lookups, snapshot.rules.unclear())?;
     }
     let found: Vec<_> = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut different = changed(pinned, &found);

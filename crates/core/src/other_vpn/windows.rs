@@ -210,23 +210,48 @@ impl NameRule {
     }
 }
 
-/// The rules of other programs, and the registry keys of those that are not
-/// understood in full. Such a rule can send any name to any server.
+/// How Windows names the rule it writes for a dialled connection. Any user can
+/// dial one and choose its names and servers.
+const DIALLED_RULE: &str = "VPN_CONNECTION_";
+
+/// The rules of other programs. Only [`add`](Self::add) fills it, so nothing
+/// can take a VPN's names from a rule that is not in [`claims`](Self::claims).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameRules {
-    pub read: Vec<NameRule>,
-    pub unclear: Vec<String>,
+    claims: Vec<NameRule>,
+    unclear: Vec<String>,
+    unclear_answers_all: bool,
 }
 
 impl NameRules {
-    /// Adds the rule at `key`. What can be read of an unclear one counts too.
-    pub fn add(&mut self, key: &str, stored: &StoredRule) {
-        if !stored.understood() {
-            self.unclear.push(key.to_owned());
+    /// Adds the rule `key` of `table`, and returns whether it is a claim.
+    pub fn add(&mut self, table: &str, key: &str, stored: &StoredRule) -> bool {
+        let dialled = key
+            .get(..DIALLED_RULE.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(DIALLED_RULE));
+        let rule = stored.rule();
+        if !dialled
+            && stored.understood()
+            && let Some(rule) = rule
+        {
+            self.claims.push(rule);
+            return true;
         }
-        if let (Some(names), Some(servers)) = (&stored.names, &stored.servers) {
-            self.read.extend(NameRule::parse(names, servers));
-        }
+        self.unclear.push(format!(r"{table}\{key}"));
+        self.unclear_answers_all |= rule.is_some_and(|rule| rule.answers_all());
+        false
+    }
+
+    /// The rules that are understood in full and not a dialled connection's:
+    /// all that may say which names are another VPN's.
+    pub fn claims(&self) -> &[NameRule] {
+        &self.claims
+    }
+
+    /// The registry keys of all others. Such a rule can send any name to any
+    /// server.
+    pub fn unclear(&self) -> &[String] {
+        &self.unclear
     }
 }
 
@@ -245,6 +270,11 @@ pub struct StoredRule {
 }
 
 impl StoredRule {
+    /// What can be read of it, understood or not.
+    pub fn rule(&self) -> Option<NameRule> {
+        NameRule::parse(self.names.as_ref()?, self.servers.as_ref()?)
+    }
+
     /// Whether it says "ask these servers for these names" and nothing else.
     fn understood(&self) -> bool {
         /// `ConfigOptions` of a rule that only names DNS servers.
@@ -300,15 +330,16 @@ pub struct Found {
 
 impl Found {
     /// Whether the user may keep it reachable: only what an administrator
-    /// made. Nothing leaves through any other.
+    /// made. Nothing leaves through any other, and it has no names or servers.
     pub fn keepable(&self) -> bool {
         self.origin.installed()
     }
 }
 
 /// The other VPNs among `adapters`, by their `routes` (an adapter's index and
-/// a destination), with the DNS servers and names of each.
-pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &[NameRule]) -> Vec<Found> {
+/// a destination), with the DNS servers and names of each that an
+/// administrator made. Those of any other are a user's choice.
+pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &NameRules) -> Vec<Found> {
     let links: Vec<Link> = adapters
         .iter()
         .map(|adapter| Link {
@@ -336,12 +367,15 @@ pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &[NameRule]) -
         .into_iter()
         .filter_map(|vpn| {
             let adapter = adapters.iter().find(|adapter| adapter.index == vpn.index)?;
-            let rules: Vec<&NameRule> = rules.iter().filter(|rule| rule.belongs_to(&vpn)).collect();
-            let mut servers = adapter.dns.clone();
-            let mut domains = vec![adapter.suffix.clone()];
-            for rule in rules {
-                servers.extend(&rule.servers);
-                domains.extend(rule.names.iter().cloned());
+            let mut servers = Vec::new();
+            let mut domains = Vec::new();
+            if adapter.origin.installed() {
+                servers.extend(&adapter.dns);
+                domains.push(adapter.suffix.clone());
+                for rule in rules.claims().iter().filter(|rule| rule.belongs_to(&vpn)) {
+                    servers.extend(&rule.servers);
+                    domains.extend(rule.names.iter().cloned());
+                }
             }
             let mut domains: Vec<String> = domains
                 .iter()
@@ -401,13 +435,16 @@ pub fn tailscaled(image_path: &str, account: &str, program_files: &str) -> Optio
 }
 
 /// What refuses a connection. The exit node goes first: it may be what
-/// answers every name. Only an administrator writes such a rule: the domains a
-/// local network advertises are its adapter's and never one.
-pub fn conflict(found: &[Found], rules: &[NameRule]) -> Option<Conflict> {
+/// answers every name. A rule for every name counts whoever wrote it, as
+/// Windows follows it. The domains a local network advertises are its
+/// adapter's and never a rule.
+pub fn conflict(found: &[Found], rules: &NameRules) -> Option<Conflict> {
     if found.iter().any(|found| found.vpn.everything) {
         return Some(Conflict::ExitNode);
     }
-    let all = rules.iter().find(|rule| rule.answers_all())?;
+    let Some(all) = rules.claims().iter().find(|rule| rule.answers_all()) else {
+        return rules.unclear_answers_all.then_some(Conflict::OtherDns);
+    };
     let tailscale = found
         .iter()
         .any(|found| found.vpn.program == OtherVpnProgram::Tailscale && all.belongs_to(&found.vpn));
@@ -451,6 +488,58 @@ mod tests {
         }
     }
 
+    /// A rule as `Add-DnsClientNrptRule` writes it, names separated by NUL.
+    fn stored(names: &str, servers: &str) -> StoredRule {
+        StoredRule {
+            version: Some(2),
+            names: Some(names.into()),
+            servers: Some(servers.into()),
+            options: Some(8),
+            restriction: Some(String::new()),
+            values: [
+                "Version",
+                "Name",
+                "GenericDNSServers",
+                "ConfigOptions",
+                "IPSECCARestriction",
+                "Comment",
+                "DisplayName",
+            ]
+            .map(str::to_owned)
+            .into(),
+        }
+    }
+
+    /// The same, as Windows writes it for a connection a user dialled.
+    fn dialled(names: &str, servers: &str) -> StoredRule {
+        StoredRule {
+            restriction: None,
+            values: [
+                "Version",
+                "Name",
+                "GenericDNSServers",
+                "ConfigOptions",
+                "ProxyType",
+                "VPNRequired",
+            ]
+            .map(str::to_owned)
+            .into(),
+            ..stored(names, servers)
+        }
+    }
+
+    const RULE: &str = "{0D1C2B3A-0000-4000-8000-00000000000A}";
+    const DIALLED: &str = "VPN_CONNECTION_{0D1C2B3A-0000-4000-8000-00000000000B}";
+
+    /// The table with these rules, by name and server.
+    fn table(rules: &[(&str, &str)]) -> NameRules {
+        let mut table = NameRules::default();
+        for (names, servers) in rules {
+            assert!(table.add(NAME_RULES, RULE, &stored(names, servers)));
+        }
+        table
+    }
+
     fn tailscale() -> Adapter {
         Adapter {
             guid: TAILSCALE_ADAPTER.to_ascii_uppercase(),
@@ -474,7 +563,7 @@ mod tests {
             .iter()
             .map(|a| (a.index, net(&format!("198.51.{}.0/24", a.index))))
             .collect();
-        let found = find(&adapters, &routes, &[]);
+        let found = find(&adapters, &routes, &NameRules::default());
         assert_eq!(
             found
                 .iter()
@@ -666,7 +755,7 @@ mod tests {
             (5, net("fe80::/64")),
             (8, net("203.0.113.0/24")),
         ];
-        let found = find(&[tailscale(), named], &routes, &[]);
+        let found = find(&[tailscale(), named], &routes, &NameRules::default());
         assert_eq!(found[0].vpn.program, OtherVpnProgram::Tailscale);
         assert_eq!(
             found[0].vpn.destinations,
@@ -680,7 +769,7 @@ mod tests {
                 origin,
                 ..tailscale()
             };
-            let found = find(&[forged], &routes, &[]);
+            let found = find(&[forged], &routes, &NameRules::default());
             assert_eq!(found[0].vpn.program, OtherVpnProgram::Unknown);
             assert!(!found[0].keepable());
         }
@@ -695,14 +784,16 @@ mod tests {
             (2, net("255.255.255.255/32")),
             (2, net("224.0.0.0/4")),
         ];
-        assert!(find(&[wg.clone()], &idle, &[]).is_empty());
+        assert!(find(&[wg.clone()], &idle, &NameRules::default()).is_empty());
         let mut routes = idle.to_vec();
         routes.extend([(2, net("192.0.2.0/25")), (2, net("192.0.2.127/32"))]);
         routes.extend([(2, net("192.0.2.200/31")), (2, net("192.0.2.201/32"))]);
         // A peer's own address stays.
         routes.push((2, net("203.0.113.7/32")));
         assert_eq!(
-            find(&[wg], &routes, &[])[0].vpn.destinations,
+            find(&[wg], &routes, &NameRules::default())[0]
+                .vpn
+                .destinations,
             [
                 net("192.0.2.0/25"),
                 net("192.0.2.200/31"),
@@ -716,11 +807,11 @@ mod tests {
         let mut wg = adapter(2, "Office", VIRTUAL, Some("wireguard"));
         wg.dns = vec![ip("198.51.100.53")];
         let routes = [(2, net("198.51.100.0/24")), (5, net("100.64.0.0/10"))];
-        let rules = [
-            NameRule::parse(".corp.example.com\0.example.net\0", "198.51.100.54").unwrap(),
-            NameRule::parse(".Tail.example.ts.net", "100.100.100.100;").unwrap(),
-            NameRule::parse(".lan.example.org", "192.0.2.53").unwrap(),
-        ];
+        let rules = table(&[
+            (".corp.example.com\0.example.net", "198.51.100.54"),
+            (".Tail.example.ts.net", "100.100.100.100;"),
+            (".lan.example.org", "192.0.2.53"),
+        ]);
         assert!(NameRule::parse(".direct.example.com", "").is_none());
         let found = find(&[tailscale(), wg], &routes, &rules);
         assert_eq!(found[0].vpn.interface, "Office");
@@ -732,6 +823,62 @@ mod tests {
     }
 
     #[test]
+    fn no_rule_of_a_dialled_connection_names_a_vpns_names() {
+        let office = adapter(2, "Office", VIRTUAL, Some("wireguard"));
+        let routes = [(2, net("198.51.100.0/24"))];
+        let (names, server) = (".probe.example.com", "198.51.100.66");
+        let plain = StoredRule {
+            values: stored(names, server).values,
+            ..dialled(names, server)
+        };
+        for (what, key, rule) in [
+            ("as Windows writes it", DIALLED, dialled(names, server)),
+            ("its key alone", DIALLED, plain),
+            (
+                "its key in another case",
+                &DIALLED.to_ascii_lowercase(),
+                stored(names, server),
+            ),
+            ("its values alone", RULE, dialled(names, server)),
+        ] {
+            let mut rules = table(&[(".corp.example.com", "198.51.100.53")]);
+            assert!(!rules.add(NAME_RULES, key, &rule), "{what}");
+            assert_eq!(rules.unclear(), [format!(r"{NAME_RULES}\{key}")], "{what}");
+            let found = find(std::slice::from_ref(&office), &routes, &rules);
+            assert_eq!(found[0].domains, ["corp.example.com"], "{what}");
+            assert_eq!(found[0].servers, [ip("198.51.100.53")], "{what}");
+            assert_eq!(conflict(&found, &rules), None, "{what}");
+        }
+        // An administrator's rule for the same name and server is a claim.
+        let found = find(&[office], &routes, &table(&[(names, server)]));
+        assert_eq!(found[0].domains, ["probe.example.com"]);
+        assert_eq!(found[0].servers, [ip(server)]);
+    }
+
+    #[test]
+    fn only_an_installed_tunnel_has_names_and_servers() {
+        let routes = [(2, net("198.51.100.0/24")), (3, net("198.51.100.0/25"))];
+        let rules = table(&[(".corp.example.com", "198.51.100.53")]);
+        for (kind, driver, named) in [
+            (VIRTUAL, Some("wireguard"), true),
+            (VIRTUAL, None, false),
+            (PPP, None, false),
+        ] {
+            let other = Adapter {
+                dns: vec![ip("198.51.100.66")],
+                suffix: "probe.example.com".into(),
+                ..adapter(3, "Other", kind, driver)
+            };
+            let office = adapter(2, "Office", VIRTUAL, Some("wireguard"));
+            let found = find(&[office, other], &routes, &rules);
+            assert_eq!(found[0].domains, ["corp.example.com"]);
+            assert_eq!(found[1].keepable(), named);
+            assert_eq!(found[1].domains.is_empty(), !named, "{kind}");
+            assert_eq!(found[1].servers.is_empty(), !named, "{kind}");
+        }
+    }
+
+    #[test]
     fn an_exit_node_then_a_rule_for_every_name_refuses() {
         let nets = |more: &[&str]| -> Vec<(u32, IpNet)> {
             ["100.64.0.0/10"]
@@ -740,11 +887,11 @@ mod tests {
                 .map(|text| (5, net(text)))
                 .collect()
         };
-        let all = |servers: &str| [NameRule::parse(".", servers).unwrap()];
-        let judge = |routes: &[(u32, IpNet)], rules: &[NameRule]| {
+        let all = |servers: &str| table(&[(".", servers)]);
+        let judge = |routes: &[(u32, IpNet)], rules: &NameRules| {
             conflict(&find(&[tailscale()], routes, rules), rules)
         };
-        assert_eq!(judge(&nets(&[]), &[]), None);
+        assert_eq!(judge(&nets(&[]), &NameRules::default()), None);
         assert_eq!(
             judge(&nets(&["0.0.0.0/0"]), &all("100.100.100.100")),
             Some(Conflict::ExitNode)
@@ -758,6 +905,10 @@ mod tests {
             Some(Conflict::OtherDns)
         );
         assert_eq!(conflict(&[], &all("192.0.2.53")), Some(Conflict::OtherDns));
+        // One that is not understood is nobody's, but Windows follows it.
+        let mut unclear = NameRules::default();
+        assert!(!unclear.add(NAME_RULES, DIALLED, &dialled(".", "100.100.100.100")));
+        assert_eq!(judge(&nets(&[]), &unclear), Some(Conflict::OtherDns));
     }
 
     #[test]
@@ -787,7 +938,7 @@ mod tests {
 
     /// Hand-made shapes, not captured from Windows.
     #[test]
-    fn only_a_rule_that_is_understood_in_full_counts_as_read() {
+    fn only_a_rule_that_is_understood_in_full_is_a_claim() {
         let text = |text: &str| Some(text.to_owned());
         let plain = StoredRule {
             version: Some(2),
@@ -822,9 +973,9 @@ mod tests {
                 ..plain.clone()
             },
         ] {
-            rules.add("a", &rule);
+            assert!(rules.add(NAME_RULES, RULE, &rule));
         }
-        assert_eq!((rules.read.len(), rules.unclear.len()), (4, 0));
+        assert_eq!((rules.claims().len(), rules.unclear().len()), (4, 0));
         for (what, rule) in [
             ("nothing in it", StoredRule::default()),
             (
@@ -914,18 +1065,10 @@ mod tests {
             ),
         ] {
             let mut rules = NameRules::default();
-            rules.add(what, &rule);
-            assert_eq!(rules.unclear, [what]);
+            assert!(!rules.add("a", "b", &rule), "{what}");
+            assert!(rules.claims().is_empty(), "{what}");
+            assert_eq!(rules.unclear(), [r"a\b"], "{what}");
         }
-        // What an unclear rule does say still finds a VPN and a conflict.
-        let mut rules = NameRules::default();
-        let partly = StoredRule {
-            version: Some(3),
-            names: text("."),
-            ..plain
-        };
-        rules.add("a", &partly);
-        assert!(rules.read[0].answers_all());
     }
 
     #[test]
@@ -948,7 +1091,11 @@ mod tests {
         }
         // Such an adapter is still found, under a name of ours.
         let odd = adapter(9, "MasterVPN copy", VIRTUAL, Some("wintun"));
-        let found = find(&[odd], &[(9, net("198.51.100.0/24"))], &[]);
+        let found = find(
+            &[odd],
+            &[(9, net("198.51.100.0/24"))],
+            &NameRules::default(),
+        );
         assert_eq!(found[0].vpn.interface, "Interface 9");
     }
 }

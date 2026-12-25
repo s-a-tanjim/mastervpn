@@ -48,7 +48,8 @@ pub(super) struct Seen {
     pub vpns: Vec<HostVpn>,
     pub conflict: Option<FailureCode>,
     pub whole: bool,
-    /// Whose each given name rule or resolver is: its interface and owner.
+    /// Whose each claiming name rule or given resolver is: its interface and
+    /// owner.
     pub claims: Vec<Option<(String, HostOwner)>>,
 }
 
@@ -67,14 +68,17 @@ fn claim(vpn: &Detected) -> (String, HostOwner) {
 pub(super) fn windows(
     adapters: &[windows::Adapter],
     routes: &[(u32, IpNet)],
-    rules: &[windows::NameRule],
+    rules: &windows::NameRules,
 ) -> Seen {
     let found = windows::find(adapters, routes, rules);
     let conflict = windows::conflict(&found, rules).map(Into::into);
     let claims = rules
+        .claims()
         .iter()
         .map(|rule| {
-            let owner = found.iter().find(|found| rule.belongs_to(&found.vpn))?;
+            let owner = found
+                .iter()
+                .find(|found| found.keepable() && rule.belongs_to(&found.vpn))?;
             Some(claim(&owner.vpn))
         })
         .collect();
@@ -160,11 +164,25 @@ mod tests {
             (3, net("203.0.113.0/24")),
             (4, net("192.0.2.128/25")),
         ];
-        let rule = |names: &str, server: &str| windows::NameRule::parse(names, server).unwrap();
-        let rules = [
-            rule(".corp.example.com", "198.51.100.53"),
-            rule(".example.net", "192.0.2.53"),
-        ];
+        let table = |stored: &[(&str, &str)]| {
+            let mut rules = windows::NameRules::default();
+            for (names, servers) in stored {
+                let rule = windows::StoredRule {
+                    version: Some(2),
+                    names: Some((*names).into()),
+                    servers: Some((*servers).into()),
+                    options: Some(8),
+                    ..Default::default()
+                };
+                assert!(rules.add("table", "rule", &rule));
+            }
+            rules
+        };
+        let rules = table(&[
+            (".corp.example.com", "198.51.100.53"),
+            (".example.net", "192.0.2.53"),
+            (".example.org", "203.0.113.53"),
+        ]);
         let seen = windows(&adapters, &routes, &rules);
         assert!(seen.whole && seen.conflict.is_none());
         assert_eq!(seen.vpns.len(), 1);
@@ -172,9 +190,9 @@ mod tests {
         assert_eq!(seen.vpns[0].destinations, ["198.51.100.0/24"]);
         assert_eq!(
             seen.claims,
-            [Some(("Office".into(), HostOwner::Unknown)), None]
+            [Some(("Office".into(), HostOwner::Unknown)), None, None]
         );
-        let seen = windows(&adapters, &routes, &[rule(".", "192.0.2.53")]);
+        let seen = windows(&adapters, &routes, &table(&[(".", "192.0.2.53")]));
         assert_eq!(seen.conflict, Some(FailureCode::OtherDns));
     }
 

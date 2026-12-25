@@ -259,7 +259,16 @@ fn macos_vpns(links: &[Link], routes: &[LinkRoute], text: &str) -> bool {
 /// The links as adapters: tunnels of every origin.
 fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: bool) -> bool {
     let (servers, names) = text.split_once('\n').unwrap_or((text, ""));
-    let rule = windows::NameRule::parse(&names.replace('\n', "\0"), servers);
+    let stored = windows::StoredRule {
+        version: Some(2),
+        names: Some(names.replace('\n', "\0")),
+        servers: Some(servers.to_owned()),
+        options: Some(8),
+        ..Default::default()
+    };
+    let rule = stored.rule();
+    let mut rules = windows::NameRules::default();
+    let claims = rules.add(windows::NAME_RULES, "rule", &stored);
     if let Some(rule) = &rule {
         assert!(!rule.servers.is_empty() && rule.names.iter().all(|name| !name.is_empty()));
     }
@@ -295,19 +304,20 @@ fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: boo
         .iter()
         .map(|route| (route.index, route.destination))
         .collect();
-    let found = windows::find(&adapters, &routes, rule.as_slice());
+    let found = windows::find(&adapters, &routes, &rules);
     for other in &found {
         let name = &other.vpn.interface;
         assert!((1..=MAX_INTERFACE).contains(&name.len()) && !name.contains(char::is_control));
         assert!(!name.to_ascii_lowercase().starts_with("mastervpn"));
         // One that may be anyone's is never taken for Tailscale's.
         assert!(other.keepable() || other.vpn.program != OtherVpnProgram::Tailscale);
+        assert!(other.keepable() || (other.domains.is_empty() && other.servers.is_empty()));
         for domain in &other.domains {
             assert!(!domain.is_empty() && domain.trim_matches('.') == domain);
         }
         assert_pinnable(&other.vpn);
     }
-    !found.is_empty() || rule.is_some()
+    !found.is_empty() || claims
 }
 
 /// Input: a session's app rules as JSON, as its journal keeps them. Accepted

@@ -5,7 +5,7 @@ use mastervpn_core::{
     model::{HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin},
     other_vpn::{
         IpNet,
-        windows::{self as other_vpn, NameRule, Origin},
+        windows::{self as other_vpn, NameRules, Origin, StoredRule},
     },
 };
 use mastervpn_ipc::network_devices;
@@ -24,8 +24,8 @@ use windows_sys::Win32::{
         MIB_IPPROTO_NETMGMT, NlroDHCP, NlroRouterAdvertisement, SOCKADDR_INET, SOCKET_ADDRESS,
     },
     System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey,
-        RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
     },
 };
 
@@ -50,19 +50,11 @@ pub(super) fn read() -> Option<HostNetwork> {
             })
             .collect(),
     );
-    let (mut resolvers, rules): (Vec<_>, Vec<_>) = name_rules().into_iter().unzip();
-    // Our own name rules send names to the forwarder.
-    let foreign: Vec<NameRule> = rules
-        .iter()
-        .filter(|rule| !rule.servers.iter().copied().any(owner::is_forwarder))
-        .cloned()
-        .collect();
-    let seen = vpns::windows(&tunnels(&adapters), &destinations(&table), &foreign);
-    for (rule, claim) in foreign.iter().zip(seen.claims) {
-        if let Some((interface, owner)) = claim
-            && let Some(at) = rules.iter().position(|known| known == rule)
-            && let Some(resolver) = &mut resolvers[at]
-        {
+    let (rules, mut resolvers) = name_rules();
+    let seen = vpns::windows(&tunnels(&adapters), &destinations(&table), &rules);
+    let claiming = resolvers.iter_mut().filter(|(_, claims)| *claims);
+    for ((resolver, _), claim) in claiming.zip(seen.claims) {
+        if let (Some(resolver), Some((interface, owner))) = (resolver, claim) {
             resolver.interface = interface_text(&interface);
             resolver.owner = owner;
         }
@@ -73,7 +65,7 @@ pub(super) fn read() -> Option<HostNetwork> {
     host.resolvers = adapters
         .into_values()
         .filter_map(|adapter| adapter.dns)
-        .chain(resolvers.into_iter().flatten())
+        .chain(resolvers.into_iter().filter_map(|(resolver, _)| resolver))
         .collect();
     Some(host)
 }
@@ -345,33 +337,42 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The Name Resolution Policy Table: rules of this computer and of a group
-/// policy. Both are readable by every user. Each as shown, unless nothing of
-/// it can be, and as the controller judges it.
-fn name_rules() -> Vec<(Option<HostResolver>, NameRule)> {
-    [other_vpn::NAME_RULES, other_vpn::POLICY_NAME_RULES]
-        .into_iter()
-        .filter_map(|table| Key::open(HKEY_LOCAL_MACHINE, &wide(table)))
-        .flat_map(|table| {
-            table
-                .subkeys()
-                .iter()
-                .filter_map(|rule| {
-                    let names = table.text(rule, "Name", RRF_RT_REG_MULTI_SZ)?;
-                    let servers = table
-                        .text(rule, "GenericDNSServers", RRF_RT_REG_SZ)
-                        .unwrap_or_default();
-                    let rule = NameRule::parse(&names, &servers)?;
-                    let shown = resolver(
-                        None,
-                        rule.servers.iter().copied(),
-                        rule.names.iter().map(|name| (name.clone(), true)),
-                        HostOwner::Unknown,
-                    );
-                    Some((shown, rule))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// policy. Both are readable by every user. The rules of other programs as the
+/// controller judges them, and every rule as shown, unless nothing of it can
+/// be, with whether it is one of [`NameRules::claims`], in the same order.
+fn name_rules() -> (NameRules, Vec<(Option<HostResolver>, bool)>) {
+    let mut rules = NameRules::default();
+    let mut shown = Vec::new();
+    for path in [other_vpn::NAME_RULES, other_vpn::POLICY_NAME_RULES] {
+        let Some(table) = Key::open(HKEY_LOCAL_MACHINE, &wide(path)) else {
+            continue;
+        };
+        for key in table.subkeys() {
+            let stored = StoredRule {
+                version: table.number(&key, "Version"),
+                names: table.text(&key, "Name", RRF_RT_REG_MULTI_SZ),
+                servers: table.text(&key, "GenericDNSServers", RRF_RT_REG_SZ),
+                options: table.number(&key, "ConfigOptions"),
+                restriction: table.text(&key, "IPSECCARestriction", RRF_RT_REG_SZ),
+                values: Key::open(table.0, &key).map_or_else(Vec::new, |rule| rule.values()),
+            };
+            let Some(rule) = stored.rule() else {
+                continue;
+            };
+            // Our own name rules send names to the forwarder.
+            let name = String::from_utf16_lossy(&key);
+            let claims = !rule.servers.iter().copied().any(owner::is_forwarder)
+                && rules.add(path, name.trim_end_matches('\0'), &stored);
+            let resolver = resolver(
+                None,
+                rule.servers,
+                rule.names.into_iter().map(|name| (name, true)),
+                HostOwner::Unknown,
+            );
+            shown.push((resolver, claims));
+        }
+    }
+    (rules, shown)
 }
 
 struct Key(HKEY);
@@ -414,6 +415,51 @@ impl Key {
                 })
             })
             .collect()
+    }
+
+    /// The names of the key's values.
+    fn values(&self) -> Vec<String> {
+        // The longest value name is 16,383 characters.
+        let mut name = vec![0u16; 16 * 1024];
+        (0..MAX_ENTRIES as u32)
+            .map_while(|index| {
+                let mut length = name.len() as u32;
+                // SAFETY: `name` holds `length` units; the other outputs are
+                // optional.
+                let read = unsafe {
+                    RegEnumValueW(
+                        self.0,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut length,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                };
+                (read == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&name[..length as usize]))
+            })
+            .collect()
+    }
+
+    /// A number value of a subkey.
+    fn number(&self, subkey: &[u16], name: &str) -> Option<u32> {
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: terminated names, and a buffer of `size` writable bytes.
+        let read = unsafe {
+            RegGetValueW(
+                self.0,
+                subkey.as_ptr(),
+                wide(name).as_ptr(),
+                RRF_RT_REG_DWORD,
+                ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (read == ERROR_SUCCESS).then_some(value)
     }
 
     /// A text value of a subkey; the texts of a list stay NUL-separated.

@@ -256,7 +256,7 @@ pub(crate) fn system_lookups(
     listed: &[IpAddr],
     state: &DomainState,
 ) -> Vec<SystemLookups> {
-    if !rules.unclear.is_empty() {
+    if !rules.unclear().is_empty() {
         return Vec::new();
     }
     pinned
@@ -265,7 +265,7 @@ pub(crate) fn system_lookups(
             let mut servers = vpn.reachable.as_ref()?.resolvers.clone();
             servers.retain(|server| {
                 let mut names = rules
-                    .read
+                    .claims()
                     .iter()
                     .filter(|rule| rule.servers.contains(server))
                     .flat_map(|rule| &rule.names)
@@ -699,16 +699,22 @@ mod tests {
     #[test]
     fn windows_asks_a_kept_vpn_only_where_no_other_name_can_go() {
         use crate::names::state::LookupPolicy;
-        use mastervpn_core::{domain::DomainRules, other_vpn::windows::NameRule};
+        use mastervpn_core::{domain::DomainRules, other_vpn::windows::StoredRule};
         const LUID: u64 = 0x35_0001_0000_0000;
         let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
-        let rule = |names: &[&str], server: &str| NameRule {
-            names: names.iter().map(|name| (*name).to_owned()).collect(),
-            servers: vec![ip(server)],
+        let rule = |names: &[&str], server: &str| StoredRule {
+            version: Some(2),
+            names: Some(names.join("\0")),
+            servers: Some(server.into()),
+            options: Some(8),
+            ..StoredRule::default()
         };
-        let table = |read: &[NameRule]| NameRules {
-            read: read.to_vec(),
-            unclear: Vec::new(),
+        let table = |stored: &[StoredRule]| {
+            let mut rules = NameRules::default();
+            for rule in stored {
+                assert!(rules.add("table", "rule", rule));
+            }
+            rules
         };
         let kept = |domains: &[&str]| OtherVpn {
             luid: LUID,
@@ -751,14 +757,12 @@ mod tests {
             [ip("2001:db8::53")]
         );
         let first = &both[..1];
-        let none = |pinned: &[OtherVpn], rules: &[NameRule], state: &DomainState| {
+        let none = |pinned: &[OtherVpn], rules: &[StoredRule], state: &DomainState| {
             system_lookups(pinned, &table(rules), &[], state).is_empty()
         };
         // Any rule that is not understood could send them more.
-        let unclear = NameRules {
-            unclear: vec!["a rule".into()],
-            ..table(&both)
-        };
+        let mut unclear = table(&both);
+        assert!(!unclear.add("table", "rule", &StoredRule::default()));
         assert!(system_lookups(&one, &unclear, &[], &plain).is_empty());
         // Tailscale's rule claims its reverse zones too.
         let zones = [
