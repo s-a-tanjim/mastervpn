@@ -78,6 +78,8 @@ pub fn reach(failure: FailureCode) -> Reach {
         | ProtectionLost
         | CleanupIncomplete
         | AlwaysOnVpn
+        | PrivateDns
+        | ServerAuthorityNeeded
         | ControllerStopped => Reach::Retry,
     }
 }

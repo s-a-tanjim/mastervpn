@@ -91,6 +91,9 @@ const failures: Record<FailureCode, string> = {
     "The other VPN is too wide to stay reachable. Connect again to block it.",
   alwaysOnVpn:
     "Android's always-on VPN is on for MasterVPN. Turn it off to connect.",
+  privateDns: "Private DNS is on. Turn it off to route names.",
+  serverAuthorityNeeded:
+    "This device has added CA certificates. Add the server's CA to the profile.",
   appsMissing: "None of the chosen apps is installed.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:

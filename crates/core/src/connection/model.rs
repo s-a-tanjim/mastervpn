@@ -81,6 +81,12 @@ pub enum FailureCode {
     /// Android keeps its always-on VPN on for this app, which cannot have an
     /// IKEv2 session of the system's beside it.
     AlwaysOnVpn,
+    /// Android's Private DNS names a provider, which is asked past a session's
+    /// resolver.
+    PrivateDns,
+    /// The profile names no authority for its server, and on this device others
+    /// than the system's own could vouch for one.
+    ServerAuthorityNeeded,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,

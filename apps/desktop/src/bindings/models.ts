@@ -1061,6 +1061,8 @@ export type FailureCode =
   | "otherVpnTooWide"
   | "appsMissing"
   | "alwaysOnVpn"
+  | "privateDns"
+  | "serverAuthorityNeeded"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -1386,10 +1388,12 @@ export const FAILURE_REACH: Record<FailureCode, Reach> = {
   otherVpnTooWide: "retry",
   peerUnreachable: "retry",
   policyVerificationFailed: "retry",
+  privateDns: "retry",
   protectionLost: "retry",
   proxyAuthenticationRejected: "stopHere",
   proxyRefused: "retry",
   proxyUnreachable: "retry",
+  serverAuthorityNeeded: "retry",
   serverSettingsChanged: "retry",
   signInDisabled: "stop",
   signInPageRefused: "stop",
