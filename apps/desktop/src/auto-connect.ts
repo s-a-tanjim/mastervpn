@@ -12,9 +12,19 @@ import type {
   NetworkState,
   ProfileRecord,
   Protocol,
+  Reach,
   RuntimeStatus,
   SessionIdentity,
   TrustBlock,
+} from "./bindings/models";
+import {
+  FAILURE_REACH,
+  HOURLY_ATTEMPTS,
+  MAX_UNPROVEN_REFUSALS,
+  RETRY_DELAYS,
+  ROUND_MILLIS,
+  STABLE_MILLIS,
+  UNPROVEN_REFUSAL,
 } from "./bindings/models";
 import type { ConnectInput } from "./bridge";
 import { standingGuard, unavailableReason, unavailableTag } from "./connection";
@@ -24,79 +34,14 @@ import { settingsList } from "./ProfileEditor";
 import { carriesIpv6 } from "./profile";
 import { loadTrafficChoice } from "./traffic-choice";
 
-/** Waits before the second, third and fourth attempt; there is no fifth. */
-export const RETRY_DELAYS = [30_000, 120_000, 300_000];
-/** A session that was connected this long in all starts the attempts over when it fails. */
-export const STABLE_MILLIS = 300_000;
 /** Not being able to act for this long is told; a wake-up comes every 30 s. */
 export const STUCK_MILLIS = 25_000;
-
-/**
- * Attempts on one network, and the wait before the next, start over on
- * another network at most this often: whoever can disturb the network decides
- * how often it changes.
- */
-export const ROUND_MILLIS = 900_000;
-/** Attempts for one profile within an hour, whatever the network does. */
-export const HOURLY_ATTEMPTS = 12;
 const HOUR_MILLIS = 3_600_000;
 
-/**
- * Sign-ins anyone on the network path could have refused, in a row, before
- * they stop for good: each sent the saved password once.
- */
-export const MAX_UNPROVEN_REFUSALS = 3;
-
-/**
- * What a failure means for the next attempt. "stop": the sign-in was refused,
- * or the user has to take part. The same sign-in would fail again and can lock
- * the account. "stopHere": nothing more on this network, but another one may
- * lead to the real server.
- */
-export type Reach = "stop" | "stopHere" | "retry";
-const FAILURES: Record<FailureCode, Reach> = {
-  authenticationRejected: "stop",
-  authenticationExpired: "stop",
-  signInDisabled: "stop",
-  signInUnsupported: "stop",
-  signInPageRefused: "stop",
-  signInTimedOut: "stop",
-  signInRejected: "stop",
-  certificateRejected: "stopHere",
-  proxyAuthenticationRejected: "stopHere",
-  transport: "retry",
-  endpointResolutionFailed: "retry",
-  peerUnreachable: "retry",
-  proxyUnreachable: "retry",
-  proxyRefused: "retry",
-  serverSettingsChanged: "retry",
-  unsupportedConfiguration: "retry",
-  engineFailed: "retry",
-  policyVerificationFailed: "retry",
-  dnsMissing: "retry",
-  tailscaleExitNode: "retry",
-  tailscaleDns: "retry",
-  otherDns: "retry",
-  otherVpnInternet: "retry",
-  otherVpnChanged: "retry",
-  otherVpnTooWide: "retry",
-  appsMissing: "retry",
-  protectionLost: "retry",
-  cleanupIncomplete: "retry",
-  controllerStopped: "retry",
-};
-
-/** Anyone on the network path can refuse a sign-in in the server's name. */
-const UNPROVEN_REFUSAL: ReadonlySet<Protocol> = new Set([
-  "IKEv2",
-  "PPTP",
-  "L2TP",
-]);
-
 export const reach = (protocol: Protocol, failure: FailureCode): Reach =>
-  failure === "authenticationRejected" && UNPROVEN_REFUSAL.has(protocol)
+  failure === "authenticationRejected" && UNPROVEN_REFUSAL.includes(protocol)
     ? "stopHere"
-    : FAILURES[failure];
+    : FAILURE_REACH[failure];
 
 /** A refusal: nothing connects this revision of a profile by itself. */
 export type Rejection = {
@@ -205,7 +150,7 @@ export function parseSignIns(text: string | null): SignIns {
       !hereOnly &&
       typeof revision === "number" &&
       typeof failure === "string" &&
-      Object.hasOwn(FAILURES, failure)
+      Object.hasOwn(FAILURE_REACH, failure)
     )
       signIns.rejected[id] = { revision, failure };
   }
@@ -409,7 +354,7 @@ function refusal(connection: ConnectionSnapshot): FailureCode | null {
     [
       connection.failure,
       ...latestSession(connection.history).map(({ failure }) => failure),
-    ].find((failure) => failure && FAILURES[failure] !== "retry") ?? null
+    ].find((failure) => failure && FAILURE_REACH[failure] !== "retry") ?? null
   );
 }
 
@@ -725,6 +670,13 @@ export const trustBlockTag: Record<TrustBlock, string> = {
   unknownLink: "Not Ethernet or Wi-Fi",
 };
 
+/**
+ * Whether an automatic connection can use the map. One of apps alone fits where
+ * the system goes by their packages.
+ */
+export const mapFits = (routing: ConnectRouting | null): boolean =>
+  Boolean(routing?.destinations || routing?.apps);
+
 /** Why the marked profile cannot connect on its own, as a tag. */
 export function autoConnectProblem(
   settings: AutoConnectSettings,
@@ -740,7 +692,7 @@ export function autoConnectProblem(
   if (tag) return tag;
   if (settings.serverNames.length && !settings.lookupApproved)
     return "Lookup not allowed";
-  if (settings.traffic === "map" && !routing?.destinations)
+  if (settings.traffic === "map" && !mapFits(routing))
     return "Not on the routing map";
   if (conflict === "tailscaleExitNode") return "Tailscale exit node on";
   if (conflict === "otherVpnInternet") return "Other VPN carries Internet";
@@ -844,10 +796,11 @@ export function autoConnectInput(
     otherVpns,
     domains: mapped ? (routing?.domains ?? null) : null,
     appRules: mapped ? (routing?.appRules ?? null) : null,
+    ...(mapped && routing?.apps ? { apps: routing.apps } : {}),
   };
   const choice = { ...dns, ...(mapped ? routing?.lookups : null) };
   const destinations = {
-    map: routing?.destinations ?? [],
+    map: routing?.destinations ?? (mapFits(routing) ? null : []),
     profile: null,
     full: ["0.0.0.0/0", "::/0"],
     ipv4: ["0.0.0.0/0"],
@@ -858,7 +811,8 @@ export function autoConnectInput(
     return { ...common, destinations, dns: { ...choice, servers: [] } };
   const login = {
     ...common,
-    destinations: destinations ?? [],
+    // A map without destinations gives chosen apps the whole VPN.
+    destinations: destinations ?? (mapped ? ["0.0.0.0/0"] : []),
     dns: { ...choice, servers: [...dns.servers] },
     // Blank with "remember" on: the backend fills in the saved login.
     username: "",
