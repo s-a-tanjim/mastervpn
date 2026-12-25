@@ -33,11 +33,18 @@ pub fn checked_length(header: [u8; 4]) -> Result<usize, FrameError> {
     }
 }
 
-pub fn encode<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+/// A message without the length before it, where the system carries whole
+/// messages (iOS). [`decode`] reads it.
+pub fn encode_body<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
     let body = Zeroizing::new(serde_json::to_vec(value).map_err(|_| FrameError::Malformed)?);
     if body.is_empty() || body.len() > MAX_MESSAGE_BYTES {
         return Err(FrameError::TooLarge);
     }
+    Ok(body)
+}
+
+pub fn encode<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+    let body = encode_body(value)?;
     let mut message = Zeroizing::new(Vec::with_capacity(4 + body.len()));
     message.extend_from_slice(&(body.len() as u32).to_be_bytes());
     message.extend_from_slice(&body);

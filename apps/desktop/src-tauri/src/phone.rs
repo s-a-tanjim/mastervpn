@@ -1,9 +1,12 @@
-//! What the app does on a phone in place of a desktop: the controller runs in
-//! its process, and the process outlives its window. The modules under `phone`
-//! stand in for a desktop's of the same names. UNVERIFIED on a device.
+//! What the app does on a phone in place of a desktop. On Android the
+//! controller runs in its process, and the process outlives its window; on iOS
+//! it runs in the tunnel extension ([`extension`]). The other modules under
+//! `phone` stand in for a desktop's of the same names. UNVERIFIED on a device.
+#[cfg(target_os = "ios")]
+mod extension;
 
-/// Starts the controller and lets the window reach it. Without one the app
-/// still opens its profiles and says that it has no controller.
+/// Lets the window reach the controller, which starts here on Android. Without
+/// one the app still opens its profiles and says that it has no controller.
 pub(super) fn start(app: &tauri::AppHandle) {
     // A desktop does this in `main`.
     mastervpn_ipc::crash::disable_dumps();
@@ -21,8 +24,12 @@ pub(super) fn start(app: &tauri::AppHandle) {
             let _ = app.run_on_main_thread(move || open_window(&main_thread));
         });
     }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        // An error means that this process has a handler already.
+        let _ = mastervpn_ipc::in_process::install(extension::handler());
+    }
 }
 
 /// Opens the main window unless there is one. Tauri opens it once per process,

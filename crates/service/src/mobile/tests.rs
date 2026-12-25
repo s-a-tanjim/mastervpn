@@ -17,7 +17,8 @@ use mastervpn_core::{
     model::{DnsChoice, Protocol},
 };
 use mastervpn_ipc::{
-    AppMode, Command, ControllerStatus, DomainSelection, ErrorCode, HostNetworkRequest, Reply,
+    AppMode, Command, ControllerStatus, DomainSelection, ErrorCode, HostNetworkRequest,
+    PROTOCOL_VERSION, Reply, Request, Response,
 };
 use std::{
     net::{IpAddr, UdpSocket},
@@ -804,6 +805,52 @@ async fn no_socket_leads_to_an_apps_controller_and_no_call_to_a_services() {
     }
 }
 
+/// The app on iOS stands in for a controller that is not running.
+#[tokio::test]
+async fn without_a_controller_the_answers_are_those_of_an_idle_one() {
+    let controller = controller(&FakeHost::new());
+    let session_id = || uuid::Uuid::new_v4().to_string();
+    for command in [
+        Command::Status {},
+        Command::Disconnect {
+            session_id: session_id(),
+        },
+        Command::Authentication {
+            session_id: session_id(),
+        },
+        Command::EnsureAppRules {},
+        Command::PauseLockdown { seconds: 1 },
+    ] {
+        let without = answer_without_controller(&command);
+        let idle = controller.handle_in_app(command).await;
+        assert_eq!(
+            serde_json::to_value(without).unwrap(),
+            serde_json::to_value(idle).unwrap()
+        );
+    }
+    let Ok(Reply::Logs(batch)) = answer_without_controller(&Command::Logs { after: Some(3) })
+    else {
+        panic!("expected a log");
+    };
+    assert!(batch.records.is_empty());
+}
+
+#[tokio::test]
+async fn a_request_in_an_envelope_is_checked_as_on_a_socket() {
+    let controller = controller(&FakeHost::new());
+    let mut request = Request::status(7);
+    let answer = controller.answer_in_app(request).await;
+    assert_eq!(answer.request_id, 7);
+    assert_eq!(answer.protocol_version, PROTOCOL_VERSION);
+    assert!(matches!(answer.result, Ok(Reply::Status(_))));
+
+    request = Request::status(8);
+    request.protocol_version += 1;
+    let answer = controller.answer_in_app(request).await;
+    assert_eq!(answer.request_id, 8);
+    assert!(matches!(answer.result, Err(ErrorCode::UnsupportedVersion)));
+}
+
 #[tokio::test]
 async fn the_log_is_the_shared_one_and_holds_no_key() {
     let controller = controller(&FakeHost::new());
@@ -824,9 +871,10 @@ async fn the_log_is_the_shared_one_and_holds_no_key() {
     );
 }
 
-/// Kotlin reads and writes the same files (`TunnelPlanTest.kt`).
+/// Kotlin and Swift read and write the same files (`TunnelPlanTest.kt`,
+/// `TunnelPlanTests.swift`).
 #[test]
-fn the_host_speaks_the_json_that_kotlin_does() {
+fn the_host_speaks_the_json_that_the_apps_do() {
     let same_text = |text: &str, value: serde_json::Value| {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(text).unwrap(),
@@ -839,4 +887,15 @@ fn the_host_speaks_the_json_that_kotlin_does() {
     let text = include_str!("../../../../tests/fixtures/mobile/underlying.json");
     let underlying: Underlying = serde_json::from_str(text).unwrap();
     same_text(text, serde_json::to_value(underlying).unwrap());
+    // The extension of iOS reads only these two from a reply.
+    let text = include_str!("../../../../tests/fixtures/mobile/start-accepted.json");
+    let accepted: Response = serde_json::from_str(text).unwrap();
+    assert!(matches!(accepted.result, Ok(Reply::Status(_))));
+    let text = include_str!("../../../../tests/fixtures/mobile/start-refused.json");
+    let refused: Response = serde_json::from_str(text).unwrap();
+    assert!(matches!(
+        refused.result,
+        Err(ErrorCode::NetworkingUnavailable)
+    ));
+    same_text(text, serde_json::to_value(refused).unwrap());
 }

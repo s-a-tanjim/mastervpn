@@ -1,6 +1,6 @@
-use crate::{Command, ControllerStatus, ErrorCode, HostNetworkRequest, Reply};
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use crate::{PROTOCOL_VERSION, Response};
+use crate::{
+    Command, ControllerStatus, ErrorCode, HostNetworkRequest, PROTOCOL_VERSION, Reply, Response,
+};
 use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 use std::time::Duration;
 use thiserror::Error;
@@ -90,7 +90,15 @@ pub async fn read_reply(
     validate_response(response, request_id)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+/// As [`read_reply`], for a reply that came as one message without a length.
+pub fn decode_reply(body: &[u8], limit: usize, request_id: u64) -> Result<Reply, ClientError> {
+    if body.len() > limit {
+        return Err(ClientError::InvalidResponse);
+    }
+    let response = crate::frame::decode(body).map_err(|_| ClientError::InvalidResponse)?;
+    validate_response(response, request_id)
+}
+
 fn validate_response(response: Response, request_id: u64) -> Result<Reply, ClientError> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::IncompatibleVersion);
@@ -221,9 +229,12 @@ fn validate_authentication(
 
 /// How long to wait for the reply. NetworkManager answers before a change of
 /// this computer's connections is, and a sign-in page is let through the guard
-/// first, so those outlast the controller's own limit for a request.
+/// first, so those outlast the controller's own limit for a request. On iOS
+/// Connect first starts the process the controller runs in; the plugin that
+/// waits for it (`VpnPlugin.swift`) gives up before this does.
 pub(crate) fn deadline(command: &Command) -> Duration {
     match command {
+        Command::Connect { .. } if cfg!(target_os = "ios") => Duration::from_secs(20),
         Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
         _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }
@@ -496,6 +507,39 @@ mod tests {
                     | ClientError::InvalidAuthenticationResponse)
             ));
         }
+    }
+
+    #[test]
+    fn a_reply_without_a_length_is_checked_like_a_framed_one() {
+        let body = |protocol_version, request_id| {
+            crate::frame::encode_body(&Response {
+                protocol_version,
+                request_id,
+                result: Err(ErrorCode::Busy),
+            })
+            .unwrap()
+        };
+        let good = body(PROTOCOL_VERSION, 1);
+        assert!(matches!(
+            decode_reply(&good, good.len(), 1),
+            Err(ClientError::Busy)
+        ));
+        assert!(matches!(
+            decode_reply(&good, good.len() - 1, 1),
+            Err(ClientError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_reply(&body(PROTOCOL_VERSION, 2), 1024, 1),
+            Err(ClientError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_reply(&body(PROTOCOL_VERSION + 1, 1), 1024, 1),
+            Err(ClientError::IncompatibleVersion)
+        ));
+        assert!(matches!(
+            decode_reply(b"{}", 1024, 1),
+            Err(ClientError::InvalidResponse)
+        ));
     }
 
     #[test]

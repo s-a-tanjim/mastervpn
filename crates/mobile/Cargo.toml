@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 # Empty on desktops. The app links the rlib; the static library is for the
-# tunnel extension of iOS, which is not built yet.
+# tunnel extension of iOS (native/ios).
 [lib]
 crate-type = ["rlib", "staticlib"]
 
@@ -21,4 +21,18 @@ tokio.workspace = true
 # The version Tauri uses.
 jni = "0.21"
 serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "0.2"
+mastervpn-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+# The parts of the iOS side that need no iOS, tested on every system.
+[dev-dependencies]
+mastervpn-core = { path = "../core" }
+mastervpn-ipc = { path = "../ipc" }
+tokio = { workspace = true, features = ["test-util"] }
 zeroize.workspace = true

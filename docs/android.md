@@ -53,4 +53,4 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 
 ## Not built
 
-Other protocols (their profiles can be imported and read), split DNS and domain rules, rules per app, auto-connect, connecting from always-on VPN, a release signature, a CI job.
+Other protocols (their profiles can be imported and read), split DNS and domain rules, rules per app, auto-connect, connecting from always-on VPN, a release signature.

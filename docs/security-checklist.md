@@ -244,7 +244,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 
 Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The host tests (`--features mobile`) run this code against a fake system, so an item can `PASS` for the controller's side; what the real system or the app's `TunnelHost` does is `UNVERIFIED` until it ran on that phone.
 
-- **MOB-1** The controller is reached only by a function call in the app's own process: no socket, pipe, port or exported component leads to it. A controller made for an app refuses socket callers, and one made for a socket refuses in-process calls. Sessions belong to the app's own user, never root. Requests are parsed, limited in rate and refused as on a desktop.
+- **MOB-1** The controller is reached only by a function call in its own process, on iOS the tunnel extension's (IOS-1): no socket, pipe, port or exported component leads to it. A controller made for an app refuses socket callers, and one made for a socket refuses in-process calls. Sessions belong to the app's own user, never root. Requests are parsed, limited in rate and refused as on a desktop.
 - **MOB-2** Each owned TUN has one owner that closes it once, when the session ends; one still in use is reported as a failed cleanup, not as closed. A descriptor the system owns (iOS) is never closed. After a disconnect the system is asked whether the VPN is gone.
 - **MOB-3** Every WireGuard socket, also one bound again after a change of network, is kept out of the tunnel (`protect`) before its first datagram. A refusal fails the attempt with nothing sent.
 - **MOB-4** The system gets the session's addresses, routes, blocked networks and DNS servers in one declaration, before WireGuard starts. Only packets to the session's networks pass from the TUN to a peer; those to a blocked network are dropped, whatever the peer's allowed addresses are.
@@ -266,6 +266,21 @@ Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Preferr
 - **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose Java copies are wiped on both ways. Each TUN descriptor is detached once and has one owner.
 - **AND-8** The WebView can call no command of the plugin. The app's own commands use it only to ask before Connect, to read the always-on state and to open the system's VPN settings. The browser gets `https` addresses only, and a failure logs none.
 - **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller.
+
+**iOS**
+
+Look in `native/ios/`, `crates/mobile/src/ios.rs`, `crates/mobile-plugin/ios/` and `apps/desktop/src-tauri/src/phone/extension.rs`. None of the Swift has been compiled or run, so every item is `UNVERIFIED` beyond what the Rust tests and `native/ios/SharedTests` show, until it ran on a device.
+
+- **IOS-1** The controller runs in the packet tunnel extension only. Its requests come from the start options and `sendProviderMessage`, which iOS takes from the containing app alone; there is no app group, shared file, URL scheme or Darwin notification. A request is parsed, bounded and checked for its protocol version as one on a desktop's socket is.
+- **IOS-2** The saved VPN configuration names the extension and MasterVPN, and holds no profile, key, server or name of a profile. A request with a profile crosses only as a start option or a message, and neither is logged.
+- **IOS-3** A start without a request, or with one that is no Connect, fails with an error and applies no settings. A message that comes before Connect was accepted, or after the tunnel began to end, does not reach the controller.
+- **IOS-4** The `utun` is found by its kernel control, never by a guessed number. Rust borrows the descriptor and never closes it. If none is found, the settings are taken back and the attempt fails.
+- **IOS-5** Each family that a session carries or blocks has settings with an address, a placeholder if need be, and all its networks as included routes. Only a family that the session names nothing of has none. IPv6 with an MTU below 1280 is refused, also where it is only blocked.
+- **IOS-6** The settings count as in force only after iOS reported success, and no longer once a stop began. If iOS does not take them back, the cleanup is reported as failed.
+- **IOS-7** Profiles and sign-ins are in the app's keychain, not synchronized to iCloud and in no access group that the extension has. Their accessibility is the default (while unlocked), and an encrypted backup can carry them.
+- **IOS-8** Rust makes and frees every buffer of the C interface, with a length, and wipes it. No panic crosses the interface.
+- **IOS-9** The WebView can call no command of the plugin. The browser gets `https` addresses only, and a failure logs none.
+- **IOS-10** The app and the extension have the `packet-tunnel-provider` entitlement and no other. No development team or profile is in the repository.
 
 ## 15. Adding a protocol
 
