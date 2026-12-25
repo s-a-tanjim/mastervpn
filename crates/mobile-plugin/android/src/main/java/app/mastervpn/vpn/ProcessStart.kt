@@ -57,13 +57,19 @@ class ProcessStart : ContentProvider() {
     }
 }
 
-/** Tells Rust of a new activity: it needs a window when the last one is gone. */
+/**
+ * Tells Rust of a new activity: it needs a window when the last one is gone.
+ * Each activity can lose its renderer.
+ */
 private object ActivityWatch : Application.ActivityLifecycleCallbacks {
     val count = AtomicInteger()
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         count.incrementAndGet()
     }
+
+    override fun onActivityPostCreated(activity: Activity, savedInstanceState: Bundle?) =
+        LostRenderer.watch(activity)
 
     override fun onActivityStarted(activity: Activity) = NativeBridge.tellActivityStarted()
 

@@ -13,6 +13,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
 | Permission | Android's own question, before Connect is sent; without it nothing is sent |
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
+| Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
 | Backups | Off, also from device to device |
 | Notification | "Connecting" or "Connected", never a profile, server or address |
 | Logs | The controller's, in memory; what the app prints goes to logcat |
@@ -23,6 +24,7 @@ The app, its window and the VPN controller are one process. The window is the de
 - `crates/mobile-plugin` (`tauri-plugin-mastervpn`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
 - `MasterVpnService` is a foreground service while a session holds a TUN. Closing the window leaves it and the process running; opening the app again makes a new window in that process.
+- When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place. One that is hidden, or whose renderer ends within a minute of a rebuild, is closed; opening the app makes a new one.
 - When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
 - The app reads the controller's status every 2 seconds while it has a window or a session, otherwise not at all.
 - Settings shows "Always-on VPN" and "Block connections without VPN" while the VPN runs, the only time Android tells them, and opens the system's page to change them.
@@ -50,6 +52,10 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 ```
 
 `apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
+
+## Known gaps
+
+- wry can panic, and so end the process, when a script meant for a window arrives just after its activity was destroyed (`get_webview` in wry 0.57.1). Any closing of the window has this race; rebuilding it in place does not.
 
 ## Not built
 
