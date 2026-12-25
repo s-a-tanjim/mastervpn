@@ -23,7 +23,8 @@ import {
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
 import { backStack, visit } from "./back-stack";
-import { backend, errorMessage, isDesktop } from "./bridge";
+import { backend, errorMessage, isDesktop, type AlwaysOnVpn } from "./bridge";
+import { onDesktopChange } from "./desktop-changes";
 import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
@@ -202,6 +203,7 @@ export function App() {
   const hostNetwork = useHostNetwork();
   const [blockedVpns, setBlockedVpns] = useState(loadBlockedVpns);
   const [closeToTray, setCloseToTray] = useState<boolean | null>(null);
+  const [alwaysOn, setAlwaysOn] = useState<AlwaysOnVpn | null>(null);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   // Connections manages a profile without changing what Connect starts.
   const managed = profiles.find((p) => p.id === managedId) ?? selected;
@@ -556,6 +558,26 @@ export function App() {
       cancelled = true;
     };
   }, [page, phone, autoConnect]);
+
+  // The user changes it in the system's settings, and it can be read only
+  // while the VPN runs: read again on the way back and with every change.
+  useEffect(() => {
+    if (page !== "settings" || !phone) return;
+    let cancelled = false;
+    const read = () =>
+      backend
+        .alwaysOnVpn()
+        .catch(() => null)
+        .then((value) => {
+          if (!cancelled) setAlwaysOn(value);
+        });
+    void read();
+    const unlisten = onDesktopChange(() => void read());
+    return () => {
+      cancelled = true;
+      unlisten();
+    };
+  }, [page, phone]);
 
   useEffect(() => {
     let cancelled = false;
@@ -917,9 +939,11 @@ export function App() {
               >
                 <TriangleAlert className="size-4 shrink-0" />
                 <p className="flex-1">
-                  An earlier profile change left unused keychain entries. Unlock
-                  your keychain, then retry cleanup. Current saved credentials
-                  will be kept.
+                  An earlier profile change left unused{" "}
+                  {phone
+                    ? "credentials. Retry"
+                    : "keychain entries. Unlock your keychain, then retry"}{" "}
+                  cleanup. Current saved credentials will be kept.
                 </p>
                 <Button
                   variant="outline"
@@ -1057,6 +1081,12 @@ export function App() {
                     setError(errorMessage(err));
                   });
                 }}
+                alwaysOn={alwaysOn}
+                onVpnSettings={() =>
+                  void backend
+                    .openVpnSettings()
+                    .catch((err) => setError(errorMessage(err)))
+                }
                 autoConnect={
                   autoConnects
                     ? {

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Profile management, controller requests, a diagnostics report returned as text, native notification listeners, one fixed-text system notification and explicit desktop quit, the close-to-tray, open-at-login and auto-connect settings, the name of the current network, reading this computer's routes and DNS servers, asking the controller to edit its connections, showing the window, in the bundled main window only. Networking requires a Linux lab build. Opens only the project's two GitHub pages in the browser and, by ID, apps installed for this user. No arbitrary filesystem, URL or shell access.",
+  "description": "Profile management, controller requests, a diagnostics report returned as text, native notification listeners, one fixed-text system notification and explicit desktop quit, the close-to-tray, open-at-login and auto-connect settings, the name of the current network, Android's always-on VPN setting read and its settings opened, reading this computer's routes and DNS servers, asking the controller to edit its connections, showing the window, in the bundled main window only. Networking requires a Linux lab build. Opens only the project's two GitHub pages in the browser and, by ID, apps installed for this user. No arbitrary filesystem, URL or shell access.",
   "windows": ["main"],
   "permissions": [
     "allow-take-tray-action",
@@ -10,6 +10,8 @@
     "allow-set-close-to-tray",
     "allow-open-at-login",
     "allow-set-open-at-login",
+    "allow-always-on-vpn",
+    "allow-open-vpn-settings",
     "allow-auto-connect-candidates",
     "allow-auto-connect-settings",
     "allow-set-auto-connect",

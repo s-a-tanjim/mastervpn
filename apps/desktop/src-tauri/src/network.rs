@@ -51,7 +51,14 @@ impl ControllerClient for SystemController {
         if needs_consent(&command) && !tauri_plugin_mastervpn::ask_to_connect().await {
             return Err(ClientError::PermissionDenied);
         }
-        mastervpn_ipc::client::request(command).await
+        #[cfg(mobile)]
+        let connects = needs_consent(&command);
+        let answer = mastervpn_ipc::client::request(command).await;
+        #[cfg(mobile)]
+        if connects {
+            crate::controller_watch::wake();
+        }
+        answer
     }
     async fn authentication(
         &self,

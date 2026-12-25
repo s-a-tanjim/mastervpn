@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
   ConnectionPhase,
   ConnectionSnapshot,
@@ -15,6 +15,9 @@ declare global {
       connections: Array<{ destinations: string[] | null }>;
       profiles: ProfileRecord[];
       phase: ConnectionPhase;
+      /** What Android says of its setting; null as on iOS. */
+      alwaysOn: string | null;
+      vpnSettingsOpened: number;
     };
   }
 }
@@ -31,11 +34,17 @@ async function phoneFixture(
   {
     host = PHONE,
     phase = "disconnected",
-  }: { host?: Host; phase?: ConnectionPhase } = {},
+    second,
+  }: {
+    host?: Host;
+    phase?: ConnectionPhase;
+    /** The name of a second profile. */
+    second?: string;
+  } = {},
 ) {
   await quitFixture(page, host);
   await page.addInitScript(
-    ({ phase, longMessage }) => {
+    ({ phase, second, longMessage }) => {
       Object.defineProperty(window, "isTauri", { value: true });
       const summary: ProfileRecord["summary"] = {
         protocol: "WireGuard",
@@ -56,6 +65,8 @@ async function phoneFixture(
         previews: [],
         connections: [],
         phase,
+        alwaysOn: "unknown",
+        vpnSettingsOpened: 0,
         profiles: [
           {
             id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
@@ -66,6 +77,12 @@ async function phoneFixture(
           },
         ],
       };
+      if (second)
+        state.profiles.push({
+          ...state.profiles[0],
+          id: "8d0f4c5e-4a43-4f0b-9d3b-0d4b8f3f7a11",
+          name: second,
+        });
       Object.defineProperty(window, "__PHONE__", { value: state });
       const connection = (): ConnectionSnapshot => ({
         phase: state.phase,
@@ -131,6 +148,11 @@ async function phoneFixture(
                 return false;
               case "runtime_status":
                 return status();
+              case "always_on_vpn":
+                return state.alwaysOn;
+              case "open_vpn_settings":
+                state.vpnSettingsOpened += 1;
+                return;
               case "list_profiles":
                 return structuredClone(state.profiles);
               case "direct_network":
@@ -202,7 +224,7 @@ async function phoneFixture(
         },
       });
     },
-    { phase, longMessage: LONG_MESSAGE },
+    { phase, second, longMessage: LONG_MESSAGE },
   );
   await page.goto("/");
 }
@@ -516,6 +538,72 @@ test("a profile's servers and notes open under it", async ({ page }) => {
   ).toHaveCount(2);
   await page.screenshot({ path: test.info().outputPath("open.png") });
   expect(await overflow(page)).toEqual([]);
+});
+
+/** How many lines the text of `locator` takes. */
+const lines = (locator: Locator) =>
+  locator.evaluate((item) => {
+    const range = document.createRange();
+    range.selectNodeContents(item);
+    return new Set(
+      [...range.getClientRects()].map(({ top }) => Math.round(top)),
+    ).size;
+  });
+
+test("a long server name stays on one line", async ({ page }) => {
+  await phoneFixture(page);
+  await visit(page, "Connections");
+  const server = page.getByTitle("vpn-gateway.frankfurt.example.com:51820", {
+    exact: true,
+  });
+  expect(await lines(server)).toBe(1);
+  const box = (await server.boundingBox())!;
+  const lineHeight = await server.evaluate((item) =>
+    parseFloat(getComputedStyle(item).lineHeight),
+  );
+  expect(box.height).toBeLessThan(lineHeight * 1.5);
+  await page.screenshot({ path: test.info().outputPath("server.png") });
+});
+
+test("the profile to connect is chosen under the heading", async ({ page }) => {
+  await phoneFixture(page, { second: "Home" });
+  await visit(page, "Routing");
+  const card = page.getByRole("region", { name: "When you connect" });
+  const title = card.getByRole("heading", { name: "When you connect" });
+  expect(await lines(title)).toBe(1);
+  const above = (await title.boundingBox())!;
+  const select = (await card.getByLabel("Profile").boundingBox())!;
+  expect(select.y).toBeGreaterThanOrEqual(above.y + above.height);
+  expect(await overflow(page)).toEqual([]);
+  await card.screenshot({ path: test.info().outputPath("card.png") });
+});
+
+test("always-on VPN shows its state and opens the system's settings", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Settings");
+  await expect(page.getByText("Always-on VPN")).toBeVisible();
+  await expect(page.getByText("Blocks without VPN")).toHaveCount(0);
+  await page.getByRole("button", { name: "Open settings" }).tap();
+  expect(await page.evaluate(() => window.__PHONE__.vpnSettingsOpened)).toBe(1);
+
+  // Back from the settings, where the user turned it on.
+  await page.evaluate(() => {
+    window.__PHONE__.alwaysOn = "blocking";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByText("On", { exact: true })).toBeVisible();
+  await expect(page.getByText("Blocks without VPN")).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("always-on.png") });
+
+  await page.evaluate(() => {
+    window.__PHONE__.alwaysOn = null;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByText("Always-on VPN")).toHaveCount(0);
 });
 
 test("a log record's message has the width of the screen", async ({ page }) => {

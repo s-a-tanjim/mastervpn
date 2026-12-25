@@ -42,10 +42,29 @@ pub trait CredentialStore: Send {
 const PROFILES: &str = "app.mastervpn.profiles";
 #[cfg(not(target_os = "ios"))]
 const LOGINS: &str = "app.mastervpn.logins";
-const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
-const SAVE_FAILED: &str =
-    "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.";
-const DELETE_FAILED: &str = "Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.";
+#[cfg(desktop)]
+mod words {
+    pub const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
+    pub const SAVE_FAILED: &str = "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.";
+    pub const DELETE_FAILED: &str = "Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.";
+    pub const ENTRIES_REMAIN: &str = "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.";
+    pub const NOT_KEPT: &str =
+        "Keep this profile in your system keychain to remember its password.";
+}
+/// A phone's storage has no lock of its own.
+#[cfg(mobile)]
+mod words {
+    pub const LOAD_FAILED: &str = "Could not read this profile. Retry, or import it again.";
+    pub const SAVE_FAILED: &str =
+        "Could not save this profile. Retry, or choose session-only storage.";
+    pub const DELETE_FAILED: &str =
+        "Could not remove unused profile credentials. Retry credential cleanup.";
+    pub const ENTRIES_REMAIN: &str =
+        "The profile was removed, but unused credentials remain. Retry credential cleanup.";
+    pub const NOT_KEPT: &str = "Keep this profile on this device to remember its password.";
+}
+pub(crate) use words::NOT_KEPT;
+use words::{DELETE_FAILED, ENTRIES_REMAIN, LOAD_FAILED, SAVE_FAILED};
 
 /// A username and password remembered for one keychain profile.
 pub struct SavedLogin {
@@ -534,9 +553,7 @@ impl<V: CredentialStore> ProfileStore<V> {
     fn kept(&self, id: &str) -> Result<String, String> {
         let id = valid_id(id)?;
         if self.session.contains_key(&id) {
-            return Err(
-                "Keep this profile in your system keychain to remember its password.".into(),
-            );
+            return Err(NOT_KEPT.into());
         }
         self.metadata(&id)?;
         Ok(id)
@@ -641,7 +658,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         self.db
             .execute("DELETE FROM profiles WHERE id = ?1", [&id])
             .map_err(database_error)?;
-        self.cleanup().map_err(|_| "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.".into())
+        self.cleanup().map_err(|_| ENTRIES_REMAIN.into())
     }
 }
 

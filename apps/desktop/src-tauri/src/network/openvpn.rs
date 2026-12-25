@@ -181,7 +181,7 @@ async fn connect_using(
         && ((!profile.requires_password() && !proxy_password)
             || record.storage != StorageMode::Keychain)
     {
-        return Err("Keep this profile in your system keychain to remember its password.".into());
+        return Err(crate::store::NOT_KEPT.into());
     }
     // Read only when it matters: to fill a blank password or to forget it.
     let saved = if profile.requires_password()

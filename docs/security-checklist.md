@@ -264,7 +264,7 @@ Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Preferr
 - **AND-5** A family that a session only blocks is never named to the builder, so that Android blocks all of it. `allowFamily` is called only for a family that the session names nothing of. Carried IPv6 with an MTU below 1280 is refused.
 - **AND-6** The notification shows the state only: no profile, server, address or app.
 - **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose Java copies are wiped on both ways. Each TUN descriptor is detached once and has one owner.
-- **AND-8** The WebView can call no command of the plugin. The browser gets `https` addresses only, and a failure logs none.
+- **AND-8** The WebView can call no command of the plugin. The app's own commands use it only to ask before Connect, to read the always-on state and to open the system's VPN settings. The browser gets `https` addresses only, and a failure logs none.
 - **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller.
 
 ## 15. Adding a protocol
