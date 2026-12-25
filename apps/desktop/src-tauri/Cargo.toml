@@ -43,12 +43,21 @@ tauri-plugin-notification = "2"
 mastervpn-mobile = { path = "../../../crates/mobile" }
 tauri-plugin-mastervpn = { path = "../../../crates/mobile-plugin" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# What Java calls to start a VPN without a window. The version Tauri uses.
+jni = "0.21"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
 core-foundation = { version = "0.10", features = ["mac_os_10_8_features"] }
 
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+# The phones' controller, for a system start without a window.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+mastervpn-service = { path = "../../../crates/service", features = ["mobile"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

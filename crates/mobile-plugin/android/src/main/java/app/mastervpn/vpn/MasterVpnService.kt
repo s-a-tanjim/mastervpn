@@ -11,7 +11,9 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.system.OsConstants
+import android.util.Log
 import java.net.InetAddress
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -22,25 +24,65 @@ import kotlin.concurrent.withLock
  */
 class MasterVpnService : VpnService() {
     /** What the notification says. Guarded by `lock`. */
-    private var shownConnected = false
+    private var shown = Notice.CONNECTING
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_RUN) {
-            // Android ends an app that asked for this start and does not do it.
-            enterForeground()
-            lock.withLock {
-                if (wanted) {
-                    running = this
-                    started.signalAll()
-                } else {
-                    leave()
+        // Android ends an app that asked for this start and does not do it, and
+        // soon a service in the background.
+        enterForeground()
+        when (StartedBy.of(intent?.action)) {
+            StartedBy.APP ->
+                lock.withLock {
+                    if (wanted) {
+                        running = this
+                        started.signalAll()
+                    } else {
+                        leave()
+                    }
                 }
-            }
-        } else if (lock.withLock { running == null }) {
-            // Always-on VPN starts it without a session, which it cannot make.
-            stopSelf(startId)
+            StartedBy.SYSTEM -> connectForSystem()
         }
         return START_NOT_STICKY
+    }
+
+    /** Connects what the user chose for "Always-on VPN", unless a session runs. */
+    private fun connectForSystem() {
+        val start =
+            lock.withLock {
+                if (running != null) return
+                running = this
+                started.signalAll()
+                systemStart.begin()
+            }
+        automatic.execute {
+            val needsUser =
+                try {
+                    NativeBridge.connectForSystem(start)
+                } catch (error: LinkageError) {
+                    Log.e("MasterVPN", "Rust's library did not load", error)
+                    true
+                }
+            finishSystemStart(start, needsUser)
+        }
+    }
+
+    private fun finishSystemStart(start: Int, needsUser: Boolean) {
+        val afterwards =
+            lock.withLock {
+                val held = systemStart.isHeld(start)
+                Afterwards.of(held, hasSession = applied != null, needsUser).also {
+                    when {
+                        it != Afterwards.NOTHING -> forget()
+                        // The session goes on as one that the app started.
+                        held -> systemStart.letGo()
+                    }
+                }
+            }
+        when (afterwards) {
+            Afterwards.NOTHING -> {}
+            Afterwards.LEAVE -> leave()
+            Afterwards.LEAVE_NOTICE -> leaveNotice()
+        }
     }
 
     /** The user turned the VPN off, or another app's took over. */
@@ -55,12 +97,21 @@ class MasterVpnService : VpnService() {
 
     private fun ended() {
         val current = lock.withLock { (running === this).also { if (it) forget() } }
-        if (current) NativeBridge.tellVpnRevoked()
+        if (!current) return
+        NativeBridge.tellVpnRevoked()
         leave()
     }
 
     private fun leave() {
         stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /** Tapping the notification that stays opens the app. */
+    private fun leaveNotice() {
+        stopForeground(STOP_FOREGROUND_DETACH)
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION, notification(Notice.NOT_CONNECTED, ongoing = false))
         stopSelf()
     }
 
@@ -118,7 +169,7 @@ class MasterVpnService : VpnService() {
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
-        val notification = notification(connected = false)
+        val notification = notification(lock.withLock { shown })
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION,
@@ -131,15 +182,15 @@ class MasterVpnService : VpnService() {
     }
 
     /** Anyone who holds the phone can read it: no profile, server or address. */
-    private fun notification(connected: Boolean): Notification {
-        val state = if (connected) R.string.mastervpn_connected else R.string.mastervpn_connecting
+    private fun notification(notice: Notice, ongoing: Boolean = true): Notification {
         val builder =
             Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.mastervpn_status)
-                .setContentTitle(getString(state))
+                .setContentTitle(getString(notice.text))
                 .setContentIntent(openApp())
                 .setCategory(Notification.CATEGORY_SERVICE)
-                .setOngoing(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -150,7 +201,6 @@ class MasterVpnService : VpnService() {
 
     /** What Rust asks for, on its own threads. */
     internal companion object {
-        private const val ACTION_RUN = "app.mastervpn.vpn.RUN"
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION = 1
         private const val START_SECONDS = 5L
@@ -158,16 +208,25 @@ class MasterVpnService : VpnService() {
         private val lock = ReentrantLock()
         private val started = lock.newCondition()
 
+        /** Where Rust works for a start by the system, one after another. */
+        private val automatic = Executors.newSingleThreadExecutor()
+
         // Guarded by `lock`.
         private var wanted = false
         private var running: MasterVpnService? = null
         private var applied: String? = null
+        private val systemStart = SystemStart()
 
         private fun forget() {
+            // Android can use the service again.
+            running?.shown = Notice.CONNECTING
             wanted = false
             running = null
             applied = null
+            if (systemStart.letGo()) NativeBridge.tellSystemStartEnded()
         }
+
+        fun isHeld(start: Int): Boolean = lock.withLock { systemStart.isHeld(start) }
 
         /**
          * Replaces a VPN that is up; Android keeps that one until the new one
@@ -189,7 +248,7 @@ class MasterVpnService : VpnService() {
             wanted = true
             try {
                 context.startForegroundService(
-                    Intent(context, MasterVpnService::class.java).setAction(ACTION_RUN),
+                    Intent(context, MasterVpnService::class.java).setAction(StartedBy.APP_ACTION),
                 )
                 var left = TimeUnit.SECONDS.toNanos(START_SECONDS)
                 while (running == null && wanted && left > 0) left = started.awaitNanos(left)
@@ -205,21 +264,30 @@ class MasterVpnService : VpnService() {
 
         fun applied(): String? = lock.withLock { applied }
 
-        /** The TUN is closed. Waits until Android has taken the VPN down. */
+        /**
+         * The TUN is closed. Waits until Android has taken the VPN down. The
+         * service stays for a start by the system, which can go on with another
+         * session.
+         */
         fun release() {
             val (service, settings) =
-                lock.withLock { (running to applied).also { forget() } }
+                lock.withLock {
+                    val service = running.takeUnless { systemStart.isHeld }
+                    (service to applied).also {
+                        if (systemStart.isHeld) applied = null else forget()
+                    }
+                }
             service?.leave()
             settings?.let { Networks.awaitGone(TunnelSettings.parse(it).addresses) }
         }
 
-        fun showConnected(connected: Boolean) {
+        fun show(notice: Notice) {
             lock.withLock {
-                val service = running?.takeIf { it.shownConnected != connected } ?: return
-                service.shownConnected = connected
+                val service = running?.takeIf { it.shown != notice } ?: return
+                service.shown = notice
                 service
                     .getSystemService(NotificationManager::class.java)
-                    .notify(NOTIFICATION, service.notification(connected))
+                    .notify(NOTIFICATION, service.notification(notice))
             }
         }
 

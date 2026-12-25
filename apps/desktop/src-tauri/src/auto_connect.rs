@@ -1,5 +1,6 @@
-//! Settings of the automatic connection. The window decides when to connect;
-//! this side keeps the choice, its lookup approval and the trusted networks.
+//! Settings of the automatic connection. The window decides when to connect, on
+//! a phone the system does; this side keeps the choice, its lookup approval and
+//! the trusted networks.
 use crate::{
     SharedState, access,
     network_identity::{self, Tracker},
@@ -71,7 +72,7 @@ pub(crate) fn block<V: CredentialStore>(
         })
 }
 
-fn settings<V: CredentialStore>(
+pub(crate) fn settings<V: CredentialStore>(
     profiles: &ProfileStore<V>,
 ) -> Result<Option<AutoConnectSettings>, String> {
     let Some(mut settings) = profiles.auto_connect()? else {
@@ -112,14 +113,23 @@ pub(super) async fn set_auto_connect(
     input: Option<AutoConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
-    if cfg!(mobile) && input.is_some() {
-        return Err("Auto-connect is not available on this system.".into());
-    }
-    access(state.inner().clone(), move |s| {
+    let settings = access(state.inner().clone(), move |s| {
         s.profiles.set_auto_connect(input.as_ref())?;
+        #[cfg(mobile)]
+        {
+            let id = input.as_ref().map(|input| input.profile_id.as_str());
+            if let Err(error) = crate::network::automatic::chosen(&mut s.profiles, id) {
+                // Not a choice that the system could not act on.
+                s.profiles.set_auto_connect(None)?;
+                return Err(error);
+            }
+        }
         settings(&s.profiles)
     })
-    .await
+    .await?;
+    #[cfg(mobile)]
+    crate::phone::system_start_changed(&state).await;
+    Ok(settings)
 }
 
 /// The standing approval to look up `names`, which the window showed.
@@ -129,11 +139,14 @@ pub(super) async fn approve_auto_connect_lookup(
     names: Vec<String>,
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
-    access(state.inner().clone(), move |s| {
+    let settings = access(state.inner().clone(), move |s| {
         s.profiles.approve_lookup(&profile_id, &names)?;
         settings(&s.profiles)
     })
-    .await
+    .await?;
+    #[cfg(mobile)]
+    crate::phone::system_start_changed(&state).await;
+    Ok(settings)
 }
 
 #[tauri::command]

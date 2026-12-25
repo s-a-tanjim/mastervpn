@@ -29,6 +29,7 @@ mod routing_socket;
 mod store;
 #[cfg(target_os = "linux")]
 mod system_bus;
+mod system_start;
 mod text;
 #[cfg_attr(mobile, path = "phone/tray.rs")]
 mod tray;
@@ -316,7 +317,7 @@ async fn save_profile_edit(
     token: String,
     state: State<'_, SharedState>,
 ) -> Result<ProfileRecord, String> {
-    access(state.inner().clone(), move |s| {
+    let updated = access(state.inner().clone(), move |s| {
         let pending = s
             .pending
             .as_ref()
@@ -333,7 +334,10 @@ async fn save_profile_edit(
         s.pending = None;
         Ok(updated)
     })
-    .await
+    .await?;
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -348,7 +352,12 @@ async fn cleanup_profile_credentials(state: State<'_, SharedState>) -> Result<()
 
 #[tauri::command]
 async fn delete_profile(id: String, state: State<'_, SharedState>) -> Result<(), String> {
-    access(state.inner().clone(), move |s| s.profiles.delete(&id)).await
+    #[cfg(target_os = "ios")]
+    phone::forget_on_demand(&state, &id).await?;
+    access(state.inner().clone(), move |s| s.profiles.delete(&id)).await?;
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -387,12 +396,15 @@ async fn connect_profile(
     input: Option<mastervpn_core::model::WireGuardConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
-    if let Some(input) = input {
+    let status = if let Some(input) = input {
         apps::prepare(input.app_rules).await?;
         network::connect_reviewed(state.inner().clone(), id, input).await
     } else {
         network::connect(state.inner().clone(), id).await
-    }
+    }?;
+    #[cfg(target_os = "ios")]
+    phone::resume_on_demand().await;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -439,11 +451,20 @@ async fn connect_remote_access_profile(
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     apps::prepare(input.app_rules).await?;
-    network::remote_access::connect(state.inner().clone(), id, input).await
+    let result = network::remote_access::connect(state.inner().clone(), id, input).await;
+    // It may have saved a sign-in either way.
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    let status = result?;
+    #[cfg(target_os = "ios")]
+    phone::resume_on_demand().await;
+    Ok(status)
 }
 
 #[tauri::command]
 async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String> {
+    #[cfg(target_os = "ios")]
+    phone::pause_on_demand().await;
     network::disconnect(session_id).await
 }
 
@@ -618,6 +639,26 @@ fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     app.plugin(tauri_plugin_mastervpn::init())
 }
 
+/// Opens the profiles in `directory`, which only this user can read.
+fn open_state(directory: &std::path::Path) -> std::io::Result<SharedState> {
+    std::fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(target_os = "ios")]
+    if let Err(error) = phone::exclude_from_backups(directory) {
+        eprintln!("Profiles' details stay in backups: {error}");
+    }
+    let profiles = ProfileStore::open(directory, SystemKeychain::new(directory))
+        .map_err(std::io::Error::other)?;
+    Ok(Arc::new(Mutex::new(DesktopState {
+        profiles,
+        pending: None,
+    })))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     system_parts(tauri::Builder::default())
@@ -625,22 +666,11 @@ pub fn run() {
         .manage(auto_connect::SharedTracker::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&directory)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-            }
-            #[cfg(target_os = "ios")]
-            if let Err(error) = phone::exclude_from_backups(&directory) {
-                eprintln!("Profiles' details stay in backups: {error}");
-            }
-            let profiles = ProfileStore::open(&directory, SystemKeychain::new(&directory))
-                .map_err(std::io::Error::other)?;
-            app.manage(Arc::new(Mutex::new(DesktopState {
-                profiles,
-                pending: None,
-            })));
+            #[cfg(desktop)]
+            let state = open_state(&directory)?;
+            #[cfg(mobile)]
+            let state = phone::state(&directory)?;
+            app.manage(state);
             #[cfg(desktop)]
             {
                 background::load(&app.state(), &directory);
@@ -662,6 +692,8 @@ pub fn run() {
             background::set_open_at_login,
             always_on::always_on_vpn,
             always_on::open_vpn_settings,
+            system_start::system_start,
+            system_start::prepare_system_start,
             photos::discard_photos,
             auto_connect::auto_connect_candidates,
             auto_connect::auto_connect_settings,

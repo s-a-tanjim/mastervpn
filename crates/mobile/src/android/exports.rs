@@ -1,5 +1,5 @@
 //! What `NativeBridge` calls. A panic must not unwind into Java.
-use super::{ACTIVITY_LISTENER, ACTIVITY_VISIBLE, bridge};
+use super::{ACTIVITY_LISTENER, ACTIVITY_VISIBLE, bridge, system_start};
 use crate::controller;
 use jni::{JNIEnv, objects::JClass};
 use std::{
@@ -37,7 +37,14 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_networkChanged(_: JNIEnv,
         if let Some(controller) = controller::running() {
             controller.network_changed();
         }
+        system_start::network_changed();
     });
+}
+
+/// Android let go of a start of its own.
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_mastervpn_vpn_NativeBridge_systemStartEnded(_: JNIEnv, _: JClass) {
+    guarded(system_start::wake);
 }
 
 #[unsafe(no_mangle)]

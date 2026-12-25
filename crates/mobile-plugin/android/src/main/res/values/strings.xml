@@ -3,4 +3,5 @@
     <string name="mastervpn_channel">VPN</string>
     <string name="mastervpn_connected">Connected</string>
     <string name="mastervpn_connecting">Connecting</string>
+    <string name="mastervpn_not_connected">Not connected</string>
 </resources>
