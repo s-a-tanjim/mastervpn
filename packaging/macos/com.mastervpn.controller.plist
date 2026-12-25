@@ -26,9 +26,7 @@
     <key>Core</key>
     <integer>0</integer>
   </dict>
-  <!-- Records go to /Library/Logs/MasterVPN/service.log; this file only
-       catches what happens before that opens, such as a panic. -->
-  <key>StandardErrorPath</key>
-  <string>/Library/Logs/MasterVPN/service.stderr.log</string>
+  <!-- No StandardErrorPath: launchd would never rotate that file. Records,
+       panics and start errors go to /Library/Logs/MasterVPN/service.log. -->
 </dict>
 </plist>

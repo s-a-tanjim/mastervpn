@@ -45,6 +45,7 @@ use super::{
     names::{self, MacHost},
     net, other_vpns,
     sign_in::{self, Window},
+    steps::Steps,
 };
 use crate::{
     executor::Depth,
@@ -127,18 +128,28 @@ pub(super) fn availability() -> crate::Availability {
 
 /// Removes what a session left outside the guard: a recorded charon (only
 /// if its PID still has the recorded start time), its session directory,
-/// our L2TP services and every OpenConnect helper. For recovery and "restore networking".
+/// our L2TP services and every OpenConnect helper. Every one is tried, and the
+/// record stays until all are gone. For recovery and "restore networking".
 pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
-    let leftovers = Leftovers::read(directory)?;
+    let mut steps = Steps::default();
+    let leftovers = match Leftovers::read(directory) {
+        Ok(leftovers) => leftovers,
+        Err(error) => {
+            steps.note("the record remote-access.json", Err(error));
+            Leftovers::default()
+        }
+    };
     if let Some(record) = leftovers.charon {
-        charon::terminate(record).await?;
+        steps.note("charon", charon::terminate(record).await);
     }
     if let Some(dir) = &leftovers.run_directory {
-        charon::remove_dir(dir)?;
+        steps.note("charon's directory", charon::remove_dir(dir));
     }
     // Services with our name go even without a record.
-    l2tp::remove_services(leftovers.l2tp_service.as_slice())?;
-    end_left_helpers().await?;
+    let services = l2tp::remove_services(leftovers.l2tp_service.as_slice());
+    steps.note("L2TP service", services);
+    steps.note("OpenConnect helper", end_left_helpers().await);
+    steps.finish()?;
     Leftovers::default().write(directory)
 }
 
@@ -436,6 +447,11 @@ impl MacRemote {
             .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
         self.link = None;
+        // Someone else may have changed it since it was armed.
+        if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
         let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
         let failed = |error: std::io::Error| {
             crate::log_error!("engine", "Starting the link failed: {error}");
@@ -656,7 +672,7 @@ impl MacRemote {
             for server in yielded.dns_only() {
                 let interface = interface_for(&up.links, server.is_ipv4())
                     .ok_or(FailureCode::PolicyVerificationFailed)?;
-                net::add_tunnel_host(interface, server, false)
+                net::add_tunnel_host(interface, server, &[])
                     .await
                     .map_err(failed)?;
             }

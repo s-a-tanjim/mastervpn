@@ -15,8 +15,9 @@ use super::{
     commands::{self, DSCACHEUTIL, IFCONFIG, KILLALL, NETSTAT, PFCTL, run},
     dynamic_store::{self, Value},
     guard::ANCHOR,
-    net,
-    store::write_private,
+    laid_routes::LaidRoutes,
+    net::{self, DefaultRoute},
+    steps::Steps,
 };
 use crate::names::{
     bind_to_index,
@@ -33,7 +34,7 @@ use mastervpn_core::{
     domain::{DomainExit, Learned, Placement},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     net::IpAddr,
     os::fd::RawFd,
@@ -62,7 +63,7 @@ pub(super) struct MacHost {
     directory: PathBuf,
     /// Direct host routes this session made; one of another program's that
     /// leads the same way is not among them.
-    direct: Mutex<BTreeSet<IpAddr>>,
+    direct: Mutex<LaidRoutes>,
 }
 
 impl MacHost {
@@ -114,13 +115,12 @@ impl MacHost {
             .any(|link| link.name == interface)
     }
 
-    fn installed(&self) -> std::sync::MutexGuard<'_, BTreeSet<IpAddr>> {
+    fn installed(&self) -> std::sync::MutexGuard<'_, LaidRoutes> {
         self.direct.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn record(&self) -> io::Result<()> {
-        let routes: Vec<IpAddr> = self.installed().iter().copied().collect();
-        record(&self.directory, &routes)
+        self.installed().write(&self.directory, LEARNED_ROUTES)
     }
 
     async fn install(&self, add: &[(IpAddr, Placement)]) -> io::Result<()> {
@@ -132,11 +132,9 @@ impl MacHost {
             let via = net::physical_default(address.is_ipv6())
                 .await?
                 .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
-            let known = self.installed().contains(address);
-            let step = net::plan_host_route(*address, &via, |route| {
-                known || self.is_tunnel(&route.interface)
-            })
-            .await?;
+            let laid = self.installed().ways(*address);
+            let step =
+                net::plan_host_route(*address, &via, &laid, |link| self.is_tunnel(link)).await?;
             direct.push((*address, via, step));
         }
         table(TUNNEL_TABLE, TableVerb::Add, &additions.protected).await?;
@@ -147,9 +145,10 @@ impl MacHost {
             let link = self
                 .link_for(*address)
                 .ok_or_else(|| io::Error::other("the tunnel does not carry this family"))?;
-            let known = self.installed().contains(address);
-            net::add_tunnel_host(&link.name, *address, known).await?;
-            if self.installed().remove(address) {
+            let laid = self.installed().ways(*address);
+            net::add_tunnel_host(&link.name, *address, &laid).await?;
+            let moved = self.installed().forget(*address);
+            if moved {
                 self.record()?;
             }
         }
@@ -158,39 +157,56 @@ impl MacHost {
             return Ok(());
         }
         // Recorded before it exists, so a crash never leaves one unrecorded.
-        self.installed()
-            .extend(direct.iter().map(|(address, ..)| *address));
+        for (address, via, _) in &direct {
+            self.installed().add(*address, via.clone());
+        }
         self.record()?;
-        for (address, via, step) in &direct {
-            let placed = net::place_host_route(*address, via, *step).await;
+        let mut moved = false;
+        for (address, via, step) in direct {
+            let placed = net::place_host_route(address, &via, step).await;
             if placed.as_ref().is_err_and(net::already_there) {
-                self.installed().remove(address);
+                self.installed().forget(address);
                 self.record()?;
             }
             placed?;
+            self.installed().settle(address, via);
+            moved |= step == Step::Replace;
         }
-        Ok(())
+        if moved { self.record() } else { Ok(()) }
     }
 
     /// The reverse of [`Self::install`] for expired direct addresses: the
     /// route first, so the address falls back into the tunnel while the
-    /// guard still passes it, then the table entry.
+    /// guard still passes it, then the table entry. That one goes whatever
+    /// fails before it, so the guard blocks an address whose route is left.
     async fn remove_expired(&self, addresses: &[IpAddr]) -> io::Result<()> {
+        let mut result = Ok(());
         for address in addresses {
-            if self.installed().contains(address) {
-                net::delete_endpoint_route(*address).await?;
-                self.installed().remove(address);
+            let laid = self.installed().ways(*address);
+            if laid.is_empty() {
+                continue;
+            }
+            match net::delete_laid_route(*address, &laid).await {
+                Ok(()) => _ = self.installed().forget(*address),
+                Err(error) => result = Err(error),
             }
         }
+        table(DIRECT_TABLE, TableVerb::Delete, addresses).await?;
         self.record()?;
-        table(DIRECT_TABLE, TableVerb::Delete, addresses).await
+        result
     }
 
     /// Removes the routes of retired tunnel addresses. The guard's table
     /// keeps blocking them outside the tunnel.
     async fn remove_retired(&self, addresses: &[IpAddr]) -> io::Result<()> {
         for address in addresses {
-            net::delete_endpoint_route(*address).await?;
+            if let Some(link) = self.link_for(*address) {
+                let laid = DefaultRoute {
+                    gateway: None,
+                    interface: link.name.clone(),
+                };
+                net::delete_laid_route(*address, &[laid]).await?;
+            }
         }
         Ok(())
     }
@@ -319,27 +335,6 @@ async fn table(name: &str, verb: TableVerb, addresses: &[IpAddr]) -> io::Result<
     Ok(())
 }
 
-fn record(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
-    let path = directory.join(LEARNED_ROUTES);
-    if routes.is_empty() {
-        return match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
-    }
-    write_private(&path, &darwin::table_file(routes))
-}
-
-fn recorded(directory: &Path) -> Vec<IpAddr> {
-    std::fs::read_to_string(directory.join(LEARNED_ROUTES))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| line.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Adds the forwarder's lo0 alias. One that is already there is kept.
 pub(super) async fn add_listener() -> io::Result<()> {
     if has_listener().await? {
@@ -377,16 +372,23 @@ async fn has_listener() -> io::Result<bool> {
 /// listener alias. The tables go with the guard's anchor. Removing what is
 /// already gone is success.
 pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
-    let (left, removed) = net::delete_host_routes(recorded(directory)).await;
-    record(directory, &left)?;
-    removed?;
-    if has_listener().await? {
-        let removed = run(IFCONFIG, &["lo0", "-alias", &LISTEN.to_string()]).await?;
-        if !removed.success {
-            return Err(commands::failed("ifconfig lo0 -alias", &removed));
-        }
+    let mut steps = Steps::default();
+    let routes = net::delete_recorded_routes(directory, LEARNED_ROUTES).await;
+    steps.note("learned routes", routes);
+    steps.note("DNS address", remove_listener().await);
+    steps.finish()
+}
+
+async fn remove_listener() -> io::Result<()> {
+    if !has_listener().await? {
+        return Ok(());
     }
-    Ok(())
+    let removed = run(IFCONFIG, &["lo0", "-alias", &LISTEN.to_string()]).await?;
+    if removed.success {
+        Ok(())
+    } else {
+        Err(commands::failed("ifconfig lo0 -alias", &removed))
+    }
 }
 
 /// This computer's own DNS servers and search domains: the primary

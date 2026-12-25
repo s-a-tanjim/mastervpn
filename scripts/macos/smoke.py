@@ -34,6 +34,9 @@ DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 # The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
 FORWARDER = "127.77.77.53"
 PEER_ANSWER = "198.18.77.1"
+# Routed by the test itself, as another program would.
+FOREIGN_HOST = "198.18.77.9"
+STATE = "/Library/Application Support/MasterVPN"
 DNS_LOG = None
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
 report = []
@@ -401,6 +404,14 @@ def names_cycle(profile_id, profile, local, leak_before):
     direct_cycle(profile_id, profile)
 
 
+def lay_foreign_route():
+    """Another program's route to a host that the controller's record names with
+    another way: the controller must leave it."""
+    sudo("route", "-n", "add", "-host", FOREIGN_HOST, "127.0.0.1")
+    require(host_route(FOREIGN_HOST) == "lo0", f"{FOREIGN_HOST} leaves by {host_route(FOREIGN_HOST)}")
+    sudo("tee", "-a", f"{STATE}/learned-routes", stdin=f"{FOREIGN_HOST} 192.0.2.1 en0\n")
+
+
 def direct_cycle(profile_id, profile):
     """A direct rule over a full tunnel: the answer's address passes outside
     the tunnel by a recorded host route, which outlives a killed controller
@@ -418,14 +429,35 @@ def direct_cycle(profile_id, profile):
     note("direct: rule", f"direct.example -> {PEER_ANSWER}, in mvpn_direct, routed via {via}")
     stop_daemon(daemon_pid, "KILL")
     require(host_route(PEER_ANSWER) == via, "The direct route went with the killed controller.")
-    start_daemon()
-    cli("disconnect", "--session", session)
-    state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+    lay_foreign_route()
+    try:
+        start_daemon()
+        cli("disconnect", "--session", session)
+        state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+        require(host_route(FOREIGN_HOST) == "lo0", "Another program's route went with the recorded ones.")
+    finally:
+        sudo("route", "-n", "delete", "-host", FOREIGN_HOST, check=False)
     require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
     require(host_route(PEER_ANSWER) is None, "The recorded direct route remains after Disconnect.")
     require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The forwarder's lo0 alias remains.")
     require(not anchor_rules(), "The pf anchor still holds rules.")
-    note("direct: sigkill and disconnect", "the recorded route survives the kill and goes with Disconnect")
+    note("direct: sigkill and disconnect",
+         "the recorded route survives the kill and goes with Disconnect; another program's stays")
+
+
+def restore_beside_a_bad_record():
+    """With no daemon, one step that fails does not keep the network blocked."""
+    record = f"{STATE}/remote-access.json"
+    sudo("tee", record, stdin="not a record")
+    try:
+        done = subprocess.run(["sudo", "-n", str(SERVICE), "macos-restore-networking"],
+                              capture_output=True, text=True, timeout=60)
+    finally:
+        sudo("rm", "-f", record)
+    require(done.returncode != 0 and "remote-access.json" in done.stderr, f"Restore beside a bad record: {done}")
+    require(not anchor_rules() and not anchor_rules(LOCKDOWN_ANCHOR), "Restore left rules in pf.")
+    require("No such file" in sudo("ls", f"{STATE}/lockdown.json", check=False), "Restore left the lockdown setting.")
+    note("restore", "network free and lockdown off although a record could not be read, and the command says so")
 
 
 def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
@@ -450,7 +482,12 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
         require("pass out quick all" in anchor_rules(LOCKDOWN_ANCHOR), "A pause did not open the standing anchor.")
         if leak_before:
             require(reachable(INTERNET_PROBE, 80, bind=local), "Traffic did not pass during a pause.")
-        wait_for(lambda: "pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "the pause to end", 20)
+        # Nothing can be written there, as on a full disk: the pause still ends.
+        sudo("chflags", "uchg", STATE)
+        try:
+            wait_for(lambda: "pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "the pause to end", 20)
+        finally:
+            sudo("chflags", "nouchg", STATE)
         if leak_before:
             require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic passed after the pause ended.")
         cli("lockdown", "pause", "400", check=False)
@@ -484,6 +521,13 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
         start_daemon()
         require(cli("status").get("lockdown", {}).get("enforced"), "The restarted daemon does not enforce lockdown.")
         note("lockdown: sigkill", "still blocked while down; enforced again after restart")
+
+        stop_daemon(daemon_pid, "KILL")
+        restore_beside_a_bad_record()
+        start_daemon()
+        require(not anchor_rules(LOCKDOWN_ANCHOR), "Lockdown came back after restore.")
+        cli("lockdown", "on", "--allow-lan")
+        require(anchor_rules(LOCKDOWN_ANCHOR), "Lockdown did not turn on again.")
     finally:
         # Never leave the runner cut off.
         cli("lockdown", "off", check=False)
@@ -511,6 +555,9 @@ def main():
     require(peer.stdout.readline().strip() == "ready", "The test peer did not start.")
     note("peer", "WireGuard peer listening on 127.0.0.1:51820")
 
+    # The controller tells an anchor that does not exist from a failed listing.
+    missing = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-sr"], capture_output=True, text=True, timeout=30)
+    note("missing anchor", f"pfctl exits with {missing.returncode}: {' '.join(missing.stderr.split())}")
     pid = start_daemon()
     state = snapshot()
     require(state["phase"] == "disconnected" and state["protection"] == "off", f"Initial state: {state}")

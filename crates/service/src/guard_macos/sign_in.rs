@@ -540,7 +540,7 @@ mod tests {
         in_order(
             recover,
             &[
-                "guard::retained().await?",
+                "guard::left(directory).await",
                 "startup => {",
                 "guard::revoke_left(directory).await",
                 "})?;",

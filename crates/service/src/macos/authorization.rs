@@ -16,18 +16,50 @@
 //! A build with `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set to a code requirement
 //! (for a release: `anchor apple generic and identifier "app.mastervpn.desktop"
 //! and certificate leaf[subject.OU] = "<team>"`) also requires every caller but
-//! root to satisfy it. The client must then use the hardened runtime, or
-//! injected libraries could act in its name.
+//! root to satisfy it, and to run with the hardened runtime and without a
+//! debugger's access: code injected into the client could act in its name.
 use super::dynamic_store::{self, Value};
 use crate::Peer;
-use core_foundation::{base::TCFType, data::CFData};
+use core_foundation::{
+    base::{CFType, TCFType},
+    data::CFData,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    number::CFNumber,
+    string::{CFString, CFStringRef},
+};
 use security_framework::os::macos::code_signing::{
     Flags, GuestAttributes, SecCode, SecRequirement,
 };
-use std::{future::Future, io, os::fd::AsRawFd, pin::Pin};
+use std::{ffi::c_void, future::Future, io, os::fd::AsRawFd, pin::Pin};
 
 const CONSOLE_USER: &str = "State:/Users/ConsoleUser";
 const CLIENT_REQUIREMENT: Option<&str> = option_env!("MASTERVPN_MACOS_CLIENT_REQUIREMENT");
+
+/// The kernel's flags of a running process's signature, from `cs_blobs.h`.
+mod signature {
+    pub const VALID: u32 = 0x0000_0001;
+    pub const AD_HOC: u32 = 0x0000_0002;
+    /// Any process of the user may take the program over.
+    pub const GET_TASK_ALLOW: u32 = 0x0000_0004;
+    /// The hardened runtime.
+    pub const RUNTIME: u32 = 0x0001_0000;
+    /// It was debugged and may run code that is not signed.
+    pub const DEBUGGED: u32 = 0x1000_0000;
+}
+
+/// `kSecCSDynamicInformation` of `SecCode.h`.
+const DYNAMIC_INFORMATION: u32 = 1 << 3;
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    static kSecCodeInfoStatus: CFStringRef;
+    /// Takes a `SecCodeRef` as well as the `SecStaticCodeRef` it declares.
+    fn SecCodeCopySigningInformation(
+        code: *const c_void,
+        flags: u32,
+        information: *mut CFDictionaryRef,
+    ) -> i32;
+}
 
 tokio::task_local! {
     /// This connection's decision, made before its request is read.
@@ -120,6 +152,40 @@ fn console_sessions() -> Vec<ConsoleSession> {
     }
 }
 
+/// Whether nobody but the program's signer decides what a process with these
+/// flags runs.
+fn keeps_others_out(status: u32) -> bool {
+    use signature::*;
+    status & (VALID | RUNTIME) == VALID | RUNTIME
+        && status & (AD_HOC | GET_TASK_ALLOW | DEBUGGED) == 0
+}
+
+/// The flags of a running process, as the kernel has them.
+fn signature_status(code: &SecCode) -> Option<u32> {
+    let mut information: CFDictionaryRef = std::ptr::null();
+    // SAFETY: a live code object and a pointer the call writes a dictionary to.
+    let result = unsafe {
+        SecCodeCopySigningInformation(code.as_CFTypeRef(), DYNAMIC_INFORMATION, &mut information)
+    };
+    if result != 0 || information.is_null() {
+        return None;
+    }
+    // SAFETY: a "copy" function's dictionary, whose keys are strings, is the
+    // caller's to release, and the key is a constant of the framework.
+    let (information, status) = unsafe {
+        (
+            CFDictionary::<CFString, CFType>::wrap_under_create_rule(information),
+            CFString::wrap_under_get_rule(kSecCodeInfoStatus),
+        )
+    };
+    let status = information
+        .find(&status)?
+        .downcast::<CFNumber>()?
+        .to_i64()?;
+    // The 32 bits, whichever sign the number was given.
+    Some(status as u32)
+}
+
 fn signed_as_required(token: &AuditToken) -> bool {
     let Some(text) = CLIENT_REQUIREMENT else {
         return true;
@@ -130,9 +196,10 @@ fn signed_as_required(token: &AuditToken) -> bool {
     let data = CFData::from_buffer(&token.bytes());
     let mut attributes = GuestAttributes::new();
     attributes.set_audit_token(data.as_concrete_TypeRef());
-    SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE)
-        .and_then(|code| code.check_validity(Flags::NONE, &requirement))
-        .is_ok()
+    SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE).is_ok_and(|code| {
+        code.check_validity(Flags::NONE, &requirement).is_ok()
+            && signature_status(&code).is_some_and(keeps_others_out)
+    })
 }
 
 /// Whether this caller may change networking. Blocking: it asks `configd`
@@ -155,7 +222,7 @@ pub(super) fn log_policy() {
         ),
         Some(_) => crate::log_info!(
             "authorization",
-            "Callers other than root must be in the console session and satisfy the built-in code requirement."
+            "Callers other than root must be in the console session and satisfy the built-in code requirement with the hardened runtime."
         ),
         None => crate::log_warn!(
             "authorization",
@@ -223,6 +290,32 @@ mod tests {
             audit_session: 100_000,
         }];
         assert!(!decide(501, 100_000, &login_window));
+    }
+
+    #[test]
+    fn only_a_hardened_signed_and_never_debugged_client_counts() {
+        use signature::*;
+        // With flags that say nothing here: HARD, KILL, ENFORCEMENT.
+        let release = VALID | RUNTIME | 0x1300;
+        assert!(keeps_others_out(release));
+        for missing in [VALID, RUNTIME] {
+            assert!(!keeps_others_out(release & !missing));
+        }
+        for refused in [AD_HOC, GET_TASK_ALLOW, DEBUGGED] {
+            assert!(!keeps_others_out(release | refused));
+        }
+    }
+
+    #[test]
+    fn the_kernels_flags_of_a_running_process_are_read() {
+        // This test: signed by the linker, so valid, and nothing of a release.
+        let own = SecCode::for_self(Flags::NONE).unwrap();
+        let status = signature_status(&own).unwrap();
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(status & signature::VALID, signature::VALID, "{status:#x}");
+            assert_eq!(status & signature::AD_HOC, signature::AD_HOC, "{status:#x}");
+        }
+        assert!(!keeps_others_out(status), "{status:#x}");
     }
 
     #[tokio::test]

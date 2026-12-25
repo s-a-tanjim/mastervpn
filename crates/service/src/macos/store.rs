@@ -1,8 +1,9 @@
 //! The controller's data directory. UNVERIFIED on a real Mac.
 use std::{
-    fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    path::PathBuf,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
 };
 
 pub(super) fn directory_path() -> PathBuf {
@@ -51,14 +52,60 @@ pub(super) fn log_directory() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Replaces `path` with `text`, readable by root only.
-pub(super) fn write_private(path: &std::path::Path, text: &str) -> io::Result<()> {
-    use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(text.as_bytes())
+/// Replaces `path` with `text`, readable by root only, whole or not at all: a
+/// daemon that starts may read what a killed one wrote. Not synced to the disk:
+/// what is written here describes pf and routes, which a power loss ends too.
+pub(super) fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)?;
+        file.write_all(text.as_bytes())?;
+        drop(file);
+        fs::rename(&new, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
+/// Removes `path`. What is already gone is success.
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_replaced_whole_and_kept_when_the_new_one_cannot_be_written() {
+        let directory = std::env::temp_dir().join(format!("mvpn-store-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("guard.rules");
+        write_private(&path, "first").unwrap();
+        write_private(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        // Something in the way of the new file.
+        fs::create_dir(path.with_extension("new")).unwrap();
+        assert!(write_private(&path, "third").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        remove_file(&path).unwrap();
+        remove_file(&path).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

@@ -3,7 +3,7 @@
 use super::{
     commands::{self, IFCONFIG, ROUTE, is_link, run},
     dynamic_store::{self, Value},
-    store::write_private,
+    laid_routes::{LaidRoutes, still_laid},
 };
 use crate::names::host_routes::{Listed, Step, already_gone, listed, plan};
 use crate::other_vpns::Tunnel;
@@ -124,11 +124,13 @@ pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result
 }
 
 /// What is to be done so that `host` leaves by `via`, given the host route
-/// there is. `known`: it is the session's own.
+/// there is. It is the session's own if it leads one of the ways it was `laid`
+/// to lead, or `in_tunnel` knows its interface.
 pub(super) async fn plan_host_route(
     host: IpAddr,
     via: &DefaultRoute,
-    known: impl Fn(&DefaultRoute) -> bool,
+    laid: &[DefaultRoute],
+    in_tunnel: impl Fn(&str) -> bool,
 ) -> io::Result<Step> {
     let output = run(
         ROUTE,
@@ -142,7 +144,9 @@ pub(super) async fn plan_host_route(
         parse_default(&output.stdout).into_iter().collect()
     };
     plan(via, &existing, |route| {
-        listed == Listed::Redirect || known(route)
+        listed == Listed::Redirect
+            || still_laid(&output.stdout, laid)
+            || in_tunnel(&route.interface)
     })
 }
 
@@ -179,14 +183,19 @@ fn host_flag(host: IpAddr) -> &'static str {
 }
 
 /// A host route into the tunnel, for a tunnel-ruled address the tunnel's
-/// routes do not carry. `known`: the host route there is the session's own.
-pub(super) async fn add_tunnel_host(interface: &str, host: IpAddr, known: bool) -> io::Result<()> {
+/// routes do not carry. `laid`: the ways a host route of the session's own there
+/// may lead.
+pub(super) async fn add_tunnel_host(
+    interface: &str,
+    host: IpAddr,
+    laid: &[DefaultRoute],
+) -> io::Result<()> {
     require_link(interface)?;
     let via = DefaultRoute {
         gateway: None,
         interface: interface.to_owned(),
     };
-    let step = plan_host_route(host, &via, |route| known || route.interface == interface).await?;
+    let step = plan_host_route(host, &via, laid, |link| link == interface).await?;
     place_host_route(host, &via, step).await
 }
 
@@ -205,20 +214,22 @@ pub(super) async fn add_endpoint_route(
     endpoint: IpAddr,
     via: &DefaultRoute,
 ) -> io::Result<()> {
-    let mut record = recorded_endpoint_routes(directory);
-    let known = record.contains(&endpoint);
-    let step = plan_host_route(endpoint, via, |_| known).await?;
+    let mut laid = LaidRoutes::read(directory, ENDPOINT_ROUTES)?;
+    let ways = laid.ways(endpoint);
+    let step = plan_host_route(endpoint, via, &ways, |_| false).await?;
     if step == Step::Present {
         return Ok(());
     }
-    if !known {
-        record.push(endpoint);
-        record_endpoint_routes(directory, &record)?;
-    }
+    laid.add(endpoint, via.clone());
+    laid.write(directory, ENDPOINT_ROUTES)?;
     let placed = place_host_route(endpoint, via, step).await;
-    if !known && placed.as_ref().is_err_and(already_there) {
-        record.pop();
-        record_endpoint_routes(directory, &record)?;
+    if placed.is_ok() && !ways.is_empty() {
+        laid.settle(endpoint, via.clone());
+        laid.write(directory, ENDPOINT_ROUTES)?;
+    }
+    if placed.as_ref().is_err_and(already_there) {
+        laid.forget(endpoint);
+        laid.write(directory, ENDPOINT_ROUTES)?;
     }
     placed
 }
@@ -232,20 +243,24 @@ fn gateway_argument(gateway: IpAddr, interface: &str) -> String {
     }
 }
 
-/// Removing what is already gone is success.
-pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
-    if !needs_endpoint_route(endpoint) {
-        return Ok(());
+/// Deletes the route to `host` if it still leads one of the `ways` it was laid
+/// to lead; another's in its place stays. What is already gone is success.
+pub(super) async fn delete_laid_route(host: IpAddr, ways: &[DefaultRoute]) -> io::Result<()> {
+    let host_text = host.to_string();
+    let shown = run(ROUTE, &["-n", "get", host_flag(host), "-host", &host_text]).await?;
+    if !still_laid(&shown.stdout, ways) {
+        let refused = shown.stderr.trim();
+        // Without a listing or the kernel's word that there is no route,
+        // nothing is known.
+        return if field(&shown.stdout, "interface").is_some() || already_gone(refused) {
+            Ok(())
+        } else {
+            Err(commands::failed(ROUTE, &shown))
+        };
     }
     let output = run(
         ROUTE,
-        &[
-            "-n",
-            "delete",
-            host_flag(endpoint),
-            "-host",
-            &endpoint.to_string(),
-        ],
+        &["-n", "delete", host_flag(host), "-host", &host_text],
     )
     .await?;
     let refused = output.stderr.trim();
@@ -257,51 +272,28 @@ pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
     }
 }
 
-/// Endpoint host routes are recorded beside the journal, so a restarted
-/// controller or "restore networking" can remove those a killed one left.
+/// Where endpoint host routes are recorded.
 const ENDPOINT_ROUTES: &str = "endpoint-routes";
 
-fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
-    std::fs::read_to_string(directory.join(ENDPOINT_ROUTES))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| line.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
-    let path = directory.join(ENDPOINT_ROUTES);
-    if routes.is_empty() {
-        return match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
-    }
-    let text: String = routes.iter().map(|route| format!("{route}\n")).collect();
-    write_private(&path, &text)
-}
-
-/// Removes every recorded endpoint route. One that could not be removed stays
-/// recorded, for the next attempt.
+/// Removes every recorded endpoint route.
 pub(super) async fn delete_recorded_endpoint_routes(directory: &Path) -> io::Result<()> {
-    let (left, result) = delete_host_routes(recorded_endpoint_routes(directory)).await;
-    record_endpoint_routes(directory, &left)?;
-    result
+    delete_recorded_routes(directory, ENDPOINT_ROUTES).await
 }
 
-/// Those of `hosts` whose routes are still there, and why.
-pub(super) async fn delete_host_routes(hosts: Vec<IpAddr>) -> (Vec<IpAddr>, io::Result<()>) {
-    let mut left = Vec::new();
+/// Removes every route that `file` in `directory` records. One that could not
+/// be removed stays recorded, for the next attempt.
+pub(super) async fn delete_recorded_routes(directory: &Path, file: &str) -> io::Result<()> {
+    let laid = LaidRoutes::read(directory, file)?;
+    let mut left = laid.clone();
     let mut result = Ok(());
-    for host in hosts {
-        if let Err(error) = delete_endpoint_route(host).await {
-            left.push(host);
-            result = Err(error);
+    for (host, ways) in laid.iter() {
+        match delete_laid_route(host, ways).await {
+            Ok(()) => _ = left.forget(host),
+            Err(error) => result = Err(error),
         }
     }
-    (left, result)
+    left.write(directory, file)?;
+    result
 }
 
 /// The kernel's index for an interface name, for `IP_BOUND_IF`.
@@ -390,7 +382,7 @@ pub(super) struct DefaultRoute {
 }
 
 /// `key: value` lines of `route get`.
-fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         (name.trim() == key).then(|| value.trim())
@@ -519,16 +511,8 @@ pub(super) async fn all_interfaces() -> io::Result<String> {
 /// network access". Loopback and tunnel interfaces carry no local network, nor
 /// does a PPPoE or modem line: the other end is the provider.
 pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
-    let output = std::process::Command::new(IFCONFIG)
-        .arg("-a")
-        .env_clear()
-        .env("LANG", "C")
-        .stdin(std::process::Stdio::null())
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_addresses(&String::from_utf8_lossy(&output.stdout))
-        }
+    match commands::run_blocking(IFCONFIG, &["-a"]) {
+        Ok(output) if output.success => parse_addresses(&output.stdout),
         _ => Vec::new(),
     }
 }
@@ -837,20 +821,6 @@ mod tests {
         assert_eq!(entry["ServerAddresses"], texts(["127.77.77.53".to_owned()]));
         assert!(!entry.contains_key("SearchDomains"));
         assert!(sign_in_entry(server, &[String::new()]).is_err());
-    }
-
-    #[test]
-    fn endpoint_routes_are_recorded_and_forgotten() {
-        let directory =
-            std::env::temp_dir().join(format!("mastervpn-routes-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let routes: [IpAddr; 2] = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
-        record_endpoint_routes(&directory, &routes).unwrap();
-        assert_eq!(recorded_endpoint_routes(&directory), routes);
-        record_endpoint_routes(&directory, &[]).unwrap();
-        assert!(recorded_endpoint_routes(&directory).is_empty());
-        record_endpoint_routes(&directory, &[]).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

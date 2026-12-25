@@ -15,7 +15,7 @@
 | Network changes | `AF_ROUTE` socket; wake detected by comparing monotonic and wall clocks |
 | Socket | `/var/run/mastervpn/control.sock`, mode 0666, root-owned 0755 directory |
 | State | `/Library/Application Support/MasterVPN` (root, 0700): journal, guard files, endpoint routes |
-| Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated |
+| Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated; panics and start errors included |
 
 Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRules`. Replacement DNS servers work for every protocol but WireGuard, which refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
 
@@ -47,11 +47,11 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 
 - Status: any local user who can open the socket.
 - Connect, Disconnect, prompt answers: root, or a caller whose audit token (`LOCAL_PEERTOKEN`) has the console audit session in `State:/Users/ConsoleUser`, for the same UID. SSH sessions are refused.
-- With `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set at build time, non-root callers must also match that code requirement and use the hardened runtime. `build-pkg.sh` refuses a signed package without it.
+- With `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set at build time, non-root callers must also match that code requirement, and the kernel's flags for the process must show a valid signature that is not ad hoc and the hardened runtime, without `get-task-allow` or a debugger. Not yet run with a signed client. `build-pkg.sh` refuses a signed package without it.
 
 ## Guard
 
-The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "com.apple/*"` rule evaluates it, so `/etc/pf.conf` is never edited. pf is enabled by reference token (`pfctl -E` / `-X`), so it returns to its earlier state. The guard is armed before the tunnel and blocks everything except:
+The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "com.apple/*"` rule evaluates it, so `/etc/pf.conf` is never edited. pf is enabled by reference token (`pfctl -E` / `-X`), so it returns to its earlier state. Rules and tables reach `pfctl` on its standard input. `guard.rules` only records them for the next daemon: before a change that opens something, after one that blocks more. The guard is armed before the tunnel, read again before each attempt creates anything, and blocks everything except:
 
 - the tunnel interface;
 - peer endpoints, from any user; for OpenConnect, from `_mastervpnoc` only, whose other TCP and UDP is dropped directly after, whatever is routed;
@@ -64,7 +64,7 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 
 Before each tunnel's pass, `block drop in quick on ! utunN inet to <address>` (`inet6` for IPv6) drops packets for each of its addresses that arrive on another link; loopback has passed before. pf looks for a state before it reads rules, so the tunnel's own passes end in `keep state (if-bound)`: a floating state would let in a forged packet that fits an open connection. An address rule exists only while its link is permitted. The rules are the same for a utun and for L2TP's ppp link. Not yet run on a Mac. XNU itself drops packets for a `utun` address on another interface unless forwarding is on, but not for a ppp link, and answers ARP only for the receiving interface's own addresses.
 
-The passes for local networks, direct names and other VPNs' networks are `no state`: a state would outlive the guard and keep a connection open under lockdown. Replies need no pass, since the anchor blocks nothing else inbound; a `block in` of the user's own in `/etc/pf.conf` does stop them. pf names links, not their index, so the tunnel's pass is withdrawn before its link closes. A cleanup that fails and a daemon that stops or finds a guard take out the passes on every tunnel (`guard::withdraw_permits`, `revoke_left`); after a failed cleanup this is tried again every 5 s and on network changes until Disconnect. A daemon that cannot do it at its start ends with an error and launchd starts it again, at most every 5 s; the rest of the guard keeps blocking, and `macos-restore-networking` or `uninstall.sh` releases it. On release the controller ends the states bound to each link it used (`pfctl -i utunN -F states`) and those to the server (`pfctl -k`); a failure is only logged. Not yet run on a Mac.
+The passes for local networks, direct names and other VPNs' networks are `no state`: a state would outlive the guard and keep a connection open under lockdown. Replies need no pass, since the anchor blocks nothing else inbound; a `block in` of the user's own in `/etc/pf.conf` does stop them. pf names links, not their index, so the tunnel's pass is withdrawn before its link closes. A cleanup that fails and a daemon that stops or finds a guard take out the passes on every tunnel (`guard::withdraw_permits`, `revoke_left`); after a failed cleanup this is tried again every 5 s and on network changes until Disconnect. A daemon that cannot do it at its start ends with an error and launchd starts it again, at most every 5 s; the rest of the guard keeps blocking, and `macos-restore-networking` or `uninstall.sh` releases it. If pf does not list the anchor at a start, a recorded guard counts as loaded; one whose record is lost is replaced by one that blocks everything until Disconnect. On release the controller ends the states bound to each link it used (`pfctl -i utunN -F states`) and those to the server (`pfctl -k`); a failure is only logged. Not yet run on a Mac.
 
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
@@ -93,16 +93,16 @@ then blocks everything outbound. Every pass but the lookups is `no state`, so no
 
 - **Boot:** pf forgets rules at a reboot; the daemon loads the anchor first thing when launchd starts it, before it recovers a session. Until then nothing of ours is enforced.
 - **Server names:** with lockdown on, endpoint names are looked up in `/etc/hosts` first, then asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
-- **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed, if pf's listing differs, or if pf or `com.apple/*` evaluation is off.
+- **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed or if pf's listing differs, and turns pf on again if it is off. If the rules cannot be loaded, everything but loopback, DHCP and neighbour discovery is blocked.
 - **Pause:** at most 300 s of a clock that counts sleep, looked at every second.
 - **Setting:** `/Library/Application Support/MasterVPN/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
-- **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which also removes the setting. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).
+- **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which removes the anchor and then the setting, and fails if the setting stays. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).
 
 ## Recovery
 
-The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Host routes are recorded before they exist (`endpoint-routes`, `learned-routes`), and only those the controller makes: `route get` is asked first, another program's route that fits is used and left, one that leads elsewhere refuses the server or the name. One that cannot be removed stays recorded. Root commands:
+The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Host routes are recorded before they exist (`endpoint-routes`, `learned-routes`), and only those the controller makes: `route get` is asked first, another program's route that fits is used and left, one that leads elsewhere refuses the server or the name. One that cannot be removed stays recorded. The records hold gateway, interface and boot (`kern.bootsessionuuid`): a route that leads elsewhere by now is left, and a record of another boot is dropped. Root commands:
 
-- `macos-restore-networking` removes both anchors (with their tables), their pf references, the lockdown setting, endpoint and learned routes, the forwarder's lo0 alias, DNS entry, journal, any IKEv2/L2TP leftovers in `remote-access.json`, and any OpenConnect helper.
+- `macos-restore-networking` removes both anchors (with their tables) and their pf references first, then the lockdown setting, any IKEv2/L2TP leftovers in `remote-access.json`, any OpenConnect helper, endpoint and learned routes, the forwarder's lo0 alias, DNS entry and journal. It tries every step and names those that failed.
 - `macos-session-active` exits 0 when idle, 1 when a session or guard exists, other codes when unknown.
 
 ## Packaging

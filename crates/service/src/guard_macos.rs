@@ -291,6 +291,36 @@ pub(crate) fn passed_links(listing: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether `pfctl -a <anchor> -sr` shows rules; `None` when it does not say.
+/// pfctl only warns of what the kernel refuses and still exits with 0, so an
+/// empty listing means no rules only without such a warning, or with the
+/// kernel's for an anchor that does not exist.
+pub(crate) fn holds_rules(success: bool, listing: &str, warnings: &str) -> Option<bool> {
+    if !listing.trim().is_empty() {
+        return Some(true);
+    }
+    let refusals: BTreeSet<&str> = warnings
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("pfctl:"))
+        .collect();
+    let no_rules = if refusals.is_empty() {
+        success
+    } else {
+        refusals == BTreeSet::from(["pfctl: DIOCGETRULES: Invalid argument"])
+    };
+    no_rules.then_some(false)
+}
+
+/// Blocks everything a guard may block: for one that a stopped daemon left and
+/// whose text is lost.
+pub(crate) fn block_everything() -> String {
+    let mut rules = String::new();
+    write_basic_rules(&mut rules);
+    let _ = writeln!(rules, "block drop out quick all");
+    rules
+}
+
 /// The hosts an anchor's text lets out with a state on any link: servers of
 /// the VPN and DNS servers of others. Everything else keeps no state, is bound
 /// to the tunnel, or is root's lookups in a table.
@@ -1058,6 +1088,77 @@ mod tests {
                 // What a restarted daemon loads still holds the user.
                 assert!(without_tunnels(&helper).0.contains(&own));
             }
+        }
+    }
+
+    #[test]
+    fn an_empty_listing_counts_only_when_pf_gave_one() {
+        let notice = "No ALTQ support in kernel\nALTQ related functions disabled\n";
+        let missing = format!("{notice}pfctl: DIOCGETRULES: Invalid argument\n");
+        assert_eq!(
+            holds_rules(true, "block drop out quick all\n", notice),
+            Some(true)
+        );
+        assert_eq!(holds_rules(true, "\n", notice), Some(false));
+        assert_eq!(holds_rules(true, "", ""), Some(false));
+        for success in [true, false] {
+            assert_eq!(holds_rules(success, "", &missing), Some(false));
+            for refusal in [
+                "pfctl: DIOCGETRULES: Operation not permitted",
+                "pfctl: /dev/pf: Resource busy",
+            ] {
+                assert_eq!(holds_rules(success, "", refusal), None);
+                assert_eq!(
+                    holds_rules(success, "", &format!("{missing}{refusal}")),
+                    None
+                );
+            }
+        }
+        assert_eq!(holds_rules(false, "", ""), None);
+        assert_eq!(holds_rules(false, "", notice), None);
+    }
+
+    #[test]
+    fn a_guard_without_its_text_passes_no_more_than_the_basics() {
+        let text = block_everything();
+        assert_eq!(text.lines().last(), Some("block drop out quick all"));
+        assert!(passed_links(&text).is_empty() && hosts_with_state(&text).is_empty());
+        for line in text.lines().filter(|line| line.starts_with("pass")) {
+            assert!(line.ends_with(" no state"), "{line}");
+        }
+    }
+
+    /// The text of the function that starts with `signature`.
+    fn function<'a>(source: &'a str, signature: &str) -> &'a str {
+        let (_, rest) = source.split_once(signature).expect(signature);
+        rest.split_once("\n    }\n").expect(signature).0
+    }
+
+    #[test]
+    fn every_attempt_reads_the_guard_before_it_creates_anything() {
+        for (source, signature, check, first) in [
+            (
+                include_str!("macos/tunnel.rs"),
+                "async fn start(&mut self, config",
+                "self.guard_intact().await",
+                "net::add_endpoint_route(",
+            ),
+            (
+                include_str!("macos/remote.rs"),
+                "async fn start(&mut self, config",
+                "self.guard_intact().await",
+                "match config.protocol()",
+            ),
+            (
+                include_str!("macos/openvpn.rs"),
+                "async fn start(&mut self)",
+                "self.guard_intact().await",
+                ".start()",
+            ),
+        ] {
+            let source = source.replace("\r\n", "\n");
+            let start = function(&source, signature);
+            assert!(start.find(check).expect(check) < start.find(first).expect(first));
         }
     }
 

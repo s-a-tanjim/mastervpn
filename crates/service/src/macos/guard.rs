@@ -14,12 +14,13 @@
 //! Lockdown ("Block traffic without VPN") is a second anchor after this one
 //! ([`standing`]).
 use super::{
-    commands::{self, PFCTL, run},
-    store::write_private,
+    commands::{self, PFCTL, feed, run},
+    store::{remove_file, write_private},
 };
 use crate::guard_macos::{
-    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, hosts_with_state, normalise, passed_links,
-    render, sign_in::Passes, without_tunnels, write_basic_rules, write_bonjour_rules,
+    Anchor, SIGN_IN_TABLE, block_everything, evaluates_anchor, family, holds_rules,
+    hosts_with_state, normalise, passed_links, render, sign_in::Passes, without_tunnels,
+    write_basic_rules, write_bonjour_rules,
 };
 pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::names::{
@@ -39,7 +40,9 @@ pub(super) mod standing;
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
 pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
-/// The session's ordinary anchor, also while a web sign-in's is loaded.
+/// The session's ordinary anchor, also while a web sign-in's is loaded. pf
+/// never reads it: it tells the next daemon what a killed one had loaded. It
+/// may let through more than pf does, never less ([`Change`]).
 const RULES_FILE: &str = "guard.rules";
 /// The anchor of a sign-in window. It is there from before the window opens
 /// until nothing of it is left, its DNS entry included.
@@ -68,10 +71,32 @@ pub(super) async fn intact(guard: Option<&Guard>) -> bool {
     }
 }
 
+/// What pf lists for our anchor; empty without rules. An error when pf does
+/// not say.
+async fn listing() -> io::Result<String> {
+    let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
+    match holds_rules(shown.success, &shown.stdout, &shown.stderr) {
+        Some(_) => Ok(shown.stdout),
+        None => Err(commands::failed("pfctl -sr", &shown)),
+    }
+}
+
 /// pf is armed for us when the anchor holds rules.
 pub(super) async fn retained() -> io::Result<bool> {
-    let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-    Ok(shown.success && !shown.stdout.trim().is_empty())
+    Ok(!listing().await?.trim().is_empty())
+}
+
+/// Whether an earlier run's guard is loaded, or may be: when pf does not say,
+/// the record decides. It is there from before a guard is loaded until pf has
+/// dropped it.
+pub(super) async fn left(directory: &Path) -> bool {
+    match retained().await {
+        Ok(retained) => retained,
+        Err(error) => {
+            crate::log_warn!("guard", "pf did not list the traffic guard: {error}");
+            directory.join(RULES_FILE).try_exists().unwrap_or(true)
+        }
+    }
 }
 
 /// The main ruleset still evaluates `com.apple/*`, and no earlier rule decides
@@ -107,6 +132,15 @@ pub(super) struct Guard {
     domains: Option<Arc<DomainState>>,
     /// What an open sign-in window lets through.
     sign_in: Option<Arc<Passes>>,
+}
+
+/// What a load does to what the guard lets through, which decides whether it
+/// waits for the record: the record never lags behind an opening, and a disk
+/// that is full never keeps the guard open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Opens,
+    Closes,
 }
 
 impl Guard {
@@ -148,8 +182,13 @@ impl Guard {
                 "pf's main ruleset does not evaluate the com.apple anchors",
             )));
         }
-        take_pf_reference(&guard.directory.join(TOKEN_FILE)).await?;
-        if let Err(error) = guard.load().await {
+        if let Some(token) = take_pf_reference().await?
+            && let Err(error) = write_private(&guard.directory.join(TOKEN_FILE), &token)
+        {
+            return_pf_reference(&token).await;
+            return Err(error.into());
+        }
+        if let Err(error) = guard.load(Change::Opens).await {
             let _ = guard.release().await;
             return Err(error.into());
         }
@@ -166,27 +205,37 @@ impl Guard {
         }
     }
 
-    async fn load(&mut self) -> io::Result<()> {
-        let ordinary = self.ordinary();
-        let rules = self.directory.join(RULES_FILE);
-        replace_file(&rules, &render(ordinary))?;
+    /// The anchor as it is to be now.
+    fn current(&self) -> Anchor<'_> {
+        Anchor {
+            sign_in: self.sign_in.is_some(),
+            ..self.ordinary()
+        }
+    }
+
+    async fn load(&mut self, change: Change) -> io::Result<()> {
+        if change == Change::Opens {
+            self.record()?;
+        }
+        self.loaded = normalise(&load_rules(ANCHOR, &render(self.current())).await?);
+        self.reassert().await?;
+        if change == Change::Closes
+            && let Err(error) = self.record()
+        {
+            // The next daemon takes the passes of the older record out.
+            crate::log_warn!("guard", "The guard is loaded but not recorded: {error}");
+        }
+        Ok(())
+    }
+
+    /// Records the anchor for a daemon that finds it.
+    fn record(&self) -> io::Result<()> {
+        write_private(&self.directory.join(RULES_FILE), &render(self.ordinary()))?;
         if self.sign_in.is_some() {
-            let open = Anchor {
-                sign_in: true,
-                ..ordinary
-            };
             let window = self.directory.join(SIGN_IN_FILE);
-            replace_file(&window, &render(open))?;
-            load_file(&window).await?;
-        } else {
-            load_file(&rules).await?;
+            write_private(&window, &render(self.current()))?;
         }
-        let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-        if !shown.success || shown.stdout.trim().is_empty() {
-            return Err(io::Error::other("pf did not report the rules it loaded"));
-        }
-        self.loaded = normalise(&shown.stdout);
-        self.reassert().await
+        Ok(())
     }
 
     /// Ties the tables to the session's learned addresses and fills them.
@@ -218,16 +267,12 @@ impl Guard {
     }
 
     async fn replace_table(&self, table: &str, addresses: &[IpAddr]) -> io::Result<()> {
-        let path = self.directory.join(format!("table-{table}"));
-        write_private(&path, &table_file(addresses))?;
-        let file = path.to_string_lossy().into_owned();
-        let replaced = run(
+        let replaced = feed(
             PFCTL,
-            &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", &file],
+            &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", "-"],
+            &table_file(addresses),
         )
-        .await;
-        let _ = std::fs::remove_file(&path);
-        let replaced = replaced?;
+        .await?;
         if replaced.success {
             Ok(())
         } else {
@@ -249,7 +294,7 @@ impl Guard {
         // pf keeps a table's entries when no rule names it any more.
         self.replace_table(SIGN_IN_TABLE, &[]).await?;
         self.sign_in = Some(passes);
-        self.load().await
+        self.load(Change::Opens).await
     }
 
     /// Loads the ordinary anchor again. After a failure the next call tries
@@ -258,7 +303,7 @@ impl Guard {
         let Some(passes) = self.sign_in.take() else {
             return Ok(());
         };
-        let closed = match self.load().await {
+        let closed = match self.load(Change::Closes).await {
             // Without names no rule and no check looks at this table.
             Ok(()) if self.domains.is_none() => self.replace_table(DNS_TABLE, &[]).await,
             loaded => loaded,
@@ -328,10 +373,11 @@ impl Guard {
             .extend(tunnels.iter().map(|tunnel| tunnel.interface.clone()));
         self.tunnels = tunnels;
         self.policy.dns_only = dns_only;
-        self.load().await
+        self.load(Change::Opens).await
     }
 
-    /// Blocks other VPNs' tunnels that were not there at connect.
+    /// Blocks other VPNs' tunnels that were not there at connect. After a
+    /// failure the next call tries again.
     pub(super) async fn block_new(&mut self, tunnels: Vec<OtherVpn>) -> io::Result<()> {
         let known = self.policy.others.len();
         for tunnel in tunnels {
@@ -350,7 +396,11 @@ impl Guard {
         if self.policy.others.len() == known {
             return Ok(());
         }
-        self.load().await
+        let blocked = self.load(Change::Closes).await;
+        if blocked.is_err() {
+            self.policy.others.truncate(known);
+        }
+        blocked
     }
 
     /// Whether anything passes on another VPN's link.
@@ -371,7 +421,7 @@ impl Guard {
         if !self.policy.close(links) {
             return Ok(());
         }
-        let closed = match self.load().await {
+        let closed = match self.load(Change::Closes).await {
             Ok(()) if passed_links(&self.loaded).is_disjoint(links) && self.verify().await => {
                 Ok(())
             }
@@ -396,7 +446,7 @@ impl Guard {
             return Ok(());
         }
         let tunnels = std::mem::take(&mut self.tunnels);
-        let revoked = self.load().await;
+        let revoked = self.load(Change::Closes).await;
         if revoked.is_err() {
             self.tunnels = tunnels;
         }
@@ -415,7 +465,7 @@ impl Guard {
         for vpn in &mut self.policy.others {
             vpn.reachable = None;
         }
-        self.load().await?;
+        self.load(Change::Closes).await?;
         if !passed_links(&self.loaded).is_empty() {
             return Err(io::Error::other("a tunnel is still passed"));
         }
@@ -461,33 +511,46 @@ async fn shown(table: &str) -> Option<BTreeSet<IpAddr>> {
         .flatten()
 }
 
-async fn load_file(path: &Path) -> io::Result<()> {
-    let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path.to_string_lossy()]).await?;
-    if loaded.success {
-        Ok(())
-    } else {
-        Err(commands::failed("pfctl -f", &loaded))
+/// Replaces the rules of `anchor` in one step, from memory, and returns what
+/// pf lists for them.
+async fn load_rules(anchor: &str, rules: &str) -> io::Result<String> {
+    let loaded = feed(PFCTL, &["-a", anchor, "-f", "-"], rules).await?;
+    if !loaded.success {
+        return Err(commands::failed("pfctl -f", &loaded));
     }
-}
-
-/// Whole or not at all: a daemon that starts may load what a killed one wrote.
-fn replace_file(path: &Path, text: &str) -> io::Result<()> {
-    let new = path.with_extension("new");
-    write_private(&new, text)?;
-    std::fs::rename(new, path)
+    let shown = run(PFCTL, &["-a", anchor, "-sr"]).await?;
+    if !shown.success || shown.stdout.trim().is_empty() {
+        return Err(io::Error::other("pf did not report the rules it loaded"));
+    }
+    Ok(shown.stdout)
 }
 
 /// Nothing is left of a sign-in window.
 pub(super) fn forget_window(directory: &Path) -> io::Result<()> {
-    match std::fs::remove_file(directory.join(SIGN_IN_FILE)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+    remove_file(&directory.join(SIGN_IN_FILE))
+}
+
+/// The recorded anchor of a killed daemon without the passes on any tunnel,
+/// and the session's own links. Without the record, one that blocks everything.
+fn recorded_ordinary(directory: &Path) -> (String, BTreeSet<String>) {
+    match std::fs::read_to_string(directory.join(RULES_FILE)) {
+        Ok(text) if !text.trim().is_empty() => without_tunnels(&text),
+        unusable => {
+            let reason = unusable.err().map(|error| format!(": {error}"));
+            crate::log_warn!(
+                "guard",
+                "The last session's traffic guard is not on record{}; blocking everything until Disconnect.",
+                reason.unwrap_or_default()
+            );
+            (block_everything(), BTreeSet::new())
+        }
     }
 }
 
 /// Loads the ordinary anchor of a session whose daemon was killed.
 pub(super) async fn reload_ordinary(directory: &Path) -> io::Result<()> {
-    load_file(&directory.join(RULES_FILE)).await
+    load_rules(ANCHOR, &recorded_ordinary(directory).0).await?;
+    Ok(())
 }
 
 /// Takes what a stopped daemon let through out of the guard it left: an open
@@ -500,25 +563,24 @@ pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
         Ok(())
     };
     let path = directory.join(RULES_FILE);
-    let left = std::fs::read_to_string(&path)?;
-    let (rules, links) = without_tunnels(&left);
-    // The file can be ahead of pf: it is written first, and loading can fail.
-    let listed = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-    if !listed.success {
-        return Err(commands::failed("pfctl -sr", &listed));
-    }
-    if !passed_links(&left).is_empty() || !passed_links(&listed.stdout).is_empty() {
-        replace_file(&path, &rules)?;
-        load_file(&path).await?;
-        let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-        if !shown.success
-            || shown.stdout.trim().is_empty()
-            || !passed_links(&shown.stdout).is_empty()
-        {
+    let recorded = std::fs::read_to_string(&path).unwrap_or_default();
+    let (rules, links) = recorded_ordinary(directory);
+    // The record can be ahead of pf, and pf may not say what it holds.
+    let listed = listing().await;
+    let passes = |text: &String| !passed_links(text).is_empty();
+    if recorded.trim().is_empty() || passes(&recorded) || listed.as_ref().map_or(true, passes) {
+        let loaded = load_rules(ANCHOR, &rules).await?;
+        if passes(&loaded) {
             return Err(io::Error::other("the guard differs after the change"));
         }
         end_link_states(&links).await;
-        end_host_states(hosts_with_state(&left).difference(&hosts_with_state(&rules))).await;
+        let mut hosts = hosts_with_state(&recorded);
+        hosts.extend(hosts_with_state(&listed.unwrap_or_default()));
+        end_host_states(hosts.difference(&hosts_with_state(&rules))).await;
+        if let Err(error) = write_private(&path, &rules) {
+            // The next start does the same again.
+            crate::log_warn!("guard", "The guard is loaded but not recorded: {error}");
+        }
     }
     window
 }
@@ -584,35 +646,43 @@ fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
     ]
 }
 
-/// Takes a pf reference (`pfctl -E`) and keeps its token at `token_path`
-/// for [`return_pf_reference`].
-async fn take_pf_reference(token_path: &Path) -> io::Result<()> {
+/// Takes a pf reference (`pfctl -E`), which keeps pf on, and returns its token.
+/// None when pf gave none, so that there is nothing to give back.
+async fn take_pf_reference() -> io::Result<Option<String>> {
     let enabled = run(PFCTL, &["-E"]).await?;
     // The token is printed on stderr as "Token : <number>".
     let text = format!("{}\n{}", enabled.stderr, enabled.stdout);
     let token = text
         .lines()
         .find_map(|line| line.split_once("Token").map(|(_, rest)| rest))
-        .map(|rest| rest.trim_start_matches([' ', ':']).trim().to_owned())
-        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
-    match token {
-        Some(token) => write_private(token_path, &token),
-        // Already enabled by someone else: nothing of ours to give back.
-        None if enabled.success => Ok(()),
-        None => Err(commands::failed("pfctl -E", &enabled)),
+        .and_then(|rest| plain_token(rest.trim_start_matches([' ', ':'])));
+    if token.is_none() && !enabled.success {
+        return Err(commands::failed("pfctl -E", &enabled));
     }
+    Ok(token)
 }
 
-/// Gives back the pf reference whose token is at `token_path`, if any: pf
-/// turns off when nobody else holds one.
-async fn return_pf_reference(token_path: &Path) {
-    if let Ok(token) = std::fs::read_to_string(token_path) {
-        let token = token.trim();
-        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
-            let _ = run(PFCTL, &["-X", token]).await;
-        }
-        let _ = std::fs::remove_file(token_path);
+fn plain_token(text: &str) -> Option<String> {
+    let token = text.trim();
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())).then(|| token.to_owned())
+}
+
+/// The token an earlier run recorded.
+fn recorded_token(path: &Path) -> Option<String> {
+    plain_token(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Gives a pf reference back: pf turns off when nobody else holds one.
+async fn return_pf_reference(token: &str) {
+    let _ = run(PFCTL, &["-X", token]).await;
+}
+
+/// Gives back the pf reference recorded at `path`, if any.
+async fn return_recorded_reference(path: &Path) {
+    if let Some(token) = recorded_token(path) {
+        return_pf_reference(&token).await;
     }
+    let _ = std::fs::remove_file(path);
 }
 
 /// Flush the session anchor and return its pf reference. Touches nothing
@@ -626,11 +696,8 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     if let Ok(rules) = std::fs::read_to_string(&rules) {
         end_host_states(&hosts_with_state(&rules)).await;
     }
-    return_pf_reference(&directory.join(TOKEN_FILE)).await;
+    return_recorded_reference(&directory.join(TOKEN_FILE)).await;
     let _ = std::fs::remove_file(rules);
     let _ = std::fs::remove_file(directory.join(SIGN_IN_FILE));
-    for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE, SIGN_IN_TABLE] {
-        let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
-    }
     Ok(())
 }

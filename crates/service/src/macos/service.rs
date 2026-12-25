@@ -2,9 +2,12 @@
 //! shared executor with the [`MacTunnel`], [`MacOpenVpn`] and [`MacRemote`]
 //! adapters. UNVERIFIED on a real Mac.
 use super::{
-    authorization, guard, names, net,
+    authorization,
+    guard::{self, standing::remove_standing},
+    names, net,
     openvpn::{self, MacOpenVpn, Owner},
     remote::{self, MacRemote},
+    steps::Steps,
     store,
     tunnel::MacTunnel,
 };
@@ -167,8 +170,8 @@ async fn recover(
     journal: &Journal,
     directory: &Path,
 ) -> Result<(Protocol, ConnectionManager), Box<dyn Error>> {
-    let retained = guard::retained().await?;
-    match Startup::decide(retained, journal.read()) {
+    let left = guard::left(directory).await;
+    match Startup::decide(left, journal.read()) {
         Startup::Idle => {
             // No guard: whatever an earlier session left is no longer protected
             // traffic, only clutter. Remove it before forgetting the session.
@@ -210,10 +213,10 @@ async fn recover(
     }
 }
 
-/// `mastervpn-service macos-service`, started by launchd.
+/// `mastervpn-service macos-service`, started by launchd, which keeps nothing
+/// of what it prints: whatever ends it goes to the log.
 pub fn run() -> Result<(), Box<dyn Error>> {
     require_root()?;
-    let directory = store::ensure_directory()?;
     match store::log_directory() {
         Ok(logs) => {
             if let Err(error) = crate::logging::log_to_file(&logs.join("service.log")) {
@@ -222,6 +225,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         Err(error) => crate::log_warn!("service", "The log directory is unavailable: {error}"),
     }
+    std::panic::set_hook(Box::new(|info| {
+        crate::log_error!("service", "Panic: {info}");
+    }));
+    let ended = run_controller();
+    if let Err(error) = &ended {
+        crate::log_error!("service", "Stopping after an error: {error}");
+    }
+    ended
+}
+
+fn run_controller() -> Result<(), Box<dyn Error>> {
+    let directory = store::ensure_directory()?;
     crate::log_info!(
         "service",
         "Starting version {}, IPC protocol {}.",
@@ -344,25 +359,40 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     })
 }
 
-/// "Restore networking": stops a charon and an OpenConnect helper, and removes the L2TP service a
-/// session left, then removes the MasterVPN pf anchors, the endpoint routes
-/// and DNS entry, the journal and the lockdown setting. For administrators
-/// and the uninstaller, with the daemon stopped; touches nothing else.
+/// "Restore networking": removes the MasterVPN pf anchors, then whatever else a
+/// session left (helpers, the L2TP service, routes, the DNS entry, the journal)
+/// and the lockdown setting. Every step is tried, and those that failed are
+/// named together. For administrators and the uninstaller, with the daemon
+/// stopped; touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
-    let directory = store::ensure_directory()?;
+    let directory = store::directory_path();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let mut steps = Steps::default();
     runtime.block_on(async {
-        remote::remove_leftovers(&directory).await?;
-        guard::remove_owned(&directory).await?;
-        super::lockdown::turn_off(&directory).await?;
-        net::delete_recorded_endpoint_routes(&directory).await?;
-        names::remove_owned(&directory).await
-    })?;
-    net::remove_dns()?;
-    Journal::in_directory(&directory).clear()
+        // Nothing that can fail or wait comes before the network is free.
+        let guard = guard::remove_owned(&directory).await;
+        let released = guard.is_ok();
+        steps.note("traffic guard", guard);
+        steps.note("lockdown", remove_standing(&directory).await);
+        steps.note("data directory", store::ensure_directory().map(drop));
+        let setting = super::lockdown::forget_setting(&directory);
+        steps.note("lockdown setting", setting);
+        let leftovers = remote::remove_leftovers(&directory).await;
+        steps.note("remote-access helpers", leftovers);
+        let routes = net::delete_recorded_endpoint_routes(&directory).await;
+        steps.note("server routes", routes);
+        steps.note("name rules", names::remove_owned(&directory).await);
+        steps.note("DNS entry", net::remove_dns());
+        // It names the session of a guard that is left.
+        if released {
+            let journal = Journal::in_directory(&directory).clear();
+            steps.note("session journal", journal);
+        }
+    });
+    steps.finish()
 }
 
 /// Whether a session holds, or may still hold, this Mac's networking: the pf

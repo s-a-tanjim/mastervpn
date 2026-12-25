@@ -9,7 +9,7 @@
 use super::{
     guard::{
         self,
-        standing::{StandingGuard, StandingPolicy, remove_standing},
+        standing::{StandingGuard, StandingPolicy},
     },
     names,
 };
@@ -88,7 +88,8 @@ impl State {
     }
 
     /// Puts the guard the setting asks for in place, or takes it away.
-    /// Returns whether the anchor had to be loaded.
+    /// Returns whether the anchor had to be loaded. After an error everything
+    /// it may block is blocked, as far as pf still takes rules.
     async fn apply(&mut self) -> io::Result<bool> {
         let Some(directory) = self.directory.clone() else {
             return Ok(false);
@@ -326,14 +327,16 @@ pub(super) async fn release_session(
     }
 }
 
-/// For the uninstaller and administrators with the daemon stopped: forgets
-/// the setting and removes the standing guard.
-pub(super) async fn turn_off(directory: &Path) -> io::Result<()> {
+/// For the uninstaller and administrators with the daemon stopped, after
+/// [`guard::standing::remove_standing`]: an administrator gets the network
+/// back even if the setting cannot be removed, and is told that it still stands.
+pub(super) fn forget_setting(directory: &Path) -> io::Result<()> {
     match setting::clear(directory, ROOT) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::other(format!(
+            "it could not be removed, so traffic is blocked again when the service starts: {error}"
+        ))),
+        _ => Ok(()),
     }
-    remove_standing(directory).await
 }
 
 /// Under lockdown, the daemon's own lookup of a server's name: `/etc/hosts`

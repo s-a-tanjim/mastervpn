@@ -265,6 +265,11 @@ impl MacTunnel {
             .await
             .map_err(|_| FailureCode::ProtectionLost)?;
         self.stop_tunnel().await;
+        // Someone else may have changed it since it was armed.
+        if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
         self.liveness = Liveness::default();
         self.handshake = None;
         let failed = |error: std::io::Error| {
