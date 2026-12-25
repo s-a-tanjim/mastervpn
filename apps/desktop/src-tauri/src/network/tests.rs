@@ -11,7 +11,7 @@ use mastervpn_core::app_rules::AppMode;
 use mastervpn_core::import::ProfileSource;
 use mastervpn_core::{
     config::parse_profile,
-    connection::model::{ConnectionSnapshot, SessionIdentity},
+    connection::model::{ConnectionSnapshot, FailureCode, SessionIdentity},
 };
 use std::sync::{Arc, Mutex};
 
@@ -804,7 +804,10 @@ fn deleting_a_profile_ends_the_session_that_the_phones_system_runs() {
         record.summary.protocol = Protocol::IKEv2;
         let system = running(&id);
         end_system_session(&record, &system).await.unwrap();
-        assert_eq!(*system.calls.lock().unwrap(), ["status", "disconnect"]);
+        assert_eq!(
+            *system.calls.lock().unwrap(),
+            ["status", "disconnect", "status"]
+        );
 
         let other = running(&Uuid::new_v4().to_string());
         end_system_session(&record, &other).await.unwrap();
@@ -816,4 +819,83 @@ fn deleting_a_profile_ends_the_session_that_the_phones_system_runs() {
         };
         assert!(end_system_session(&record, &unreadable).await.is_err());
     });
+}
+
+/// A controller that takes its time to end a session.
+#[cfg(feature = "network")]
+struct Slow {
+    inner: Fake,
+    /// How many statuses still have the session.
+    looks: Mutex<usize>,
+    /// What the session comes to then.
+    end: ConnectionSnapshot,
+}
+
+#[cfg(feature = "network")]
+impl ControllerClient for Slow {
+    async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        let disconnects = matches!(command, Command::Disconnect { .. });
+        let session = self.inner.snapshot.lock().unwrap().session.clone();
+        if !disconnects && self.inner.calls.lock().unwrap().contains(&"disconnect") {
+            let mut looks = self.looks.lock().unwrap();
+            if *looks == 0 {
+                *self.inner.snapshot.lock().unwrap() = self.end.clone();
+            }
+            *looks = looks.saturating_sub(1);
+        }
+        let status = self.inner.request(command).await?;
+        if disconnects {
+            *self.inner.snapshot.lock().unwrap() = ConnectionSnapshot {
+                phase: ConnectionPhase::Disconnecting,
+                session,
+                ..Default::default()
+            };
+        }
+        Ok(status)
+    }
+}
+
+/// The phone's system has the sign-in until then.
+#[cfg(feature = "network")]
+#[tokio::test(start_paused = true)]
+async fn a_profile_stays_until_the_system_has_let_go_of_its_session() {
+    let (state, id) = profile();
+    let mut record = state.lock().unwrap().profiles.record(&id).unwrap();
+    record.summary.protocol = Protocol::IKEv2;
+    let session = Some(SessionIdentity {
+        id: Uuid::new_v4().to_string(),
+        profile_id: id,
+        profile_revision: 1,
+    });
+    let kept = ConnectionSnapshot {
+        phase: ConnectionPhase::Failed,
+        failure: Some(FailureCode::CleanupIncomplete),
+        cleanup_required: true,
+        session: session.clone(),
+        ..Default::default()
+    };
+    for (looks, end, ends) in [
+        (3, ConnectionSnapshot::default(), true),
+        (3, kept, false),
+        (usize::MAX, ConnectionSnapshot::default(), false),
+    ] {
+        let client = Slow {
+            inner: Fake::new(true),
+            looks: Mutex::new(looks),
+            end,
+        };
+        *client.inner.snapshot.lock().unwrap() = ConnectionSnapshot {
+            phase: ConnectionPhase::Connected,
+            session: session.clone(),
+            ..Default::default()
+        };
+        let result = end_system_session(&record, &client).await;
+        assert_eq!(result.is_ok(), ends);
+        let left = client.inner.snapshot.lock().unwrap().session.is_none();
+        assert_eq!(left, ends);
+        if ends {
+            // Before it, three looks at a session that was still there.
+            assert_eq!(*client.looks.lock().unwrap(), 0);
+        }
+    }
 }

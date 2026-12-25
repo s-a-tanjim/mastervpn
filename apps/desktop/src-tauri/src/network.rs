@@ -9,6 +9,8 @@ use mastervpn_core::{
 };
 use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
+#[cfg(any(target_os = "android", test))]
+use std::time::Duration;
 use uuid::Uuid;
 pub(super) mod authentication;
 #[cfg(any(mobile, test))]
@@ -324,9 +326,13 @@ async fn disconnect_using(
         .map_err(|error| error.to_string())
 }
 
+/// Longer than the controller waits for the system to end a session.
+#[cfg(any(target_os = "android", test))]
+const SYSTEM_SESSION_END: Duration = Duration::from_secs(15);
+
 /// Ends the session of a profile that is about to be deleted if the phone's
-/// system runs it: the system holds its sign-in as long. An error keeps the
-/// profile, whose session can be disconnected again.
+/// system runs it, and waits until it is gone: the system holds its sign-in as
+/// long. An error keeps the profile, whose session can be disconnected again.
 #[cfg(any(target_os = "android", test))]
 async fn end_system_session(
     record: &ProfileRecord,
@@ -336,13 +342,34 @@ async fn end_system_session(
         return Ok(());
     }
     let status = available(client).await?;
-    match status.connection.session {
-        Some(session) if session.profile_id == record.id => {
-            disconnect_using(session.id, client).await.map(drop)
-        }
-        _ => Ok(()),
+    let Some(session) = status.connection.session else {
+        return Ok(());
+    };
+    if session.profile_id != record.id {
+        return Ok(());
     }
+    // It answers once the session is to end, before the system was told.
+    disconnect_using(session.id.clone(), client).await?;
+    let gone = async {
+        loop {
+            let connection = available(client).await?.connection;
+            if connection.session.is_none_or(|left| left.id != session.id) {
+                return Ok(());
+            }
+            if connection.phase == ConnectionPhase::Failed {
+                return Err(STILL_RUNS.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(SYSTEM_SESSION_END, gone)
+        .await
+        .unwrap_or_else(|_| Err(STILL_RUNS.into()))
 }
+
+#[cfg(any(target_os = "android", test))]
+const STILL_RUNS: &str =
+    "Android still runs this connection. Disconnect it, then delete the profile.";
 
 #[cfg(target_os = "android")]
 pub(super) async fn forget_system_session(state: &SharedState, id: &str) -> Result<(), String> {
