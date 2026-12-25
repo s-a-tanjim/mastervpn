@@ -193,8 +193,9 @@ macro_rules! log_debug {
     };
 }
 
-/// Every record kept, which can be more than one `read` returns.
-#[cfg(test)]
+/// Every record kept, which can be more than one `read` returns; for the tests
+/// of the Linux engines.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn everything() -> Vec<mastervpn_core::logs::LogRecord> {
     let mut records = Vec::new();
     let mut after = None;
