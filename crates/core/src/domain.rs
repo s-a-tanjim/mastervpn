@@ -42,7 +42,8 @@ pub const MAX_RETIRED: usize = 4096;
 pub const MAX_CLAIMED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
 pub const MAX_ALIASES: usize = 1024;
-/// New addresses one answer may add to the learned sets.
+/// New addresses one answer may add to the learned sets, and addresses it may
+/// claim (see [`Learned::claim`]).
 pub const MAX_NEW_PER_ANSWER: usize = 64;
 /// How long a learned address is kept after its last answer's TTL ran out.
 /// Generous so that long-lived flows opened from that answer (video,
@@ -580,6 +581,37 @@ pub fn expiry_deadline(now: Instant, ttl: u32) -> Instant {
     now + Duration::from_secs(u64::from(ttl)).min(MAX_HONOURED_TTL) + EXPIRY_GRACE
 }
 
+/// Claimed addresses, at most [`MAX_CLAIMED`], and when each may give way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Claims {
+    deadlines: BTreeMap<IpAddr, Instant>,
+    /// The same, soonest first, so making room needs no search.
+    soonest: BTreeSet<(Instant, IpAddr)>,
+}
+
+impl Claims {
+    /// Holds `address` until at least `deadline`. `false` when it did not fit:
+    /// only a claim whose time is over at `now` gives way.
+    fn insert(&mut self, address: IpAddr, deadline: Instant, now: Instant) -> bool {
+        let mut deadline = deadline;
+        if let Some(known) = self.deadlines.get(&address) {
+            deadline = deadline.max(*known);
+            self.soonest.remove(&(*known, address));
+        } else if self.deadlines.len() >= MAX_CLAIMED {
+            match self.soonest.first().copied() {
+                Some(oldest) if oldest.0 <= now => {
+                    self.soonest.remove(&oldest);
+                    self.deadlines.remove(&oldest.1);
+                }
+                _ => return false,
+            }
+        }
+        self.deadlines.insert(address, deadline);
+        self.soonest.insert((deadline, address));
+        true
+    }
+}
+
 /// Addresses learned this session. Direct ones, whose fallback is the tunnel,
 /// expire [`EXPIRY_GRACE`] after their last answer's TTL (see
 /// [`Placement::expires`]). Tunnel and held ones stay protected until the
@@ -599,8 +631,8 @@ pub struct Learned {
     /// answer yet and is evicted first.
     expiry: BTreeMap<IpAddr, Instant>,
     /// Addresses of tunnel-ruled names that "everything else" routes into the
-    /// tunnel, and when each claim may give way (see [`Learned::claim`]).
-    claimed: BTreeMap<IpAddr, Instant>,
+    /// tunnel (see [`Learned::claim`]).
+    claimed: Claims,
     /// Until then an address whose claim found no room may be in use.
     unclaimed_until: Option<Instant>,
     refused: u64,
@@ -679,30 +711,16 @@ impl Learned {
     /// of the tunnel. When the table is full an expired claim gives way; with
     /// none, nothing new goes direct until this claim's time is over.
     pub fn claim(&mut self, address: IpAddr, deadline: Instant, now: Instant) {
-        if let Some(known) = self.claimed.get_mut(&address) {
-            *known = (*known).max(deadline);
-            return;
+        if !self.claimed.insert(address, deadline, now) {
+            self.unclaimed_until = self.unclaimed_until.max(Some(deadline));
         }
-        if self.claimed.len() >= MAX_CLAIMED {
-            let oldest = self
-                .claimed
-                .iter()
-                .min_by_key(|(_, deadline)| **deadline)
-                .filter(|(_, deadline)| **deadline <= now)
-                .map(|(address, _)| *address);
-            let Some(oldest) = oldest else {
-                self.unclaimed_until = self.unclaimed_until.max(Some(deadline));
-                return;
-            };
-            self.claimed.remove(&oldest);
-        }
-        self.claimed.insert(address, deadline);
     }
 
     /// Whether a direct rule may not take `address` out of the tunnel: a
     /// tunnel-ruled name resolved to it, or may have.
     pub fn is_claimed(&self, address: IpAddr, now: Instant) -> bool {
-        self.claimed.contains_key(&address) || self.unclaimed_until.is_some_and(|until| now < until)
+        self.claimed.deadlines.contains_key(&address)
+            || self.unclaimed_until.is_some_and(|until| now < until)
     }
 
     /// An answer named `address` again: keep it until at least `deadline`.
@@ -1092,6 +1110,12 @@ impl Aliases {
 mod tests {
     use super::*;
 
+    /// One of many distinct addresses.
+    fn numbered(index: u32) -> IpAddr {
+        let first = u128::from("2001:db8:1::".parse::<std::net::Ipv6Addr>().unwrap());
+        IpAddr::V6((first + u128::from(index)).into())
+    }
+
     fn rules(tunnel: &[&str], direct: &[&str], fixed: &[&str]) -> DomainRules {
         let strings = |values: &[&str]| {
             values
@@ -1150,16 +1174,15 @@ mod tests {
 
     #[test]
     fn a_tunnel_names_address_is_claimed_against_direct_rules() {
-        let address = |index: u32| IpAddr::V4((0x0b00_0000 + index).into());
         let now = Instant::now();
         let later = |seconds| now + Duration::from_secs(seconds);
         let mut learned = Learned::default();
         for index in 0..MAX_CLAIMED as u32 {
-            learned.claim(address(index), later(10 + u64::from(index)), now);
+            learned.claim(numbered(index), later(10 + u64::from(index)), now);
         }
         // Claims take no route, and outlast their time while there is room.
         assert!(learned.is_empty());
-        assert!(learned.is_claimed(address(0), later(100_000)));
+        assert!(learned.is_claimed(numbered(0), later(100_000)));
         let (extra, other) = (ip("203.0.113.5"), ip("203.0.113.6"));
         assert!(!learned.is_claimed(extra, now));
         // Without room for a claim nothing new goes direct for its time.
@@ -1169,8 +1192,16 @@ mod tests {
         // An expired one gives way.
         learned.claim(extra, later(90), later(10));
         assert!(learned.is_claimed(extra, later(10)));
-        assert!(!learned.is_claimed(address(0), later(10)));
-        assert!(learned.is_claimed(address(1), later(10)));
+        assert!(!learned.is_claimed(numbered(0), later(10)));
+        assert!(learned.is_claimed(numbered(1), later(10)));
+        // One named again keeps its longer time and is no longer the next.
+        learned.claim(numbered(1), later(500), now);
+        learned.claim(numbered(1), later(20), now);
+        learned.claim(other, later(90), later(12));
+        assert!(learned.is_claimed(numbered(1), later(100)));
+        assert!(!learned.is_claimed(numbered(2), later(100)));
+        assert_eq!(learned.claimed.deadlines.len(), MAX_CLAIMED);
+        assert_eq!(learned.claimed.soonest.len(), MAX_CLAIMED);
     }
 
     #[test]
@@ -1669,7 +1700,7 @@ mod tests {
         let now = Instant::now();
         let mut learned = Learned::default();
         for index in 0..=MAX_RETIRED as u32 {
-            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            let address = numbered(index);
             learned.record(Placement::Tunnel, address);
             learned.seen(address, now);
             if index < MAX_RETIRED as u32 {
@@ -1853,7 +1884,7 @@ mod tests {
             "169.254.1.1",
             "fe80::1",
             "224.0.0.1",
-            "::ffff:1.2.3.4",
+            "::ffff:192.0.2.4",
         ] {
             assert_eq!(
                 map.place(DomainExit::Tunnel, ip(address), &split, &dual),
@@ -1962,7 +1993,7 @@ mod tests {
         learned.record(Placement::Held, ip("2001:db8::1"));
         assert_eq!(learned.protected().count(), 2);
         for index in 0..(MAX_LEARNED - 2) as u32 {
-            learned.record(Placement::Direct, IpAddr::V4((0x0b00_0000 + index).into()));
+            learned.record(Placement::Direct, numbered(index));
         }
         assert_eq!(learned.len(), MAX_LEARNED);
         assert_eq!(

@@ -24,14 +24,14 @@ use mastervpn_core::{
         lookup::{LookupRoutes, LookupTarget, MAX_RESOLVERS},
         message::{
             Answer, AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, TYPE_A,
-            TYPE_AAAA, address_reply, inspect_answer, parse_query, reply_with, without_records,
+            TYPE_AAAA, TYPE_HTTPS, TYPE_SVCB, address_reply, inspect_answer, parse_query,
+            reply_with, without_records, without_strays,
         },
     },
     policy::is_local_address,
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    borrow::Cow,
     collections::{BTreeSet, HashMap},
     future::Future,
     io,
@@ -411,7 +411,10 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
         // Its own servers or nobody: no other resolver learns the name.
         let upstreams = directly(servers.iter().map(|server| (*server, index)));
         let reply = ask(shared, &upstreams, &AtomicUsize::new(0), None, message, tcp).await;
-        return Some(reply.unwrap_or_else(|| reply_with(&query, message, RCODE_SERVFAIL)));
+        return Some(match reply {
+            Some(reply) => settle(shared, &query, message, reply, None, DomainExit::Direct).await,
+            None => reply_with(&query, message, RCODE_SERVFAIL),
+        });
     }
     let lookup = state.lookup_for(asked.as_deref()).await;
     if lookup.target == LookupTarget::Blocked {
@@ -421,16 +424,12 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
     let Some((mut answered_by, mut reply)) = relay(shared, lookup, message, tcp).await else {
         return Some(reply_with(&query, message, RCODE_SERVFAIL));
     };
-    // An answer from outside the tunnel that leads into it is placed in the
-    // tunnel. Where the traffic chose the resolver it is also asked again
-    // through the tunnel, so its addresses suit that exit; a resolver the map
-    // names stays the only one that learns the name.
-    let crossed = if answered_by == DomainExit::Direct {
-        leads_into_tunnel(state, &query, &reply)
-    } else {
-        None
-    };
-    if crossed.is_some() && lookup.chosen == Chosen::Traffic {
+    // An answer that leads into the tunnel is placed there, whoever gave it.
+    // One from outside is also asked again through the tunnel where the
+    // traffic chose the resolver, so its addresses suit that exit; a resolver
+    // the map names stays the only one that learns the name.
+    let crossed = leads_into_tunnel(state, &query, &reply, answered_by);
+    if crossed.is_some() && answered_by == DomainExit::Direct && lookup.chosen == Chosen::Traffic {
         let tunnel = Lookup {
             target: LookupTarget::Tunnel,
             ..lookup
@@ -451,41 +450,104 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
         }
     }
     let ruled = name.as_deref().and_then(|name| state.ruling(name));
-    Some(match crossed.or(ruled) {
-        Some(ruling) => place(shared, &query, message, &reply, ruling, answered_by).await,
-        None => revive(shared, &query, message, reply).await,
-    })
+    let ruling = strictest([ruled, crossed]);
+    Some(settle(shared, &query, message, reply, ruling, answered_by).await)
 }
 
-/// The tunnel ruling a direct answer leads into, if any: its CNAME chain
-/// reaches a name placed through the tunnel, or one of its addresses lies in
-/// a network wired to the tunnel by hand (networks win over names, so its
-/// traffic would use the tunnel). A pushed domain alone keeps its local-only
-/// ruling.
-fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> Option<Ruling> {
+/// The ruling that keeps the most in the tunnel.
+fn strictest(rulings: impl IntoIterator<Item = Option<Ruling>>) -> Option<Ruling> {
+    rulings
+        .into_iter()
+        .flatten()
+        .max_by_key(|ruling| (ruling.exit == DomainExit::Tunnel, !ruling.local_only))
+}
+
+/// The tunnel ruling an answer leads into, if any: that of a name it gives
+/// the same addresses (see [`tunneled_names`]), or for one from outside the
+/// tunnel, that of an address in a network wired to the tunnel by hand
+/// (networks win over names, so its traffic would use the tunnel).
+fn leads_into_tunnel(
+    state: &DomainState,
+    query: &Query,
+    reply: &[u8],
+    answered_by: DomainExit,
+) -> Option<Ruling> {
     let answer = inspect_answer(query, reply).ok()?;
-    let wired = answer.addresses.iter().any(|found| {
-        state
-            .rules()
-            .fixed()
-            .iter()
-            .any(|network| network.contains(&found.address))
-            && state
-                .routes()
-                .destinations()
+    let wired = answered_by == DomainExit::Direct
+        && answer.addresses.iter().any(|found| {
+            state
+                .rules()
+                .fixed()
                 .iter()
-                .any(|route| route.contains(&found.address))
-    });
-    let tunneled: Vec<Ruling> = answer
-        .aliases
-        .iter()
-        .filter_map(|alias| state.ruling(alias))
-        .filter(|ruling| ruling.exit == DomainExit::Tunnel)
-        .collect();
-    if wired || tunneled.iter().any(|ruling| !ruling.local_only) {
-        Some(DomainExit::Tunnel.into())
-    } else {
-        tunneled.first().copied()
+                .any(|network| network.contains(&found.address))
+                && state
+                    .routes()
+                    .destinations()
+                    .iter()
+                    .any(|route| route.contains(&found.address))
+        });
+    let wired = wired.then(|| DomainExit::Tunnel.into());
+    strictest([wired, tunneled_names(state, &answer)])
+}
+
+/// The strictest tunnel ruling among the names `answer` gives its addresses
+/// besides the question's: those of its CNAME chain, and any other whose
+/// records it holds. A cache may answer such a name from this very answer, so
+/// the forwarder would not be asked for it. A pushed domain alone keeps its
+/// local-only ruling.
+fn tunneled_names(state: &DomainState, answer: &Answer) -> Option<Ruling> {
+    let strays = answer.strays.iter().filter(|stray| stray.same_address);
+    strictest(
+        answer
+            .aliases
+            .iter()
+            .chain(strays.map(|stray| &stray.name))
+            .map(|name| state.ruling(name).filter(tunneled)),
+    )
+}
+
+fn tunneled(ruling: &Ruling) -> bool {
+    ruling.exit == DomainExit::Tunnel
+}
+
+/// Places what `reply` holds, then returns what may be relayed of it.
+/// `message` is the client's query, `ruled` the ruling known so far, and
+/// `answered_by` the exit whose DNS servers gave `reply`.
+async fn settle<H: Host>(
+    shared: &Shared<H>,
+    query: &Query,
+    message: &[u8],
+    mut reply: Vec<u8>,
+    ruled: Option<Ruling>,
+    answered_by: DomainExit,
+) -> Vec<u8> {
+    let servfail = || reply_with(query, message, RCODE_SERVFAIL);
+    let state = &shared.context.state;
+    let Ok(mut answer) = inspect_answer(query, &reply) else {
+        // Where it leads cannot be told; one without answers leads nowhere.
+        let empty = reply.get(6..8) == Some(&[0, 0]);
+        return if ruled.is_none() && empty {
+            reply
+        } else {
+            servfail()
+        };
+    };
+    let ruling = strictest([ruled, tunneled_names(state, &answer)]);
+    // The client asks for a tunnel-ruled name itself, or its addresses would
+    // not be placed. A cached DNAME would lead names there unseen.
+    let unasked = |name: &str| state.ruling(name).as_ref().is_some_and(tunneled);
+    if answer.renames || answer.strays.iter().any(|stray| unasked(&stray.name)) {
+        let Ok(clean) = without_strays(query, &reply, &answer) else {
+            return servfail();
+        };
+        let Ok(inspected) = inspect_answer(query, &clean) else {
+            return servfail();
+        };
+        (answer, reply) = (inspected, clean);
+    }
+    match ruling {
+        Some(ruling) => place(shared, query, message, reply, answer, ruling, answered_by).await,
+        None => revive(shared, query, message, reply, &answer).await,
     }
 }
 
@@ -496,10 +558,11 @@ fn alias_deadline(answer: &Answer) -> std::time::Instant {
 }
 
 /// `answer` as if its addresses were the queried name's own, for when its
-/// CNAME targets cannot be remembered: the client learns none of them, so it
-/// never asks for one. Only address queries have such a form.
+/// CNAME targets must not be relayed: the client learns none of them, so it
+/// never asks for one. Only address queries have such a form; a service query
+/// gets none of its optional records.
 fn without_aliases(query: &Query, message: &[u8], answer: &Answer) -> Option<Vec<u8>> {
-    if !matches!(query.qtype, TYPE_A | TYPE_AAAA) {
+    if !matches!(query.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) {
         return None;
     }
     if answer.truncated {
@@ -543,7 +606,7 @@ pub(crate) struct Decision {
     pub retire: Vec<IpAddr>,
     /// Addresses of a tunnel-ruled name that need no route, to keep from
     /// direct rules (see [`Learned::claim`]).
-    pub claim: Vec<IpAddr>,
+    pub claim: BTreeSet<IpAddr>,
     /// Answer records to remove from the relayed answer.
     pub withheld: BTreeSet<usize>,
     /// Fail the query: a tunnel-ruled address could not be placed.
@@ -601,8 +664,15 @@ pub(crate) fn decide(
         if tunneled
             && placement == Placement::Unchanged
             && place(DomainExit::Direct) == Placement::Direct
+            && !decision.claim.contains(&found.address)
         {
-            decision.claim.push(found.address);
+            // Nor can one answer fill the claims: the client does not learn
+            // an address that is not claimed.
+            if decision.claim.len() == MAX_NEW_PER_ANSWER {
+                decision.withheld.insert(found.record);
+                continue;
+            }
+            decision.claim.insert(found.address);
         }
         let admission = if reclaimed {
             Admission::New
@@ -675,41 +745,57 @@ pub(crate) fn decide(
     decision
 }
 
+/// Whether an answer's CNAME chain passes a name that goes direct. A cache
+/// that knew the chain would ask for that name instead, or have its addresses
+/// already, and the tunnel-ruled name that led to it would go direct too.
+fn leads_to_direct(state: &DomainState, answer: &Answer) -> bool {
+    answer.aliases.iter().any(|alias| {
+        state
+            .ruling(alias)
+            .is_some_and(|ruling| ruling.exit == DomainExit::Direct)
+    })
+}
+
 /// Places a ruled answer's addresses, then returns what may be relayed.
 /// `message` is the client's query; `answered_by` the exit whose DNS
-/// servers gave `reply`.
+/// servers gave `reply`, which reads as `answer`.
 async fn place<H: Host>(
     shared: &Shared<H>,
     query: &Query,
     message: &[u8],
-    reply: &[u8],
+    mut reply: Vec<u8>,
+    mut answer: Answer,
     ruling: Ruling,
     answered_by: DomainExit,
 ) -> Vec<u8> {
     let servfail = || reply_with(query, message, RCODE_SERVFAIL);
-    let Ok(mut answer) = inspect_answer(query, reply) else {
-        return servfail();
-    };
-    let mut reply = Cow::Borrowed(reply);
     let state = &shared.context.state;
     // A resolver that still caches this name's CNAME asks for the target by
-    // name next time. A tunnel-ruled target that cannot be remembered would
-    // then go direct, so the client does not learn it, or the query fails.
-    if let Some(exit) = alias_exit(ruling.exit, answered_by)
-        && !state.remember(
-            Ruling { exit, ..ruling },
-            &answer.aliases,
-            alias_deadline(&answer),
-        )
-        && exit == DomainExit::Tunnel
-    {
+    // name next time. A target of a tunnel-ruled name that goes direct, or
+    // that cannot be remembered, would then leave the tunnel, so the client
+    // does not learn it, or the query fails.
+    let remember = |exit| {
+        let ruling = Ruling { exit, ..ruling };
+        state.remember(ruling, &answer.aliases, alias_deadline(&answer))
+    };
+    let relayable = match alias_exit(ruling.exit, answered_by) {
+        Some(DomainExit::Tunnel) => {
+            !leads_to_direct(state, &answer) && remember(DomainExit::Tunnel)
+        }
+        Some(DomainExit::Direct) => {
+            remember(DomainExit::Direct);
+            true
+        }
+        None => true,
+    };
+    if !relayable {
         let Some(plain) = without_aliases(query, message, &answer) else {
             return servfail();
         };
         let Ok(inspected) = inspect_answer(query, &plain) else {
             return servfail();
         };
-        (answer, reply) = (inspected, Cow::Owned(plain));
+        (answer, reply) = (inspected, plain);
     }
     finish(
         shared,
@@ -731,14 +817,12 @@ async fn revive<H: Host>(
     query: &Query,
     message: &[u8],
     reply: Vec<u8>,
+    answer: &Answer,
 ) -> Vec<u8> {
     let state = &shared.context.state;
     if !state.has_retired() {
         return reply;
     }
-    let Ok(answer) = inspect_answer(query, &reply) else {
-        return reply;
-    };
     let retired: Vec<AnswerAddress> = {
         let learned = state.lock_unsettled().await;
         answer
@@ -752,7 +836,7 @@ async fn revive<H: Host>(
         return reply;
     }
     let ruling = DomainExit::Tunnel.into();
-    finish(shared, query, message, &reply, ruling, &answer, &retired).await
+    finish(shared, query, message, &reply, ruling, answer, &retired).await
 }
 
 /// Places `addresses` of `answer` under `ruling`, then returns what may be
@@ -1467,6 +1551,12 @@ mod tests {
     use mastervpn_core::policy::RoutePlan;
     use std::sync::atomic::AtomicBool;
 
+    /// One of many distinct addresses.
+    fn numbered(index: u32) -> IpAddr {
+        let first = u128::from("2001:db8:1::".parse::<std::net::Ipv6Addr>().unwrap());
+        IpAddr::V6((first + u128::from(index)).into())
+    }
+
     /// `fixed`: networks wired by hand; `destinations`: what the map tunnels.
     fn state(
         tunnel: &[&str],
@@ -1711,7 +1801,7 @@ mod tests {
         // it there. A pushed domain claims nothing.
         let learned = &mut Learned::default();
         let claimed = decide(learned, tunnel);
-        assert_eq!(claimed.claim, [shared, uncarried]);
+        assert_eq!(claimed.claim, BTreeSet::from([shared, uncarried]));
         assert!(claimed.new.is_empty() && claimed.withheld.is_empty());
         assert_eq!(decide(learned, pushed), Decision::default());
         let direct: Ruling = DomainExit::Direct.into();
@@ -1735,7 +1825,7 @@ mod tests {
         );
         let mut learned = Learned::default();
         for index in 0..MAX_LEARNED as u32 {
-            learned.record(Placement::Tunnel, IpAddr::V4((0x0b00_0000 + index).into()));
+            learned.record(Placement::Tunnel, numbered(index));
         }
         let answer = found(&[("203.0.113.5", 0)]);
         assert!(
@@ -2168,12 +2258,12 @@ mod tests {
         let start = std::time::Instant::now();
         let mut learned = Learned::default();
         for index in 0..MAX_LEARNED as u32 {
-            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            let address = numbered(index);
             learned.record(Placement::Direct, address);
             learned.seen(address, start + Duration::from_secs(u64::from(index)));
         }
         let answer = found(&[("203.0.113.5", 0)]);
-        let oldest = ip("11.0.0.0");
+        let oldest = ip("2001:db8:1::");
         let decision = decide(
             &state,
             &learned,
@@ -2194,7 +2284,7 @@ mod tests {
             &[],
             |address| address == oldest,
         );
-        assert_eq!(decision.evict, [ip("11.0.0.1")]);
+        assert_eq!(decision.evict, [ip("2001:db8:1::1")]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2532,9 +2622,15 @@ mod tests {
     /// A query for `name`'s A record and a reply carrying `records`
     /// (owner, type, rdata).
     fn exchange(name: &str, records: &[(&str, u16, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+        exchange_of(TYPE_A, name, records)
+    }
+
+    /// The same for its records of type `qtype`.
+    fn exchange_of(qtype: u16, name: &str, records: &[(&str, u16, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         query.extend(wire_name(name));
-        query.extend_from_slice(&[0, 1, 0, 1]);
+        query.extend_from_slice(&qtype.to_be_bytes());
+        query.extend_from_slice(&[0, 1]);
         let mut reply = query.clone();
         reply[2] = 0x81;
         reply[3] = 0x80;
@@ -2561,7 +2657,8 @@ mod tests {
         let a = |address: [u8; 4]| address.to_vec();
         let crosses = |records: &[(&str, u16, Vec<u8>)]| {
             let (query, reply) = exchange("www.other.org", records);
-            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply).is_some()
+            let query = parse_query(&query).unwrap();
+            leads_into_tunnel(&state, &query, &reply, DomainExit::Direct).is_some()
         };
         // A CNAME chain into a tunnel-ruled name.
         assert!(crosses(&[
@@ -2631,6 +2728,23 @@ mod tests {
         );
         assert_eq!(direct.new.len(), MAX_NEW_PER_ANSWER);
         assert!(direct.withheld.is_empty() && !direct.fail);
+
+        // Nor does one fill the claims. An address named twice counts once,
+        // and what is not claimed is withheld.
+        let full = state(&["example.com"], &[], &[], &["0.0.0.0/0"], false);
+        let twice: Vec<AnswerAddress> = answer.iter().chain(&answer).copied().collect();
+        let claimed = decide(
+            &full,
+            &Learned::default(),
+            DomainExit::Tunnel.into(),
+            &twice,
+            &[],
+            |_| false,
+        );
+        let first = answer[..MAX_NEW_PER_ANSWER].iter();
+        assert_eq!(claimed.claim, first.map(|found| found.address).collect());
+        assert_eq!(claimed.withheld, tunnel.withheld);
+        assert!(claimed.new.is_empty() && !claimed.fail);
     }
 
     #[tokio::test]
@@ -2705,7 +2819,8 @@ mod tests {
                     (alias, 1, a([198, 51, 100, 7])),
                 ],
             );
-            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply)
+            let query = parse_query(&query).unwrap();
+            leads_into_tunnel(&state, &query, &reply, DomainExit::Direct)
         };
         assert_eq!(crossing("edge.corp.example"), Some(local_only));
         assert_eq!(
@@ -2772,56 +2887,87 @@ mod tests {
     /// is asked through the tunnel, `home` around it. Everything else is
     /// direct. The installer runs until the test ends.
     async fn wired(fallback: Option<&str>, destinations: &[&str]) -> Arc<Shared<Servers>> {
+        session(
+            LookupPolicy::from_choice(&choice(
+                true,
+                &[
+                    ("home", "tunneled.example"),
+                    ("office", "direct.example"),
+                    ("blocked", "blocked.example"),
+                    ("network", "printer.example"),
+                ],
+                fallback,
+            ))
+            .unwrap(),
+            &["tunneled.example", "blocked.example"],
+            &["direct.example", "follows.example"],
+            destinations,
+            &["10.8.0.2/32"],
+        )
+    }
+
+    fn choice(
+        split: bool,
+        wires: &[(&str, &str)],
+        fallback: Option<&str>,
+    ) -> mastervpn_core::model::DnsChoice {
         use mastervpn_core::model::{DnsAssignment, DnsChoice, DnsResolver};
         let resolver = |id: &str, address: &str, exit| DnsResolver {
             id: id.into(),
             addresses: vec![address.into()],
             exit,
         };
-        let wire = |resolver: &str, name: &str| DnsAssignment {
-            resolver: resolver.into(),
-            patterns: vec![name.into()],
-        };
-        let lookup = LookupPolicy::from_choice(&DnsChoice {
-            split: true,
+        let mut assignments: Vec<DnsAssignment> = Vec::new();
+        for (resolver, name) in wires {
+            match assignments
+                .iter_mut()
+                .find(|wire| wire.resolver == *resolver)
+            {
+                Some(wire) => wire.patterns.push(name.to_string()),
+                None => assignments.push(DnsAssignment {
+                    resolver: resolver.to_string(),
+                    patterns: vec![name.to_string()],
+                }),
+            }
+        }
+        DnsChoice {
+            split,
             resolvers: vec![
                 resolver("office", OFFICE_DNS, DomainExit::Tunnel),
                 resolver("home", HOME_DNS, DomainExit::Direct),
             ],
-            assignments: vec![
-                wire("home", "tunneled.example"),
-                wire("office", "direct.example"),
-                wire("blocked", "blocked.example"),
-                wire("network", "printer.example"),
-            ],
+            assignments,
             fallback: fallback.map(Into::into),
             ..Default::default()
-        })
-        .unwrap();
+        }
+    }
+
+    /// A session with a running installer. `own`: the tunnel's addresses.
+    fn session(
+        lookup: LookupPolicy,
+        tunnel: &[&str],
+        direct: &[&str],
+        destinations: &[&str],
+        own: &[&str],
+    ) -> Arc<Shared<Servers>> {
         let strings = |values: &[&str]| -> Vec<String> {
             values.iter().map(|value| value.to_string()).collect()
         };
-        let rules = DomainRules::compile(
-            &strings(&["tunneled.example", "blocked.example"]),
-            &strings(&["direct.example", "follows.example"]),
-            &[],
-        )
-        .unwrap();
-        let networks: Vec<_> = destinations
-            .iter()
-            .map(|prefix| prefix.parse().unwrap())
-            .collect();
+        let networks = |values: &[&str]| -> Vec<ipnet::IpNet> {
+            values.iter().map(|value| value.parse().unwrap()).collect()
+        };
+        let rules = DomainRules::compile(&strings(tunnel), &strings(direct), &[]).unwrap();
         let routes = lookup
             .routes
             .route(
-                RoutePlan::from_destinations(&networks).unwrap(),
+                RoutePlan::from_destinations(&networks(destinations)).unwrap(),
                 &[],
                 &[],
                 &[],
                 |_| true,
             )
             .unwrap();
-        let carriable = Carriable::new(&["10.8.0.2/32".parse().unwrap()], None);
+        let carriable = Carriable::new(&networks(own), None);
         let state = DomainState::with_lookup(rules, routes, Some(carriable), lookup);
         state.set_direct_servers(vec![DirectServer {
             address: ip(NETWORK_DNS),
@@ -2860,6 +3006,404 @@ mod tests {
             .map(|address| (ip(address), reply.clone()))
             .collect();
         answer(shared, &query, false).await.unwrap()
+    }
+
+    /// What an answer's chain leads to, in the tests of every resolver.
+    const DIRECT: &str = "direct.example";
+    const TUNNELED: &str = "tunneled.example";
+    const UNRULED: &str = "cdn.example.net";
+    const DNAME: u16 = 39;
+
+    /// Runs `check` for each resolver that can answer, each address family,
+    /// and everything else through the tunnel or direct. Names under `vpn` are
+    /// asked at the VPN's resolver, those under `network` at this network's
+    /// where they go direct, and those under `office`, `home` and `blocked` at
+    /// the resolver wired to them. Returns the cells where it does not hold.
+    async fn cells(check: impl AsyncFn(&Cell) -> bool) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (resolver, split) in [
+            ("vpn", false),
+            ("network", true),
+            ("office", true),
+            ("home", true),
+        ] {
+            for qtype in [TYPE_A, TYPE_AAAA] {
+                for destinations in [&["0.0.0.0/0", "::/0"][..], &["10.8.0.0/24"]] {
+                    let names = [DIRECT, TUNNELED, UNRULED].map(|zone| {
+                        let own = |wire: &str| format!("{wire}.{zone}");
+                        [own("office"), own("home"), own("blocked")]
+                    });
+                    let wires: Vec<(&str, &str)> = names
+                        .iter()
+                        .flat_map(|[office, home, blocked]| {
+                            [
+                                ("office", office.as_str()),
+                                ("home", home.as_str()),
+                                ("blocked", blocked.as_str()),
+                            ]
+                        })
+                        .collect();
+                    let cell = Cell {
+                        shared: session(
+                            LookupPolicy::from_choice(&choice(split, &wires, None)).unwrap(),
+                            &[TUNNELED],
+                            &[DIRECT],
+                            destinations,
+                            &["10.8.0.2/32", "fd00::2/128"],
+                        ),
+                        resolver,
+                        qtype,
+                        full: destinations.len() == 2,
+                    };
+                    if !check(&cell).await {
+                        let family = if qtype == TYPE_A { "A" } else { "AAAA" };
+                        let rest = if cell.full { "tunnel" } else { "direct" };
+                        wrong.push(format!("{resolver}, {family}, everything else {rest}"));
+                    }
+                }
+            }
+        }
+        wrong
+    }
+
+    struct Cell {
+        shared: Arc<Shared<Servers>>,
+        resolver: &'static str,
+        qtype: u16,
+        full: bool,
+    }
+
+    impl Cell {
+        /// A name in `zone` that this cell's resolver answers.
+        fn name(&self, zone: &str) -> String {
+            format!("{}.{zone}", self.resolver)
+        }
+
+        fn address(&self) -> IpAddr {
+            ip(if self.qtype == TYPE_A {
+                "203.0.113.5"
+            } else {
+                "2001:db8::5"
+            })
+        }
+
+        /// The record that gives `owner` the address.
+        fn at<'a>(&self, owner: &'a str) -> (&'a str, u16, Vec<u8>) {
+            let data = match self.address() {
+                IpAddr::V4(address) => address.octets().to_vec(),
+                IpAddr::V6(address) => address.octets().to_vec(),
+            };
+            (owner, self.qtype, data)
+        }
+
+        /// The relayed answer for `name` when every resolver gives `records`.
+        async fn ask(&self, name: &str, records: &[(&str, u16, Vec<u8>)]) -> (Vec<u8>, Answer) {
+            let (query, reply) = exchange_of(self.qtype, name, records);
+            *self.shared.context.host.replies.lock().unwrap() =
+                [VPN_DNS, NETWORK_DNS, OFFICE_DNS, HOME_DNS]
+                    .map(|server| (ip(server), reply.clone()))
+                    .into();
+            let relayed = answer(&self.shared, &query, false).await.unwrap();
+            let read = inspect_answer(&parse_query(&query).unwrap(), &relayed).unwrap();
+            (relayed, read)
+        }
+
+        async fn placement(&self) -> Option<Placement> {
+            let learned = self.shared.context.state.lock().await;
+            learned.placement_of(self.address())
+        }
+
+        /// Whether the address is the tunnel's, and stays so when a direct
+        /// name resolves to it.
+        async fn stays_in_the_tunnel(&self) -> bool {
+            let routed = (!self.full).then_some(Placement::Tunnel);
+            let name = self.name(DIRECT);
+            self.placement().await == routed && {
+                self.ask(&name, &[self.at(&name)]).await;
+                self.placement().await == routed
+            }
+        }
+    }
+
+    /// Whether `relayed` gives its one address.
+    fn gives_one(relayed: &Answer) -> bool {
+        relayed.rcode == 0 && relayed.addresses.len() == 1
+    }
+
+    fn holds(message: &[u8], name: &str) -> bool {
+        let name = wire_name(name);
+        message.windows(name.len()).any(|part| part == name)
+    }
+
+    #[tokio::test]
+    async fn a_direct_names_chain_through_a_tunneled_name_stays_in_the_tunnel() {
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(DIRECT), cell.name(TUNNELED));
+            let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+            gives_one(&cell.ask(&name, &chain).await.1) && cell.stays_in_the_tunnel().await
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Passing it in the middle, between names no rule holds.
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(DIRECT), cell.name(TUNNELED));
+            let chain = [
+                (&*name, 5, wire_name("a.cdn.example.net")),
+                ("a.cdn.example.net", 5, wire_name(&target)),
+                (&*target, 5, wire_name("b.cdn.example.net")),
+                cell.at("b.cdn.example.net"),
+            ];
+            gives_one(&cell.ask(&name, &chain).await.1) && cell.stays_in_the_tunnel().await
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_address_already_direct_is_taken_back_by_such_a_chain() {
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(DIRECT), cell.name(TUNNELED));
+            cell.ask(&name, &[cell.at(&name)]).await;
+            let direct = cell.full.then_some(Placement::Direct);
+            let before = cell.placement().await == direct;
+            let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+            cell.ask(&name, &chain).await;
+            before && cell.placement().await == Some(Placement::Tunnel)
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_tunneled_names_chain_through_a_direct_name_stays_in_the_tunnel() {
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(TUNNELED), cell.name(DIRECT));
+            let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+            gives_one(&cell.ask(&name, &chain).await.1) && cell.stays_in_the_tunnel().await
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_tunneled_names_chain_through_a_direct_name_is_not_relayed() {
+        // A cache that knew it would ask for the direct name next time.
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(TUNNELED), cell.name(DIRECT));
+            let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+            let (relayed, read) = cell.ask(&name, &chain).await;
+            // Without an address the chain alone would do the same.
+            let (bare, empty) = cell.ask(&name, &chain[..1]).await;
+            read.aliases.is_empty()
+                && !holds(&relayed, &target)
+                && !holds(&bare, &target)
+                && empty.rcode == 0
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The same for a name that goes direct only as a CNAME target.
+        let shared = wired(None, &["0.0.0.0/0"]).await;
+        let target = "lb.cloud.example";
+        let ask = async |name: &str, server| {
+            let records = [
+                (name, 5, wire_name(target)),
+                (target, 1, vec![203, 0, 113, 5]),
+            ];
+            ask_with(&shared, name, &[server], &records).await
+        };
+        assert!(holds(&ask("direct.example", OFFICE_DNS).await, target));
+        assert!(!holds(&ask("tunneled.example", HOME_DNS).await, target));
+        let learned = shared.context.state.lock().await;
+        assert!(learned.tunnel().contains(&ip("203.0.113.5")));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_gives_both_names_the_address_keeps_it_in_the_tunnel() {
+        for asked in [DIRECT, TUNNELED] {
+            let wrong = cells(async |cell| {
+                let (direct, tunneled) = (cell.name(DIRECT), cell.name(TUNNELED));
+                let name = cell.name(asked);
+                let records = [cell.at(&direct), cell.at(&tunneled)];
+                gives_one(&cell.ask(&name, &records).await.1) && cell.stays_in_the_tunnel().await
+            })
+            .await;
+            assert!(wrong.is_empty(), "{asked}: {wrong:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_answer_says_of_another_tunneled_name_is_not_relayed() {
+        let wrong = cells(async |cell| {
+            let (name, tunneled) = (cell.name(DIRECT), cell.name(TUNNELED));
+            let other = match cell.address() {
+                IpAddr::V4(_) => vec![203, 0, 113, 6],
+                IpAddr::V6(_) => ip_octets("2001:db8::6"),
+            };
+            let records = [cell.at(&name), (&*tunneled, cell.qtype, other)];
+            let (relayed, read) = cell.ask(&name, &records).await;
+            // Its address is another, so the asked name's still goes direct.
+            let direct = cell.full.then_some(Placement::Direct);
+            gives_one(&read) && !holds(&relayed, &tunneled) && cell.placement().await == direct
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn ip_octets(text: &str) -> Vec<u8> {
+        match ip(text) {
+            IpAddr::V4(address) => address.octets().to_vec(),
+            IpAddr::V6(address) => address.octets().to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dname_into_or_out_of_the_tunnel_keeps_the_address_there() {
+        for (from, to) in [(DIRECT, TUNNELED), (TUNNELED, DIRECT)] {
+            let wrong = cells(async |cell| {
+                let (from, to) = (cell.name(from), cell.name(to));
+                let (name, target) = (format!("www.{from}"), format!("www.{to}"));
+                let records = [
+                    (&*from, DNAME, wire_name(&to)),
+                    (&*name, 5, wire_name(&target)),
+                    cell.at(&target),
+                ];
+                let (relayed, read) = cell.ask(&name, &records).await;
+                gives_one(&read)
+                    && !inspect_answer(
+                        &parse_query(&exchange_of(cell.qtype, &name, &[]).0).unwrap(),
+                        &relayed,
+                    )
+                    .unwrap()
+                    .renames
+                    && cell.stays_in_the_tunnel().await
+            })
+            .await;
+            assert!(wrong.is_empty(), "{from}: {wrong:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chain_through_a_name_without_a_rule_keeps_the_exit_of_the_ruled_one() {
+        // Direct stays direct: nothing in the answer is the tunnel's.
+        let wrong = cells(async |cell| {
+            let name = cell.name(DIRECT);
+            let chain = [(&*name, 5, wire_name(UNRULED)), cell.at(UNRULED)];
+            let relayed = cell.ask(&name, &chain).await.1;
+            let direct = cell.full.then_some(Placement::Direct);
+            relayed.aliases == [UNRULED] && cell.placement().await == direct
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let wrong = cells(async |cell| {
+            let name = cell.name(TUNNELED);
+            let chain = [(&*name, 5, wire_name(UNRULED)), cell.at(UNRULED)];
+            let relayed = cell.ask(&name, &chain).await.1;
+            relayed.aliases == [UNRULED] && cell.stays_in_the_tunnel().await
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_unruled_names_chain_into_the_tunnel_is_placed_there() {
+        let wrong = cells(async |cell| {
+            let (name, target) = (cell.name(UNRULED), cell.name(TUNNELED));
+            let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+            gives_one(&cell.ask(&name, &chain).await.1) && cell.stays_in_the_tunnel().await
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_name_teaches_no_address_whatever_its_chain() {
+        let wrong = cells(async |cell| {
+            let blocked = |zone: &str| format!("blocked.{zone}");
+            for (from, to) in [(DIRECT, TUNNELED), (TUNNELED, DIRECT)] {
+                let (name, target) = (blocked(from), blocked(to));
+                let chain = [(&*name, 5, wire_name(&target)), cell.at(&target)];
+                let relayed = cell.ask(&name, &chain).await.1;
+                if relayed.rcode != RCODE_NXDOMAIN || cell.placement().await.is_some() {
+                    return false;
+                }
+            }
+            cell.shared.context.host.asked().is_empty()
+        })
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn another_vpns_answer_leading_into_the_tunnel_is_placed_there() {
+        use crate::other_vpns::{OtherVpn, OtherVpns, Reachable};
+        let shared = wired(None, &["10.8.0.0/24"]).await;
+        let others = OtherVpns::new(vec!["wg0".into()]).unwrap();
+        let server = "198.51.100.53";
+        others.pin(vec![OtherVpn {
+            index: 7,
+            luid: 0,
+            guid: String::new(),
+            untrusted: false,
+            generation: None,
+            interface: "wg0".into(),
+            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            reachable: Some(Reachable {
+                networks: vec!["198.51.100.0/24".parse().unwrap()],
+                resolvers: vec![ip(server)],
+            }),
+            domains: vec!["office.example".into()],
+        }]);
+        shared.context.state.set_other_vpns(others);
+        let name = "www.office.example";
+        let records = [
+            (name, 5, wire_name("tunneled.example")),
+            ("tunneled.example", 1, vec![203, 0, 113, 5]),
+        ];
+        ask_with(&shared, name, &[server, VPN_DNS], &records).await;
+        let host = &shared.context.host;
+        assert_eq!(host.asked(), [(ip(server), true)]);
+        assert_eq!(
+            host.applied.lock().unwrap()[0].add,
+            [(ip("203.0.113.5"), Placement::Tunnel)]
+        );
+    }
+
+    #[test]
+    fn the_strictest_ruling_decides() {
+        let (tunnel, direct): (Ruling, Ruling) =
+            (DomainExit::Tunnel.into(), DomainExit::Direct.into());
+        let pushed = Ruling {
+            local_only: true,
+            ..tunnel
+        };
+        for (one, other, expected) in [
+            (Some(tunnel), Some(pushed), Some(tunnel)),
+            (Some(direct), Some(pushed), Some(pushed)),
+            (Some(direct), Some(tunnel), Some(tunnel)),
+            (Some(direct), None, Some(direct)),
+            (None, None, None),
+        ] {
+            assert_eq!(strictest([one, other]), expected);
+            assert_eq!(strictest([other, one]), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_relayed_only_without_records() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let name = "www.other.org";
+        let short = [(name, 1, vec![203, 0, 113])];
+        let reply = ask_with(&shared, name, &[NETWORK_DNS], &short).await;
+        assert_eq!(rcode(&reply), RCODE_SERVFAIL);
+        // A server that knows no EDNS refuses with the header alone.
+        let refusal = vec![0x12, 0x34, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0];
+        let host = &shared.context.host;
+        host.replies
+            .lock()
+            .unwrap()
+            .insert(ip(NETWORK_DNS), refusal.clone());
+        let query = exchange(name, &[]).0;
+        assert_eq!(answer(&shared, &query, false).await.unwrap(), refusal);
     }
 
     fn rcode(reply: &[u8]) -> u8 {
@@ -3081,7 +3625,7 @@ mod tests {
         let plain = without_aliases(&query, &[], &answer).unwrap();
         assert!(inspect_answer(&query, &plain).unwrap().truncated);
         let mut service = query.clone();
-        service.qtype = 65;
+        service.qtype = 16;
         assert!(without_aliases(&service, &[], &answer).is_none());
     }
 
@@ -3289,7 +3833,7 @@ mod tests {
     async fn fill(state: &DomainState, deadline: std::time::Instant) {
         let mut learned = state.lock_unsettled().await;
         for index in 0..MAX_LEARNED as u32 {
-            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            let address = numbered(index);
             learned.record(Placement::Tunnel, address);
             learned.seen(address, deadline + Duration::from_millis(u64::from(index)));
         }
@@ -3326,7 +3870,7 @@ mod tests {
         sweep(&state, &installs, now).await;
         assert!(installs.pending().open.is_none());
 
-        let oldest = ip("11.0.0.0");
+        let oldest = ip("2001:db8:1::");
         let ruling: Ruling = DomainExit::Tunnel.into();
         let admitted = admit(&state, &installs, &[], ruling, &answer, soon)
             .await
@@ -3350,7 +3894,7 @@ mod tests {
 
         // Named again, by any rule, it is routed again; here its removal had
         // not run yet, so that is cancelled instead.
-        let again = found(&[("11.0.0.0", 0)]);
+        let again = found(&[("2001:db8:1::", 0)]);
         admit(&state, &installs, &[], ruling, &again, soon)
             .await
             .unwrap();
@@ -3358,7 +3902,7 @@ mod tests {
         assert!(learned.tunnel().contains(&oldest));
         assert_eq!(
             installs.pending().open.as_ref().unwrap().work.retire,
-            [ip("11.0.0.1")]
+            [ip("2001:db8:1::1")]
         );
     }
 
