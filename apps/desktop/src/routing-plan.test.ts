@@ -26,6 +26,7 @@ import {
   groupLabel,
   groupSize,
   loadApplied,
+  offersMap,
   loadMap,
   lookedUpThroughTunnel,
   moveRule,
@@ -1836,6 +1837,60 @@ describe("apps set apart", () => {
       destinations: null,
       domains: null,
       unsupported: "appRules",
+    });
+  });
+
+  describe("on a phone", () => {
+    const onPhone = (map: RoutingMap, features = ALL_FEATURES) =>
+      connectRouting(map, record("work", "Work"), features, true);
+    const alone = withApps({ fallback: DIRECT, rules: [] }, [browser]);
+    const own = { destinations: null, domains: null };
+
+    it("are named, as its system goes by them", () => {
+      expect(onPhone(full)).toEqual({ ...sent(full), apps: [browser.id] });
+      expect(sent(full)).not.toHaveProperty("apps");
+      const applied = { session: "session", ...onPhone(full)! };
+      storeApplied(applied);
+      expect(loadApplied()).toEqual(applied);
+      const other = withApps(full, [{ ...browser, id: "org.example.other" }]);
+      expect(sameRouting(applied, onPhone(other)!)).toBe(false);
+    });
+
+    it("alone take the whole VPN, without a destination", () => {
+      const routing = onPhone(alone);
+      expect(routing).toEqual({
+        ...own,
+        appRules: "tunnelOnly",
+        apps: [browser.id],
+      });
+      expect(offersMap(routing)).toBe(true);
+      expect(checkMap(alone, [record("work", "Work")], {}, true)).toMatchObject(
+        { valid: true, issues: [] },
+      );
+      // Elsewhere nothing would be wired to the tunnel.
+      expect(sent(alone)).toBeNull();
+      expect(checkMap(alone, [record("work", "Work")]).valid).toBe(false);
+    });
+
+    it("leave no destination for everything else", () => {
+      expect(onPhone(split)).toEqual(own);
+      expect(offersMap(onPhone(split))).toBe(false);
+      const { issues, valid } = checkMap(
+        split,
+        [record("work", "Work")],
+        {},
+        true,
+      );
+      expect(valid).toBe(false);
+      expect(issues).toContainEqual({
+        target: "lab",
+        message: "Only the apps use the VPN. Wire this to Direct.",
+        blocking: true,
+      });
+    });
+
+    it("need a system that can tell them apart", () => {
+      expect(onPhone(alone, [])).toEqual({ ...own, unsupported: "appRules" });
     });
   });
 

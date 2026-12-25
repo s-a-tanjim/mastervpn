@@ -78,6 +78,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     allow_lan: false,
                     other_vpns: Vec::new(),
                     app_rules: None,
+                    apps: Vec::new(),
                     domains,
                 },
             ))?;

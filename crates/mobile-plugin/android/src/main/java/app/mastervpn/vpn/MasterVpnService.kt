@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
@@ -84,8 +85,24 @@ class MasterVpnService : VpnService() {
                 },
             )
         }
+        plan.apps?.let { apps ->
+            setApart(
+                apps,
+                allow = { isInstalled { builder.addAllowedApplication(it) } },
+                disallow = { isInstalled { builder.addDisallowedApplication(it) } },
+            )
+        }
         return builder.establish()?.detachFd()
     }
+
+    /** Whether the builder knew the package that [add] names. */
+    private fun isInstalled(add: () -> Unit): Boolean =
+        try {
+            add()
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
 
     private fun openApp(): PendingIntent? =
         packageManager.getLaunchIntentForPackage(packageName)?.let {

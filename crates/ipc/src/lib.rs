@@ -18,7 +18,7 @@ use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 36;
+pub const PROTOCOL_VERSION: u16 = 37;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -77,6 +77,11 @@ pub enum Command {
         /// apps, and where they run, is the controller's to find out.
         #[serde(default)]
         app_rules: Option<AppMode>,
+        /// The packages `app_rules` is about, for the controller inside the
+        /// Android app. A desktop's refuses them: it takes no app from a
+        /// caller.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        apps: Vec<String>,
         /// Hostname rules, bound to this request's profile revision.
         #[serde(default)]
         domains: Option<DomainSelection>,

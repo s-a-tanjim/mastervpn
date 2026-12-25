@@ -529,6 +529,10 @@ pub struct WireGuardConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     /// Only with `destinations` from the same routing map.
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,

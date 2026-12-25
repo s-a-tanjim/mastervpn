@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { AppWindow, X } from "lucide-react";
 import { backend, errorMessage } from "../bridge";
+import { usePhone } from "../platform";
 import type { AppMode, InstalledApp } from "../bindings/models";
 import {
   MAX_APPS,
@@ -144,6 +145,8 @@ export function AppsNode({
   onToggle: () => void;
   onMap: (map: RoutingMap) => void;
 }) {
+  // A phone's system knows its apps: they need no start from here.
+  const starts = !usePhone();
   const installed = useInstalledApps();
   const [question, setQuestion] = useState("");
   const [error, setError] = useState("");
@@ -152,7 +155,7 @@ export function AppsNode({
   const known = new Map(installed?.map((app) => [app.id, app]));
   const mode = appMode(saved ?? map);
   const ready = new Set(
-    supported && saved && appMode(map) === mode
+    starts && supported && saved && appMode(map) === mode
       ? saved.apps?.map(({ id }) => id)
       : [],
   );
@@ -182,8 +185,8 @@ export function AppsNode({
   };
   const names = apps.map(({ id, name }) => known.get(id)?.name ?? name);
   const tags = [
-    ...(supported && native ? ["Open from MasterVPN"] : []),
-    ...(supported && open ? ["DNS follows the map"] : []),
+    ...(starts && supported && native ? ["Open from MasterVPN"] : []),
+    ...(starts && supported && open ? ["DNS follows the map"] : []),
   ];
   const restart = outside.length > 0 && !open;
 
@@ -236,14 +239,14 @@ export function AppsNode({
                 const restart = outside.includes(app.id);
                 return (
                   <div key={app.id} className="routing-app">
-                    <AppIcon id={app.id} />
+                    {starts && <AppIcon id={app.id} />}
                     <AppText name={name}>
                       {packaged && <Tag>{packaged}</Tag>}
                       {missing && <Tag danger>Not installed</Tag>}
                       {refusal && <Tag danger>{REFUSED[refusal]}</Tag>}
                       {restart && <Tag danger>Restart needed</Tag>}
                     </AppText>
-                    {supported && !refusal && (
+                    {starts && supported && !refusal && (
                       <Button
                         variant="outline"
                         size="xs"
@@ -318,7 +321,7 @@ export function AppsNode({
                     disabled={app.refusal !== null}
                     onClick={() => add(app)}
                   >
-                    <AppIcon id={app.id} />
+                    {starts && <AppIcon id={app.id} />}
                     <AppText name={app.name}>
                       {PACKAGED[app.kind] && <Tag>{PACKAGED[app.kind]!}</Tag>}
                       {app.refusal && <Tag>{REFUSED[app.refusal]}</Tag>}

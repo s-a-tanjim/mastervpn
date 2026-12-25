@@ -76,6 +76,8 @@ pub enum FailureCode {
     /// A VPN the request keeps reachable takes too many networks, or too
     /// much of the Internet.
     OtherVpnTooWide,
+    /// None of the apps that alone would use the VPN is installed.
+    AppsMissing,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,

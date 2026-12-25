@@ -83,11 +83,21 @@ fn take_exception(env: &mut JNIEnv) -> Option<String> {
 }
 
 /// `None` for Java's null.
-pub(super) fn text(env: &mut JNIEnv, object: JObject) -> jni::errors::Result<Option<String>> {
+fn text(env: &mut JNIEnv, object: JObject) -> jni::errors::Result<Option<String>> {
     if object.is_null() {
         return Ok(None);
     }
     let text = JString::from(object);
     let text = env.get_string(&text)?;
     Ok(Some(text.into()))
+}
+
+/// What a Kotlin method without arguments says, `None` for null.
+pub(super) fn text_of(method: &str) -> Result<Option<String>, BridgeError> {
+    call(|env, class| {
+        let words = env
+            .call_static_method(class, method, "()Ljava/lang/String;", &[])?
+            .l()?;
+        text(env, words)
+    })
 }

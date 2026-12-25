@@ -73,6 +73,10 @@ impl TunnelHost for IosHost {
         true
     }
 
+    fn sets_apps_apart(&self) -> bool {
+        false
+    }
+
     /// As `planTunnel` in `TunnelPlan.swift` decides.
     fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
         settings.carries_ipv6() || settings.blocks_ipv6()

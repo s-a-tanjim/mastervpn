@@ -43,6 +43,23 @@ pub fn has_activity() -> bool {
     .unwrap_or(false)
 }
 
+/// An app that the user can start.
+#[derive(serde::Deserialize)]
+pub struct LauncherApp {
+    /// Its package.
+    pub id: String,
+    /// What its author calls it.
+    pub name: String,
+}
+
+/// All that the launcher shows but this app. It takes a while: Android reads
+/// each name from the app's own package.
+pub fn launcher_apps() -> Result<Vec<LauncherApp>, BridgeError> {
+    let apps = bridge::text_of("launcherApps")?;
+    apps.and_then(|apps| serde_json::from_str(&apps).ok())
+        .ok_or(BridgeError::Refused)
+}
+
 /// Opens an `https` address in the browser; Kotlin refuses any other.
 pub fn open_in_browser(url: &str) -> Result<(), BridgeError> {
     let opened = bridge::call(|env, class| {

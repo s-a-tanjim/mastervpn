@@ -19,7 +19,7 @@ import { errorMessage } from "./bridge";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { settingsList } from "./ProfileEditor";
 import { RoutingMapReview } from "./RoutingMapReview";
-import type { ConnectRouting } from "./routing-plan";
+import { offersMap, type ConnectRouting } from "./routing-plan";
 import {
   LAN_ACCESS_DESCRIPTION,
   LAN_ACCESS_TITLE,
@@ -58,7 +58,8 @@ export function WireGuardConnect({
     loadAllowLan(options.profile.id),
   );
   const mapped = routing?.destinations ?? null;
-  const onMap = mapped !== null || routing?.unsupported !== undefined;
+  const offered = offersMap(routing);
+  const onMap = offered || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(options.profile.id, ["profile", "selected"] as const),
@@ -66,7 +67,7 @@ export function WireGuardConnect({
   const [mode, setMode] = useState<"profile" | "selected" | "map">(
     onMap ? "map" : (last?.mode ?? "profile"),
   );
-  const unsent = mode === "map" && !mapped;
+  const unsent = mode === "map" && !offered;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -117,6 +118,7 @@ export function WireGuardConnect({
                   : null,
             domains: mode === "map" ? (routing?.domains ?? null) : null,
             appRules: mode === "map" ? (routing?.appRules ?? null) : null,
+            ...(mode === "map" && routing?.apps ? { apps: routing.apps } : {}),
             dns: {
               ...dns,
               ...(mode === "map" ? routing?.lookups : null),

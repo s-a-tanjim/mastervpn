@@ -14,6 +14,9 @@ object NativeBridge {
     /** [establish] without the user's permission for a VPN. */
     private const val NOT_PERMITTED = -1
 
+    /** [establish] for chosen apps alone, none of which is installed. */
+    private const val APPS_MISSING = -2
+
     @Volatile
     private var attached = false
 
@@ -44,12 +47,14 @@ object NativeBridge {
 
     /** The TUN's descriptor, which is the caller's to close, or a negative number. */
     @JvmStatic
-    fun establish(settings: String): Int =
-        if (permitted()) {
+    fun establish(settings: String): Int {
+        if (!permitted()) return NOT_PERMITTED
+        return try {
             MasterVpnService.establish(ProcessStart.context, settings) ?: NOT_PERMITTED
-        } else {
-            NOT_PERMITTED
+        } catch (_: AppsMissing) {
+            APPS_MISSING
         }
+    }
 
     @JvmStatic
     fun protect(socket: Int): Boolean = MasterVpnService.keepOut(socket)
@@ -82,6 +87,9 @@ object NativeBridge {
     /** The caller wipes the result. */
     @JvmStatic
     fun open(context: ByteArray, sealed: ByteArray): ByteArray = Vault.open(context, sealed)
+
+    @JvmStatic
+    fun launcherApps(): String = appsInLauncher(ProcessStart.context)
 
     @JvmStatic
     fun openInBrowser(url: String): Boolean {

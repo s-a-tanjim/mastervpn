@@ -220,6 +220,7 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
         });
         assert!(matches!(
             controller.handle(1000, wrong).await.result,

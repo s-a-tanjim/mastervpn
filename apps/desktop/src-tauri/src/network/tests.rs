@@ -25,6 +25,7 @@ struct Fake {
     destinations: Mutex<Option<Vec<String>>>,
     other_vpns: Mutex<Vec<String>>,
     app_rules: Mutex<Option<AppMode>>,
+    apps: Mutex<Vec<String>>,
     domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
@@ -38,6 +39,7 @@ impl Fake {
             destinations: Mutex::new(None),
             other_vpns: Mutex::default(),
             app_rules: Mutex::default(),
+            apps: Mutex::default(),
             domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
@@ -80,11 +82,13 @@ impl ControllerClient for Fake {
                 domains,
                 dns: _,
                 app_rules,
+                apps,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
                 *self.other_vpns.lock().unwrap() = other_vpns;
                 *self.app_rules.lock().unwrap() = app_rules;
+                *self.apps.lock().unwrap() = apps;
                 *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
@@ -179,6 +183,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                         allow_lan: false,
                         other_vpns: Vec::new(),
                         app_rules: None,
+                        apps: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -204,6 +209,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             allow_lan: false,
             other_vpns: vec!["wg0".into()],
             app_rules: Some(AppMode::TunnelOnly),
+            apps: vec!["org.example.browser".into()],
             domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
@@ -212,6 +218,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         assert_eq!(*client.destinations.lock().unwrap(), Some(selected.clone()));
         assert_eq!(*client.other_vpns.lock().unwrap(), ["wg0"]);
         assert_eq!(*client.app_rules.lock().unwrap(), Some(AppMode::TunnelOnly));
+        assert_eq!(*client.apps.lock().unwrap(), ["org.example.browser"]);
         // A repeated Connect cannot replace a live session's reviewed choices.
         connect_with_input(
             state.clone(),
@@ -224,6 +231,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             }),
             &client,
@@ -279,6 +287,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             domains: Some(domains),
         };
         let map = || Some(strings(&["10.8.0.0/24"]));
@@ -566,6 +575,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         allow_lan: false,
                         other_vpns: Vec::new(),
                         app_rules: None,
+                        apps: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -593,6 +603,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             }),
             &client,

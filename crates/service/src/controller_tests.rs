@@ -85,6 +85,7 @@ fn connect() -> Request {
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -399,7 +400,12 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
     if let Command::Connect { app_rules, .. } = &mut apart.command {
         *app_rules = Some(mastervpn_ipc::AppMode::Direct);
     }
-    for request in [apart, request(Command::EnsureAppRules {})] {
+    let mut named = connect();
+    if let Command::Connect { apps, .. } = &mut named.command {
+        apps.push("org.example.browser".into());
+    }
+    for request in [apart, named, request(Command::EnsureAppRules {})] {
+        *controller.last_connect.lock().unwrap() = None;
         assert!(matches!(
             controller.handle(1000, request).await.result,
             Err(ErrorCode::AppRulesUnavailable)

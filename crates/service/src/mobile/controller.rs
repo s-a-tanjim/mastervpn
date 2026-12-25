@@ -1,6 +1,6 @@
 //! The controller as a phone app holds it: one engine on the system's VPN API,
 //! asked by function calls.
-use super::{FEATURES, TunnelHost, host::ask, tunnel::PhoneTunnel};
+use super::{TunnelHost, features, host::ask, tunnel::PhoneTunnel};
 use crate::{
     Account, Availability, Controller, Engine, Networks,
     changes::NetworkCounter,
@@ -10,6 +10,7 @@ use crate::{
 };
 use ipnet::IpNet;
 use mastervpn_core::{
+    app_rules::PackageRules,
     connection::{
         ConnectionManager, ProfileRef,
         model::{ConnectionSnapshot, ProtectionMode},
@@ -18,7 +19,8 @@ use mastervpn_core::{
     model::Protocol,
 };
 use mastervpn_ipc::{
-    Command, ControllerStatus, ErrorCode, PROTOCOL_VERSION, Reply, Request, Response, SignInUrl,
+    AppMode, AppRulesStatus, Command, ControllerFeature, ControllerStatus, ErrorCode,
+    PROTOCOL_VERSION, Reply, Request, Response, SignInUrl,
 };
 use std::{error::Error, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
@@ -92,18 +94,59 @@ impl Phone {
         Ok(mastervpn_core::policy::local_networks(&addresses))
     }
 
-    fn status(&self, connection: ConnectionSnapshot) -> ControllerStatus {
+    /// The apps a request sets apart. Android either gives the whole VPN to the
+    /// chosen apps or to all others, so destinations for everything else cannot
+    /// come with apps that alone use it.
+    fn apps(
+        &self,
+        mode: Option<AppMode>,
+        packages: Vec<String>,
+        has_destinations: bool,
+    ) -> Result<Option<PackageRules>, ErrorCode> {
+        let Some(mode) = mode else {
+            return if packages.is_empty() {
+                Ok(None)
+            } else {
+                Err(ErrorCode::AppRulesUnavailable)
+            };
+        };
+        if !self.host.sets_apps_apart() || (mode == AppMode::TunnelOnly && has_destinations) {
+            return Err(ErrorCode::AppRulesUnavailable);
+        }
+        PackageRules::new(mode, packages)
+            .map(Some)
+            .ok_or(ErrorCode::AppRulesUnavailable)
+    }
+
+    /// The app rules in force, by the host's word.
+    async fn app_rules(&self) -> Option<AppRulesStatus> {
+        if !self.host.sets_apps_apart() {
+            return None;
+        }
+        let settings = ask(&self.host, |host| host.applied()).await.ok()??;
+        settings.apps.map(|apps| AppRulesStatus {
+            mode: apps.mode,
+            attached: true,
+        })
+    }
+
+    async fn status(&self, connection: ConnectionSnapshot) -> ControllerStatus {
         let changes = self.networks.changes.as_ref();
-        status(
-            self.networks.protocols(),
-            connection,
-            changes.map_or(0, NetworkCounter::value),
-        )
+        ControllerStatus {
+            app_rules: self.app_rules().await,
+            ..status(
+                self.networks.protocols(),
+                features(self.host.as_ref()),
+                connection,
+                changes.map_or(0, NetworkCounter::value),
+            )
+        }
     }
 }
 
 fn status(
     protocols: Availability,
+    features: &[ControllerFeature],
     connection: ConnectionSnapshot,
     network_changes: u32,
 ) -> ControllerStatus {
@@ -114,7 +157,7 @@ fn status(
         // None of the reasons there are fits; the app shows a protocol in
         // neither list as unavailable.
         unavailable_protocols: protocols.unavailable,
-        supported_features: FEATURES.to_vec(),
+        supported_features: features.to_vec(),
         checks: Vec::new(),
         connection,
         lockdown: None,
@@ -123,7 +166,8 @@ fn status(
     }
 }
 
-/// What a phone's controller reports before its first session.
+/// What the controller of iOS, which sets no apps apart, reports before its
+/// first session.
 pub fn idle_status() -> ControllerStatus {
     idle_with(ConnectionSnapshot::default())
 }
@@ -134,7 +178,7 @@ pub(super) fn idle_with(connection: ConnectionSnapshot) -> ControllerStatus {
         available: vec![Protocol::WireGuard],
         unavailable: Vec::new(),
     };
-    status(protocols, connection, 0)
+    status(protocols, &[], connection, 0)
 }
 
 /// What a controller without a session answers, for an app whose controller
@@ -260,6 +304,7 @@ impl Controller {
                 allow_lan,
                 other_vpns,
                 app_rules,
+                apps,
                 domains,
                 dns,
             } => {
@@ -270,9 +315,7 @@ impl Controller {
                 self.throttle()?;
                 let profile = ProfileRef::new(&profile_id, profile_revision)
                     .map_err(|_| ErrorCode::InvalidProfile)?;
-                if app_rules.is_some() {
-                    return Err(ErrorCode::AppRulesUnavailable);
-                }
+                let apps = phone.apps(app_rules, apps, destinations.is_some())?;
                 let local = if allow_lan {
                     phone.local_networks().await?
                 } else {
@@ -280,7 +323,7 @@ impl Controller {
                 };
                 crate::log_info!(
                     "request",
-                    "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}.",
+                    "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {}.",
                     destinations
                         .as_ref()
                         .map_or("profile routes".into(), |d| format!(
@@ -288,14 +331,22 @@ impl Controller {
                             d.len()
                         )),
                     if allow_lan { "direct" } else { "tunneled" },
+                    match &apps {
+                        None => "every app".into(),
+                        Some(PackageRules { mode, packages }) => match mode {
+                            AppMode::Direct => format!("all but {} apps", packages.len()),
+                            AppMode::TunnelOnly => format!("only {} apps", packages.len()),
+                        },
+                    },
                 );
                 let refused = |error: Box<dyn Error>| {
                     crate::log_warn!("request", "Refused the WireGuard profile: {error}");
                     ErrorCode::InvalidProfile
                 };
-                refuse_unsupported(FEATURES, None, None, &other_vpns, false).map_err(refused)?;
+                let features = features(phone.host.as_ref());
+                refuse_unsupported(features, None, None, &other_vpns, false).map_err(refused)?;
                 let config = Session::parse_supported(
-                    FEATURES,
+                    features,
                     source,
                     allow_bootstrap_dns,
                     destinations,
@@ -303,7 +354,8 @@ impl Controller {
                     domains,
                     dns,
                 )
-                .map_err(refused)?;
+                .map_err(refused)?
+                .with_packages(apps);
                 let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                 handle
                     .connect(phone.owner, profile, ProtectionMode::WhileActive, config)
@@ -343,6 +395,6 @@ impl Controller {
             | Command::PauseLockdown { .. }
             | Command::HostNetwork { .. } => return Err(ErrorCode::NetworkingUnavailable),
         };
-        Ok(Reply::Status(Box::new(phone.status(snapshot))))
+        Ok(Reply::Status(Box::new(phone.status(snapshot).await)))
     }
 }

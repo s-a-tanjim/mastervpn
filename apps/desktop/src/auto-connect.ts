@@ -80,6 +80,7 @@ const FAILURES: Record<FailureCode, Reach> = {
   otherVpnInternet: "retry",
   otherVpnChanged: "retry",
   otherVpnTooWide: "retry",
+  appsMissing: "retry",
   protectionLost: "retry",
   cleanupIncomplete: "retry",
   controllerStopped: "retry",

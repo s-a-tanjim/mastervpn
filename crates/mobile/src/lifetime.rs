@@ -418,6 +418,7 @@ mod tests {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
                 dns: None,
             })

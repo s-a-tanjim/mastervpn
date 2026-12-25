@@ -62,7 +62,10 @@ export type MapResolver = {
   exit: Exit;
 };
 
-/** An installed app, by its desktop entry's ID; the name is what it was called. */
+/**
+ * An installed app, by its desktop entry's ID or its package on Android; the
+ * name is what it was called.
+ */
 export type MapApp = { id: string; name: string };
 
 export type MapRule = {
@@ -186,7 +189,10 @@ export const NO_DNS_ROUTES: Omit<DnsLookups, "split"> = {
   fallback: null,
 };
 
-/** What a connection review needs; null destinations mean the saved map no longer fits. */
+/**
+ * What a connection review needs; `offersMap` says whether the saved map fits.
+ * Null destinations with app rules are the profile's own.
+ */
 export type ConnectRouting = {
   destinations: string[] | null;
   domains: DomainRulesInput | null;
@@ -194,6 +200,8 @@ export type ConnectRouting = {
   lookups?: DnsLookups;
   /** Set when the map sets apps apart from everything else. */
   appRules?: AppMode;
+  /** Their packages, where the system goes by them (Android). */
+  apps?: string[];
   /** Set when the map is not offered because it needs this feature. */
   unsupported?: "nameRules" | "dnsRoutes" | "appRules";
 };
@@ -1571,6 +1579,7 @@ export function checkMap(
   profiles: ProfileRecord[],
   /** Replacement DNS servers by profile id. */
   replacements: Record<string, string[]> = {},
+  phone = false,
 ): MapCheck {
   const uses: Record<string, ProfileUse> = {};
   for (const profile of profiles) {
@@ -1656,8 +1665,15 @@ export function checkMap(
       blocking: false,
       traffic: true,
     });
-  // A map no VPN takes would only stand in for every profile's own routing.
-  if (profiles.length > 0 && onMap.length === 0)
+  if (isAppsAlone(map, phone)) {
+    for (const rule of tunnelRules(map))
+      add({
+        target: rule.id,
+        message: "Only the apps use the VPN. Wire this to Direct.",
+        blocking: true,
+      });
+  } else if (profiles.length > 0 && onMap.length === 0)
+    // Such a map would only stand in for every profile's own routing.
     add({
       target: "tunnel",
       message:
@@ -1831,6 +1847,16 @@ export function lookedUpThroughTunnel(map: RoutingMap): RoutingMap {
 export const appMode = (map: RoutingMap): AppMode =>
   map.fallback === DIRECT ? "tunnelOnly" : "direct";
 
+/**
+ * Whether only the map's apps use the VPN. A phone gives it either to them or
+ * to everything else, so no destination can be wired to it as well.
+ */
+export const isAppsAlone = (map: RoutingMap, phone: boolean): boolean =>
+  phone && map.apps !== undefined && appMode(map) === "tunnelOnly";
+
+const tunnelRules = (map: RoutingMap): MapRule[] =>
+  map.rules.filter(({ exit }) => exit !== null && exit !== DIRECT);
+
 /** The map with these apps; none leaves no `apps` key, so maps compare equal. */
 export function withApps(map: RoutingMap, apps: MapApp[]): RoutingMap {
   const { apps: _, ...rest } = map;
@@ -1926,7 +1952,17 @@ export function connectRouting(
   map: RoutingMap | null,
   profile: ProfileRecord,
   features: readonly ControllerFeature[],
+  phone = false,
 ): ConnectRouting | null {
+  const packages = phone ? map?.apps?.map(({ id }) => id) : undefined;
+  if (map && isAppsAlone(map, phone)) {
+    const none = { destinations: null, domains: null };
+    if (!features.includes("appRules"))
+      return { ...none, unsupported: "appRules" };
+    return tunnelRules(map).length > 0
+      ? none
+      : { ...none, appRules: "tunnelOnly", apps: packages };
+  }
   const projected = map && projectMap(map, profile.id);
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
@@ -1944,8 +1980,14 @@ export function connectRouting(
     domains: compiled.domains,
     ...(lookups ? { lookups } : {}),
     ...(apart ? { appRules: mode } : {}),
+    ...(apart && packages ? { apps: packages } : {}),
   };
 }
+
+/** Whether a connection can use the map. */
+export const offersMap = (routing: ConnectRouting | null): boolean =>
+  routing !== null &&
+  (routing.destinations !== null || routing.appRules !== undefined);
 
 const STORAGE_KEY = "mastervpn-routing-map";
 /** Before one map served every profile: a map per profile id. */
@@ -2181,7 +2223,13 @@ export function sameRouting(
   left: ConnectRouting,
   right: ConnectRouting,
 ): boolean {
-  const text = ({ destinations, domains, lookups, appRules }: ConnectRouting) =>
+  const text = ({
+    destinations,
+    domains,
+    lookups,
+    appRules,
+    apps,
+  }: ConnectRouting) =>
     JSON.stringify([
       destinations,
       domains && [domains.tunnel, domains.direct, domains.fixed],
@@ -2201,6 +2249,7 @@ export function sameRouting(
           ]
         : null,
       appRules ?? null,
+      apps ?? null,
     ]);
   return text(left) === text(right);
 }
@@ -2213,7 +2262,7 @@ export function loadApplied(): AppliedRouting | null {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(APPLIED_KEY) ?? "");
     if (typeof value !== "object" || value === null) return null;
-    const { session, destinations, domains, lookups, appRules } =
+    const { session, destinations, domains, lookups, appRules, apps } =
       value as Record<string, unknown>;
     const rules = domains as Record<string, unknown> | null;
     if (
@@ -2241,6 +2290,7 @@ export function loadApplied(): AppliedRouting | null {
       ...(appRules === "direct" || appRules === "tunnelOnly"
         ? { appRules }
         : {}),
+      ...(isList(apps) ? { apps } : {}),
     };
   } catch {
     return null;

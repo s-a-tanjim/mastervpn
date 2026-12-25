@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
+  AppMode,
   ConnectionPhase,
   ConnectionSnapshot,
   LogRecord,
@@ -12,7 +13,11 @@ declare global {
     __PHONE__: {
       /** The arguments of each import preview and of each connection. */
       previews: string[];
-      connections: Array<{ destinations: string[] | null }>;
+      connections: Array<{
+        destinations: string[] | null;
+        appRules: AppMode | null;
+        apps?: string[];
+      }>;
       profiles: ProfileRecord[];
       phase: ConnectionPhase;
       /** What Android says of its setting; null as on iOS. */
@@ -152,6 +157,21 @@ async function phoneFixture(
                 return state.alwaysOn;
               case "open_vpn_settings":
                 state.vpnSettingsOpened += 1;
+                return;
+              case "list_apps":
+                return [
+                  ["org.example.browser", "Browser"],
+                  [
+                    "org.example.maps",
+                    "Maps with a rather long name for a row",
+                  ],
+                ].map(([id, name]) => ({
+                  id,
+                  name,
+                  kind: "native",
+                  refusal: null,
+                }));
+              case "place_apps":
                 return;
               case "list_profiles":
                 return structuredClone(state.profiles);
@@ -502,6 +522,72 @@ test("a destination's exit is chosen in the list and sent on connect", async ({
   expect(sent.destinations).toContain("192.0.3.0/24");
   expect(sent.destinations).not.toContain("192.0.2.0/24");
   expect(sent.destinations).not.toContain("0.0.0.0/0");
+});
+
+test("chosen apps are sent by name, apart from everything else or alone", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add app" }).tap();
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  const installed = apps.getByRole("group", { name: "Installed apps" });
+  await installed.getByRole("button", { name: "Maps" }).tap();
+  await apps.getByLabel("Add app").fill("bro");
+  await installed.getByRole("button", { name: "Browser" }).tap();
+  await expect(apps.locator(".routing-via")).toHaveText("Direct");
+  // The system applies the rules: nothing has to be opened from here.
+  await expect(apps.getByRole("button", { name: /^Open/ })).toHaveCount(0);
+  await expect(apps.getByText("Open from MasterVPN")).toHaveCount(0);
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await map
+    .locator(".routing-canvas")
+    .screenshot({ path: test.info().outputPath("apps.png") });
+
+  const connect = async () => {
+    await map.getByRole("button", { name: "Save routing" }).tap();
+    await visit(page, "Overview");
+    await page.getByRole("button", { name: "Connect", exact: true }).tap();
+    const dialog = await expectInViewport(page, /^Connect Office/);
+    await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+    return dialog;
+  };
+  const review = await connect();
+  await expect(review.getByText("Apps sent direct: 2")).toBeVisible();
+  await review.getByRole("button", { name: "Cancel" }).tap();
+
+  await visit(page, "Routing");
+  await map
+    .locator(".routing-fallback")
+    .getByRole("button", { name: /Everything else/ })
+    .tap();
+  await map.getByRole("radio", { name: "Direct" }).tap();
+  await expect(apps.locator(".routing-via")).toHaveText("Tunnel");
+  await expect(page.getByText("Only the apps use the VPN.")).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  const dialog = await connect();
+  await expect(dialog.getByText("Apps on the VPN: 2")).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("connect.png") });
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({
+    destinations: null,
+    appRules: "tunnelOnly",
+    apps: ["org.example.maps", "org.example.browser"],
+  });
+
+  // A session keeps the apps it was started with.
+  await visit(page, "Routing");
+  await expect(map.getByText("In use", { exact: true })).toBeVisible();
+  await apps.locator(".routing-node-face").tap();
+  await apps.getByRole("button", { name: "Remove Browser" }).tap();
+  await map.getByRole("button", { name: "Save routing" }).tap();
+  await expect(map.getByText("Not in use yet")).toBeVisible();
+  await expect(map.getByText(/Disconnect and connect again/)).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("changed.png") });
 });
 
 test("overlapping destinations scroll in their own table", async ({ page }) => {
