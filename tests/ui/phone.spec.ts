@@ -40,6 +40,7 @@ declare global {
           allowBootstrapDns: boolean;
           apps?: string[];
           password?: string;
+          response?: string;
         } | null;
       }>;
     };
@@ -65,7 +66,7 @@ async function phoneFixture(
     phase?: ConnectionPhase;
     /** The name of a second profile. */
     second?: string;
-    protocol?: "WireGuard" | "SSTP";
+    protocol?: "WireGuard" | "OpenVPN" | "SSTP";
   } = {},
 ) {
   await quitFixture(page, host);
@@ -278,6 +279,22 @@ async function phoneFixture(
                   savedUsername: null,
                   unavailable: null,
                 };
+              case "openvpn_connection_options":
+                return {
+                  profile: structuredClone(state.profiles[0]),
+                  remotes: [
+                    {
+                      endpoint: "vpn-gateway.frankfurt.example.com:1194",
+                      transport: "udp",
+                      requiresBootstrapDns: true,
+                    },
+                  ],
+                  proxy: null,
+                  requiresPassword: true,
+                  staticChallenge: { prompt: "Token code", echo: false },
+                  savedUsername: null,
+                };
+              case "connect_openvpn_profile":
               case "connect_remote_access_profile":
               case "connect_profile":
                 state.connections.push(
@@ -610,10 +627,8 @@ test("a server is added with SSTP, the one such protocol a phone runs", async ({
   });
 });
 
-test("an SSTP profile connects with its credentials, for chosen apps alone", async ({
-  page,
-}) => {
-  await phoneFixture(page, { protocol: "SSTP" });
+/** Has only the app Maps use the VPN. */
+async function chooseOneApp(page: Page) {
   await visit(page, "Routing");
   const map = page.getByRole("region", { name: "Routing map" });
   await map.getByRole("button", { name: "Add app" }).tap();
@@ -627,6 +642,50 @@ test("an SSTP profile connects with its credentials, for chosen apps alone", asy
     .tap();
   await map.getByRole("radio", { name: "Direct" }).tap();
   await map.getByRole("button", { name: "Save routing" }).tap();
+}
+
+test("an OpenVPN profile connects with its sign-in and code, for chosen apps alone", async ({
+  page,
+}) => {
+  await phoneFixture(page, {
+    host: { ...PHONE, supportedProtocols: ["WireGuard", "OpenVPN", "SSTP"] },
+    protocol: "OpenVPN",
+  });
+  await visit(page, "Connections");
+  await page.getByRole("button", { name: "Import profile" }).tap();
+  const add = page.getByRole("dialog", { name: "Add a connection" });
+  await expect(add).toContainText("WireGuard .conf or OpenVPN .ovpn");
+  await goBack(page);
+  await expect(add).toHaveCount(0);
+  await chooseOneApp(page);
+  await visit(page, "Overview");
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await expect(dialog.getByText("Apps on the VPN: 1")).toBeVisible();
+  await dialog.getByRole("textbox", { name: "Username" }).fill("alice");
+  await dialog.getByRole("textbox", { name: "Password" }).fill("secret");
+  await dialog.getByLabel("Token code").fill("123456");
+  expect(await tooSmall(page)).toEqual([]);
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("connect.png") });
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({
+    destinations: ["0.0.0.0/0"],
+    appRules: "tunnelOnly",
+    apps: ["org.example.maps"],
+    username: "alice",
+    password: "secret",
+    response: "123456",
+  });
+});
+
+test("an SSTP profile connects with its credentials, for chosen apps alone", async ({
+  page,
+}) => {
+  await phoneFixture(page, { protocol: "SSTP" });
+  await chooseOneApp(page);
   await visit(page, "Overview");
   await page.getByRole("button", { name: "Connect", exact: true }).tap();
   const dialog = await expectInViewport(page, /^Connect Office/);

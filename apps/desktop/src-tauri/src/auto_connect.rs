@@ -36,8 +36,10 @@ pub(crate) fn block<V: CredentialStore>(
             // Its keys are part of the profile.
             ImportedProfile::WireGuard(_) => false,
             ImportedProfile::OpenVpn(profile) => {
-                // Only the user opens a browser.
-                if profile.summary().web_sign_in.is_some() {
+                // Only the user opens a browser. The system starts a phone's
+                // connection, without a window to ask for a code.
+                let code = cfg!(mobile) && profile.has_static_challenge();
+                if code || profile.summary().web_sign_in.is_some() {
                     return Some(AutoConnectBlock::SignInNeeded);
                 }
                 proxy = profile

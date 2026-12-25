@@ -31,6 +31,11 @@ fn sstp(server: &str) -> String {
     .to_string()
 }
 
+fn openvpn_source(options: &str) -> String {
+    let source = include_str!("../../../../../../experiments/openvpn/fixture.ovpn");
+    format!("{options}\n{source}")
+}
+
 fn state() -> SharedState {
     memory_keychain::install();
     let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -52,13 +57,32 @@ fn input(protocol: &Protocol, revision: u32) -> serde_json::Value {
         "destinations": ["198.51.100.0/24"],
         "allowLan": true,
     });
-    if *protocol != Protocol::WireGuard {
-        for blank in ["username", "password", "code"] {
+    if *protocol == Protocol::OpenVPN {
+        input["remote"] = 0.into();
+    }
+    let sign_ins = blanks(protocol);
+    if !sign_ins.is_empty() {
+        for blank in sign_ins {
             input[blank] = "".into();
         }
         input["rememberCredentials"] = false.into();
     }
     input
+}
+
+/// Where a request for this protocol could carry a sign-in.
+fn blanks(protocol: &Protocol) -> &'static [&'static str] {
+    match protocol {
+        Protocol::WireGuard => &[],
+        Protocol::OpenVPN => &[
+            "username",
+            "password",
+            "response",
+            "proxyUsername",
+            "proxyPassword",
+        ],
+        _ => &["username", "password", "code"],
+    }
 }
 
 fn choice(profile_id: &str) -> AutoConnectInput {
@@ -96,7 +120,7 @@ fn status(connection: ConnectionSnapshot) -> ControllerStatus {
         network_changes: 0,
         version: "test".into(),
         tunnel_available: true,
-        supported_protocols: vec![Protocol::WireGuard, Protocol::SSTP],
+        supported_protocols: vec![Protocol::WireGuard, Protocol::OpenVPN, Protocol::SSTP],
         unavailable_protocols: Vec::new(),
         supported_features: Vec::new(),
         checks: Vec::new(),
@@ -212,6 +236,11 @@ impl ControllerClient for Arc<Server> {
             }
             Command::Disconnect { .. } => self.user_disconnects(),
             Command::Connect {
+                profile_id,
+                profile_revision,
+                ..
+            }
+            | Command::ConnectOpenVpn {
                 profile_id,
                 profile_revision,
                 ..
@@ -369,6 +398,76 @@ async fn connects_the_chosen_profile_with_the_stored_traffic_and_login() {
         .saved_login(&id)
         .unwrap()
         .is_some()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn openvpn_connects_with_both_saved_sign_ins_and_a_new_one_forgets_a_refusal() {
+    let state = state();
+    let proxy = "192.0.2.8:3128";
+    let source = openvpn_source("http-proxy 192.0.2.8 3128 auto-nct");
+    let id = save_and_choose(&state, source.replace("proto udp", "proto tcp"));
+    needs_user(&state).await;
+    profiles(&state, |profiles| {
+        profiles.remember_login(&id, "alice", "secret").unwrap();
+        // The proxy's is still missing.
+        assert!(matches!(prepare(profiles), Err(NotConnected::User(_))));
+        let saved = profiles.remember_proxy_login(&id, proxy, "bob", "through");
+        saved.unwrap();
+    });
+    let server = Server::new([Fate::Connects]);
+    connect(&state, &server, NOW).await.unwrap();
+    {
+        let sent = server.sent.lock().unwrap();
+        let [Command::ConnectOpenVpn { configuration, .. }] = sent.as_slice() else {
+            panic!("one Connect");
+        };
+        assert_eq!(configuration.destinations, ["198.51.100.0/24"]);
+        assert_eq!(configuration.username.as_str(), "alice");
+        assert_eq!(configuration.password.as_str(), "secret");
+        assert_eq!(configuration.proxy_username.as_str(), "bob");
+        assert_eq!(configuration.proxy_password.as_str(), "through");
+        assert!(!configuration.allow_bootstrap_dns);
+    }
+    let saved = |profiles: &mut Profiles| profiles.saved_proxy_login(&id, proxy);
+    assert!(profiles(&state, saved).unwrap().is_some());
+
+    let refused_session = ConnectionSnapshot {
+        session: Some(SessionIdentity {
+            id: "one".into(),
+            profile_id: id.clone(),
+            profile_revision: 1,
+        }),
+        phase: ConnectionPhase::Failed,
+        failure: Some(FailureCode::AuthenticationRejected),
+        ..Default::default()
+    };
+    // The user signs in with another password for the server, then the proxy.
+    for (password, proxy_password) in [("changed", ""), ("", "changed")] {
+        observe(&state, &refused_session).await.unwrap();
+        assert!(refused(&state).await.unwrap().is_some());
+        let mut entered = input(&Protocol::OpenVPN, 1);
+        entered["rememberCredentials"] = true.into();
+        entered["username"] = "alice".into();
+        entered["password"] = password.into();
+        entered["proxyUsername"] = "bob".into();
+        entered["proxyPassword"] = proxy_password.into();
+        let entered = serde_json::from_value(entered).unwrap();
+        let server = Server::new([Fate::Connects]);
+        let sent = openvpn::connect_using(state.clone(), id.clone(), entered, &server);
+        sent.await.unwrap();
+        assert_eq!(refused(&state).await.unwrap(), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_openvpn_profile_that_asks_for_a_code_waits_for_the_user() {
+    let state = state();
+    let id = save_and_choose(&state, openvpn_source("static-challenge \"Code\" 1"));
+    profiles(&state, |profiles| {
+        profiles.remember_login(&id, "alice", "secret")
+    })
+    .unwrap();
+    needs_user(&state).await;
 }
 
 #[tokio::test]
@@ -618,13 +717,16 @@ async fn a_server_name_is_looked_up_only_with_the_standing_approval() {
 fn the_window_can_store_no_sign_in_and_nothing_for_another_profile() {
     let state = state();
     let id = signed_in(&state);
+    let openvpn = save_and_choose(&state, openvpn_source(""));
     profiles(&state, |profiles| {
-        for field in ["username", "password", "code"] {
-            let mut input = input(&Protocol::SSTP, 1);
-            input[field] = "secret".into();
-            assert!(store_input(profiles, &id, Some(&input.to_string())).is_err());
+        for (id, protocol) in [(&id, Protocol::SSTP), (&openvpn, Protocol::OpenVPN)] {
+            for field in blanks(&protocol) {
+                let mut input = input(&protocol, 1);
+                input[*field] = "secret".into();
+                assert!(store_input(profiles, id, Some(&input.to_string())).is_err());
+            }
+            assert!(store_input(profiles, id, Some("{}")).is_err());
         }
-        assert!(store_input(profiles, &id, Some("{}")).is_err());
         let other = parse_import(wireguard("192.0.2.1").into()).unwrap();
         let other = profiles.save("Home", &other, true).unwrap();
         let input = input(&Protocol::WireGuard, 1).to_string();

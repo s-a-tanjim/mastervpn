@@ -43,6 +43,11 @@ impl Asked {
                 profile_revision,
                 ..
             }
+            | Command::ConnectOpenVpn {
+                profile_id,
+                profile_revision,
+                ..
+            }
             | Command::ConnectRemoteAccess {
                 profile_id,
                 profile_revision,
