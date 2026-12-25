@@ -1,0 +1,20 @@
+{
+  "serverAddress": "2001:db8::1",
+  "remoteId": { "kind": "address", "value": "2001:db8::1" },
+  "localId": { "kind": "email", "value": "phone@example.com" },
+  "auth": { "kind": "psk" },
+  "caCertificate": null,
+  "ikeProposals": [
+    {
+      "encryption": [["aesCtr", 128]],
+      "integrity": ["aesXcbc"],
+      "prf": ["aesCmac"],
+      "groups": ["modp4096"]
+    }
+  ],
+  "espProposals": [
+    { "encryption": [["aesCbc", 128]], "integrity": ["sha1"], "groups": ["modp3072"] }
+  ],
+  "selectors": [{ "first": "10.0.0.0", "last": "10.0.1.255" }],
+  "maxMtu": 1280
+}

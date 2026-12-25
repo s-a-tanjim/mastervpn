@@ -259,6 +259,14 @@ class MasterVpnService : VpnService() {
             }
         }
 
+        /**
+         * Runs the service without a VPN of its own, for a session of Android's
+         * IKEv2 client, until [release].
+         */
+        fun hold(context: Context) {
+            lock.withLock { start(context) }
+        }
+
         /** The service, once Android has started it. Waiting lets go of `lock`. */
         private fun start(context: Context): MasterVpnService {
             running?.let { return it }
@@ -311,6 +319,13 @@ class MasterVpnService : VpnService() {
                     .notify(NOTIFICATION, service.notification(notice))
             }
         }
+
+        /**
+         * Whether Android keeps this app's VPN on, as far as it tells: a start of
+         * its own is under way, or a VPN that runs says so.
+         */
+        fun isAlwaysOn(): Boolean =
+            lock.withLock { systemStart.isHeld } || alwaysOn()?.enabled == true
 
         /** Android's own setting, which only a running VPN can read. */
         fun alwaysOn(): AlwaysOn? =

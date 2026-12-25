@@ -1,0 +1,6 @@
+{
+  "state": "failed",
+  "alwaysOn": false,
+  "event": { "kind": "ike", "code": 24, "recoverable": false },
+  "network": null
+}

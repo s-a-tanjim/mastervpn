@@ -1,8 +1,11 @@
 //! `VpnService` as the controller's [`TunnelHost`].
-use super::bridge;
-use mastervpn_core::remote_access::pem;
+use super::{bridge, ikev2::AndroidIkev2};
+use mastervpn_core::{
+    model::UnavailableReason,
+    remote_access::{Platform, pem},
+};
 use mastervpn_service::mobile::{
-    HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
+    HostFailure, SystemIkev2, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
@@ -92,8 +95,16 @@ impl TunnelHost for AndroidHost {
         let _ =
             bridge::call(|env, class| env.call_static_method(class, "release", "()V", &[])?.v());
     }
+
+    fn profile_platform(&self) -> Platform {
+        Platform::Android
+    }
+
+    fn system_ikev2(&self) -> Result<&dyn SystemIkev2, UnavailableReason> {
+        AndroidIkev2::on_this_device()
+    }
 }
 
-fn system(error: impl std::fmt::Display) -> HostFailure {
+pub(super) fn system(error: impl std::fmt::Display) -> HostFailure {
     HostFailure::System(error.to_string())
 }

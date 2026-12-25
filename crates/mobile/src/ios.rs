@@ -16,7 +16,10 @@ use crate::{
     lifetime::{Extension, Lifetime},
     on_demand::{NoRequest, StoreError},
 };
-use mastervpn_core::connection::model::{ConnectionSnapshot, FailureCode};
+use mastervpn_core::{
+    connection::model::{ConnectionSnapshot, FailureCode},
+    remote_access::Platform,
+};
 use mastervpn_service::mobile::{
     HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
@@ -95,6 +98,10 @@ struct IosHost {
 }
 
 impl TunnelHost for IosHost {
+    fn profile_platform(&self) -> Platform {
+        Platform::Ios
+    }
+
     /// iOS asks when the app saves its VPN configuration, and starts no
     /// extension without one.
     fn permitted(&self) -> bool {

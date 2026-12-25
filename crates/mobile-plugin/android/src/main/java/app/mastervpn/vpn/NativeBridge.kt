@@ -3,6 +3,7 @@ package app.mastervpn.vpn
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import android.util.Log
 import java.security.KeyStore
 
@@ -102,6 +103,37 @@ object NativeBridge {
     @JvmStatic
     fun systemAuthorities(): String =
         pemOfSystemAuthorities(KeyStore.getInstance("AndroidCAStore").apply { load(null) })
+
+    /** 0 where Android has an IKEv2 client that this app uses. */
+    @JvmStatic
+    fun ikev2Support(): Int = SystemVpn.support()
+
+    /** Wipes [secret]. Throws nothing, and answers with a number of [Ikev2Session]. */
+    @JvmStatic
+    fun startIkev2(session: String, settings: String, secret: ByteArray): Int =
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                SystemVpn.start(session, settings, secret)
+            } else {
+                Ikev2Session.FAILED
+            }
+        } finally {
+            secret.fill(0)
+        }
+
+    @JvmStatic
+    fun ikev2State(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.state() else null
+
+    /** Fails if the session goes on; its profile then stays. */
+    @JvmStatic
+    fun stopIkev2() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.stop()
+    }
+
+    @JvmStatic
+    fun ikev2LeftBehind(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.leftBehind() else null
 
     @JvmStatic
     fun hasActivity(): Boolean = ProcessStart.hasActivity()

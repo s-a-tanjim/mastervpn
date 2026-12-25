@@ -6,7 +6,11 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.RouteInfo
+import android.os.Build
+import android.os.Process
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import java.net.InetAddress
 import org.json.JSONArray
 import org.json.JSONObject
@@ -167,17 +171,41 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
         }
     }
 
+    private fun vpnHas(addresses: Set<InetAddress>): Boolean =
+        vpns().any { (_, link) -> link.linkAddresses.any { it.address in addresses } }
+
     // A callback would have to be registered, and awaited, for every release.
     @Suppress("DEPRECATION")
-    private fun vpnHas(addresses: Set<InetAddress>): Boolean =
-        connectivity.allNetworks.any { network ->
-            connectivity
-                .getNetworkCapabilities(network)
-                ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
-                connectivity
-                    .getLinkProperties(network)
-                    ?.linkAddresses
-                    .orEmpty()
-                    .any { it.address in addresses }
+    private fun vpns(): List<Pair<NetworkCapabilities, LinkProperties>> =
+        connectivity.allNetworks.mapNotNull { network ->
+            val capabilities = connectivity.getNetworkCapabilities(network)
+            val link = connectivity.getLinkProperties(network)
+            if (
+                link != null &&
+                    capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            ) {
+                capabilities to link
+            } else {
+                null
+            }
         }
+
+    /** This app's VPN. Android names the owner of a VPN to that app alone. */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    fun ownVpn(): VpnNetwork? {
+        val own = vpns().firstOrNull { (capabilities, _) -> capabilities.ownerUid == Process.myUid() }
+        val link = own?.second ?: return null
+        return VpnNetwork(
+            addresses = link.linkAddresses.map { "${literal(it.address)}/${it.prefixLength}" },
+            routes =
+                link.routes.map {
+                    val network = it.destination
+                    VpnRoute(
+                        "${literal(network.address)}/${network.prefixLength}",
+                        carried = it.type == RouteInfo.RTN_UNICAST,
+                    )
+                },
+            dnsServers = link.dnsServers.map(::literal),
+        )
+    }
 }

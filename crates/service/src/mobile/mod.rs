@@ -11,6 +11,9 @@
 //! time. A session with name rules or DNS choices gets a resolver inside the TUN
 //! ([`names`]).
 //!
+//! IKEv2 is the exception: the system's own client runs it ([`ikev2`]), so there
+//! is no TUN of the app's, and no guard.
+//!
 //! The app implements [`TunnelHost`] over its system's VPN API, builds the
 //! controller with [`Controller::in_app`](crate::Controller::in_app) and asks
 //! it through
@@ -18,14 +21,17 @@
 //! leads here.
 mod controller;
 mod host;
+mod ikev2;
 mod last_session;
 mod names;
 mod openvpn;
 mod openvpn_library;
 mod packets;
 mod pump;
+mod remote;
 mod socket;
 mod sstp;
+mod system_ikev2;
 pub(crate) mod translation;
 mod tun;
 mod tunnel;
@@ -36,6 +42,10 @@ pub use controller::{answer_without_controller, idle_status};
 pub use host::{HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying};
 pub use last_session::LastSession;
 pub use mastervpn_sstp::tls::{SystemTrust, Trust};
+pub use system_ikev2::{
+    Ikev2Settings, SystemIkev2, SystemSession, SystemVpn, SystemVpnEvent, SystemVpnState,
+    VpnNetwork, VpnRoute,
+};
 
 use mastervpn_ipc::ControllerFeature;
 

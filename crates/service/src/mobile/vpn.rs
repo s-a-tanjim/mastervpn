@@ -280,7 +280,9 @@ fn refused(error: HostFailure) -> FailureCode {
     crate::log_error!("tunnel", "The VPN could not be established: {error}.");
     match error {
         HostFailure::AppsMissing => FailureCode::AppsMissing,
-        HostFailure::NotPermitted | HostFailure::System(_) => FailureCode::ProtectionLost,
+        HostFailure::NotPermitted | HostFailure::AlwaysOn | HostFailure::System(_) => {
+            FailureCode::ProtectionLost
+        }
     }
 }
 

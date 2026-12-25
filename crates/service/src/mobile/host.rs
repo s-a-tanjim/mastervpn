@@ -1,11 +1,13 @@
 //! What the phone's system does for the controller.
-use super::names::with_resolver;
+use super::{names::with_resolver, system_ikev2::SystemIkev2};
 use crate::{session_config::Session, userspace_wireguard::DEFAULT_MTU};
 use ipnet::IpNet;
 use mastervpn_core::{
     app_rules::{AppMode, PackageRules},
     connection::model::FailureCode,
+    model::UnavailableReason,
     policy::{RoutePlan, everything_but},
+    remote_access::Platform,
 };
 use mastervpn_sstp::tls::Trust;
 use serde::{Deserialize, Serialize};
@@ -74,6 +76,14 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// route or DNS server of the tunnel is in force, and the app may leave
     /// the foreground. Also called when no TUN was ever established.
     fn release(&self);
+
+    /// The system, by whose rules a profile is refused.
+    fn profile_platform(&self) -> Platform;
+
+    /// The system's own IKEv2 client, or why there is none.
+    fn system_ikev2(&self) -> Result<&dyn SystemIkev2, UnavailableReason> {
+        Err(UnavailableReason::NotOnThisDevice)
+    }
 }
 
 /// One tunnel as the system is told of it.
@@ -174,6 +184,9 @@ pub enum HostFailure {
     /// empty list for every app.
     #[error("none of the chosen apps is installed")]
     AppsMissing,
+    /// Android's always-on VPN is set to this app.
+    #[error("the system keeps its always-on VPN on for this app")]
+    AlwaysOn,
     /// The system's own words, for the log.
     #[error("{0}")]
     System(String),

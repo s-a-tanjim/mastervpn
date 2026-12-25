@@ -40,6 +40,15 @@
             </intent-filter>
         </service>
 
+        <!-- Android itself starts it, with what became of an IKEv2 session. -->
+        <service
+            android:name=".VpnEventService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.action.VPN_MANAGER_EVENT" />
+            </intent-filter>
+        </service>
+
         <!-- Runs before anything else in the process, with or without a window. -->
         <provider
             android:name=".ProcessStart"

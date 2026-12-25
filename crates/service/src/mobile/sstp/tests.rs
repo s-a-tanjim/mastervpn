@@ -81,7 +81,7 @@ fn input(document: &Value, destinations: &[&str]) -> RemoteAccessInput {
 
 /// A checked request whose server's name was looked up as this computer.
 fn on_loopback(input: RemoteAccessInput) -> Request {
-    let request = Request::parse(input, &[], Platform::current()).unwrap();
+    let request = Request::parse(input, &[], Platform::Android).unwrap();
     request.server.set(Ipv4Addr::LOCALHOST.into()).unwrap();
     request
 }
