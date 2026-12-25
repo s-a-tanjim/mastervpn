@@ -9,8 +9,11 @@ import type {
 import {
   ALL_FEATURES,
   connectionControl,
+  connectionDescription,
+  connectionFailure,
   installCommand,
   offersDtls,
+  profileFeatures,
   supportedFeatures,
   unavailableRemedy,
   unavailableTag,
@@ -572,5 +575,47 @@ describe("controller snapshot presentation", () => {
     expect(unprotected).toContain("Protection off");
     expect(unprotected).not.toContain("Protection on");
     expect(unprotected).not.toContain("not connected");
+  });
+});
+
+describe("IKEv2 that the phone's system runs", () => {
+  const session = { id: "one", profileId: "profile", profileRevision: 1 };
+
+  it("is unavailable with one short reason", () => {
+    const old = { kind: "needsSystemVersion" as const, version: 13 };
+    expect(unavailableTag(old)).toBe("Needs Android 13");
+    expect(unavailableText("IKEv2", old)).toBe("IKEv2 needs Android 13.");
+    const none = { kind: "notOnThisDevice" as const };
+    expect(unavailableTag(none)).toBe("Not on this device");
+    expect(unavailableRemedy(old) ?? unavailableRemedy(none)).toBeUndefined();
+  });
+
+  it("does not say which of the two proofs failed", () => {
+    const failed = {
+      ...snapshot,
+      session,
+      phase: "failed" as const,
+      failure: "authenticationRejected" as const,
+    };
+    expect(connectionFailure(failed, true)).toBe(
+      "The server refused the sign-in, or its certificate was not accepted.",
+    );
+    expect(connectionFailure(failed)).toBe(
+      "The VPN server rejected authentication.",
+    );
+  });
+
+  it("does not offer DNS servers or speak of protection", () => {
+    const missing = { ...snapshot, failure: "dnsMissing" as const };
+    expect(connectionFailure(missing, true)).not.toContain("Add DNS servers");
+    const status = runtime({ ...snapshot, session, phase: "preparing" }, true);
+    expect(connectionDescription(status, true)).toBe("Preparing the tunnel.");
+    expect(connectionDescription(status)).toContain("traffic protection");
+  });
+
+  it("builds nothing of the routing map but its networks", () => {
+    expect(profileFeatures(ALL_FEATURES, "IKEv2", true)).toEqual([]);
+    expect(profileFeatures(ALL_FEATURES, "SSTP", true)).toBe(ALL_FEATURES);
+    expect(profileFeatures(ALL_FEATURES, "IKEv2", false)).toBe(ALL_FEATURES);
   });
 });

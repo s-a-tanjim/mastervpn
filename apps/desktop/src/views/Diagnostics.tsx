@@ -2,7 +2,12 @@ import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
 import { usePhone } from "../platform";
-import { installPlan, protectionState, unavailableRemedy } from "../connection";
+import {
+  installPlan,
+  protectionState,
+  unavailableRemedy,
+  unavailableTag,
+} from "../connection";
 import type { UnavailableReason } from "../bindings/models";
 import { MissingPackages } from "@/components/app/install-command";
 import { ControllerLog } from "../ControllerLog";
@@ -104,7 +109,9 @@ export function Diagnostics({
                   detail={protocolDetail(reason)}
                   state={
                     reason.kind === "missingPackages" ||
-                    reason.kind === "notInBuild"
+                    reason.kind === "notInBuild" ||
+                    reason.kind === "needsSystemVersion" ||
+                    reason.kind === "notOnThisDevice"
                       ? "missing"
                       : "denied"
                   }
@@ -169,6 +176,9 @@ function protocolDetail(reason: UnavailableReason) {
       return unavailableRemedy(reason);
     case "engineNotLoaded":
       return "Engine did not load. Reinstall MasterVPN.";
+    case "needsSystemVersion":
+    case "notOnThisDevice":
+      return `${unavailableTag(reason)}.`;
     default:
       return "Not in this build.";
   }

@@ -31,7 +31,12 @@ import type {
   UnavailableProtocol,
 } from "./bindings/models";
 import { OpenConnectFields } from "./OpenConnectFields";
-import { installPlan, unavailableRemedy, unavailableTag } from "./connection";
+import {
+  installPlan,
+  unavailableRemedy,
+  unavailableTag,
+  usesSystemClient,
+} from "./connection";
 import { MissingPackages } from "@/components/app/install-command";
 
 export type RemoteProtocol =
@@ -247,6 +252,7 @@ export function RemoteAccessForm({
   /** Whether this system can use DTLS. */
   dtls: boolean;
 }) {
+  const phone = usePhone();
   const [draft, setDraft] = useState(() => emptyDraft(protocols[0]));
   const [localError, setLocalError] = useState("");
   const [showSecret, setShowSecret] = useState(false);
@@ -254,9 +260,12 @@ export function RemoteAccessForm({
     setDraft((current) => ({ ...current, ...next }));
   const openconnect = isOpenConnect(draft.protocol) ? draft.protocol : null;
   const { signIn } = draft.openconnect;
+  // Such a client takes no certificate sign-in, DNS server or old algorithm.
+  const systemClient = usesSystemClient(draft.protocol, phone);
   const changeProtocol = (protocol: RemoteProtocol) =>
     set({
       protocol,
+      ...(usesSystemClient(protocol, phone) ? { dnsServers: "" } : {}),
       openconnect: {
         ...draft.openconnect,
         signIn:
@@ -424,9 +433,11 @@ export function RemoteAccessForm({
                   <NativeSelectOption value="eapMschapv2">
                     Username and password
                   </NativeSelectOption>
-                  <NativeSelectOption value="certificate">
-                    Certificate
-                  </NativeSelectOption>
+                  {!systemClient && (
+                    <NativeSelectOption value="certificate">
+                      Certificate
+                    </NativeSelectOption>
+                  )}
                   <NativeSelectOption value="psk">
                     Pre-shared key
                   </NativeSelectOption>
@@ -552,22 +563,27 @@ export function RemoteAccessForm({
             )}
           </FormField>
         )}
-        <FormField label="DNS servers" description="Optional. Commas or lines.">
-          {(id) => (
-            <Input
-              id={id}
-              className="font-mono text-[13px]"
-              value={draft.dnsServers}
-              onChange={(event) => set({ dnsServers: event.target.value })}
-              placeholder="Assigned by the server"
-              spellCheck={false}
-              maxLength={512}
-              disabled={busy}
-            />
-          )}
-        </FormField>
+        {!systemClient && (
+          <FormField
+            label="DNS servers"
+            description="Optional. Commas or lines."
+          >
+            {(id) => (
+              <Input
+                id={id}
+                className="font-mono text-[13px]"
+                value={draft.dnsServers}
+                onChange={(event) => set({ dnsServers: event.target.value })}
+                placeholder="Assigned by the server"
+                spellCheck={false}
+                maxLength={512}
+                disabled={busy}
+              />
+            )}
+          </FormField>
+        )}
       </div>
-      {usesIpsec(draft.protocol) && (
+      {usesIpsec(draft.protocol) && !systemClient && (
         <CheckboxCard
           checked={draft.legacyCrypto}
           onCheckedChange={(legacyCrypto) => set({ legacyCrypto })}

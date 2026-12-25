@@ -78,6 +78,9 @@ pub enum FailureCode {
     OtherVpnTooWide,
     /// None of the apps that alone would use the VPN is installed.
     AppsMissing,
+    /// Android keeps its always-on VPN on for this app, which cannot have an
+    /// IKEv2 session of the system's beside it.
+    AlwaysOnVpn,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,

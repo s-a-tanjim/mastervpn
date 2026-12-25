@@ -21,8 +21,10 @@ import {
   unavailableReason,
   unavailableRemedy,
   unavailableTag,
+  usesSystemClient,
 } from "../connection";
 import { useDirectTraffic } from "../direct-statistics";
+import { usePhone } from "../platform";
 import { routingLabel } from "../profile";
 import { formatDuration, type TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
@@ -79,6 +81,7 @@ export function Overview({
 }) {
   const connection = status?.connection;
   const active = Boolean(connection ? connection.session : session);
+  const phone = usePhone();
   // Read only while the traffic card shows.
   const direct = useDirectTraffic(Boolean(connection?.statistics));
   const needsAttention = Boolean(
@@ -144,6 +147,7 @@ export function Overview({
       />
     );
   const displayed = active ? activeProfile : selected;
+  const systemClient = usesSystemClient(displayed?.summary.protocol, phone);
   const newerSettings = Boolean(
     connection?.session &&
     displayed &&
@@ -164,9 +168,9 @@ export function Overview({
     : blocked?.reason
       ? (unavailableRemedy(blocked.reason) ?? "")
       : controllable
-        ? control.reason || connectionDescription(status)
+        ? control.reason || connectionDescription(status, systemClient)
         : "The controller has not confirmed an idle connection.";
-  const failure = connectionFailure(connection);
+  const failure = connectionFailure(connection, systemClient);
   // With no session, lockdown's standing guard is the protection to show.
   const standing = standingGuard(status);
   const domains = active ? connection?.routing?.domains : undefined;

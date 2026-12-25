@@ -77,6 +77,7 @@ pub fn reach(failure: FailureCode) -> Reach {
         | AppsMissing
         | ProtectionLost
         | CleanupIncomplete
+        | AlwaysOnVpn
         | ControllerStopped => Reach::Retry,
     }
 }

@@ -32,7 +32,9 @@ import {
   connectionControl,
   failureLabel,
   offersDtls,
+  profileFeatures,
   supportedFeatures,
+  usesSystemClient,
 } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
 import {
@@ -413,7 +415,16 @@ export function App() {
   };
 
   const routingFor = (profile: ProfileRecord, current = status) =>
-    connectRouting(routingMap, profile, supportedFeatures(current), phone);
+    connectRouting(
+      routingMap,
+      profile,
+      profileFeatures(
+        supportedFeatures(current),
+        profile.summary.protocol,
+        phone,
+      ),
+      phone,
+    );
 
   const host: AutoConnectHost = {
     busy: (hidden) =>
@@ -1363,12 +1374,7 @@ export function App() {
       {remoteAccess && (
         <RemoteAccessConnect
           options={remoteAccess}
-          routing={connectRouting(
-            routingMap,
-            remoteAccess.profile,
-            features,
-            phone,
-          )}
+          routing={routingFor(remoteAccess.profile)}
           dns={dnsFor(remoteAccess.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1377,7 +1383,12 @@ export function App() {
               true,
               false,
               remoteAccess.profile.summary.protocol,
-            ).reason || conflict
+            ).reason ||
+            conflict ||
+            (usesSystemClient(remoteAccess.profile.summary.protocol, phone) &&
+            dnsFor(remoteAccess.profile).blockAppDns
+              ? "IKEv2 cannot block app DNS. Allow it on the Routing page to connect."
+              : "")
           }
           onClose={() => setRemoteAccess(null)}
           onConnect={async (input) => {

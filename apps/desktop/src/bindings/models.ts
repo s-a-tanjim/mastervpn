@@ -1005,7 +1005,9 @@ export type UnavailableReason =
   | { kind: "unsuitableHelper"; path: string }
   | { kind: "missingCapabilities"; capabilities: Array<string> }
   | { kind: "notInBuild" }
-  | { kind: "engineNotLoaded" };
+  | { kind: "engineNotLoaded" }
+  | { kind: "needsSystemVersion"; version: number }
+  | { kind: "notOnThisDevice" };
 
 export type UnavailableProtocol = {
   protocol: Protocol;
@@ -1058,6 +1060,7 @@ export type FailureCode =
   | "otherVpnChanged"
   | "otherVpnTooWide"
   | "appsMissing"
+  | "alwaysOnVpn"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -1367,6 +1370,7 @@ export const MAX_METRIC = 65535;
 
 /** What a failure means for the next automatic attempt, where the server is proven. */
 export const FAILURE_REACH: Record<FailureCode, Reach> = {
+  alwaysOnVpn: "retry",
   appsMissing: "retry",
   authenticationExpired: "stop",
   authenticationRejected: "stop",
