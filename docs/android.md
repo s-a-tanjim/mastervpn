@@ -56,8 +56,9 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 
 ## Known gaps
 
-- wry panics, and so ends the process, when a script for a window arrives just after its activity was destroyed (`get_webview` in wry 0.57.1). Rebuilding a window in place does not have this race; closing one does, for the answer of a command that is still running and for scripts of Tauri's own. Tauri offers no way to hold those back.
-- The end of the process, by that panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
+- The process ends if the user closes a window in the instant in which it is being opened: wry then looks for an activity that is gone (`InnerWebView::new` in wry 0.57.4). A script for a destroyed window is dropped.
+- wry asks the WebView for its version when the app starts, and panics if Android's main thread answers only after 10 seconds. No session exists yet.
+- The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
 - Screenshots and the list of recent apps can show a profile while it is pasted (no `FLAG_SECURE`).
