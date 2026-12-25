@@ -6,13 +6,24 @@
 use std::env;
 
 fn main() {
-    // Platforms with a networking controller (executor, shared session state).
-    println!("cargo:rustc-check-cfg=cfg(networked)");
-    if matches!(
-        env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("linux" | "windows" | "macos")
-    ) {
-        println!("cargo:rustc-cfg=networked");
+    // `desktop`: a system service that programs reach over a socket or pipe.
+    // `mobile`: a controller inside a phone app (src/mobile); the feature adds
+    // it to Linux and macOS for its tests.
+    // `networked`: either, for what they share (executor, session state).
+    println!("cargo:rustc-check-cfg=cfg(desktop, mobile, networked)");
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let desktop = matches!(os.as_str(), "linux" | "windows" | "macos");
+    let mobile = matches!(os.as_str(), "android" | "ios")
+        || matches!(os.as_str(), "linux" | "macos")
+            && env::var_os("CARGO_FEATURE_MOBILE").is_some();
+    for (name, set) in [
+        ("desktop", desktop),
+        ("mobile", mobile),
+        ("networked", desktop || mobile),
+    ] {
+        if set {
+            println!("cargo:rustc-cfg={name}");
+        }
     }
     println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_RPATH");

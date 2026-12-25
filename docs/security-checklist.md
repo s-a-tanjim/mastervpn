@@ -1,6 +1,6 @@
 # Security checklist
 
-What must hold for MasterVPN on Linux, Windows and macOS, for every protocol engine. An agent cross-checks the code against it on request. [Security status](security.md) records accepted risks and where each safeguard is described; this page lists only the requirements.
+What must hold for MasterVPN on Linux, Windows, macOS and phones, for every protocol engine. An agent cross-checks the code against it on request. [Security status](security.md) records accepted risks and where each safeguard is described; this page lists only the requirements.
 
 ## Cross-checking
 
@@ -194,7 +194,7 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 ## 12. Logs and diagnostics
 
 - **LOG-1** Logs and the diagnostics report are built from an allow-list: no secret, raw profile, request body or server prompt.
-- **LOG-2** Service log files are readable by root or Administrators only, rotated, and written with control characters in untrusted text neutralised. On Windows and macOS panics go there too, and launchd keeps no file of its own. Refused and failed requests take at most 10 lines per caller in 10 minutes, a refused unlock of host-network editing included; callers beyond the first 16 in that time share one allowance. The rest are counted, and the counts logged after the 10 minutes, or when the controller stops.
+- **LOG-2** Service log files are readable by root or Administrators only, rotated, and written with control characters in untrusted text neutralised. On Windows and macOS panics go there too, and launchd keeps no file of its own. Refused and failed requests take at most 10 lines per caller in 10 minutes, a refused unlock of host-network editing included; callers beyond the first 16 in that time share one allowance. The rest are counted, and the counts logged after the 10 minutes, or when the controller stops. A phone's controller, whose only caller is its own app, has no such limit.
 - **LOG-3** Lab and debug entry points (`serve-lab`, `*-lab`, `--lab`, test transports) are unreachable over IPC, and no package, unit or installer starts them. `--allow-uid`, which admits one user without polkit, is packaged only with the read-only `serve` of the development controller, never with `serve-network`.
 - **LOG-4** The Windows Event Log, which any signed-in user can read, gets the same records without IP addresses, each as one insertion string of a lone `%1` message with nothing left in it to expand. Only the installer registers the source, under a key that administrators and SYSTEM alone can write; writing events never delays the service.
 
@@ -239,6 +239,19 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 - **MAC-1** Callers are identified by audit token and authorized by console audit session, plus, when the build sets one, a code requirement, which keeps other signers out, and the kernel's flags, which keep injected code and debuggers out: a valid signature with the hardened runtime, neither ad hoc nor the linker's, no `get-task-allow`, never debugged. A requirement without Apple's anchor and a team ID does not build, and a signed package is built only if its app satisfies the requirement and has no entitlement that lets other code in.
 - **MAC-2** Only the app's pf anchor is loaded and `pf.conf` is never edited. pf is enabled by reference token and the token is returned. The anchor is verified against pf's own listing.
 - **MAC-3** Another VPN is any `utun`, `ipsec` or `ppp` link with routes that the session did not create, but for a `ppp` link whose every service System Configuration, which only root changes, lists as PPPoE or a modem; one it cannot tell counts as a VPN. A name says nothing about its owner, so none is taken for Tailscale's and no outer packets of another VPN pass; one that carries the Internet refuses Connect. None is this Mac's own network: direct names and direct resolvers never take their route or interface from it, and its DNS servers are not this Mac's (split DNS, a web sign-in, lockdown); without a physical one no direct route is made and no direct DNS server is asked. Rules match the interface name and the pinned networks. The kernel gives a name out again, often with its index, so a kept VPN is the same only with the same name, index and creation count (`SIOCGIFGENERATIONID`, since macOS 14; before, name and index). As soon as a check finds otherwise, its passes are taken out, the anchor is read back without them and verified, and the states to its DNS servers are ended, before anything else, on retries, each second while an attempt waits for its link, and in a retained guard too; the name stays blocked, whoever has it, and nothing restores a pass before the next Connect. After a failed cleanup, at a daemon stop and at a start with a guard left, the passes on every tunnel are taken out (GRD-5).
+
+**Phones** (Android, iOS)
+
+Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The host tests (`--features mobile`) run this code against a fake system, so an item can `PASS` for the controller's side; what the real system or the app's `TunnelHost` does is `UNVERIFIED` until it ran on that phone.
+
+- **MOB-1** The controller is reached only by a function call in the app's own process: no socket, pipe, port or exported component leads to it. A controller made for an app refuses socket callers, and one made for a socket refuses in-process calls. Sessions belong to the app's own user, never root. Requests are parsed, limited in rate and refused as on a desktop.
+- **MOB-2** Each owned TUN has one owner that closes it once, when the session ends; one still in use is reported as a failed cleanup, not as closed. A descriptor the system owns (iOS) is never closed. After a disconnect the system is asked whether the VPN is gone.
+- **MOB-3** Every WireGuard socket, also one bound again after a change of network, is kept out of the tunnel (`protect`) before its first datagram. A refusal fails the attempt with nothing sent.
+- **MOB-4** The system gets the session's addresses, routes, blocked networks and DNS servers in one declaration, before WireGuard starts. Only packets to the session's networks pass from the TUN to a peer; those to a blocked network are dropped, whatever the peer's allowed addresses are.
+- **MOB-5** Blocking and Enforcing are reported only while the system says that exactly the session's settings are in force. The TUN stays open between attempts. A VPN that the system ended ends the session, by its notice or by the next check, and is reported as Off.
+- **MOB-6** An endpoint's name is looked up only with the user's consent and only while no TUN exists.
+- **MOB-7** What a phone cannot enforce (lockdown, rules per app or domain, resolver choices, other VPNs, host configuration, other protocols) is refused, never ignored.
+- **MOB-8** Keys stay in zeroizing types. The settings handed to the system hold no key and no endpoint, and the log carries no secret.
 
 ## 15. Adding a protocol
 

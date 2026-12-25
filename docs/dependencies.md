@@ -60,6 +60,19 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 | `core-foundation` | 0.10 | MIT OR Apache-2.0 | Property lists and audit tokens |
 | `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
 
+## Phone controller dependencies
+
+Direct dependencies declared for `cfg(any(target_os = "android", target_os = "ios"))` in `crates/service/Cargo.toml`. On Linux the feature `mobile`, which no package enables, adds the first two for the tests.
+
+| Crate | Version | Licence | Used for |
+| --- | --- | --- | --- |
+| `gotatun` | `=0.11.0` | MPL-2.0 | Userspace WireGuard on the TUN the system hands over, without its `tun` feature |
+| `ipnetwork` | 0.21 | MIT OR Apache-2.0 | gotatun's type for allowed addresses |
+| `futures-util` | 0.3 | MIT OR Apache-2.0 | Waiting for all peers' handshakes at once |
+| `libc` | 0.2 | MIT OR Apache-2.0 | Descriptor flags, address families, boot clock |
+
+`nix`, which gotatun uses, must stay at 0.31.4 or later: 0.31.3 does not compile for iOS.
+
 ## SSTP client
 
 `crates/sstp` runs in the Linux and macOS controllers. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.

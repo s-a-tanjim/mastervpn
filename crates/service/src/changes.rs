@@ -33,6 +33,7 @@ pub(crate) struct NetworkCounter {
 impl NetworkCounter {
     /// Counts for as long as it is held; stays at 0 if this host's changes
     /// cannot be watched.
+    #[cfg(desktop)]
     pub(crate) fn start() -> Self {
         let count = Arc::new(AtomicU32::new(0));
         let counter = count.clone();
@@ -42,6 +43,15 @@ impl NetworkCounter {
                 tally(monitor.changes(), &counter).await;
             }
         });
+        Self { count, worker }
+    }
+
+    /// Counts the notices of `changes`, for as long as it is held.
+    #[cfg(mobile)]
+    pub(crate) fn of(changes: watch::Receiver<()>) -> Self {
+        let count = Arc::new(AtomicU32::new(0));
+        let counter = count.clone();
+        let worker = tokio::spawn(async move { tally(changes, &counter).await });
         Self { count, worker }
     }
 

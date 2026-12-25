@@ -1,6 +1,6 @@
-use crate::{Command, ControllerStatus, HostNetworkRequest, Reply};
+use crate::{Command, ControllerStatus, ErrorCode, HostNetworkRequest, Reply};
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use crate::{ErrorCode, PROTOCOL_VERSION, Response};
+use crate::{PROTOCOL_VERSION, Response};
 use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 use std::time::Duration;
 use thiserror::Error;
@@ -89,29 +89,35 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
     if response.request_id != request_id {
         return Err(ClientError::InvalidResponse);
     }
-    response.result.map_err(|error| match error {
-        ErrorCode::PermissionDenied => ClientError::PermissionDenied,
-        ErrorCode::UnsupportedVersion => ClientError::IncompatibleVersion,
-        ErrorCode::NetworkingUnavailable => ClientError::NetworkingUnavailable,
-        ErrorCode::InvalidProfile => ClientError::InvalidProfile,
-        ErrorCode::Busy => ClientError::Busy,
-        ErrorCode::StaleSession => ClientError::StaleSession,
-        ErrorCode::StaleChallenge => ClientError::StaleChallenge,
-        ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
-        ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
-        ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
-        ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
-        ErrorCode::RateLimited => ClientError::RateLimited,
-        ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
-        ErrorCode::Locked => ClientError::Locked,
-        ErrorCode::StaleReview => ClientError::StaleReview,
-        ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
-        ErrorCode::HostChangePending => ClientError::HostChangePending,
-        ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
-        ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
-        ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
-        ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
-    })
+    response.result.map_err(ClientError::from)
+}
+
+impl From<ErrorCode> for ClientError {
+    fn from(error: ErrorCode) -> Self {
+        match error {
+            ErrorCode::PermissionDenied => ClientError::PermissionDenied,
+            ErrorCode::UnsupportedVersion => ClientError::IncompatibleVersion,
+            ErrorCode::NetworkingUnavailable => ClientError::NetworkingUnavailable,
+            ErrorCode::InvalidProfile => ClientError::InvalidProfile,
+            ErrorCode::Busy => ClientError::Busy,
+            ErrorCode::StaleSession => ClientError::StaleSession,
+            ErrorCode::StaleChallenge => ClientError::StaleChallenge,
+            ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
+            ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
+            ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
+            ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
+            ErrorCode::RateLimited => ClientError::RateLimited,
+            ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
+            ErrorCode::Locked => ClientError::Locked,
+            ErrorCode::StaleReview => ClientError::StaleReview,
+            ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
+            ErrorCode::HostChangePending => ClientError::HostChangePending,
+            ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
+            ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
+            ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
+            ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
+        }
+    }
 }
 
 pub async fn status() -> Result<ControllerStatus, ClientError> {
@@ -207,8 +213,7 @@ fn validate_authentication(
 /// How long to wait for the reply. NetworkManager answers before a change of
 /// this computer's connections is, and a sign-in page is let through the guard
 /// first, so those outlast the controller's own limit for a request.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn deadline(command: &Command) -> Duration {
+pub(crate) fn deadline(command: &Command) -> Duration {
     match command {
         Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
         _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
@@ -261,7 +266,17 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     {
         windows::exchange(command).await
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        crate::in_process::exchange(command).await
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        windows
+    )))]
     {
         let _ = command;
         Err(ClientError::UnsupportedPlatform)

@@ -1,5 +1,5 @@
 //! The validated, pinned input for one WireGuard session, shared by the
-//! Windows and macOS controllers. Linux has its own richer configuration.
+//! Windows, macOS and phone controllers. Linux has its own richer configuration.
 //!
 //! Windows and macOS build every feature Linux does but two: apps with their
 //! own exit, and editing this computer's connections. Replacement DNS servers
@@ -43,8 +43,9 @@ pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
 /// The features the macOS controller builds: the same.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
 
-/// This platform's features, reported in Status and enforced by
-/// [`refuse_unsupported`]. Hosts without either controller test the Windows list.
+/// This desktop's features, reported in Status and enforced by
+/// [`refuse_unsupported`]; the phones' are in `mobile`. Hosts without either
+/// controller test the Windows list.
 pub(crate) const FEATURES: &[ControllerFeature] = if cfg!(target_os = "macos") {
     MACOS_FEATURES
 } else {
@@ -135,9 +136,9 @@ impl Session {
         )
     }
 
-    /// [`Self::parse_excluding`] for a given feature list, so each platform's
-    /// is tested on any host.
-    fn parse_supported(
+    /// [`Self::parse_excluding`] for a given feature list: the phones', and so
+    /// each platform's is tested on any host.
+    pub(crate) fn parse_supported(
         supported: &[ControllerFeature],
         source: Zeroizing<String>,
         allow_bootstrap_dns: bool,
