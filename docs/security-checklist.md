@@ -255,7 +255,7 @@ Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The hos
 
 **Android**
 
-Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `PreferredNetworkTest` and `SealedTest` run on a computer. What Android itself does is `UNVERIFIED` until it ran on a device; judge the manifest after its merge, in the built APK.
+Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `PreferredNetworkTest`, `SealedTest`, `LostRendererTest` and `RendererWatchClientTest` run on a computer. What Android itself does is `UNVERIFIED` until it ran on a device; judge the manifest after its merge, in the built APK.
 
 - **AND-1** Profiles and sign-ins are sealed with AES-256-GCM by a key that the Android Keystore generated and does not hand out. Each has a new IV, and its version, purpose and slot are authenticated, so a file moved to another slot does not open. A missing key is an error, never a reason to replace it while opening. A profile that cannot be sealed is not saved.
 - **AND-2** No backup and no device transfer takes the app's data (`allowBackup`, `dataExtractionRules`, `fullBackupContent`).
@@ -266,6 +266,7 @@ Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Preferr
 - **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose Java copies are wiped on both ways. Each TUN descriptor is detached once and has one owner.
 - **AND-8** The WebView can call no command of the plugin. The app's own commands use it only to ask before Connect, to read the always-on state and to open the system's VPN settings. The browser gets `https` addresses only, and a failure logs none.
 - **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller.
+- **AND-10** The end of a WebView's renderer, by a crash or by Android, ends neither the process nor the session. Every WebView the app shows, also a rebuilt one, has the client that handles it, and that client passes every other callback on to wry's, so what the window may load and where it may go stay wry's and Tauri's decision. The dead WebView is removed and destroyed. A renderer that ends again within a minute of a rebuild closes the window and rebuilds nothing until the user opens the app.
 
 **iOS**
 
