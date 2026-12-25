@@ -383,6 +383,13 @@ impl Fields {
         )
     }
 
+    /// Whether an IP version here is absent in `current`, so that nothing can
+    /// be compared with it or written there.
+    pub(super) fn lost_version(&self, current: &Self) -> bool {
+        (self.ipv4.is_some() && current.ipv4.is_none())
+            || (self.ipv6.is_some() && current.ipv6.is_none())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ipv4.is_none() && self.ipv6.is_none()
     }

@@ -1173,6 +1173,69 @@ async fn every_connection_of_an_old_backup_counts_as_edited() {
     assert!(!file.exists());
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_ip_version_switched_off_since_keeps_the_backup_until_it_is_restored() {
+    let lab = Lab::new();
+    let store = lab.directory.store();
+    let before = lab.manager.world().fields(OFFICE);
+    lab.unlock().await;
+    let pending = lab
+        .apply(vec![HostConnectionChange {
+            ipv6: Some(HostIpEdit {
+                routes: Vec::new(),
+                never_default: false,
+                metric: Some(700),
+                dns_servers: Vec::new(),
+                ignore_auto_dns: false,
+                search_domains: Vec::new(),
+            }),
+            ..route_to(OFFICE, "10.8.0.0/16")
+        }])
+        .await;
+    lab.state(HostNetworkRequest::Keep { change: pending.id })
+        .await
+        .unwrap();
+    let method = |method: &str| {
+        let mut world = lab.manager.world();
+        let wire = &mut world.connections.get_mut(OFFICE).unwrap().wire;
+        let ipv6 = wire.get_mut("ipv6").unwrap();
+        ipv6.insert("method".into(), value(method.to_owned()));
+    };
+    method("disabled");
+    // IPv4 goes back; again, when nothing is left to write.
+    for _ in 0..2 {
+        assert_eq!(
+            restore_unattended(&lab.manager, &store).await,
+            Ok(vec!["Office".to_owned()])
+        );
+        assert_eq!(lab.manager.world().fields(OFFICE).ipv4, before.ipv4);
+        assert!(store.backup().unwrap().is_some());
+    }
+    method("auto");
+    assert_ne!(lab.manager.world().fields(OFFICE), before);
+    assert_eq!(
+        restore_unattended(&lab.manager, &store).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(lab.manager.world().fields(OFFICE), before);
+    assert!(store.backup().unwrap().is_none());
+}
+
+#[test]
+fn every_line_about_a_change_names_it_its_connection_and_the_kinds_alone() {
+    let fields = Settings::new(captured(OFFICE, "Office")).fields();
+    let line = change_line("Kept", "a-change", OFFICE, &fields);
+    assert!(
+        line.starts_with(&format!(
+            "Kept change a-change, connection {OFFICE}: IPv4 routes, "
+        )),
+        "{line}"
+    );
+    for secret in ["Office", "10.1.0.0", "192.0.2.1", "203.0.113.53", "example"] {
+        assert!(!line.contains(secret), "{line}");
+    }
+}
+
 /// Either the connection names the interface, or it is in use on it.
 fn hand_over(world: &mut World, id: &str, interface: &str, named: bool) {
     if named {

@@ -66,6 +66,8 @@ struct Review {
 /// A change that is being applied or waits to be kept.
 struct Trial {
     id: String,
+    /// What it changes, for the log; empty after a restart.
+    steps: Vec<Step>,
     /// `None` while it is being applied.
     revert_at: Option<Duration>,
     /// Until when Connect waits for it, once reverting began.
@@ -140,6 +142,7 @@ impl HostNetwork {
                 );
                 shared.state().trial = Some(Trial {
                     id: journal.id,
+                    steps: Vec::new(),
                     revert_at: Some(Duration::ZERO),
                     blocks_until: None,
                 });
@@ -519,6 +522,7 @@ impl Shared {
             state.not_restored.clear();
             state.trial = Some(Trial {
                 id: id.clone(),
+                steps: steps.to_vec(),
                 revert_at: None,
                 blocks_until: None,
             });
@@ -531,7 +535,7 @@ impl Shared {
                 if let Some(trial) = &mut state.trial {
                     trial.revert_at = Some(until);
                 }
-                log_steps("Applied", steps);
+                log_steps("Applied", &id, steps);
                 self.wake.notify_one();
                 Ok(())
             }
@@ -540,7 +544,7 @@ impl Shared {
                 self.store
                     .clear_journal()
                     .map_err(|_| ErrorCode::HostChangeFailed)?;
-                log_steps("Restored", steps);
+                log_steps("Restored", &id, steps);
                 Ok(())
             }
             Err(Failed {
@@ -581,8 +585,9 @@ impl Shared {
             crate::log_warn!("host-network", "The change cannot be kept: {error}.");
             ErrorCode::HostChangeFailed
         })?;
-        state.trial = None;
-        crate::log_info!("host-network", "Kept change {change}.");
+        if let Some(trial) = state.trial.take() {
+            log_steps("Kept", &trial.id, &trial.steps);
+        }
         Ok(())
     }
 
@@ -823,8 +828,8 @@ async fn go_back(manager: &dyn Manager, store: &Store) -> Result<(), HostError> 
         match write(manager, connection, None, before).await {
             Ok(()) => crate::log_info!(
                 "host-network",
-                "Reverted connection {connection}: {}.",
-                before.kinds()
+                "{}",
+                change_line("Reverted", &journal.id, connection, before)
             ),
             Err(HostError::Gone) => {}
             Err(error) => result = Err(error),
@@ -909,7 +914,8 @@ async fn back_up(manager: &dyn Manager, store: &Store, steps: &[Step]) -> Result
 
 struct Restoration {
     steps: Vec<Step>,
-    /// Names of edited connections that are gone or cannot be edited any more.
+    /// Names of edited connections that are gone, cannot be edited any more, or
+    /// no longer configure an IP version whose originals are saved.
     missing: Vec<String>,
 }
 
@@ -931,26 +937,24 @@ async fn restoration(
         let profile = profiles
             .iter()
             .find(|profile| profile.settings.id().as_deref() == Some(&id));
-        let Some(profile) = profile else {
-            if restoration.missing.len() < MAX_REPORTED {
-                restoration.missing.push(original.name);
+        let complete = match profile {
+            None => false,
+            Some(profile) => {
+                let current = profile.settings.fields();
+                let (before, after) = Fields::difference(&current, &original.fields);
+                let restored = after.is_empty() || profile.writable(&active);
+                if restored && !after.is_empty() {
+                    restoration.steps.push(Step {
+                        connection: id,
+                        before,
+                        after,
+                    });
+                }
+                restored && !original.fields.lost_version(&current)
             }
-            continue;
         };
-        let (before, after) = Fields::difference(&profile.settings.fields(), &original.fields);
-        if after.is_empty() {
-            continue;
-        }
-        if !profile.writable(&active) {
-            if restoration.missing.len() < MAX_REPORTED {
-                restoration.missing.push(original.name);
-            }
-        } else {
-            restoration.steps.push(Step {
-                connection: id,
-                before,
-                after,
-            });
+        if !complete && restoration.missing.len() < MAX_REPORTED {
+            restoration.missing.push(original.name);
         }
     }
     Ok(Some(restoration))
@@ -969,13 +973,20 @@ fn forget_restored(store: &Store, restoration: &Restoration) {
     }
 }
 
-fn log_steps(done: &str, steps: &[Step]) {
+/// The same change has the same ID in every line about it.
+fn change_line(done: &str, change: &str, connection: &str, fields: &Fields) -> String {
+    format!(
+        "{done} change {change}, connection {connection}: {}.",
+        fields.kinds()
+    )
+}
+
+fn log_steps(done: &str, change: &str, steps: &[Step]) {
     for step in steps {
         crate::log_info!(
             "host-network",
-            "{done} connection {}: {}.",
-            step.connection,
-            step.after.kinds()
+            "{}",
+            change_line(done, change, &step.connection, &step.after)
         );
     }
 }
@@ -1019,7 +1030,7 @@ async fn restore_unattended(manager: &dyn Manager, store: &Store) -> Result<Vec<
     store
         .clear_journal()
         .map_err(|error| failed(storage(error)))?;
-    log_steps("Restored", &restoration.steps);
+    log_steps("Restored", &id, &restoration.steps);
     forget_restored(store, &restoration);
     Ok(restoration.missing)
 }

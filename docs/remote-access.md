@@ -52,6 +52,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
   - `refused-once`: a server that refuses the password in the words of a lost connection, falls silent or hangs up sees one sign-in. `extra-field`: a text field of the server's own gets the one-time code or ends the attempt, never the password.
   - `system-trust`, `public-key-pin`, `tls-floor`: an untrusted certificate is refused without a question; a pinned key connects without a CA and another is refused; only TLS 1.2 and 1.3 with AEAD ciphers, forward secrecy and no SHA-1 are offered, and a server with only TLS_RSA suites or SHA-1 signatures is refused.
   - `helper`: `openconnect` and its relay run as their own user with no capability, hold no TUN and show no credential in their command lines.
+  - `confinement`: with split routing, connected and while reconnecting, a program of the helper's user reaches nothing outside the tunnel, inside it or on loopback, and its packets are counted; another user's pass.
   - `server-restart`: the server forgets its sessions; nothing leaks and a password signs in again.
   - `browser-sign-in`: the page is out of reach until the user opens it, a stray request and another attempt's token do not sign in, the right one does, and the window closes.
   - `terms-shown`: what the server set for the session is shown. `compression-forced`: a server that switches compression on at the first connection, at a reconnect or for DTLS ends the session. `compressing-server`: an ocserv set to compress connects without it.

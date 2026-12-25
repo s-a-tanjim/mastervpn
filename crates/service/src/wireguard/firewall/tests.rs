@@ -142,11 +142,11 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
 }
 
 #[derive(Default)]
-pub(super) struct FakeNft {
+pub(in crate::wireguard) struct FakeNft {
     pub(super) objects: RefCell<Vec<Value>>,
     next_handle: Cell<u64>,
     pub(super) lose_ack: Cell<bool>,
-    pub(super) reject: Cell<bool>,
+    pub(in crate::wireguard) reject: Cell<bool>,
     /// What `check` was asked, and an error for it to answer with.
     checked: RefCell<Vec<Value>>,
     unsupported: Cell<Option<EngineError>>,
@@ -423,6 +423,17 @@ fn interface_name(index: u32) -> Option<&'static str> {
     }
 }
 
+/// `None` for a real adapter, on which a match on the kind fails either way.
+fn interface_kind(index: u32) -> Option<&'static str> {
+    match index {
+        3 => Some("bridge"),
+        5 | 8 => Some("tun"),
+        7 => Some("wireguard"),
+        9 => Some("ppp"),
+        _ => None,
+    }
+}
+
 // A small evaluator of the emitted match/drop/accept subset checks packet-policy
 // examples independently of kernel availability. Native qualification is separate.
 fn allowed(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Packet) -> bool {
@@ -456,6 +467,16 @@ fn passes(
             if let Some(condition) = statement.get("match") {
                 let left = &condition["left"];
                 let right = &condition["right"];
+                if *left == meta("oifkind") {
+                    matched &= interface_kind(packet.interface)
+                        .is_some_and(|kind| (right == kind) == (condition["op"] == "=="));
+                    continue;
+                }
+                // No packet here is IPsec's, or answers another.
+                if left.get("ipsec").is_some() || *condition == answers()["match"] {
+                    matched = false;
+                    continue;
+                }
                 let matches = if let Some(meta) = left.get("meta") {
                     match meta["key"].as_str().unwrap() {
                         "oifname" => {
@@ -2371,6 +2392,34 @@ mod remote_access {
             tagged(&sent, "transport")[0]["expr"][0],
             equal(meta("skuid"), json!(990))
         );
+        // Nothing else of that user's leaves, wherever a later rule would let
+        // everyone go; before the tunnel, with it, and in a sign-in window.
+        for index in [None, Some(42)] {
+            let objects = both.objects(id, index);
+            let egress = rules(&objects, CHAIN);
+            let egress = &egress[usize::from(index.is_none())..];
+            assert!(egress[..2].iter().eq(&tagged(egress, "transport")));
+            assert!(egress[2..4].iter().eq(&tagged(egress, "helper")));
+            assert_eq!(
+                egress[2]["expr"],
+                json!([
+                    equal(meta("skuid"), json!(990)),
+                    equal(meta("oifname"), json!("lo")),
+                    equal(payload("ip6", "daddr"), json!("::1")),
+                    equal(payload("tcp", "sport"), json!(29786)),
+                    equal(json!({"ct": {"key": "direction"}}), json!(1)),
+                    {"accept": null}
+                ])
+            );
+            assert_eq!(
+                egress[3]["expr"],
+                json!([
+                    equal(meta("skuid"), json!(990)),
+                    {"counter": HELPER_DROPPED},
+                    {"drop": null}
+                ])
+            );
+        }
         // A server on a DNS port is reached by that user alone.
         let dns = policy(vec![HelperTransport::OpenConnectTls(to(990, 853))]).unwrap();
         let objects = dns.objects(id, None);
@@ -2381,6 +2430,95 @@ mod remote_access {
         );
         for (uid, port) in [(0, 443), (990, 0)] {
             assert!(policy(vec![HelperTransport::OpenConnectTls(to(uid, port))]).is_err());
+        }
+    }
+
+    #[test]
+    fn nothing_leaves_by_the_dialled_link_until_the_session_adopts_it() {
+        let id = Uuid::new_v4();
+        let server: Ipv4Addr = SERVER.parse().unwrap();
+        let split = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+        let l2tp = HelperTransport::L2tp(SocketAddrV4::new(server, 1701));
+        let pptp = vec![
+            HelperTransport::PptpControl(SocketAddrV4::new(server, 1723)),
+            HelperTransport::Gre(server),
+        ];
+        for (endpoints, reqid, helpers) in [(ike(), Some(78), vec![l2tp]), (Vec::new(), None, pptp)]
+        {
+            let session = remote("mvpp0123456789a", reqid, helpers);
+            let mut policy = GuardPolicy::remote_access(&split, &endpoints, session).unwrap();
+            // The evaluator's name for interface 7.
+            let link = "wg0";
+            policy.remote.as_mut().unwrap().link = link.into();
+            let objects = policy.objects(id, None);
+            let egress = rules(&objects, CHAIN);
+            // The first rule of all, whatever the family or the sender.
+            assert_eq!(position(&egress, "unadopted"), 0);
+            assert_eq!(tagged(&egress, "unadopted").len(), 1);
+            assert_eq!(
+                egress[0]["expr"],
+                json!([equal(meta("oifname"), json!(link)), {"drop": null}])
+            );
+            for destination in ["198.51.100.7", "2001:db8::7"] {
+                let to = |interface| packet(destination, interface, 443);
+                assert!(!allowed(&policy, id, None, to(7)), "{destination}");
+                assert!(allowed(&policy, id, None, to(2)), "{destination}");
+                assert!(allowed(&policy, id, Some(7), to(7)), "{destination}");
+            }
+            // The carrier goes by the uplink, and never into its own link.
+            let carrier = |interface| {
+                let (udp_port, tcp_port) = if reqid.is_some() { (500, 0) } else { (0, 1723) };
+                Packet {
+                    mark: routing::table_id(id).get(),
+                    uid: 0,
+                    tcp_port,
+                    ..packet(SERVER, interface, udp_port)
+                }
+            };
+            assert!(allowed(&policy, id, None, carrier(2)));
+            assert!(!allowed(&policy, id, None, carrier(7)));
+            let adopted = policy.objects(id, Some(7));
+            assert!(tagged(&rules(&adopted, CHAIN), "unadopted").is_empty());
+        }
+        // The other engines make their own link.
+        let policy = GuardPolicy::compile(&split, &["203.0.113.10:51820".parse().unwrap()]);
+        let objects = policy.unwrap().objects(id, None);
+        assert!(tagged(&rules(&objects, CHAIN), "unadopted").is_empty());
+    }
+
+    #[test]
+    fn openconnects_user_reaches_its_server_alone_where_everyone_goes_direct() {
+        let id = Uuid::new_v4();
+        let split = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+        let helper = HelperTransport::OpenConnectTls(UserAddress {
+            uid: 990,
+            address: SocketAddrV4::new(SERVER.parse().unwrap(), 443),
+        });
+        let session = remote("mvpp0123456789a", None, vec![helper]);
+        let policy = GuardPolicy::remote_access(&split, &[], session).unwrap();
+        for index in [None, Some(42)] {
+            let passes = |uid, destination, interface, port| {
+                let sent = Packet {
+                    uid,
+                    udp_port: 0,
+                    tcp_port: port,
+                    ..packet(destination, interface, port)
+                };
+                allowed(&policy, id, index, sent)
+            };
+            assert!(passes(990, SERVER, 2, 443));
+            assert!(!passes(990, SERVER, 2, 8443));
+            for destination in ["203.0.113.7", "192.168.1.9", "2001:db8::7"] {
+                assert!(passes(1000, destination, 2, 443), "{destination}");
+                // Whatever the protocol: no port here is one without.
+                for port in [0, 443] {
+                    assert!(!passes(990, destination, 2, port), "{destination}");
+                }
+            }
+            assert!(!passes(990, "10.1.2.3", 42, 443));
+            assert!(!passes(990, "127.0.0.1", 1, 631));
+            assert!(!passes(990, "::1", 1, 631));
+            assert!(passes(1000, "::1", 1, 631));
         }
     }
 
@@ -3028,6 +3166,49 @@ fn set_apart(mode: AppMode, local: &[&str], destinations: &[&str]) -> GuardPolic
         .unwrap()
 }
 
+#[test]
+fn local_links_are_the_kinds_that_pass_a_local_network_on() {
+    use mastervpn_core::other_vpn::lan_link;
+    for kind in LAN_KINDS {
+        assert!(lan_link(true, Some(kind)), "{kind}");
+    }
+    for kind in [
+        "dummy",
+        "geneve",
+        "gre",
+        "gretap",
+        "ipip",
+        "ppp",
+        "sit",
+        "tun",
+        "vti",
+        "vxlan",
+        "wireguard",
+        "xfrm",
+    ] {
+        assert!(!lan_link(true, Some(kind)), "{kind}");
+    }
+    // What leaves encrypted by another program's IPsec goes to its server.
+    let id = Uuid::new_v4();
+    let dropped = |local: &[&str]| -> Vec<Value> {
+        set_apart(AppMode::TunnelOnly, local, &["10.0.0.0/8"])
+            .objects(id, Some(42))
+            .iter()
+            .filter(|object| object["rule"]["comment"] == format!("mastervpn:{id}:app-other-link"))
+            .map(|object| object["rule"]["expr"].clone())
+            .collect()
+    };
+    assert!(dropped(&[]).is_empty());
+    assert_eq!(
+        dropped(&["192.168.1.0/24"])[1],
+        json!([
+            equal(meta("mark"), json!(TUNNEL_ONLY_MARK)),
+            differs(json!({"ipsec": {"key": "reqid", "dir": "out"}}), json!(0)),
+            {"drop": null}
+        ])
+    );
+}
+
 fn from_app(destination: &str, interface: u32, mark: u32, flow: u32) -> Packet {
     Packet {
         mark,
@@ -3119,6 +3300,14 @@ fn a_tunnel_only_app_leaves_through_the_tunnel_or_to_the_local_network() {
     }
     // Nor is a local network reached over another VPN's interface.
     assert!(!passes(Some(42), app("192.168.1.9", 5)));
+    // Nor over the link of a VPN started since, whatever kind it is, while a
+    // bridge is one of this computer's own.
+    for index in [None, Some(42)] {
+        assert!(!passes(index, app("192.168.1.9", 8)));
+        assert!(!passes(index, app("192.168.1.9", 9)));
+        assert!(passes(index, app("192.168.1.9", 3)));
+        assert!(passes(index, from_app("192.168.1.9", 9, 0, 0)));
+    }
     // A name wired direct moves everyone else only.
     let sets = DomainElements {
         direct: vec!["203.0.113.7".parse().unwrap()],

@@ -10,9 +10,10 @@
 use super::{
     EngineError,
     firewall::{
-        LinuxNft,
+        LinuxNft, Nft,
         standing::{StandingGuard, StandingPolicy},
     },
+    routing::LinuxRoutes,
 };
 use crate::{
     clock::boot_time,
@@ -30,6 +31,9 @@ use uuid::Uuid;
 
 /// How often the standing guard is checked and local networks read again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How often, and how far apart, the boot unit tries again.
+const BOOT_RETRIES: u32 = 3;
+const BOOT_RETRY: Duration = Duration::from_secs(1);
 /// The setting file belongs to root.
 const ROOT: u32 = 0;
 
@@ -69,7 +73,8 @@ fn saved_settings(directory: &Path) -> Option<Settings> {
         Err(error) => {
             crate::log_warn!(
                 "lockdown",
-                "The saved setting could not be read ({error}); blocking traffic without VPN."
+                "The saved setting could not be read ({error}); blocking traffic without VPN. {}",
+                remedy(directory)
             );
             Some(Settings::FAIL_CLOSED)
         }
@@ -106,6 +111,24 @@ pub(super) fn system_user(name: &str) -> Option<(u32, u32)> {
         let mut id = || std::str::from_utf8(fields.next()?).ok()?.parse().ok();
         Some((id()?, id()?))
     })
+}
+
+/// The links that attach this computer to a local network, by index.
+pub(crate) async fn lan_links() -> Option<Vec<u32>> {
+    let (mut connection, handle, _) = rtnetlink::new_connection_with_strict_check().ok()?;
+    connection.set_forward_done(true);
+    let connection = tokio::spawn(connection);
+    let (_sender, never) = watch::channel(false);
+    let links = LinuxRoutes::new(handle, never).lan_links().await;
+    connection.abort();
+    links
+        .inspect_err(|error| {
+            crate::log_warn!(
+                "lockdown",
+                "The links to local networks could not be read ({error}); none counts as one."
+            );
+        })
+        .ok()
 }
 
 fn local_networks() -> Vec<ipnet::IpNet> {
@@ -287,8 +310,10 @@ async fn apply_change(state: &mut State) {
     WAKE.notify_one();
 }
 
-/// Turns lockdown on or off, saving the choice first. Fails only when the
-/// choice could not be saved.
+/// Turns lockdown on, once the choice is saved, or off, whether or not the
+/// saved one can be removed: what makes it unreadable also blocks, so it must
+/// not keep an administrator from ending that. Fails only when the choice could
+/// not be saved.
 pub(crate) async fn set(enabled: bool, allow_lan: bool) -> Result<(), EngineError> {
     let mut state = STATE.lock().await;
     let directory = state.directory.clone().ok_or(EngineError::NotRunning)?;
@@ -297,7 +322,6 @@ pub(crate) async fn set(enabled: bool, allow_lan: bool) -> Result<(), EngineErro
         setting::save(&directory, ROOT, settings).map_err(|_| EngineError::JournalIo)?;
         state.settings = Some(settings);
     } else {
-        setting::clear(&directory, ROOT).map_err(|_| EngineError::JournalIo)?;
         state.settings = None;
         state.pause = None;
     }
@@ -312,7 +336,30 @@ pub(crate) async fn set(enabled: bool, allow_lan: bool) -> Result<(), EngineErro
         }
     );
     apply_change(&mut state).await;
+    if !enabled && let Err(error) = forget(&directory, ROOT) {
+        crate::log_error!("lockdown", "{error}");
+        return Err(EngineError::JournalIo);
+    }
     Ok(())
+}
+
+/// Removes the saved setting. The error says what stays, and how to end it.
+fn forget(directory: &Path, owner: u32) -> Result<(), String> {
+    match setting::clear(directory, owner) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "The saved setting could not be removed ({error}). Traffic without VPN is blocked again at the next start. {}",
+            remedy(directory)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// How root ends a block that a damaged state directory causes.
+fn remedy(directory: &Path) -> String {
+    let directory = directory.display();
+    format!(
+        "Make {directory} a directory of root's with mode 0700, then run as root: mastervpn-service lockdown off"
+    )
 }
 
 /// Lets traffic through for `seconds` (0 ends a pause). The maintenance task
@@ -367,28 +414,64 @@ pub async fn restore(directory: &Path) -> Result<bool, Box<dyn std::error::Error
     let Some(settings) = saved_settings(directory) else {
         return Ok(false);
     };
+    let policy = |allow_lan, local: &[_]| {
+        StandingPolicy::new(
+            allow_lan,
+            local,
+            &BTreeSet::new(),
+            false,
+            &dhcp_client_users(),
+        )
+    };
+    let blocking = policy(false, &[])?;
     // Too many local networks to list: block them too rather than nothing.
-    let policy = StandingPolicy::new(
-        settings.allow_lan,
-        &local_networks(),
-        &BTreeSet::new(),
-        false,
-        &dhcp_client_users(),
-    )
-    .or_else(|_| StandingPolicy::new(false, &[], &BTreeSet::new(), false, &dhcp_client_users()))?;
-    guard().install(&policy).await?;
+    let wanted = policy(settings.allow_lan, &local_networks()).unwrap_or_else(|_| blocking.clone());
+    install_at_boot(&guard(), &wanted, &blocking)
+        .await
+        .map_err(|error| {
+            format!(
+                "Traffic without VPN is NOT blocked: {error} mastervpn.service tries again when it starts."
+            )
+        })?;
     Ok(true)
 }
 
-/// For an administrator or the package's removal while no controller runs:
-/// forgets the setting and removes the standing guard.
-pub async fn turn_off(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    match setting::clear(directory, ROOT) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
+/// The network waits for the boot unit, so a failure is worth another try, and
+/// a guard without local networks is better than none.
+async fn install_at_boot<N: Nft>(
+    guard: &StandingGuard<N>,
+    wanted: &StandingPolicy,
+    blocking: &StandingPolicy,
+) -> Result<(), EngineError> {
+    let mut result = guard.install(wanted).await;
+    for _ in 0..BOOT_RETRIES {
+        let Err(error) = result else { break };
+        crate::log_error!(
+            "lockdown",
+            "The standing guard could not be put in place: {error} Trying again without local networks."
+        );
+        tokio::time::sleep(BOOT_RETRY).await;
+        result = guard.install(blocking).await;
     }
-    guard().remove().await?;
-    Ok(())
+    result.map(|_| ())
+}
+
+/// For an administrator or the package's removal while no controller runs:
+/// removes the standing guard and forgets the setting. Neither waits for the
+/// other to succeed, and either failure is reported.
+pub async fn turn_off(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let removed = guard().remove().await;
+    outcome(removed, forget(directory, ROOT)).map_err(Into::into)
+}
+
+fn outcome(removed: Result<(), EngineError>, forgotten: Result<(), String>) -> Result<(), String> {
+    match (removed, forgotten) {
+        (Ok(()), forgotten) => forgotten,
+        (Err(error), Ok(())) => Err(format!("The standing guard could not be removed: {error}")),
+        (Err(error), Err(kept)) => Err(format!(
+            "The standing guard could not be removed: {error} {kept}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -410,5 +493,64 @@ mod tests {
         let untrusted = saved_settings(&missing);
         std::fs::remove_dir(&missing).unwrap();
         assert_eq!(untrusted, Some(Settings::FAIL_CLOSED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_boot_unit_tries_again_and_rather_blocks_local_networks_too() {
+        use super::super::firewall::tests::FakeNft;
+        let policy = |allow_lan| {
+            let local = ["192.168.1.0/24".parse().unwrap()];
+            StandingPolicy::new(allow_lan, &local, &BTreeSet::new(), false, &[0]).unwrap()
+        };
+        let (wanted, blocking) = (policy(true), policy(false));
+        let guard = StandingGuard::new(FakeNft::default());
+        install_at_boot(&guard, &wanted, &blocking).await.unwrap();
+        assert!(guard.check(&wanted).await.unwrap());
+
+        let guard = StandingGuard::new(FakeNft::default());
+        guard.nft().reject.set(true);
+        // The fake refuses once.
+        install_at_boot(&guard, &wanted, &blocking).await.unwrap();
+        assert!(guard.check(&blocking).await.unwrap());
+
+        let guard = StandingGuard::new(FakeNft::default());
+        guard.nft().reject.set(true);
+        let refuse = async {
+            tokio::time::sleep(BOOT_RETRY / 2).await;
+            for _ in 0..BOOT_RETRIES {
+                guard.nft().reject.set(true);
+                tokio::time::sleep(BOOT_RETRY).await;
+            }
+        };
+        let (_, installed) = tokio::join!(refuse, install_at_boot(&guard, &wanted, &blocking));
+        assert!(installed.is_err());
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_removed_is_reported_with_the_way_out() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = std::env::temp_dir().join(format!("mastervpn-lockdown-{}", Uuid::new_v4()));
+        // Nothing was ever saved.
+        assert_eq!(forget(&directory, ROOT), Ok(()));
+        std::fs::create_dir(&directory).unwrap();
+        let owner = std::fs::metadata(&directory).unwrap().uid();
+        let mode = |mode| {
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o755);
+        let kept = forget(&directory, owner).unwrap_err();
+        assert!(kept.contains("blocked again at the next start"), "{kept}");
+        assert!(kept.contains(&*directory.to_string_lossy()) && kept.contains("0700"));
+        mode(0o700);
+        assert_eq!(forget(&directory, owner), Ok(()));
+        std::fs::remove_dir(&directory).unwrap();
+
+        // The guard's removal does not wait for the file's, and neither
+        // failure hides the other.
+        assert_eq!(outcome(Ok(()), Err(kept.clone())), Err(kept.clone()));
+        let both = outcome(Err(EngineError::FirewallVerification), Err(kept.clone())).unwrap_err();
+        assert!(both.ends_with(&kept) && both.len() > kept.len());
+        assert!(outcome(Err(EngineError::FirewallVerification), Ok(())).is_err());
+        assert_eq!(outcome(Ok(()), Ok(())), Ok(()));
     }
 }

@@ -1,6 +1,5 @@
 //! Authenticated Linux transport. Networking is restricted to the isolated lab.
 use crate::Controller;
-use mastervpn_core::other_vpn::SESSION_LINKS;
 use mastervpn_ipc::frame;
 use std::{
     fs, io,
@@ -306,10 +305,32 @@ mod tests {
     }
 }
 
-/// Addresses (with prefix lengths) on this computer's interfaces, other than
-/// MasterVPN's own tunnels, for "allow local network access". Read when a
-/// connection is requested; later network changes do not widen the exemption.
+/// The links that attach this computer to a local network, by index; none when
+/// they cannot be read. The callers are inside a runtime and cannot wait on it.
+fn local_links() -> Vec<u32> {
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime.block_on(crate::wireguard::lockdown::lan_links())
+        });
+        read.join().ok().flatten()
+    })
+    .unwrap_or_default()
+}
+
+/// Addresses (with prefix lengths) on this computer's own local networks, for
+/// "allow local network access": those of links that attach it to one. A
+/// tunnel's address was assigned by a VPN's server, which could name any
+/// network. Read when a connection is requested; later network changes do not
+/// widen the exemption.
 pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    addresses_on(&local_links())
+}
+
+fn addresses_on(links: &[u32]) -> Vec<(std::net::IpAddr, u8)> {
     use std::{ffi::CStr, net::IpAddr};
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -325,9 +346,10 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
         if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_name.is_null() {
             continue;
         }
-        // SAFETY: ifa_name is a NUL-terminated interface name.
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        if SESSION_LINKS.iter().any(|prefix| name.starts_with(prefix)) {
+        // SAFETY: ifa_name is a NUL-terminated interface name; an interface that
+        // is gone has index 0, which is no link's.
+        let index = unsafe { libc::if_nametoindex(CStr::from_ptr(entry.ifa_name).as_ptr()) };
+        if !links.contains(&index) {
             continue;
         }
         // SAFETY: the address and netmask share the family in sa_family.
@@ -361,12 +383,20 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 
 #[cfg(test)]
 mod interface_tests {
+    const LOOPBACK: u32 = 1;
+
     #[test]
-    fn reads_loopback_with_its_prefix() {
+    fn reads_the_addresses_of_the_named_links_with_their_prefixes() {
+        let loopback = ("127.0.0.1".parse().unwrap(), 8);
+        let addresses = super::addresses_on(&[LOOPBACK]);
+        assert!(addresses.contains(&loopback), "{addresses:?}");
+        assert!(super::addresses_on(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn loopback_is_no_local_network_and_a_runtime_does_not_stop_the_reading() {
+        assert!(!super::local_links().contains(&LOOPBACK));
         let addresses = super::interface_addresses();
-        assert!(
-            addresses.contains(&("127.0.0.1".parse().unwrap(), 8)),
-            "{addresses:?}"
-        );
+        assert!(addresses.iter().all(|(address, _)| !address.is_loopback()));
     }
 }

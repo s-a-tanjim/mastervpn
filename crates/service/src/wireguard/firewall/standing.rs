@@ -193,6 +193,11 @@ impl<N: Nft> StandingGuard<N> {
         Self { nft }
     }
 
+    #[cfg(test)]
+    pub fn nft(&self) -> &N {
+        &self.nft
+    }
+
     /// The table's handle and whether it holds exactly `policy`; `None` when
     /// there is no table.
     async fn read(&self, policy: &StandingPolicy) -> Result<Option<(u64, bool)>, EngineError> {

@@ -65,6 +65,16 @@ const ADDRESSES_DROPPED: &str = "addresses_dropped";
 /// dropped when forwarded.
 const UNCARRIED_REFUSED: &str = "uncarried_refused";
 const UNCARRIED_DROPPED: &str = "uncarried_dropped";
+/// What openconnect's user tried to send elsewhere than to its server.
+const HELPER_DROPPED: &str = "helper_dropped";
+/// Where openconnect waits for the browser's answer, on `::1`.
+const BROWSER_ANSWER_PORT: u16 = 29786;
+/// The kinds of link that [`mastervpn_core::other_vpn::lan_link`] lets pass a
+/// local network on; a real adapter has none.
+const LAN_KINDS: [&str; 11] = [
+    "bond", "bridge", "dsa", "ipvlan", "ipvtap", "macsec", "macvlan", "macvtap", "team", "veth",
+    "vlan",
+];
 /// The interval set of `GuardPolicy::uncarried`.
 const UNCARRIED_SET: &str = "uncarried4";
 const COUNTERS: [&str; 4] = [
@@ -450,6 +460,12 @@ impl GuardPolicy {
         })
     }
 
+    /// The user a helper runs as, when that is not root.
+    fn helper_user(&self) -> Option<u32> {
+        let helpers = self.remote.iter().flat_map(|remote| &remote.helpers);
+        helpers.filter_map(HelperTransport::user).next()
+    }
+
     /// The server assigns DNS after the guard is armed (OpenVPN and the
     /// remote-access protocols): off-tunnel DNS is blocked from the start.
     fn server_assigned(&self) -> bool {
@@ -719,6 +735,10 @@ impl GuardPolicy {
                 objects.push(json!({"counter": {"family": INET, "table": table, "name": name}}));
             }
         }
+        if self.helper_user().is_some() {
+            objects
+                .push(json!({"counter": {"family": INET, "table": table, "name": HELPER_DROPPED}}));
+        }
         objects.push(
             json!({"chain": {"family": "inet", "table": table, "name": CHAIN,
                 "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}),
@@ -729,10 +749,25 @@ impl GuardPolicy {
                 "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}))
         };
+        // pppd raises its link, with a route to whatever address the server
+        // named, before the session adopts it: until then nothing leaves by it,
+        // the transports included, which go to the server by the uplink.
+        if let (None, Some(remote)) = (index, &self.remote) {
+            rule(
+                "unadopted",
+                vec![
+                    equal(meta("oifname"), json!(remote.link)),
+                    json!({"drop": null}),
+                ],
+            );
+        }
         // Never use a general established/related or mark-only bypass.
         for mut packets in self.transports(id) {
             packets.push(json!({"accept": null}));
             rule("transport", packets);
+        }
+        for expressions in self.helper_confinement() {
+            rule("helper", expressions);
         }
         if let Some(remote) = &self.remote {
             if let Some(reqid) = remote.reqid {
@@ -998,6 +1033,33 @@ impl GuardPolicy {
         )
     }
 
+    /// openconnect's user sends to its server, by the transports before these
+    /// rules, and nothing else: whatever the map leaves outside the tunnel,
+    /// inside it, by any protocol, and to this computer's own programs. It may
+    /// only answer the browser that brings it the result of a sign-in; by the
+    /// flow's direction, since a port alone would let it connect from there.
+    fn helper_confinement(&self) -> Vec<Vec<Value>> {
+        let Some(uid) = self.helper_user() else {
+            return Vec::new();
+        };
+        let helper = || equal(meta("skuid"), json!(uid));
+        vec![
+            vec![
+                helper(),
+                equal(meta("oifname"), json!("lo")),
+                equal(payload("ip6", "daddr"), json!("::1")),
+                equal(payload("tcp", "sport"), json!(BROWSER_ANSWER_PORT)),
+                answers(),
+                json!({"accept": null}),
+            ],
+            vec![
+                helper(),
+                json!({"counter": HELPER_DROPPED}),
+                json!({"drop": null}),
+            ],
+        ]
+    }
+
     /// Matches on the tunnel's link.
     fn on_tunnel(&self, id: Uuid, index: u32) -> Vec<Value> {
         let mut matches = vec![equal(meta("oif"), json!(index))];
@@ -1022,8 +1084,9 @@ impl GuardPolicy {
     /// noted, and passes only while the session has its tunnel: until then, a
     /// sign-in window included, the app is blocked like everything else. A
     /// tunnel-only app's packet that did not leave through the tunnel goes
-    /// nowhere but to the local networks left reachable; those of other VPNs
-    /// were dropped before.
+    /// nowhere but to the local networks left reachable, on a link that is one:
+    /// the VPNs found at Connect were dropped before, and one started later may
+    /// have taken a part of such a network.
     fn app_mark_rules(&self, id: Uuid, index: Option<u32>) -> Vec<(&'static str, Vec<Value>)> {
         let Some(apps) = &self.app_rules else {
             return Vec::new();
@@ -1040,25 +1103,31 @@ impl GuardPolicy {
             )],
             AppMode::TunnelOnly => {
                 let marked = || equal(meta("mark"), json!(TUNNEL_ONLY_MARK));
-                let mut rules: Vec<_> = apps
-                    .local
-                    .iter()
-                    .map(|network| {
-                        let family = if network.addr().is_ipv4() {
-                            "ip"
-                        } else {
-                            "ip6"
-                        };
-                        (
-                            "app-local",
-                            vec![
-                                marked(),
-                                equal(payload(family, "daddr"), element(*network)),
-                                json!({"accept": null}),
-                            ],
-                        )
-                    })
-                    .collect();
+                let elsewhere = off_local_links()
+                    .into_iter()
+                    .filter(|_| !apps.local.is_empty())
+                    .map(|link| {
+                        let mut dropped = vec![marked()];
+                        dropped.extend(link);
+                        dropped.push(json!({"drop": null}));
+                        ("app-other-link", dropped)
+                    });
+                let local = apps.local.iter().map(|network| {
+                    let family = if network.addr().is_ipv4() {
+                        "ip"
+                    } else {
+                        "ip6"
+                    };
+                    (
+                        "app-local",
+                        vec![
+                            marked(),
+                            equal(payload(family, "daddr"), element(*network)),
+                            json!({"accept": null}),
+                        ],
+                    )
+                });
+                let mut rules: Vec<_> = elsewhere.chain(local).collect();
                 rules.push(("app-tunnel-only", vec![marked(), json!({"drop": null})]));
                 rules
             }
@@ -1820,6 +1889,15 @@ fn other_vpn_links(vpn: &OtherVpn) -> [Value; 2] {
     ]
 }
 
+/// Matches on what leaves by no local network's link: a link of another kind,
+/// such as a tunnel, or IPsec, which leaves by the uplink. A match on the kind
+/// fails for a link without one, so a real adapter is never matched.
+fn off_local_links() -> [Vec<Value>; 2] {
+    let kinds = LAN_KINDS.map(|kind| differs(meta("oifkind"), json!(kind)));
+    let ipsec = json!({"ipsec": {"key": "reqid", "dir": "out"}});
+    [kinds.to_vec(), vec![differs(ipsec, json!(0))]]
+}
+
 /// The set of one VPN's pinned networks, by its place in the policy: an
 /// interface name may hold bytes a set name may not.
 fn other_vpn_set(position: usize, ipv4: bool) -> String {
@@ -1865,13 +1943,19 @@ fn local_source() -> Value {
     )
 }
 
+/// Matches what goes back to whoever began the flow. By number, as nft lists it
+/// with `-n`.
+fn answers() -> Value {
+    const REPLY: u8 = 1;
+    equal(json!({"ct": {"key": "direction"}}), json!(REPLY))
+}
+
 /// Matches an answer from behind a published port, whose source NAT restores.
 /// By number, as nft lists both with `-n`.
 fn published_answer() -> [Value; 2] {
-    const REPLY: u8 = 1;
     const DESTINATION_NAT: u32 = 1 << 5;
     [
-        equal(json!({"ct": {"key": "direction"}}), json!(REPLY)),
+        answers(),
         json!({"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": DESTINATION_NAT}}),
     ]
 }
@@ -2845,7 +2929,7 @@ fn normalize_interface_index(
 pub(super) mod sign_in;
 pub(crate) mod standing;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// `mvpi`/`mvpp` and 11 lowercase hex digits, as the remote-access engine names links.
 fn valid_link(name: &str) -> bool {

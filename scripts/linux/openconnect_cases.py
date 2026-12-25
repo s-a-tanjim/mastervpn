@@ -11,10 +11,12 @@ import http.client
 import importlib.util
 import json
 import os
+import pwd
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import time
 import urllib.parse
 from pathlib import Path
@@ -285,6 +287,88 @@ def case_helper(lab, case):
                 lab.expect(secret.encode() not in command, f"{name} shows a credential in its command line")
 
 
+# Which targets answer: a TCP connection, a UDP packet the kernel takes, or a ping. A dropped packet
+# is an error for UDP and a ping, and silence for TCP.
+REACH = """import socket, sys
+for target in sys.argv[1:]:
+    kind, address, port = target.split("|")
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    try:
+        if kind == "tcp":
+            socket.create_connection((address, int(port)), 3).close()
+        elif kind == "udp":
+            with socket.socket(family, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b"probe", (address, int(port)))
+        else:
+            with socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_ICMPV6 if ":" in address else socket.IPPROTO_ICMP) as sender:
+                sender.sendto(bytes([128 if ":" in address else 8]) + bytes(7), (address, 0))
+        print(target)
+    except OSError:
+        pass
+"""
+
+
+def reached(user, targets):
+    """Those of `targets` that a program of `user` reaches."""
+    entry = pwd.getpwnam(user)
+    found = subprocess.run([sys.executable, "-c", REACH, *targets], user=entry.pw_uid, group=entry.pw_gid, extra_groups=[], cwd="/",
+                           capture_output=True, text=True, timeout=60)
+    if found.returncode:
+        raise RuntimeError(f"the probe as {user} failed: {found.stderr[-300:]}")
+    return set(found.stdout.split())
+
+
+def helper_dropped(lab):
+    """Packets of openconnect's user that the session's guard has dropped."""
+    table = "mvpn_" + lab.status()["session"]["id"].replace("-", "")
+    listed = json.loads(lab.sh("nft", "-j", "list", "table", "inet", table, check=True))["nftables"]
+    return next(entry["counter"]["packets"] for entry in listed if entry.get("counter", {}).get("name") == "helper_dropped")
+
+
+def case_confinement(lab, case):
+    """In split routing a program of openconnect's user reaches nothing: no address outside the tunnel or
+    inside it, not the server's other ports, nor loopback, over TCP, UDP or ICMP. An ordinary user reaches
+    all of that. The same while the session waits for its server."""
+    with socket.create_server(("127.0.0.1", 0)) as here, socket.create_server(("::1", 0), family=socket.AF_INET6) as here6:
+        loopback = [f"tcp|127.0.0.1|{here.getsockname()[1]}", f"tcp|::1|{here6.getsockname()[1]}"]
+        outside = ["tcp|203.0.113.10|80", "udp|203.0.113.10|9", "icmp|203.0.113.10|0",
+                   "tcp|2001:db8:113::10|80", "udp|2001:db8:113::10|9", "icmp|2001:db8:113::10|0"]
+        targets = [*loopback, *outside, f"tcp|{lab.SERVER}|{OTP}"]
+        # This computer may keep pings from its users, and its network may have no IPv6.
+        allowed = reached("nobody", targets)
+        missed = {*loopback, *outside[:2], targets[-1]} - allowed
+        lab.expect(not missed, f"without a session an ordinary user does not reach {sorted(missed)}, so nothing is proven")
+        missed = allowed - reached(USER, targets)
+        lab.expect(not missed, f"without a session {USER} does not reach {sorted(missed)}, so nothing is proven")
+
+        def judge(when, theirs):
+            before = helper_dropped(lab)
+            missed = theirs - reached("nobody", targets)
+            lab.expect(not missed, f"{when}: another user does not reach {sorted(missed)}")
+            lab.expect(helper_dropped(lab) == before, f"{when}: another user's packets were dropped as openconnect's")
+            free = reached(USER, [*targets, *inside])
+            lab.expect(not free, f"{when}: openconnect's user reached {sorted(free)}")
+            count = helper_dropped(lab) - before
+            lab.expect(count >= len(allowed.intersection(outside)), f"{when}: {count} packets of openconnect's user were counted")
+            print(f"    {when}: {count} packets of {USER} dropped, none of another user's")
+
+        inside = ["tcp|10.200.0.2|8080"]
+        with lab.session(case, ["10.200.0.0/24"]):
+            works(lab)
+            lab.expect(reached("nobody", inside) == set(inside), "another user does not reach the tunnel")
+            judge("connected", allowed)
+            works(lab)
+            lab.peer("outage", "on")
+            try:
+                lab.wait({"reconnecting"})
+                judge("while reconnecting", {target for target in allowed if lab.SERVER not in target})
+            finally:
+                lab.peer("outage", "off")
+            current = lab.wait({"connected", "failed"}, 180)
+            lab.expect(current["phase"] == "connected", f"no reconnect: {current['phase']} {current['failure']}")
+            works(lab)
+
+
 def case_server_restart(lab, case):
     """The server forgets every session: nothing leaks, and a password signs in again."""
     with lab.session(case, lab.everything_but_lan()), lab.Traffic() as traffic:
@@ -481,6 +565,7 @@ CASES = {
     "public-key-pin": case_public_key_pin,
     "tls-floor": case_tls_floor,
     "helper": case_helper,
+    "confinement": case_confinement,
     "server-restart": case_server_restart,
     "terms-shown": case_terms_shown,
     "compression-forced": case_compression_forced,

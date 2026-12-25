@@ -23,9 +23,10 @@ const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 
 /// NM_ACTIVE_CONNECTION_STATE_ACTIVATED.
 const ACTIVATED: u32 = 2;
-/// NM_SETTINGS_CONNECTION_FLAG_VOLATILE and _EXTERNAL: another program made
-/// the connection, or its interface, and NetworkManager only follows.
-const FOREIGN_FLAGS: u32 = 0x4 | 0x8;
+/// NM_SETTINGS_CONNECTION_FLAG_UNSAVED, _VOLATILE and _EXTERNAL: the connection,
+/// or a change to it, is in memory only, and `Update` would write that to disk;
+/// or another program made it, or its interface, and NetworkManager only follows.
+const NEVER_EDITED_FLAGS: u32 = 0x1 | 0x4 | 0x8;
 /// Active connections looked at, and saved ones read for the backup.
 const MAX_ACTIVE: usize = 64;
 const MAX_PROFILES: usize = 1024;
@@ -56,12 +57,20 @@ impl From<Failure> for HostError {
 /// A saved connection.
 pub(super) struct Profile {
     pub(super) settings: Settings,
-    /// Made or followed for another program.
+    /// In memory only, or made or followed for another program.
     pub(super) foreign: bool,
 }
 
 impl Profile {
-    /// Of a kind MasterVPN never edits, or made for another program.
+    /// `flags` are NetworkManager's own of the connection.
+    fn new(settings: Settings, flags: u32) -> Self {
+        Self {
+            settings,
+            foreign: flags & NEVER_EDITED_FLAGS != 0,
+        }
+    }
+
+    /// Of a kind MasterVPN never edits, not saved, or made for another program.
     pub(super) fn never_edited(&self) -> bool {
         self.foreign || !self.settings.editable()
     }
@@ -155,10 +164,7 @@ async fn read_profile(bus: &Bus, path: &OwnedObjectPath) -> Result<Profile, Host
     let wire: Wire = bus.call(path, PROFILE, "GetSettings", &()).await?;
     let mut properties = bus.properties(path, PROFILE).await?;
     let flags: u32 = take(&mut properties, "Flags")?;
-    Ok(Profile {
-        settings: Settings::new(wire),
-        foreign: flags & FOREIGN_FLAGS != 0,
-    })
+    Ok(Profile::new(Settings::new(wire), flags))
 }
 
 async fn addresses(
@@ -387,6 +393,22 @@ async fn routing_dump() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_in_memory_or_of_another_program_is_never_edited() {
+        // 0x2 comes with 0x1: NetworkManager made the connection itself.
+        for (flags, refused) in [
+            (0x0, false),
+            (0x1, true),
+            (0x3, true),
+            (0x4, true),
+            (0x8, true),
+            (0xf, true),
+        ] {
+            let profile = Profile::new(Settings::new(Wire::new()), flags);
+            assert_eq!(profile.foreign, refused, "{flags:#x}");
+        }
+    }
 
     #[test]
     fn interfaces_of_other_programs_are_left_to_them() {
