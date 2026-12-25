@@ -56,7 +56,8 @@ LOOKUP_PERMIT = "MasterVPN permit another VPN's DNS servers to Windows' DNS Clie
 PROBE_ZONE = "probe.example.com"
 HELD, KNOWN, FAIL = "HELD", "KNOWN", "FAIL"
 DNS_PORTS = {53, 853, 5353, 5355}
-SSDP_ON_THE_LINK = "ff02::c", "udp", 1900
+# SSDP and WS-Discovery to the link-scope group of IPv6.
+DEVICE_SEARCH_ON_THE_LINK = {("ff02::c", "udp", 1900), ("ff02::c", "udp", 3702)}
 DOCUMENTATION = [ipaddress.ip_network(net) for net in
                  ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 
@@ -208,9 +209,9 @@ def leaks(lab, seen, full, reachable):
         # Neighbour discovery and IGMP stay on the link; so does DHCP.
         if (protocol == "other" and (ip.is_link_local or ip.is_multicast)) or port in (67, 547):
             continue
-        # Windows' own search for devices (SSDP), to a group that no router passes on. The policy leaves the
-        # link's own multicast off the tunnel. SSDP over IPv4 (239.255.255.250) can be routed and is a leak.
-        if (address, protocol, port) == SSDP_ON_THE_LINK:
+        # Windows' own search for devices (SSDP, WS-Discovery), to a group that no router passes on. The policy
+        # leaves the link's own multicast off the tunnel. SSDP over IPv4 (239.255.255.250) can be routed and is a leak.
+        if (address, protocol, port) in DEVICE_SEARCH_ON_THE_LINK:
             continue
         dns = port in DNS_PORTS
         if not dns and ip.is_private and not within(ip, DOCUMENTATION + protected):

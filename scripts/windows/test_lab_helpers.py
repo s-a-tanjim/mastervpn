@@ -859,7 +859,9 @@ class OtherVpnMatrix(unittest.TestCase):
         def leaks(*packet):
             return matrix.leaks(self.LAB["tailscale.json"], {packet}, True, False)
         self.assertEqual(leaks("ff02::c", "udp", 1900), [])
-        for packet in (("239.255.255.250", "udp", 1900), ("ff05::c", "udp", 1900), ("ff02::c", "udp", 3702), ("ff02::c", "tcp", 1900),
+        self.assertEqual(leaks("ff02::c", "udp", 3702), [])
+        for packet in (("239.255.255.250", "udp", 1900), ("239.255.255.250", "udp", 3702), ("ff05::c", "udp", 1900),
+                       ("ff05::c", "udp", 3702), ("ff02::c", "tcp", 1900),
                        ("ff02::fb", "udp", 5353), ("ff02::1:3", "udp", 5355), ("203.0.113.10", "udp", 1900)):
             with self.subTest(packet=packet):
                 self.assertEqual(len(leaks(*packet)), 1)
