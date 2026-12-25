@@ -9,6 +9,7 @@ import type {
   Protocol,
   UnavailableReason,
 } from "./bindings/models";
+import { isPhonePlatform } from "./platform";
 
 const phases: Record<ConnectionPhase, string> = {
   disconnected: "Disconnected",
@@ -136,7 +137,10 @@ export function supportedFeatures(
 
 /** DTLS is Linux's: elsewhere a profile that allows it connects over TLS alone. */
 export const offersDtls = (status: RuntimeStatus | null): boolean =>
-  status?.platform !== "windows" && status?.platform !== "macos";
+  !status ||
+  (status.platform !== "windows" &&
+    status.platform !== "macos" &&
+    !isPhonePlatform(status.platform));
 
 export function authenticationSession(
   status: RuntimeStatus | null,

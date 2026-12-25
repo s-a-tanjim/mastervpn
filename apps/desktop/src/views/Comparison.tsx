@@ -18,7 +18,7 @@ export function Comparison({
 }) {
   return (
     <section
-      className={cn("routing-changes grid gap-2", className)}
+      className={cn("routing-changes grid grid-cols-1 gap-2", className)}
       aria-label={label}
     >
       <div className="overflow-x-auto rounded-lg border">

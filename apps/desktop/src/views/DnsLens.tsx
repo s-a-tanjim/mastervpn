@@ -328,7 +328,7 @@ function EditButton({
     <Button
       variant="ghost"
       size="icon-xs"
-      className="-my-0.5 -mr-1.5 ml-auto shrink-0 self-center"
+      className="tap-target -my-0.5 -mr-1.5 ml-auto shrink-0 self-center"
       aria-label={label}
       title={label}
       onClick={onClick}

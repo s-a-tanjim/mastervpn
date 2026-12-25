@@ -465,7 +465,7 @@ function Outcome({
         )}
         {note && <CardDescription>{note}</CardDescription>}
       </CardHeader>
-      <CardContent className="grid gap-4">
+      <CardContent className="grid grid-cols-1 gap-4">
         {conflict && <FormError>{failureLabel(conflict)}</FormError>}
         {general.map((issue) => (
           <FormError key={issue.message}>{issue.message}</FormError>
@@ -629,7 +629,7 @@ function Listed({
   const toggle = folds && (
     <button
       type="button"
-      className="routing-more inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      className="routing-more tap-target inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
       aria-expanded={open}
       aria-label={
         open ? `Show fewer ${noun}` : `Show all ${values.length} ${noun}`
@@ -678,7 +678,7 @@ function DomainLimits({
 }) {
   return (
     <details className="routing-limits group text-xs text-muted-foreground">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+      <summary className="tap-target inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         Limits of domain rules
         <ChevronDown
           aria-hidden="true"

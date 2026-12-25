@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/sidebar";
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
+import { backStack, visit } from "./back-stack";
 import { backend, errorMessage, isDesktop } from "./bridge";
 import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
@@ -67,6 +68,7 @@ import type {
 } from "./bindings/models";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import { RemoteAccessConnect } from "./RemoteAccessConnect";
+import { PhoneContext, isPhonePlatform, looksLikePhone } from "./platform";
 import { isRemoteAccess } from "./profile";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { ProfileEditor } from "./ProfileEditor";
@@ -124,7 +126,11 @@ function loadSelected(): string | null {
 }
 
 export function App() {
-  const [page, setPage] = useState<Page>("overview");
+  /** The pages behind the one shown and itself; Overview is under them all. */
+  const [trail, setTrail] = useState<Page[]>([]);
+  const page = trail.at(-1) ?? "overview";
+  const setPage = (next: Page) =>
+    setTrail((current) => visit(current, next, "overview"));
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(loadSelected);
   const [managedId, setManagedId] = useState<string | null>(null);
@@ -140,6 +146,17 @@ export function App() {
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot,
+  );
+  const phone = status
+    ? isPhonePlatform(status.platform)
+    : looksLikePhone(navigator);
+  useEffect(() => (phone ? backStack.start() : undefined), [phone]);
+  useLayoutEffect(
+    () =>
+      backStack.setPages(trail.length, () =>
+        setTrail((current) => current.slice(0, -1)),
+      ),
+    [trail.length],
   );
   const [autoConnect] = useState(() => new AutoConnectRunner(controller));
   const automatic = useSyncExternalStore(
@@ -473,7 +490,12 @@ export function App() {
   };
   // The runner outlives a render and must see this one's state.
   useLayoutEffect(() => autoConnect.setHost(host));
-  useEffect(() => autoConnect.start(), [autoConnect]);
+  // A phone starts connections by itself in its system settings, if at all.
+  const autoConnects = isDesktop() && !phone;
+  useEffect(
+    () => (autoConnects ? autoConnect.start() : undefined),
+    [autoConnect, autoConnects],
+  );
 
   const changeAutoConnect = (change: Promise<void>) => {
     setError("");
@@ -497,7 +519,8 @@ export function App() {
   // Read on each visit: on Linux a tray host can appear or go away, and the
   // login entry can be changed outside the app.
   useEffect(() => {
-    if (page !== "settings") return;
+    // Nothing here is a phone's: no tray, no login, no auto-connect.
+    if (page !== "settings" || phone) return;
     let cancelled = false;
     backend
       .openAtLogin()
@@ -532,7 +555,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [page, autoConnect]);
+  }, [page, phone, autoConnect]);
 
   useEffect(() => {
     let cancelled = false;
@@ -773,7 +796,7 @@ export function App() {
     (profile) => profile.id === session?.profileId,
   );
 
-  return (
+  const shell = (
     <SidebarProvider className="h-svh overflow-hidden">
       <QuitManager
         token={quitToken}
@@ -797,7 +820,7 @@ export function App() {
       />
 
       <SidebarInset className="min-w-0 overflow-hidden">
-        <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4 lg:px-6">
+        <header className="flex h-[calc(3.5rem+var(--inset-top))] shrink-0 items-center gap-2 border-b px-4 pt-(--inset-top) lg:px-6">
           <SidebarTrigger className="-ml-1" />
           <Separator
             orientation="vertical"
@@ -823,7 +846,7 @@ export function App() {
           )}
         </header>
 
-        <main className="@container/main flex-1 overflow-y-auto">
+        <main className="@container/main flex-1 overflow-y-auto pb-(--inset-bottom)">
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
             {!status && !(session && page === "overview") && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1035,7 +1058,7 @@ export function App() {
                   });
                 }}
                 autoConnect={
-                  isDesktop()
+                  autoConnects
                     ? {
                         settings: automatic.settings,
                         candidates: profiles.map((profile) => ({
@@ -1109,7 +1132,7 @@ export function App() {
                     : undefined
                 }
                 lockdown={
-                  status?.controllerReachable
+                  status?.controllerReachable && !phone
                     ? (status.lockdown ?? null)
                     : undefined
                 }
@@ -1344,4 +1367,5 @@ export function App() {
       )}
     </SidebarProvider>
   );
+  return <PhoneContext value={phone}>{shell}</PhoneContext>;
 }

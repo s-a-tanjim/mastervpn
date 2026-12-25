@@ -1,6 +1,7 @@
 import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
+import { usePhone } from "../platform";
 import { installPlan, protectionState, unavailableRemedy } from "../connection";
 import type { UnavailableReason } from "../bindings/models";
 import { MissingPackages } from "@/components/app/install-command";
@@ -29,6 +30,7 @@ export function Diagnostics({
   busy: boolean;
   onRefresh: () => void;
 }) {
+  const phone = usePhone();
   const dns = status?.connection?.session
     ? status.connection.routing?.dns
     : undefined;
@@ -40,7 +42,7 @@ export function Diagnostics({
             <CardTitle>
               <h2 className="text-base">App readiness</h2>
             </CardTitle>
-            <CardAction className="flex gap-2">
+            <CardAction className="flex gap-2 max-sm:col-span-full max-sm:col-start-1 max-sm:row-start-2 max-sm:justify-self-start">
               <CopyDiagnostics />
               <ProjectLink page="newIssue" label="Report issue" size="icon-sm">
                 <Bug />
@@ -60,7 +62,7 @@ export function Diagnostics({
           <CardContent className="grid gap-0.5 px-4">
             <ReadinessRow
               fold
-              title="Desktop environment"
+              title={phone ? "Phone" : "Desktop environment"}
               detail={
                 isDesktop()
                   ? `Running on ${status?.platform ?? "your computer"}`

@@ -2,10 +2,16 @@ import { readEndpoint } from "@/profile";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
-/** An address on one line; one that does not fit shows whole in its tooltip. */
+/**
+ * An address on one line; one that does not fit shows whole in its tooltip.
+ * A phone has none, so there the address wraps.
+ */
 export function Endpoint({ value }: { value: string }) {
   return (
-    <span className="network-value block min-w-0 truncate" title={value}>
+    <span
+      className="network-value block min-w-0 truncate max-sm:[overflow-wrap:anywhere] max-sm:whitespace-normal"
+      title={value}
+    >
       {value}
     </span>
   );

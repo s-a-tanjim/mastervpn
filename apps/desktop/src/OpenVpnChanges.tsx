@@ -14,10 +14,10 @@ export function OpenVpnChanges({ changes }: { changes: SettingsChange[] }) {
       {changes.map(({ name, before, after, tag, weaker }) => (
         <div
           key={name}
-          className="grid grid-cols-[10.5rem_minmax(0,1fr)_auto] items-baseline gap-x-3 px-4 py-2"
+          className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-0.5 px-4 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_auto]"
         >
           <dt className="text-muted-foreground">{name}</dt>
-          <dd className="flex min-w-0 flex-wrap items-baseline gap-x-2 font-medium">
+          <dd className="flex min-w-0 flex-wrap max-sm:col-span-full max-sm:row-start-2 items-baseline gap-x-2 font-medium">
             <span className="max-w-full text-muted-foreground [overflow-wrap:anywhere]">
               {before}
             </span>
@@ -30,7 +30,7 @@ export function OpenVpnChanges({ changes }: { changes: SettingsChange[] }) {
             </span>
           </dd>
           {tag && (
-            <dd>
+            <dd className="max-sm:col-start-2 max-sm:row-start-1">
               {weaker ? (
                 <WarningTag>{tag}</WarningTag>
               ) : (

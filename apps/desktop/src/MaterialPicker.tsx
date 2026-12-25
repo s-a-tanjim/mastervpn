@@ -6,9 +6,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { FormError, FormField } from "@/components/app/form-field";
 import { ModalDescription, ModalFooter } from "./Modal";
 import type { MaterialKind } from "./bindings/models";
-import { materialLabel, type MaterialFiles } from "./profile";
-
-const accept = ".pem,.crt,.cer,.key,.txt";
+import {
+  MATERIAL_EXTENSIONS,
+  materialLabel,
+  type MaterialFiles,
+} from "./profile";
+import { usePhone } from "./platform";
 
 function listRoles(required: MaterialKind[]) {
   const names = required.map((kind) => materialLabel[kind].toLowerCase());
@@ -32,6 +35,7 @@ export function MaterialPicker({
   onContinue: (files: MaterialFiles) => void;
   onContinueAll: (files: File[]) => void;
 }) {
+  const accept = usePhone() ? undefined : MATERIAL_EXTENSIONS;
   const [separate, setSeparate] = useState(false);
   const [files, setFiles] = useState<MaterialFiles>({});
   const [all, setAll] = useState<File[]>([]);

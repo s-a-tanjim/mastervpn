@@ -134,7 +134,7 @@ export function Settings({
                   (autoConnect.settings ? (
                     <Badge variant="secondary">Always-on</Badge>
                   ) : (
-                    <Badge asChild variant="outline">
+                    <Badge asChild variant="outline" className="tap-target">
                       <button
                         type="button"
                         onClick={() => picker.current?.focus()}
