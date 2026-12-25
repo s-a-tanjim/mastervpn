@@ -80,7 +80,7 @@ mod pipe_windows;
 mod private_file;
 #[cfg(desktop)]
 mod refusals;
-#[cfg(any(desktop, test))]
+#[cfg(networked)]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -107,8 +107,8 @@ mod sign_in;
 mod sign_in_windows;
 #[cfg(desktop)]
 mod slots;
-/// The SSTP engine of the Linux and macOS controllers.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The SSTP engine of the Linux, macOS and phone controllers.
+#[cfg(any(target_os = "linux", target_os = "macos", mobile))]
 mod sstp;
 #[cfg(any(windows, all(test, desktop)))]
 mod store_windows;
@@ -906,6 +906,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !configuration.apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if configuration.allow_lan {

@@ -6,6 +6,7 @@
 //!
 //! No panic unwinds into Swift. The settings and network lists that cross as
 //! JSON hold no key; a request can, and Rust wipes its own copies.
+mod trust;
 mod utun;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 };
 use mastervpn_core::connection::model::FailureCode;
 use mastervpn_service::mobile::{
-    HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
+    HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
 pub use mastervpn_service::mobile::{LastSession, answer_without_controller};
 use serde::de::DeserializeOwned;
@@ -124,6 +125,10 @@ impl TunnelHost for IosHost {
 
     fn underlying(&self) -> Underlying {
         json((self.calls.underlying)(self.calls.context)).unwrap_or_default()
+    }
+
+    fn system_trust(&self) -> Result<Trust, HostFailure> {
+        Ok(Trust::System(Arc::new(trust::SecTrust)))
     }
 
     fn release(&self) {

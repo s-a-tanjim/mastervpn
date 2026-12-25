@@ -21,12 +21,13 @@
 //!
 //! Protection is never inferred: `Blocking` and `Enforcing` are reported only
 //! while the system says that the session's settings are in force. Once it says
-//! that the VPN is gone, the session ends ([`PhoneTunnel::state`]).
+//! that the VPN is gone, the session ends ([`Vpn`]).
 use super::{
-    HostFailure, TunnelHost, TunnelSettings,
-    host::{IPV6_MINIMUM_MTU, ask},
+    TunnelHost, TunnelSettings,
+    host::ask,
     socket::ProtectedSockets,
-    tun::{OpenTun, TunReader, TunWriter},
+    tun::{TunReader, TunWriter},
+    vpn::Vpn,
 };
 use crate::{
     executor::Depth,
@@ -47,38 +48,18 @@ use std::{sync::Arc, time::Instant};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-/// The established TUN and what it was established with.
-struct Armed {
-    session: Uuid,
-    settings: TunnelSettings,
-    tun: Arc<OpenTun>,
-}
-
 struct Running {
     device: Device<(ProtectedSockets, TunWriter, TunReader)>,
     peers: Vec<PublicKey>,
 }
 
-/// What the system says of the session's VPN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VpnState {
-    InForce,
-    /// Other settings are in force, or the TUN no longer works.
-    Changed,
-    /// There is no VPN.
-    Ended,
-}
-
 pub(super) struct PhoneTunnel {
-    host: Arc<dyn TunnelHost>,
-    armed: Option<Armed>,
+    vpn: Vpn,
     running: Option<Running>,
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
     network: watch::Receiver<()>,
-    /// The session whose VPN the system ended; the controller disconnects it.
-    ended: watch::Sender<Option<Uuid>>,
 }
 
 impl PhoneTunnel {
@@ -88,13 +69,11 @@ impl PhoneTunnel {
         ended: watch::Sender<Option<Uuid>>,
     ) -> Self {
         Self {
-            host,
-            armed: None,
+            vpn: Vpn::new(host, ended),
             running: None,
             handshake: None,
             liveness: Liveness::default(),
             network,
-            ended,
         }
     }
 
@@ -103,13 +82,12 @@ impl PhoneTunnel {
         config: &Session,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        if self.armed.is_none() && !ask(&self.host, |host| host.permitted()).await? {
-            crate::log_error!("tunnel", "{}.", HostFailure::NotPermitted);
-            return Err(FailureCode::ProtectionLost);
-        }
-        self.require_applicable(TunnelSettings::of(config)).await?;
+        self.vpn.require_permission().await?;
+        self.vpn
+            .require_applicable(TunnelSettings::of(config))
+            .await?;
         if config.endpoints.get().is_none() {
-            if self.armed.is_some() {
+            if self.vpn.is_up() {
                 // Never resolve through, or around, an established TUN.
                 return Err(FailureCode::CleanupIncomplete);
             }
@@ -122,67 +100,24 @@ impl PhoneTunnel {
         Ok(Event::Prepared)
     }
 
-    /// Refuses settings the host would refuse, while the reason can be told.
-    async fn require_applicable(&self, settings: TunnelSettings) -> Result<(), FailureCode> {
-        if settings.mtu < IPV6_MINIMUM_MTU
-            && ask(&self.host, move |host| host.configures_ipv6(&settings)).await?
-        {
-            crate::log_error!(
-                "tunnel",
-                "This session needs IPv6 on the tunnel, and so an MTU of at least {IPV6_MINIMUM_MTU}."
-            );
-            return Err(FailureCode::UnsupportedConfiguration);
-        }
-        Ok(())
-    }
-
     async fn arm(&mut self, session: Uuid, config: &Session) -> Result<Event, FailureCode> {
-        if self.armed.is_some() {
-            self.require_in_force().await?;
-            return Ok(Event::ProtectionArmed);
-        }
-        let settings = TunnelSettings::of(config);
-        let wanted = settings.clone();
-        let tun = ask(&self.host, move |host| host.establish(&wanted))
-            .await?
-            .and_then(|tun| {
-                OpenTun::new(tun).map_err(|error| HostFailure::System(error.to_string()))
-            })
-            .map_err(|error| {
-                crate::log_error!("tunnel", "The VPN could not be established: {error}.");
-                match error {
-                    HostFailure::AppsMissing => FailureCode::AppsMissing,
-                    HostFailure::NotPermitted | HostFailure::System(_) => {
-                        FailureCode::ProtectionLost
-                    }
-                }
-            })?;
-        self.armed = Some(Armed {
-            session,
-            settings,
-            tun: Arc::new(tun),
-        });
-        self.require_in_force().await?;
+        self.vpn.arm(session, TunnelSettings::of(config)).await?;
         Ok(Event::ProtectionArmed)
     }
 
     async fn start(&mut self, config: &Session) -> Result<Event, FailureCode> {
         // A failed attempt's gotatun is replaced, never reused.
         self.stop_wireguard().await;
-        let armed = self.armed.as_ref().ok_or(FailureCode::ProtectionLost)?;
+        let (tun, settings) = self.vpn.current()?;
         // The socket made below is on the current network.
         self.network.mark_unchanged();
         let keys = config.keys()?;
         let peers = config.peers()?;
         let public_keys = peers.iter().map(|peer| peer.public_key).collect();
-        let reader = TunReader::new(
-            armed.tun.clone(),
-            armed.settings.routes.clone(),
-            armed.settings.mtu,
-        );
+        let reader = TunReader::new(tun.clone(), settings.routes.clone(), settings.mtu);
         let device = gotatun::device::build()
-            .with_udp(ProtectedSockets::new(self.host.clone()))
-            .with_ip_pair(TunWriter(armed.tun.clone()), reader)
+            .with_udp(ProtectedSockets::new(self.vpn.host().clone()))
+            .with_ip_pair(TunWriter(tun.clone()), reader)
             .with_private_key(StaticSecret::from(*keys.private))
             .with_peers(peers)
             .with_listen_port(config.wireguard.listen_port().unwrap_or(0))
@@ -201,7 +136,7 @@ impl PhoneTunnel {
 
     async fn verify(&mut self, cancel: watch::Receiver<bool>) -> Result<Event, FailureCode> {
         let sample = self.first_handshake(cancel).await?;
-        self.require_in_force().await?;
+        self.vpn.require_in_force().await?;
         self.liveness = Liveness::default();
         self.handshake = sample.handshake;
         Ok(Event::Verified(Verification {
@@ -238,7 +173,7 @@ impl PhoneTunnel {
             if sample.handshake.is_some_and(|h| h.handshaken_peers > 0) {
                 return Ok(sample);
             }
-            self.require_in_force().await?;
+            self.vpn.require_in_force().await?;
             if tokio::time::Instant::now() >= deadline {
                 return Err(FailureCode::PeerUnreachable);
             }
@@ -247,34 +182,6 @@ impl PhoneTunnel {
                 _ = &mut handshakes, if !asked => asked = true,
                 _ = tokio::time::sleep(HANDSHAKE_POLL) => {}
             }
-        }
-    }
-
-    /// Asks the system, and tells the controller when the VPN is gone: the
-    /// user turned it off or another app took over, so the session is over.
-    async fn state(&self) -> Result<VpnState, FailureCode> {
-        let applied = ask(&self.host, |host| host.applied()).await?;
-        let Some(armed) = &self.armed else {
-            return Ok(match applied {
-                Some(_) => VpnState::Changed,
-                None => VpnState::Ended,
-            });
-        };
-        Ok(match applied {
-            Some(settings) if settings == armed.settings && !armed.tun.ended() => VpnState::InForce,
-            Some(_) => VpnState::Changed,
-            None => {
-                crate::log_warn!("tunnel", "The system ended the VPN.");
-                self.ended.send_replace(Some(armed.session));
-                VpnState::Ended
-            }
-        })
-    }
-
-    async fn require_in_force(&self) -> Result<(), FailureCode> {
-        match self.state().await? {
-            VpnState::InForce => Ok(()),
-            VpnState::Changed | VpnState::Ended => Err(FailureCode::ProtectionLost),
         }
     }
 
@@ -314,32 +221,7 @@ impl PhoneTunnel {
         release_protection: bool,
     ) -> Result<ProtectionState, FailureCode> {
         self.stop_wireguard().await;
-        if !release_protection && self.armed.is_some() {
-            match self.state().await? {
-                VpnState::InForce => return Ok(ProtectionState::Blocking),
-                VpnState::Changed => return Ok(ProtectionState::Degraded),
-                VpnState::Ended => {}
-            }
-        }
-        self.release().await?;
-        Ok(ProtectionState::Off)
-    }
-
-    /// Ends the VPN, and makes sure that the system agrees.
-    async fn release(&mut self) -> Result<(), FailureCode> {
-        if let Some(armed) = self.armed.take()
-            && let Err(tun) = OpenTun::close(armed.tun).await
-        {
-            crate::log_error!("tunnel", "The TUN is still in use.");
-            self.armed = Some(Armed { tun, ..armed });
-            return Err(FailureCode::CleanupIncomplete);
-        }
-        ask(&self.host, |host| host.release()).await?;
-        if ask(&self.host, |host| host.applied()).await?.is_some() {
-            crate::log_error!("tunnel", "The system still reports the VPN in force.");
-            return Err(FailureCode::CleanupIncomplete);
-        }
-        Ok(())
+        self.vpn.reconcile(release_protection).await
     }
 }
 
@@ -382,7 +264,7 @@ impl crate::executor::Platform for PhoneTunnel {
         };
         match result {
             Ok(event) => event,
-            Err(code) if effect.action == Action::ArmProtection && self.armed.is_none() => {
+            Err(code) if effect.action == Action::ArmProtection && !self.vpn.is_up() => {
                 Event::NotArmed(code)
             }
             Err(code) => Event::Failed(code),
@@ -397,7 +279,7 @@ impl crate::executor::Platform for PhoneTunnel {
         _cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         if depth == Depth::Full || !connected {
-            self.require_in_force().await?;
+            self.vpn.require_in_force().await?;
         }
         if !connected {
             return Ok(None);
@@ -413,7 +295,7 @@ impl crate::executor::Platform for PhoneTunnel {
             return Ok(Some(sample));
         }
         self.handshake = sample.handshake;
-        if !ask(&self.host, |host| host.underlying()).await?.online {
+        if !ask(self.vpn.host(), |host| host.underlying()).await?.online {
             // Without any network no peer can answer: the session blocks until
             // there is one, and the peer's silence is measured from then.
             self.liveness = Liveness::default();

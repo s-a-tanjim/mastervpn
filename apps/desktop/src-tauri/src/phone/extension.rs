@@ -42,6 +42,11 @@ impl Asked {
                 profile_id,
                 profile_revision,
                 ..
+            }
+            | Command::ConnectRemoteAccess {
+                profile_id,
+                profile_revision,
+                ..
             } => Self::Connect {
                 profile_id: profile_id.clone(),
                 profile_revision: *profile_revision,

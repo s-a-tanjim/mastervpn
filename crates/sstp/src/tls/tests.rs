@@ -139,6 +139,35 @@ fn a_pin_takes_one_certificate_and_still_checks_its_name() {
     }
 }
 
+#[derive(Debug)]
+struct Vouches(bool);
+
+impl SystemTrust for Vouches {
+    fn vouches(&self, chain: &[&[u8]], name: &str) -> bool {
+        assert_eq!((chain, name), (&[der(SERVER).as_slice()][..], NAME));
+        self.0
+    }
+}
+
+#[test]
+fn a_system_that_vouches_does_not_replace_the_check_of_the_name() {
+    let system = |vouches| Trust::System(Arc::new(Vouches(vouches)));
+    for version in [&TLS12, &TLS13] {
+        assert!(handshake(system(true), NAME, SERVER, version).is_ok());
+        assert_eq!(
+            handshake(system(false), NAME, SERVER, version),
+            Err(TlsFailure::Certificate(
+                "no trusted authority vouches for it"
+            ))
+        );
+        // It is not even asked about another server's.
+        assert_eq!(
+            handshake(system(true), NAME, fixture!("other-name.crt"), version),
+            Err(TlsFailure::Certificate("it names another server"))
+        );
+    }
+}
+
 #[test]
 fn no_authority_at_all_is_an_error() {
     assert!(config(Trust::Authorities(Vec::new())).is_err());

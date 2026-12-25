@@ -1,11 +1,12 @@
-//! The controller as a phone app holds it: one engine on the system's VPN API,
-//! asked by function calls.
-use super::{TunnelHost, features, host::ask, tunnel::PhoneTunnel};
+//! The controller as a phone app holds it: its engines on the system's VPN
+//! API, one at a time, asked by function calls.
+use super::{TunnelHost, features, host::ask, sstp::PhoneSstp, tunnel::PhoneTunnel};
 use crate::{
-    Account, Availability, Controller, Engine, Networks,
+    Account, Availability, Controller, Engine, Networks, RemoteProtocols,
     changes::NetworkCounter,
     command_name, control_error,
     executor::Executor,
+    remote_access,
     session_config::{Session, refuse_unsupported},
 };
 use ipnet::IpNet;
@@ -17,10 +18,11 @@ use mastervpn_core::{
     },
     logs::LogBuffer,
     model::Protocol,
+    remote_access::Platform as ProfilePlatform,
 };
 use mastervpn_ipc::{
     AppMode, AppRulesStatus, Command, ControllerFeature, ControllerStatus, ErrorCode,
-    PROTOCOL_VERSION, Reply, Request, Response, SignInUrl,
+    PROTOCOL_VERSION, RemoteAccessInput, Reply, Request, Response, SignInUrl,
 };
 use std::{error::Error, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
@@ -29,7 +31,17 @@ use uuid::Uuid;
 /// The configuration of an engine this controller does not have.
 pub(crate) enum NoEngine {}
 
-type PhoneNetworks = Networks<Session, NoEngine, NoEngine>;
+type PhoneNetworks = Networks<Session, NoEngine, Arc<remote_access::Request>>;
+
+/// The remote-access protocols that a phone runs. None of the reasons there
+/// are fits the others; the app shows a protocol in neither list as
+/// unavailable.
+fn remote_protocols() -> Availability {
+    Availability {
+        available: vec![Protocol::SSTP],
+        unavailable: Vec::new(),
+    }
+}
 
 pub(crate) struct Phone {
     /// The app's own user, whose sessions these are.
@@ -54,15 +66,20 @@ impl Phone {
         let network_changes = watch::Sender::new(());
         let vpn_changes = watch::Sender::new(());
         let (ended, sessions) = watch::channel(None);
-        let tunnel = PhoneTunnel::new(host.clone(), network_changes.subscribe(), ended);
-        let (handle, executor) =
-            Executor::with_manager(owner, tunnel, ConnectionManager::default())
-                .map_err(|_| "The app must run as an ordinary user.")?;
-        tokio::spawn(
-            executor.run_with_notices(network_changes.subscribe(), vpn_changes.subscribe()),
-        );
+        let refused = |_| "The app must run as an ordinary user.";
+        let wireguard = PhoneTunnel::new(host.clone(), network_changes.subscribe(), ended.clone());
+        let (wireguard, tunnel) =
+            Executor::with_manager(owner, wireguard, ConnectionManager::default())
+                .map_err(refused)?;
+        let remote = PhoneSstp::new(host.clone(), network_changes.subscribe(), ended);
+        let (remote, call) =
+            Executor::with_manager(owner, remote, ConnectionManager::default()).map_err(refused)?;
+        tokio::spawn(tunnel.run_with_notices(network_changes.subscribe(), vpn_changes.subscribe()));
+        tokio::spawn(call.run_with_notices(network_changes.subscribe(), vpn_changes.subscribe()));
         let networks = Arc::new(PhoneNetworks {
-            wireguard: Some(handle),
+            wireguard: Some(wireguard),
+            remote: Some(remote),
+            remote_protocols: RemoteProtocols::Fixed(remote_protocols()),
             changes: Some(NetworkCounter::of(network_changes.subscribe())),
             ..Default::default()
         });
@@ -79,6 +96,33 @@ impl Phone {
     #[cfg(test)]
     pub(super) fn snapshots(&self) -> watch::Receiver<ConnectionSnapshot> {
         self.networks.wireguard.as_ref().unwrap().snapshots.clone()
+    }
+
+    /// Connects as the command does, but for the checks of its input, which
+    /// refuse a server on this computer.
+    #[cfg(test)]
+    pub(super) async fn connect_remote(
+        &self,
+        profile: ProfileRef,
+        request: remote_access::Request,
+    ) -> ConnectionSnapshot {
+        let _exclusive = self
+            .networks
+            .begin_connect(Engine::RemoteAccess)
+            .await
+            .unwrap();
+        self.networks
+            .remote
+            .as_ref()
+            .unwrap()
+            .connect(
+                self.owner,
+                profile,
+                ProtectionMode::WhileActive,
+                Arc::new(request),
+            )
+            .await
+            .unwrap()
     }
 
     /// The networks the device is attached to, for local network access.
@@ -118,6 +162,40 @@ impl Phone {
             .ok_or(ErrorCode::AppRulesUnavailable)
     }
 
+    /// A remote-access request, checked as on a desktop. The server proposes no
+    /// routes, so there are always destinations; apps that alone use the VPN
+    /// take all that it can carry.
+    async fn remote_request(
+        &self,
+        mut input: RemoteAccessInput,
+    ) -> Result<remote_access::Request, ErrorCode> {
+        let chosen = input.destinations != ["0.0.0.0/0"];
+        let packages = self.apps(input.app_rules, std::mem::take(&mut input.apps), chosen)?;
+        let local = if input.allow_lan {
+            self.local_networks().await?
+        } else {
+            Vec::new()
+        };
+        let refused = |error: String| {
+            crate::log_warn!("request", "Refused the remote-access profile: {error}");
+            ErrorCode::InvalidProfile
+        };
+        refuse_unsupported(
+            features(self.host.as_ref()),
+            input.domains.as_ref(),
+            input.dns.as_ref(),
+            &input.other_vpns,
+            false,
+        )
+        .map_err(|error| refused(error.to_string()))?;
+        let request = remote_access::Request::parse(input, &local, ProfilePlatform::current())
+            .map_err(|error| refused(error.to_string()))?;
+        Ok(remote_access::Request {
+            packages,
+            ..request
+        })
+    }
+
     /// The app rules in force, by the host's word.
     async fn app_rules(&self) -> Option<AppRulesStatus> {
         if !self.host.sets_apps_apart() {
@@ -144,6 +222,17 @@ impl Phone {
     }
 }
 
+/// The apps a request sets apart, for the log: how many, not which.
+fn described(apps: Option<&PackageRules>) -> String {
+    match apps {
+        None => "every app".into(),
+        Some(PackageRules { mode, packages }) => match mode {
+            AppMode::Direct => format!("all but {} apps", packages.len()),
+            AppMode::TunnelOnly => format!("only {} apps", packages.len()),
+        },
+    }
+}
+
 fn status(
     protocols: Availability,
     features: &[ControllerFeature],
@@ -154,8 +243,6 @@ fn status(
         version: env!("CARGO_PKG_VERSION").into(),
         tunnel_available: !protocols.available.is_empty(),
         supported_protocols: protocols.available,
-        // None of the reasons there are fits; the app shows a protocol in
-        // neither list as unavailable.
         unavailable_protocols: protocols.unavailable,
         supported_features: features.to_vec(),
         checks: Vec::new(),
@@ -174,10 +261,8 @@ pub fn idle_status() -> ControllerStatus {
 
 /// What the app shows of `connection` without a controller.
 pub(super) fn idle_with(connection: ConnectionSnapshot) -> ControllerStatus {
-    let protocols = Availability {
-        available: vec![Protocol::WireGuard],
-        unavailable: Vec::new(),
-    };
+    let mut protocols = remote_protocols();
+    protocols.available.insert(0, Protocol::WireGuard);
     status(protocols, &[], connection, 0)
 }
 
@@ -220,7 +305,7 @@ async fn disconnect_ended(
 }
 
 impl Controller {
-    /// The controller of a phone app, WireGuard only. The app keeps it for as
+    /// The controller of a phone app, for WireGuard and SSTP. The app keeps it for as
     /// long as its process runs, and must call this inside a Tokio runtime with
     /// I/O and time enabled.
     pub fn in_app(host: Arc<dyn TunnelHost>) -> Result<Self, &'static str> {
@@ -331,13 +416,7 @@ impl Controller {
                             d.len()
                         )),
                     if allow_lan { "direct" } else { "tunneled" },
-                    match &apps {
-                        None => "every app".into(),
-                        Some(PackageRules { mode, packages }) => match mode {
-                            AppMode::Direct => format!("all but {} apps", packages.len()),
-                            AppMode::TunnelOnly => format!("only {} apps", packages.len()),
-                        },
-                    },
+                    described(apps.as_ref()),
                 );
                 let refused = |error: Box<dyn Error>| {
                     crate::log_warn!("request", "Refused the WireGuard profile: {error}");
@@ -359,6 +438,51 @@ impl Controller {
                 let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                 handle
                     .connect(phone.owner, profile, ProtectionMode::WhileActive, config)
+                    .await
+                    .map_err(control_error)?
+            }
+            Command::ConnectRemoteAccess {
+                profile_id,
+                profile_revision,
+                configuration,
+            } => {
+                let handle = networks
+                    .remote
+                    .as_ref()
+                    .ok_or(ErrorCode::NetworkingUnavailable)?;
+                self.throttle()?;
+                let profile = ProfileRef::new(&profile_id, profile_revision)
+                    .map_err(|_| ErrorCode::InvalidProfile)?;
+                let request = phone.remote_request(configuration).await?;
+                let protocol = request.protocol();
+                if !networks.protocols().available.contains(&protocol.model()) {
+                    crate::log_warn!(
+                        "request",
+                        "Refused {}: this controller cannot run it.",
+                        protocol.label()
+                    );
+                    return Err(ErrorCode::NetworkingUnavailable);
+                }
+                crate::log_info!(
+                    "request",
+                    "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, {}.",
+                    protocol.label(),
+                    request.routes.destinations().len(),
+                    if request.local.is_empty() {
+                        "tunneled"
+                    } else {
+                        "direct"
+                    },
+                    described(request.packages.as_ref()),
+                );
+                let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
+                handle
+                    .connect(
+                        phone.owner,
+                        profile,
+                        ProtectionMode::WhileActive,
+                        Arc::new(request),
+                    )
                     .await
                     .map_err(control_error)?
             }
@@ -388,7 +512,6 @@ impl Controller {
             // No engine asks for a sign-in, lockdown is the system's setting,
             // and an app cannot edit the device's connections.
             Command::ConnectOpenVpn { .. }
-            | Command::ConnectRemoteAccess { .. }
             | Command::Authentication { .. }
             | Command::AnswerAuthentication { .. }
             | Command::SetLockdown { .. }

@@ -1,4 +1,5 @@
-//! The TUN the system handed over, as gotatun reads and writes it.
+//! The TUN the system handed over, as gotatun reads and writes it and as the
+//! [`pump`](super::pump) does for engines that take packets from a socket.
 //!
 //! gotatun's own TUN device is not used: it cannot leave the descriptor open
 //! between two attempts, and it passes on every packet that a peer's allowed
@@ -24,7 +25,7 @@ use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 /// The address family before each packet of a `utun`, in network byte order.
 const FAMILY_HEADER: usize = 4;
-/// How long the tasks of a stopped gotatun may take to let go of the TUN.
+/// How long the tasks of a stopped engine may take to let go of the TUN.
 const LET_GO: Duration = Duration::from_secs(2);
 const LET_GO_POLL: Duration = Duration::from_millis(5);
 
@@ -63,7 +64,7 @@ impl AsRawFd for TunFile {
     }
 }
 
-/// The open TUN of a session. It outlives each attempt's gotatun, so between
+/// The open TUN of a session. It outlives each attempt's engine, so between
 /// attempts its networks still lead into it.
 pub(super) struct OpenTun {
     file: AsyncFd<TunFile>,
@@ -90,6 +91,13 @@ impl OpenTun {
         self.ended.load(Ordering::Relaxed)
     }
 
+    /// Reading failed, which a TUN in force never does. The next check of the
+    /// session finds it ended; nobody may read it again.
+    pub(super) fn end(&self, error: &io::Error) {
+        crate::log_error!("tunnel", "Reading the TUN failed: {error}");
+        self.ended.store(true, Ordering::Relaxed);
+    }
+
     /// Closes the TUN, or gives it back where it is the system's. Returns it
     /// if a task still holds it, so nobody takes it for closed.
     pub(super) async fn close(mut tun: Arc<Self>) -> Result<(), Arc<Self>> {
@@ -110,7 +118,7 @@ impl OpenTun {
     }
 
     /// One packet, without its family header; 0 for what is too short.
-    async fn read(&self, packet: &mut [u8]) -> io::Result<usize> {
+    pub(super) async fn read(&self, packet: &mut [u8]) -> io::Result<usize> {
         loop {
             let ready = self.file.readable().await?;
             if let Some(result) = attempt(ready, |mut file| {
@@ -127,7 +135,7 @@ impl OpenTun {
         }
     }
 
-    async fn write(&self, packet: &[u8]) -> io::Result<()> {
+    pub(super) async fn write(&self, packet: &[u8]) -> io::Result<()> {
         loop {
             let ready = self.file.writable().await?;
             if let Some(result) = attempt(ready, |mut file| {
@@ -224,10 +232,8 @@ impl IpRecv for TunReader {
                     }
                 }
                 Err(error) => {
-                    crate::log_error!("tunnel", "Reading the TUN failed: {error}");
-                    self.tun.ended.store(true, Ordering::Relaxed);
-                    // gotatun would ask again at once. The next check of the
-                    // session finds the TUN ended.
+                    self.tun.end(&error);
+                    // gotatun would ask again at once.
                     std::future::pending::<()>().await;
                 }
             }

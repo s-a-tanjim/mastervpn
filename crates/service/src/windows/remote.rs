@@ -1135,6 +1135,7 @@ mod tests {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
             domains: None,
             dns: None,

@@ -20,6 +20,7 @@ tokio.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 # The version Tauri uses.
 jni = "0.21"
+mastervpn-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -27,6 +28,8 @@ zeroize.workspace = true
 [target.'cfg(target_os = "ios")'.dependencies]
 libc = "0.2"
 mastervpn-core = { path = "../core" }
+# The system's check of a server's certificate: iOS does not tell its roots.
+security-framework = "3"
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

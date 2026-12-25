@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import android.util.Log
+import java.security.KeyStore
 
 /**
  * Everything that crosses between Kotlin and Rust (`crates/mobile/src/android`).
@@ -71,6 +72,10 @@ object NativeBridge {
 
     @JvmStatic
     fun underlying(): String = Networks.underlying().toJson()
+
+    @JvmStatic
+    fun systemAuthorities(): String =
+        pemOfSystemAuthorities(KeyStore.getInstance("AndroidCAStore").apply { load(null) })
 
     @JvmStatic
     fun hasActivity(): Boolean = ProcessStart.hasActivity()

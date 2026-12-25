@@ -30,8 +30,6 @@ ipnet = { version = "2", features = ["serde"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 # `all` for the socket mark (Linux) and raw sockets (macOS, PPTP's GRE).
 socket2 = { version = "0.6", features = ["all"] }
-
-[target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies]
 # SSTP, and the PPP client it shares with the macOS PPTP engine; our own
 # sans-IO crates.
 mastervpn-pptp = { path = "../pptp" }

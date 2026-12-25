@@ -1,7 +1,8 @@
 //! `VpnService` as the controller's [`TunnelHost`].
 use super::bridge;
+use mastervpn_core::remote_access::pem;
 use mastervpn_service::mobile::{
-    HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
+    HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
@@ -72,6 +73,18 @@ impl TunnelHost for AndroidHost {
             .flatten()
             .and_then(|networks| serde_json::from_str(&networks).ok())
             .unwrap_or_default()
+    }
+
+    /// Checked as on a desktop, against the authorities of Android's own store.
+    fn system_trust(&self) -> Result<Trust, HostFailure> {
+        let store = bridge::text_of("systemAuthorities")
+            .map_err(system)?
+            .unwrap_or_default();
+        let authorities = pem::bundle(&store);
+        if authorities.is_empty() {
+            return Err(HostFailure::System("Android has none".into()));
+        }
+        Ok(Trust::Authorities(authorities))
     }
 
     fn release(&self) {

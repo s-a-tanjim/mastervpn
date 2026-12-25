@@ -99,13 +99,14 @@ Use `--target aarch64-apple-ios` for an inventory.
 | `core-foundation` (crate) | 0.10, `mac_os_10_8_features` | MIT OR Apache-2.0 | Leaving the app's directory out of backups |
 | `keyring` (crate) | 3.6.3, `apple-native` | MIT OR Apache-2.0 | The app's keychain, through `security-framework` 2 |
 | `libc` (crate) | 0.2 | MIT OR Apache-2.0 | Finding the extension's `utun` |
+| `security-framework` (crate) | 3 | MIT OR Apache-2.0 | iOS's own check of an SSTP server's certificate; the macOS controller has it too |
 | `swift-rs` (Swift package) | 1.0.9 or a later 1.x | MIT OR Apache-2.0 | Tauri's plugin API. Swift's package manager fetches it from GitHub during the build, by version and without a pinned hash |
 
 `tauri ios init` installs XcodeGen and CocoaPods with Homebrew, unpinned; the app uses no pod. The extension links the Rust library and Apple's frameworks only.
 
 ## SSTP client
 
-`crates/sstp` runs in the Linux and macOS controllers. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.
+`crates/sstp` runs in the controllers of Linux, macOS and phones. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.
 
 ## Desktop login item
 

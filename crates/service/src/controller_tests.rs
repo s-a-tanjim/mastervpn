@@ -362,6 +362,46 @@ async fn disconnect(controller: &Controller, session: String) {
 }
 
 #[tokio::test]
+async fn packages_are_a_phones_and_refused_with_remote_access() {
+    let (remote, executor) = Executor::with_manager(
+        1000,
+        Fake::<remote_access::Request>::default(),
+        ConnectionManager::default(),
+    )
+    .unwrap();
+    let worker = tokio::spawn(executor.run());
+    let mut controller = Controller::new(1000).unwrap();
+    controller.networks.remote = Some(remote);
+    let source = r#"{"format":"mastervpn-remote-access","version":1,"protocol":"SSTP","server":"192.0.2.10","sstp":{"port":443}}"#;
+    let command = request(Command::ConnectRemoteAccess {
+        profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
+        profile_revision: 1,
+        configuration: mastervpn_ipc::RemoteAccessInput {
+            source: source.to_owned().into(),
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
+            apps: vec!["org.example.browser".into()],
+            destinations: vec!["0.0.0.0/0".into()],
+            domains: None,
+            dns: None,
+            username: "alice".to_owned().into(),
+            password: "secret".to_owned().into(),
+            code: Default::default(),
+        },
+    });
+    assert!(matches!(
+        controller.handle(1000, command).await.result,
+        Err(ErrorCode::AppRulesUnavailable)
+    ));
+    assert!(status(&controller).await.connection.session.is_none());
+    drop(controller);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
     use mastervpn_core::model::Protocol;
     let (wireguard, wireguard_executor) =

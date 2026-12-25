@@ -517,6 +517,10 @@ export type RemoteAccessConnectInput = {
    * The apps set apart: those in this mode's slice.
    */
   appRules: AppMode | null;
+  /**
+   * The apps set apart, where the system goes by their packages (Android).
+   */
+  apps?: Array<string>;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;

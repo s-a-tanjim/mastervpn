@@ -106,7 +106,7 @@ pub async fn resolve_remote(
 
 /// The approved lookup for an IKEv2, L2TP, PPTP or SSTP server name: the first
 /// answer `accept` allows (all but IKEv2 need IPv4), pinned for the session.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, test))]
 pub async fn resolve_host(
     host: &str,
     accept: impl Fn(IpAddr) -> bool,

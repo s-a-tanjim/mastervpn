@@ -1,15 +1,16 @@
 # iOS app
 
-In development. None of it has been compiled by Apple's tools or run: the Swift was written without a compiler, and the Rust is only type-checked for iOS. WireGuard only, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
+In development. None of it has been compiled by Apple's tools or run: the Swift was written without a compiler, and the Rust is only type-checked for iOS. WireGuard and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
 
 The window is the desktop app's. The controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`), and runs in a packet tunnel extension.
 
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the extension's `utun`, whose descriptor iOS keeps |
-| Addresses, routes, DNS, MTU | One `NEPacketTunnelNetworkSettings` per session (`TunnelPlan.swift`); see [Address families](#address-families) |
+| SSTP | Our own [client](remote-access.md#sstp-client), as [on Android](android.md#sstp) but for [trust](#trust) |
+| Addresses, routes, DNS, MTU | One `NEPacketTunnelNetworkSettings` (`TunnelPlan.swift`), with SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Guard | The settings: from the moment iOS applied them, the session's networks enter the `utun` or go nowhere. They stay between attempts |
-| WireGuard's own packets | iOS keeps an extension's sockets out of its tunnel |
+| The engines' own packets | iOS keeps an extension's sockets out of its tunnel |
 | Network changes | `NWPathMonitor` and `getifaddrs`, without the interfaces of VPNs (`UnderlyingNetwork.swift`); also each wake |
 | Permission | iOS's own question when the app first saves its VPN configuration, before Connect is sent |
 | Profiles and sign-ins | The app's keychain (`store/keychain.rs`, shared with macOS). The extension cannot read them |
@@ -36,6 +37,10 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 - `crates/mobile/include/mastervpn_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
 
 iOS ends an extension that uses more than about 50 MB. Rust's largest share is gotatun's packet buffers, 4 KiB each and at most 4000 kept (16 MB), made as traffic needs them. The runtime has two worker threads, and one more thread for each call that waits for iOS.
+
+## Trust
+
+iOS does not tell its certificate authorities, so for SSTP it judges the server's certificate itself (`SecTrust`, `crates/mobile/src/ios/trust.rs`), by its policy for TLS servers and without fetching anything. Unlike on Android, that accepts an authority that the user or an administrator installed and turned full trust on for. The name and the handshake's signature are checked by the client as well. A profile's own CA or certificate is checked without asking iOS.
 
 ## Address families
 
@@ -99,7 +104,9 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 11. iOS delivers the app's messages while the start is pending (`connecting`); without that the app sees no answer to Connect.
 12. A pending start that fails with an error ends the extension, and the app gets that error's code.
 13. The app's directory is excluded from backups.
-14. The app switcher shows the cover, also when the app is left by its gesture.
+14. With SSTP, settings can be replaced while the session runs: iOS keeps the first ones until the second are in force, and the `utun` or its successor is found again.
+15. `SecTrust` accepts a public server's certificate in the extension while the placeholder blocks, and refuses an unknown one.
+16. The app switcher shows the cover, also when the app is left by its gesture.
 
 ## Known gaps
 
@@ -116,4 +123,4 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 
 ## Not built
 
-Connecting on demand or from Settings, always-on VPN, other protocols (their profiles can be imported and read), split DNS and domain rules, rules per app, a signed release.
+Connecting on demand or from Settings, always-on VPN, protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, rules per app, a signed release.
