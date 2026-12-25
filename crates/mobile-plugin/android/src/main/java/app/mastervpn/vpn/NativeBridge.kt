@@ -21,7 +21,10 @@ object NativeBridge {
     @Volatile
     private var attached = false
 
-    /** Rust's library is loaded: it is what made the plugin that calls this. */
+    /** The app's one, which Tauri loads with its first window. */
+    private const val LIBRARY = "mastervpn_desktop"
+
+    /** Rust's library is loaded. */
     fun connect() {
         attach()
         attached = true
@@ -30,6 +33,10 @@ object NativeBridge {
     @JvmStatic private external fun attach()
     @JvmStatic private external fun vpnRevoked()
     @JvmStatic private external fun networkChanged()
+    @JvmStatic private external fun systemStartEnded()
+
+    /** In the app's own crate (`phone/system_start.rs`), which has the profiles. */
+    @JvmStatic private external fun systemStarted(directory: String, start: Int): Boolean
     @JvmStatic private external fun activityStarted()
     @JvmStatic private external fun activitiesHidden()
 
@@ -40,8 +47,27 @@ object NativeBridge {
 
     internal fun tellVpnRevoked() = tell { vpnRevoked() }
     internal fun tellNetworkChanged() = tell { networkChanged() }
+    internal fun tellSystemStartEnded() = tell { systemStartEnded() }
     internal fun tellActivityStarted() = tell { activityStarted() }
     internal fun tellActivitiesHidden() = tell { activitiesHidden() }
+
+    /**
+     * Keeps the chosen profile connected for as long as `start` is held, and
+     * says whether the user has to act. Needs no window.
+     */
+    internal fun connectForSystem(start: Int): Boolean {
+        System.loadLibrary(LIBRARY)
+        connect()
+        // Where Tauri keeps the app's data.
+        return systemStarted(ProcessStart.context.dataDir.absolutePath, start)
+    }
+
+    @JvmStatic
+    fun isHeld(start: Int): Boolean = MasterVpnService.isHeld(start)
+
+    /** "Block connections without VPN". */
+    @JvmStatic
+    fun isBlocking(): Boolean = MasterVpnService.alwaysOn()?.lockdown == true
 
     @JvmStatic
     fun permitted(): Boolean = VpnService.prepare(ProcessStart.context) == null
@@ -68,7 +94,7 @@ object NativeBridge {
     fun release() = MasterVpnService.release()
 
     @JvmStatic
-    fun showConnected(connected: Boolean) = MasterVpnService.showConnected(connected)
+    fun show(notice: Int) = MasterVpnService.show(Notice.of(notice))
 
     @JvmStatic
     fun underlying(): String = Networks.underlying().toJson()

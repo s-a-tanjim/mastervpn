@@ -9,6 +9,8 @@ use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientEr
 use std::future::Future;
 use uuid::Uuid;
 pub(super) mod authentication;
+#[cfg(any(mobile, test))]
+pub(super) mod automatic;
 pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
@@ -21,7 +23,7 @@ pub(super) const ENABLED: bool = cfg!(all(
 
 const DISABLED: &str = "VPN controls are disabled in this build.";
 
-trait ControllerClient: Sync {
+pub(super) trait ControllerClient: Sync {
     fn request(
         &self,
         command: Command,
@@ -57,6 +59,8 @@ impl ControllerClient for SystemController {
         #[cfg(mobile)]
         if connects {
             crate::controller_watch::wake();
+            #[cfg(target_os = "android")]
+            mastervpn_mobile::android::system_start::wake();
         }
         answer
     }

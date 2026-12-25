@@ -111,7 +111,7 @@ pub(crate) async fn connect(
     connect_using(state, id, input, &SystemController).await
 }
 
-async fn connect_using(
+pub(super) async fn connect_using(
     state: SharedState,
     id: String,
     input: RemoteAccessConnectInput,
@@ -211,7 +211,10 @@ async fn connect_using(
             input.password.clone(),
         );
         access(state, move |state| {
-            state.profiles.remember_login(&id, &username, &password)
+            state.profiles.remember_login(&id, &username, &password)?;
+            #[cfg(any(mobile, test))]
+            automatic::new_login(&mut state.profiles, &id)?;
+            Ok(())
         })
         .await?;
     } else if !input.remember_credentials && saved.is_some() {

@@ -104,7 +104,8 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     Ok(Reply::Status(Box::new(shown)))
 }
 
-fn text(command: Command) -> Result<Zeroizing<String>, ClientError> {
+/// The request of an exchange, as the controller reads it.
+pub(super) fn text(command: Command) -> Result<Zeroizing<String>, ClientError> {
     let request = Request {
         protocol_version: PROTOCOL_VERSION,
         request_id: REQUEST,

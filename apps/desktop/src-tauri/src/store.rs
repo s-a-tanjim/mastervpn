@@ -17,7 +17,11 @@ mod auto_connect;
 mod dpapi;
 #[cfg_attr(target_os = "android", path = "store/keychain_android.rs")]
 mod keychain;
+#[cfg(test)]
+pub(crate) mod memory_keychain;
 mod secret_text;
+#[cfg(any(mobile, test))]
+mod system_start;
 #[cfg(any(windows, target_os = "android", test))]
 mod vault_files;
 
@@ -303,6 +307,8 @@ impl<V: CredentialStore> ProfileStore<V> {
             5 => {},
             _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
         }
+        #[cfg(any(mobile, test))]
+        system_start::create_table(&db)?;
         Ok(Self {
             db,
             vault,

@@ -4,6 +4,7 @@
 mod bridge;
 mod exports;
 mod host;
+pub mod system_start;
 pub mod vault;
 
 pub use bridge::BridgeError;
@@ -79,11 +80,11 @@ pub fn open_in_browser(url: &str) -> Result<(), BridgeError> {
     }
 }
 
-/// What the VPN's notification says: "Connected", or "Connecting". Nothing
-/// happens without a VPN.
-pub fn show_connected(connected: bool) -> Result<(), BridgeError> {
+/// What the VPN's notification says, by the number of a `Notice` in Kotlin.
+/// Nothing happens without a VPN.
+pub fn show(notice: i32) -> Result<(), BridgeError> {
     bridge::call(|env, class| {
-        env.call_static_method(class, "showConnected", "(Z)V", &[connected.into()])?
+        env.call_static_method(class, "show", "(I)V", &[notice.into()])?
             .v()
     })
 }
