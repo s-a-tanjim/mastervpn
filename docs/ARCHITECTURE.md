@@ -206,7 +206,8 @@ Where to start reading:
 | `crates/core/src/connection/mod.rs` | `ConnectionManager`: the state machine, retries, back-off. |
 | `crates/service/src/wireguard/mod.rs` | `Device`: prepare, arm, start and reconcile against the kernel. |
 | `crates/service/src/wireguard/firewall.rs` | The nftables guard. |
-| `crates/service/src/names/` | The DNS forwarder for split DNS and domain rules, and its per-session state, shared by Linux and macOS; each supplies a `Host` for its guard, routes and sockets. |
+| `crates/service/src/names/` | The DNS forwarder for split DNS and domain rules, and its per-session state, shared by all platforms with name rules; each supplies a `Host` for its guard, routes and sockets. |
+| `crates/service/src/mobile/names.rs` | The forwarder behind an address inside the TUN, for [names on Android](android.md#names). |
 | `apps/desktop/src-tauri/src/network.rs` | Desktop side of Connect: load, check, send. |
 | `apps/desktop/src-tauri/src/store.rs` | Profiles: metadata in SQLite, secrets in the OS keychain. |
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
