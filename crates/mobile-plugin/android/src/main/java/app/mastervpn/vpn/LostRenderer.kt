@@ -35,8 +35,7 @@ internal fun afterLoss(visible: Boolean, nowMillis: Long, lastRebuildMillis: Lon
  * A WebView draws in a process of its own, its renderer. When that crashes, or
  * Android ends it to free memory, Android also ends an app that does not handle
  * it, and here the VPN with it. This gives up the window's content instead, and
- * the activity only if it must: wry can end the process when one is destroyed
- * (docs/android.md, "Known gaps").
+ * the activity only if it must.
  *
  * All of it runs on the main thread.
  */

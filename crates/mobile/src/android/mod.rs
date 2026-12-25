@@ -28,9 +28,8 @@ pub fn on_activity_start(listener: impl Fn() + Send + 'static) {
         .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(listener));
 }
 
-/// Whether the app's window can be seen. wry can end the process over a script
-/// for a window whose activity is destroyed (docs/android.md, "Known gaps"), and
-/// Android stops an activity before it destroys it.
+/// Whether the app's window can be seen. A hidden one needs no events: it reads
+/// everything again when it is shown, or is destroyed without that.
 pub fn is_visible() -> bool {
     ACTIVITY_VISIBLE.load(Ordering::Relaxed)
 }
