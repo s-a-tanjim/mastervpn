@@ -1,0 +1,17 @@
+NetworkProviders for:
+  WifiNetworkFactory
+
+Active default network: 100
+
+Current network preferences: 
+
+Current Networks:
+  NetworkAgentInfo{network{100}  handle{432902426637}  ni{WIFI CONNECTED extra: } created=2026-12-25T10:00:00Z Score(Policies : TRANSPORT_PRIMARY&IS_VALIDATED ; KeepConnected : 0)   validated lp{{InterfaceName: wlan0 LinkAddresses: [ fe80::2/64,10.0.2.16/24,fec0::16/64 ] DnsAddresses: [ /10.0.2.3,/fec0::3 ] Domains: null MTU: 0 TcpBufferSizes: 524288,1048576,2097152,262144,524288,1048576 Routes: [ fe80::/64 -> :: wlan0 mtu 0,::/0 -> fe80::2 wlan0 mtu 0,10.0.2.0/24 -> 0.0.0.0 wlan0 mtu 0,0.0.0.0/0 -> 10.0.2.2 wlan0 mtu 0 ]}}  nc{[ Transports: WIFI Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING&FOREGROUND Specifier: <WifiNetworkSpecifier []>]}}
+    Requests: REQUEST:1 LISTEN:20 BACKGROUND_REQUEST:0 total:21
+    Inactivity Timers:
+  NetworkAgentInfo{network{102}  handle{437197393933}  ni{VPN CONNECTED extra: VPN:app.mastervpn.mobile} created=2026-12-25T10:01:00Z Score(Policies : IS_VPN&EVER_VALIDATED ; KeepConnected : 0)   lp{{InterfaceName: tun0 LinkAddresses: [ 198.51.100.2/32 ] DnsAddresses: [ /198.18.0.1 ] Domains:  MTU: 1380 TcpBufferSizes: null Routes: [ 198.18.0.0/15 -> 0.0.0.0 tun0 mtu 0,198.51.100.1/32 -> 0.0.0.0 tun0 mtu 0 ]}}  nc{[ Transports: WIFI|VPN Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED Uids: <{0-99999}> OwnerUid: 10190 AdminUids: [10190] UnderlyingNetworks: [100]]}}
+    Requests: REQUEST:1 LISTEN:20 BACKGROUND_REQUEST:0 total:21
+    Inactivity Timers:
+
+Network Requests:
+  NetworkRequest [ LISTEN id=20, [ Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED Uid: 10098 RequestorUid: 10098] ]

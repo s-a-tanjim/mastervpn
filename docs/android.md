@@ -184,6 +184,36 @@ scripts/android/pin-dependencies.sh
 
 The list has the Android build tool of Linux on x86-64, so the app builds only there.
 
+## Smoke test
+
+[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. `UNVERIFIED`: it has not run on either yet. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
+
+```sh
+scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone
+cargo build -p mastervpn-service --features mobile --example smoke_peer --locked
+python3 scripts/android/smoke.py --names --private-dns
+```
+
+It needs `adb` on `PATH` or `ANDROID_HOME`, and an image of Android 10 to 16 with a current WebView and the system's VPN dialog, which the automated test images (ATD) may lack; API 34 is a good first choice. The app takes about two minutes to notice a lost server. The test fails unless all of this holds:
+
+| Stage | Checked |
+| --- | --- |
+| Start | The window is drawn, its controller answers, and the process stays |
+| Connect | The pasted profile connects and shows "Protection on". Android's VPN has the profile's address, DNS server, MTU and routes. The server answers the device |
+| Blocking | A connection to this computer goes into the tunnel, and IPv6 nowhere |
+| Lost server | The app reconnects by itself, and until then nothing leaves outside |
+| Disconnect, and the system's own "Disconnect" | The VPN is gone, the app shows no session, and the network works again |
+| `--names` | A name resolves to an address of `198.18.0.0/15`, which leads to the real one |
+| `--private-dns` | A session with a name is refused while Private DNS names a provider |
+
+- **What it changes** it puts back, also after a failure or Ctrl+C; `--help` has the list. An app that was installed before stays, with its profiles.
+- **After a failure** it prints a directory with its log, the app's logcat, page and status. A screenshot of the device shows the app black (`FLAG_SECURE`).
+- **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in.
+- **Android 17** keeps an app that targets it from the local network without `ACCESS_LOCAL_NETWORK`, which the app does not ask for. The test refuses to run there; a VPN server in the user's own network is affected too.
+- **Not covered:** apps with their own exit, OpenVPN, SSTP, IKEv2, always-on VPN and a change of network.
+
+A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with the options AND-20 and AND-21 of the [security checklist](security-checklist.md) again.
+
 ## Known gaps
 
 - The process ends if the user closes a window in the instant in which it is being opened: wry then looks for an activity that is gone (`InnerWebView::new` in wry 0.57.4). A script for a destroyed window is dropped.

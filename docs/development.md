@@ -90,7 +90,7 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Fuzz replay | `fuzz/corpus`, `fuzz/regressions` | `cargo test -p mastervpn-fuzz-targets --locked` (part of the workspace tests) |
 | Frontend unit | `apps/desktop/src/*.test.ts(x)` | `npm test` |
 | Browser | `tests/ui` | `npm run test:e2e` |
-| Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py` | `python3 <file>` |
+| Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py`, `scripts/android/test_*.py` | `python3 <file>` |
 | OpenConnect helper | [`helpers/openconnect/tests`](../helpers/openconnect/README.md) | `make -C helpers/openconnect check`; `check-library` needs the built library and Python's `cryptography` |
 | Android Kotlin | `crates/mobile-plugin/android/src/test` | [Android](android.md#build) |
 | iOS Swift | `native/ios/SharedTests` | `swift test --package-path native/ios`, on a Mac |
@@ -227,6 +227,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`forward-smoke.py`](../scripts/windows/forward-smoke.py) (Windows) | Another machine's packets through this computer: under lockdown, in sessions, after a kill |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe, the data directory and the hosts file against other local users |
+| [`smoke.py`](../scripts/android/smoke.py) ([Android](android.md#smoke-test)) | All |
 
 **Independent servers.** On a Linux client VM, with `qemu-system-x86 freeradius openssh-client e2fsprogs wireguard-tools` installed and `freeradius` stopped:
 
