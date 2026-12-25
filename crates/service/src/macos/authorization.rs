@@ -309,12 +309,14 @@ mod tests {
     #[test]
     fn the_kernels_flags_of_a_running_process_are_read() {
         // This test: signed by the linker, so valid, and nothing of a release.
+        // The kernel does not report such a signature as ad hoc, so that flag
+        // alone would not tell it from a release; the missing runtime does.
         let own = SecCode::for_self(Flags::NONE).unwrap();
         let status = signature_status(&own).unwrap();
         if cfg!(target_arch = "aarch64") {
             assert_eq!(status & signature::VALID, signature::VALID, "{status:#x}");
-            assert_eq!(status & signature::AD_HOC, signature::AD_HOC, "{status:#x}");
         }
+        assert_eq!(status & signature::RUNTIME, 0, "{status:#x}");
         assert!(!keeps_others_out(status), "{status:#x}");
     }
 
