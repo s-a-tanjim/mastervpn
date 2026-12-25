@@ -64,7 +64,8 @@ TAILSCALE_DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Tailsca
 SERVICES = {"WireGuardTunnel$wglab0", "WireGuardManager", "Tailscale"}
 POLICY = r"HKLM:\SOFTWARE\Policies\Tailscale"
 NO_LOGS = "TS_NO_LOGS_NO_SUPPORT"
-TASK, RAS = "mastervpn-lab-tailscale", "mastervpn-lab-pptp"
+# MasterVPN refuses a request that names an interface starting with "mastervpn". An earlier lab's did.
+TASK, RAS, OLD_RAS = "mastervpn-lab-tailscale", "othervpn-lab-pptp", "mastervpn-lab-pptp"
 VENDOR = [*(f"{name}.tailscale.com" for name in ("controlplane", "login", "log", "api", "pkgs")), "tailscale.com", "log.tailscale.io"]
 OURS = "# MasterVPN lab: other VPNs, begin", "# MasterVPN lab: other VPNs, end"
 TAILSCALES = "# TailscaleHostsSectionStart", "# TailscaleHostsSectionEnd"
@@ -257,8 +258,10 @@ def describe(peer):
 
 
 NO_PLAIN_ZONE = f"Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -contains '.{PLAIN_ZONE}' }} | Remove-DnsClientNrptRule -Force"
-NO_RAS = (f"if (Get-VpnConnection -Name {RAS} -AllUserConnection -ErrorAction SilentlyContinue) "
-          f"{{ rasdial {RAS} /disconnect; Remove-VpnConnection -Name {RAS} -AllUserConnection -Force }}")
+# Today's name last: the exit status is that of its removal.
+NO_RAS = "; ".join(f"if (Get-VpnConnection -Name {name} -AllUserConnection -ErrorAction SilentlyContinue) "
+                   f"{{ rasdial {name} /disconnect; Remove-VpnConnection -Name {name} -AllUserConnection -Force }}"
+                   for name in (OLD_RAS, RAS))
 
 
 def read_server_file(path):
@@ -297,7 +300,8 @@ def traces():
         f"if (Test-Path {quoted(POLICY)}) {{ 'policy {POLICY}' }}; "
         f"if ([Environment]::GetEnvironmentVariable('{NO_LOGS}', 'Machine')) {{ 'environment variable {NO_LOGS}' }}; "
         f"if (Get-ScheduledTask -TaskName {TASK} -ErrorAction SilentlyContinue) {{ 'task {TASK}' }}; "
-        f"if (Get-VpnConnection -Name {RAS} -AllUserConnection -ErrorAction SilentlyContinue) {{ 'RAS connection {RAS}' }}; "
+        + "".join(f"if (Get-VpnConnection -Name {name} -AllUserConnection -ErrorAction SilentlyContinue) {{ 'RAS connection {name}' }}; "
+                  for name in (OLD_RAS, RAS)) +
         f"if (Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -contains '.{PLAIN_ZONE}' }}) {{ 'name rule .{PLAIN_ZONE}' }}; "
         "Get-NetAdapter -IncludeHidden -Name wglab0, Tailscale -ErrorAction SilentlyContinue | ForEach-Object { 'adapter ' + $_.Name }; 'end'")
     lines = [line.strip() for line in listed.splitlines() if line.strip()]

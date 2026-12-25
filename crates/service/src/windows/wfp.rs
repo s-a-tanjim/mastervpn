@@ -321,6 +321,20 @@ pub struct Others {
     pub system: Vec<u8>,
 }
 
+impl Others {
+    /// The LUID of the kept VPN that `rule` permits something for. Tailscale's
+    /// own packets name no interface, but are only right while its is there.
+    fn permitted_for(&self, rule: &Rule) -> Option<u64> {
+        if rule.name != TAILSCALE_PACKETS {
+            return rule.permitted_interface();
+        }
+        self.tunnels
+            .iter()
+            .find(|tunnel| tunnel.tailscale)
+            .map(|tunnel| tunnel.luid)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OtherTunnel {
     pub luid: u64,
@@ -1142,12 +1156,9 @@ pub struct Guard {
     tunnel: Vec<u64>,
     /// The permits among `tunnel`.
     tunnel_permits: BTreeSet<u64>,
-    /// The LUID of a kept VPN and the filter that permits something on it.
-    /// These are in `base` too.
+    /// The LUID of a kept VPN and a filter that permits something on it, or
+    /// Tailscale's own packets. These are in `base` too.
     kept: Vec<(u64, u64)>,
-    /// The permits for Tailscale's packets outside the tunnel. These are in
-    /// `base` too.
-    tailscale_packets: BTreeSet<u64>,
     /// What Windows' DNS Client may ask kept VPNs; `None` until a full check
     /// of this attempt has decided it.
     lookups: Option<Vec<SystemLookups>>,
@@ -1179,18 +1190,11 @@ impl Guard {
         let kept = rules
             .iter()
             .zip(&base)
-            .filter_map(|(rule, id)| Some((rule.permitted_interface()?, *id)))
-            .collect();
-        let tailscale_packets = rules
-            .iter()
-            .zip(&base)
-            .filter(|(rule, _)| rule.name == TAILSCALE_PACKETS)
-            .map(|(_, id)| *id)
+            .filter_map(|(rule, id)| Some((policy.others.permitted_for(rule)?, *id)))
             .collect();
         Ok(Self {
             engine,
             base,
-            tailscale_packets,
             tunnel: Vec::new(),
             tunnel_permits: BTreeSet::new(),
             kept,
@@ -1299,17 +1303,13 @@ impl Guard {
         self.base.retain(|id| !ids.contains(id));
         self.tunnel.retain(|id| !ids.contains(id));
         self.kept.retain(|(_, id)| !ids.contains(id));
-        for permits in [
-            &mut self.tunnel_permits,
-            &mut self.tailscale_packets,
-            &mut self.lookup_permits,
-        ] {
+        for permits in [&mut self.tunnel_permits, &mut self.lookup_permits] {
             permits.retain(|id| !ids.contains(id));
         }
         Ok(())
     }
 
-    /// The permits on the kept VPNs' interfaces `luids`.
+    /// The permits of the kept VPNs with the interfaces `luids`.
     fn permits_on(&self, luids: &[u64]) -> BTreeSet<u64> {
         self.kept
             .iter()
@@ -1318,13 +1318,14 @@ impl Guard {
             .collect()
     }
 
-    /// Whether anything is permitted on a kept VPN's interface.
+    /// Whether a kept VPN still has its permits.
     pub fn permits(&self, luid: u64) -> bool {
         self.kept.iter().any(|(kept, _)| *kept == luid)
     }
 
-    /// Withdraws every permit on kept VPNs' interfaces `luids` for the rest of
-    /// the session, and reads back that they are gone and the rest is there.
+    /// Withdraws every permit of the kept VPNs with the interfaces `luids`,
+    /// Tailscale's own packets included, for the rest of the session, and
+    /// reads back that they are gone and the rest is there.
     /// The block on each stays, so nothing passes on an adapter that gets one.
     pub fn withdraw(&mut self, luids: &[u64]) -> io::Result<()> {
         let lost = self.permits_on(luids);
@@ -1368,9 +1369,8 @@ impl Guard {
 pub enum Part {
     Tunnel,
     Lookups,
-    /// A kept VPN's interface.
+    /// The kept VPN with this interface.
     Kept(u64),
-    TailscalePackets,
 }
 
 impl left_permits::Permits for Guard {
@@ -1386,9 +1386,6 @@ impl left_permits::Permits for Guard {
             parts.push(Part::Lookups);
         }
         parts.extend(luids.into_iter().map(Part::Kept));
-        if !self.tailscale_packets.is_empty() {
-            parts.push(Part::TailscalePackets);
-        }
         parts
     }
 
@@ -1397,7 +1394,6 @@ impl left_permits::Permits for Guard {
             Part::Tunnel => self.revoke_tunnel(),
             Part::Lookups => self.withdraw_lookups(),
             Part::Kept(luid) => self.delete(self.permits_on(&[luid])),
-            Part::TailscalePackets => self.delete(self.tailscale_packets.clone()),
         }
     }
 }
@@ -2048,6 +2044,12 @@ mod tests {
             let interface = rule.conditions.contains(&Condition::LocalInterface(5));
             let expected = (rule.action == FWP_ACTION_PERMIT && interface).then_some(5);
             assert_eq!(rule.permitted_interface(), expected);
+        }
+        // All of a kept VPN's go with it, Tailscale's own packets too, and
+        // nothing that blocks does.
+        for rule in &rules {
+            let expected = (rule.action == FWP_ACTION_PERMIT).then_some(5);
+            assert_eq!(others(Some(vec![7]), true).permitted_for(rule), expected);
         }
         // A guard nobody looks after keeps no permit of another VPN.
         for rule in &rules {

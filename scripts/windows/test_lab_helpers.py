@@ -869,6 +869,11 @@ class OtherVpnLab(unittest.TestCase):
             self.assertTrue(f"exit={lab['internet']['tunnelExits'][0]}".startswith(smoke.TUNNEL_PREFIX["wireguard"]), name)
         self.assertEqual([name for name, lab in files.items() if lab["probes"]["dialled"]], ["tailscale-ras.json"])
         self.assertEqual({lab["kind"] for lab in files.values()}, {"unknown", "tailscale"})
+        dialled = files["tailscale-ras.json"]
+        self.assertFalse(dialled["probes"]["dialled"].startswith("mastervpn"), "MasterVPN refuses such a name before it looks.")
+        hang_up = dialled["other"]["down"][0][-1]
+        for name in (dialled["probes"]["dialled"], other_lab.OLD_RAS):
+            self.assertIn(f"Remove-VpnConnection -Name {name} ", hang_up)
 
     def test_the_server_agrees(self, _):
         headscale = other_server.lab
