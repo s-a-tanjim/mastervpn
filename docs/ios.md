@@ -1,6 +1,6 @@
 # iOS app
 
-In development. None of it has been compiled by Apple's tools or run: the Swift was written without a compiler, and the Rust is only type-checked for iOS. WireGuard and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
+In development and never run on a device or a simulator. CI compiles the Rust and the Swift, runs the Swift tests that need no iOS, and builds the unsigned app with its extension for the simulator. WireGuard and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
 
 The window is the desktop app's. The controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`), and runs in a packet tunnel extension.
 
@@ -13,7 +13,7 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 | The engines' own packets | iOS keeps an extension's sockets out of its tunnel |
 | Network changes | `NWPathMonitor` and `getifaddrs`, without the interfaces of VPNs (`UnderlyingNetwork.swift`); also each wake |
 | Permission | iOS's own question when the app first saves its VPN configuration, before Connect is sent |
-| Profiles and sign-ins | The app's keychain (`store/keychain.rs`, shared with macOS). The extension cannot read them |
+| Profiles and sign-ins | The app's keychain (`store/keychain.rs`, shared with macOS). The extension can read only the request left for [Connect On Demand](#connect-on-demand) |
 | Logs | The controller's, in the extension's memory; they end with it |
 | Backups | The app's directory, with the profiles' names, servers and networks, is left out (`phone/backups.rs`); for the keychain see [Known gaps](#known-gaps) |
 | App switcher | Shows a blank window: it is covered while the app is not active (`WindowCover.swift`) |
@@ -26,7 +26,7 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 | Extension | The controller (`libmastervpn_mobile.a`) and its host in Swift (`native/ios/Tunnel`) |
 
 - The app sends the `Request` JSON of a desktop's socket with `sendProviderMessage` and gets the `Response` back. Only the containing app can.
-- Connect starts the extension with the request as a start option. The app then asks for the status until the controller answers with a session. A start without a request, from Settings for example, is refused: the extension has no profile.
+- Connect starts the extension with the request as a start option. The app then asks for the status until the controller answers with a session. A start without a request is iOS's; see [Connect On Demand](#connect-on-demand).
 - The saved VPN configuration holds the extension's identifier and the name MasterVPN. No app group exists.
 - While no extension runs, the app answers Status, Logs and Disconnect as an idle controller does.
 - The start is reported to iOS as complete only once the settings are in force, so iOS shows "connecting" until then. An attempt that fails before that fails the start.
@@ -37,6 +37,22 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 - `crates/mobile/include/mastervpn_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
 
 iOS ends an extension that uses more than about 50 MB. Rust's largest share is gotatun's packet buffers, 4 KiB each and at most 4000 kept (16 MB), made as traffic needs them. The runtime has two worker threads, and one more thread for each call that waits for iOS.
+
+## Connect On Demand
+
+With a profile chosen under **Connect On Demand** in Settings, the VPN configuration has `isOnDemandEnabled` and one rule, to connect on any network. iOS then starts the extension by itself when something needs the network, also from the VPN switch in its own settings, and passes no request. So the app leaves one in the keychain:
+
+| Item (`app.mastervpn.on-demand`) | Written | Deleted |
+| --- | --- | --- |
+| `request`: the framed Connect the app would send, with the profile, its keys and its sign-in | By the app, when the choice, the profile, its sign-in, the lookup approval, the map or the DNS settings change, and at each start of the app | When it is turned off, when the profile would need the user, and before the profile is deleted |
+| `sign-ins`: which sign-in was refused, and the attempts of the last hour | By both | When it is turned off, and before the profile is deleted |
+
+- Both are in the access group `app.mastervpn.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
+- The group's name with its team is in both `Info.plist`s. In an unsigned build it has no team; then nothing is stored, choosing a profile fails, and a start by iOS fails with that reason.
+- The extension reads the request, counts an attempt and connects (`crates/mobile/src/on_demand.rs`). Without a request, or with a keychain it cannot read, the start fails and nothing is contacted.
+- **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in or chooses the profile again. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
+- **Disconnect** in the app first turns Connect On Demand off in iOS, which would otherwise connect again at once. Settings shows it as **Paused**, as it does when the user turned it off in iOS. The next Connect that the controller accepts turns it on again.
+- After an update of the app that changes the request's format, a start by iOS is refused until the app was opened once.
 
 ## Trust
 
@@ -92,7 +108,7 @@ Cargo commands build for iOS 15 too: `.cargo/config.toml` sets `IPHONEOS_DEPLOYM
 What the code assumes and only a Mac or a device can show, likeliest failure first:
 
 1. The Swift compiles, also with Tauri's plugin API and with the C header.
-2. XcodeGen merges `extension.yml`: the app target is called `mastervpn-desktop_iOS`, keeps its own settings, embeds the extension and gets the entitlement.
+2. XcodeGen merges `extension.yml`: the app target is called `mastervpn-desktop_iOS`, keeps its own settings, embeds the extension and gets the entitlements.
 3. `tauri ios build` leaves the extension's signing alone, and both have the same version.
 4. The static library links into the extension with the listed system libraries.
 5. The descriptor scan finds the `utun` after the settings are applied, its packets begin with the 4-byte family, and settings can be applied while the start is pending.
@@ -107,6 +123,10 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 14. With SSTP, settings can be replaced while the session runs: iOS keeps the first ones until the second are in force, and the `utun` or its successor is found again.
 15. `SecTrust` accepts a public server's certificate in the extension while the placeholder blocks, and refuses an unknown one.
 16. The app switcher shows the cover, also when the app is left by its gesture.
+17. `$(AppIdentifierPrefix)` is filled in in both `Info.plist`s and both lists of entitlements, the app's profiles stay in its own group, and the extension reads what the app stored, also while the phone is locked.
+18. iOS starts the extension on demand without a request, and saving `isOnDemandEnabled` while the VPN starts or runs does not end it.
+19. After Disconnect iOS does not connect again.
+20. What apps can reach while iOS starts an extension that fails at once, again and again.
 
 ## Known gaps
 
@@ -116,11 +136,12 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 - Until the settings are applied nothing is blocked; iOS shows "connecting".
 - If iOS ends the extension, for its memory use for example, nothing blocks.
 - iOS 15 does not tell the app why a start was refused or a session ended: a failure after the start just shows as disconnected.
-- Items in the keychain may outlive the app when it is deleted.
+- Items in the keychain may outlive the app when it is deleted. The next installation deletes those of Connect On Demand at its first start.
+- An encrypted backup may contain the items of Connect On Demand; only the same device can open them.
 - Screenshots and recordings can show a profile while it is pasted. iOS lets no app prevent a screenshot.
 - The scan for the `utun` is not a public interface; WireGuard's app does the same.
 - iOS opens only the app's own page in Settings, not its list of VPNs.
 
 ## Not built
 
-Connecting on demand or from Settings, always-on VPN, protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, rules per app, a signed release.
+Always-on VPN (iOS has it for managed devices only), trusted networks for Connect On Demand, protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, rules per app, a signed release.

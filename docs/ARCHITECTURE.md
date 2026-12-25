@@ -210,7 +210,7 @@ Where to start reading:
 | `apps/desktop/src-tauri/src/network.rs` | Desktop side of Connect: load, check, send. |
 | `apps/desktop/src-tauri/src/store.rs` | Profiles: metadata in SQLite, secrets in the OS keychain. |
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
-| `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
+| `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. The numbers and what each failure means come from `crates/core/src/auto_connect.rs`, which decides on a phone, where the system connects without a window. |
 | `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
 | `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules, DNS servers and other VPNs, for the Routing page. |
 | `apps/desktop/src-tauri/src/apps.rs`, `apps/` | Installed apps, their slices and drop-ins, and opening one in its slice (Linux). |

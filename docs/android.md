@@ -19,7 +19,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
 | Backups | Off, also from device to device |
 | Screenshots, recordings, recent apps | Show nothing of the window (`FLAG_SECURE`, `ProcessStart.kt`) |
-| Notification | "Connecting" or "Connected", never a profile, server or address |
+| Notification | "Connecting", "Connected" or "Not connected", never a profile, server or address |
 | Logs | The controller's, in memory. Its records, which carry no secret, and what else the app prints also go to logcat |
 
 ## Process
@@ -27,13 +27,33 @@ The app, its window and the VPN controller are one process. The window is the de
 - `crates/mobile` (`mastervpn-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
 - `crates/mobile-plugin` (`tauri-plugin-mastervpn`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
-- `MasterVpnService` is a foreground service while a session holds a TUN. Closing the window leaves it and the process running; opening the app again makes a new window in that process.
+- `MasterVpnService` is a foreground service while a session holds a TUN or Android wants an [always-on VPN](#always-on-vpn). Closing the window leaves it and the process running; opening the app again makes a new window in that process.
 - When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place, and a hidden one when the user comes back to it. One that loses its renderer within a minute of a rebuild is closed; opening the app makes a new one.
 - Rust sends a hidden window no events of its own; it learns of a change when it is shown again.
 - When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
 - The app reads the controller's status every 2 seconds while it has a window or a session, otherwise not at all.
 - Settings shows "Always-on VPN" and "Block connections without VPN" while the VPN runs, the only time Android tells them, and opens the system's page to change them.
-- After Android has ended the process nothing reconnects. An always-on VPN is started by Android without a session and stops at once; "Block connections without VPN" then keeps blocking.
+- After Android has ended the process only an always-on VPN connects again.
+
+## Always-on VPN
+
+When MasterVPN is Android's always-on VPN, Android starts `MasterVpnService` by itself: at the first unlock after a restart, after an update of the app, and when the user turns the setting on. The app asks for no start at boot. Settings has the **Always-on profile**, with its traffic, local network access and lookup approval, which connects then.
+
+- **Which start it is:** the app's own starts carry an action of the app's. Any other is Android's, as no other app can start the service.
+- **Without a window:** `ProcessStart` has the context, the service loads the Rust library, and `phone/system_start.rs` opens the profiles, which a window opened later shares, and starts the controller.
+- **The request** is the window's: only it knows the routing map. It leaves the request, without the sign-in, in `profiles.db` when the choice, the profile, the map or the DNS settings change (`use-system-start.ts`). One made for an earlier revision of the profile is not used.
+- **The rules** for refusals, retries and the attempts in an hour are the desktop's (`crates/core/src/auto_connect.rs`). A refused sign-in is remembered, whoever connected, until the user connects, edits the profile, saves another sign-in or chooses the profile again.
+- **When only the user can help** (no profile, no saved password, a one-time code, no lookup approval, a map that no longer fits, a refused sign-in) the service stops and its notification stays: "Not connected". Tapping it opens the app. After failed attempts the service waits for another network, with the same notification.
+- **A session of the user's** is never replaced, and one that Android started is shown like any other when the app opens.
+
+Disconnect in the app ends the session and stops the service. MasterVPN does not connect again by itself; Android starts the service again by its own rules, which its documentation does not give for this case. Until then [Android](https://developer.android.com/develop/connectivity/vpn#always-on) shows a notification of its own that cannot be dismissed, and
+
+| "Block connections without VPN" | Traffic after Disconnect |
+| --- | --- |
+| off | goes outside the VPN |
+| on | is blocked |
+
+To stop it for good, turn the always-on VPN off in the system's settings.
 
 ## SSTP
 
@@ -115,6 +135,7 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 - The process ends if the user closes a window in the instant in which it is being opened: wry then looks for an activity that is gone (`InnerWebView::new` in wry 0.57.4). A script for a destroyed window is dropped.
 - wry asks the WebView for its version when the app starts, and panics if Android's main thread answers only after 10 seconds. No session exists yet.
+- At a start by Android, traffic is held back only by "Block connections without VPN" until the session has its TUN.
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
@@ -124,4 +145,4 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Not built
 
-Protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, auto-connect, connecting from always-on VPN, a release signature.
+Protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, trusted networks for the always-on profile (their names need the location permission), a release signature.
