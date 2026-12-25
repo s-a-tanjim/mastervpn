@@ -42,7 +42,7 @@ When MasterVPN is Android's always-on VPN, Android starts `MasterVpnService` by 
 - **Which start it is:** the app's own starts carry an action of the app's. Any other is Android's, as no other app can start the service.
 - **Without a window:** `ProcessStart` has the context, the service loads the Rust library, and `phone/system_start.rs` opens the profiles, which a window opened later shares, and starts the controller.
 - **The request** is the window's: only it knows the routing map. It leaves the request, without the sign-in, in `profiles.db` when the choice, the profile, the map or the DNS settings change (`use-system-start.ts`). One made for an earlier revision of the profile is not used.
-- **The rules** for refusals, retries and the attempts in an hour are the desktop's (`crates/core/src/auto_connect.rs`). A refused sign-in is remembered, whoever connected, until the user connects, edits the profile, saves another sign-in or chooses the profile again.
+- **The rules** for refusals, retries and the attempts in an hour are the desktop's (`crates/core/src/auto_connect.rs`). A refused sign-in is remembered, whoever connected, until the user connects, edits the profile, saves another sign-in, or chooses the profile after another or none.
 - **When only the user can help** (no profile, no saved password, a one-time code, no lookup approval, a map that no longer fits, a refused sign-in) the service stops and its notification stays: "Not connected". Tapping it opens the app. After failed attempts the service waits for another network, with the same notification.
 - **A session of the user's** is never replaced, and one that Android started is shown like any other when the app opens.
 

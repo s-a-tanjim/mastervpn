@@ -1,6 +1,6 @@
 //! Keeps the chosen profile connected for as long as the system holds the VPN
 //! service, by the rules of a desktop's window (`auto-connect.ts`).
-use super::{NotConnected, change_sign_ins, connect, hold, observe};
+use super::{NotConnected, change_sign_ins, connect, hold, observe, prepare, with_profiles};
 use crate::{SharedState, network::ControllerClient};
 use mastervpn_core::{
     auto_connect::{Hold, Round, SignIns, is_guarded},
@@ -10,8 +10,8 @@ use mastervpn_ipc::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
-/// How often a session is looked at.
-const LOOK: Duration = Duration::from_secs(2);
+/// How often a session is looked at that nothing was heard of.
+const LOOK: Duration = Duration::from_secs(30);
 /// How long nothing is looked at when only a change can help.
 const REST: Duration = Duration::from_secs(600);
 
@@ -55,8 +55,8 @@ pub(crate) trait Phone: Sync {
     /// Counts the changes of the network.
     fn network_changes(&self) -> u32;
     fn show(&self, notice: Notice);
-    /// Returns once the network or a setting changed. Not lost if that was
-    /// before the call.
+    /// Returns once the session, the network or a setting changed. Not lost if
+    /// that was before the call.
     fn changed(&self) -> impl Future<Output = ()> + Send;
 }
 
@@ -118,14 +118,19 @@ pub(crate) async fn run(
                     }
                     // Until the next attempt can be made the session shows why
                     // it failed, and keeps its traffic blocked.
-                    let due = held == Ok(None) && phone.is_online() && round.wait(now) == Some(0);
-                    if due && !is_guarded(&connection, phone.is_blocking()) {
+                    let wait = round.wait(now);
+                    let due = held == Ok(None) && phone.is_online() && wait == Some(0);
+                    if due
+                        && !is_guarded(&connection, phone.is_blocking())
+                        && can_connect(state).await
+                    {
                         let session_id = id.clone();
                         own = Own::Ending(session_id.clone());
                         // Refused when it just ended.
                         let _ = client.request(Command::Disconnect { session_id }).await;
                     }
-                    LOOK
+                    wait.filter(|wait| *wait > 0)
+                        .map_or(LOOK, |wait| LOOK.min(Duration::from_millis(wait)))
                 }
             }
             (Own::Ending(id), Some(current)) if id == current => LOOK,
@@ -137,15 +142,9 @@ pub(crate) async fn run(
             (Own::Running(_), _) | (_, Some(_)) => return End::Over,
             (Own::None, None) => match round.wait(now) {
                 Some(0) if phone.is_online() => match connect(state, client, unix_millis()).await {
-                    Ok(status) => {
-                        let session = status.connection.and_then(|connection| connection.session);
-                        match session {
-                            Some(session) => {
-                                seen = Some(ConnectionPhase::Preparing);
-                                own = Own::Running(session.id);
-                            }
-                            None => round.failed(None, now),
-                        }
+                    Ok(session) => {
+                        seen = Some(ConnectionPhase::Preparing);
+                        own = Own::Running(session.id);
                         continue;
                     }
                     Err(NotConnected::User(reason)) => {
@@ -153,6 +152,7 @@ pub(crate) async fn run(
                         return End::NeedsUser;
                     }
                     Err(NotConnected::Held(Hold::Refused(_))) => return End::NeedsUser,
+                    Err(NotConnected::Taken) => return End::Over,
                     Err(NotConnected::Held(Hold::RefusedHere(_) | Hold::Attempts)) => {
                         phone.show(Notice::NotConnected);
                         REST
@@ -173,6 +173,14 @@ pub(crate) async fn run(
         pause(phone, wait).await;
     }
     End::Over
+}
+
+/// Whether another attempt could be made at all. One that only the user can make
+/// possible is no reason to give up a block.
+async fn can_connect(state: &SharedState) -> bool {
+    with_profiles(state, |profiles| prepare(profiles))
+        .await
+        .is_ok()
 }
 
 async fn pause(phone: &impl Phone, limit: Duration) {

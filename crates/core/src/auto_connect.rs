@@ -138,6 +138,15 @@ pub fn is_guarded(connection: &ConnectionSnapshot, lockdown: bool) -> bool {
     connection.cleanup_required || holds
 }
 
+/// The session a Connect made, by the controller's answer to it. An answer can
+/// also show a session that was there already, which has gone further.
+pub fn made_session(connection: &ConnectionSnapshot) -> Option<&SessionIdentity> {
+    let made = connection.phase == ConnectionPhase::Preparing
+        && connection.retry_count == 0
+        && latest_session(&connection.history).len() <= 1;
+    connection.session.as_ref().filter(|_| made)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Rejection {
@@ -161,6 +170,9 @@ pub struct SignIns {
     unproven: u32,
     /// Automatic attempts within the last hour.
     attempts: Vec<u64>,
+    /// The last session seen connected and has not failed since.
+    #[serde(default)]
+    connected: bool,
 }
 
 /// Why no attempt is made now.
@@ -184,6 +196,7 @@ impl SignIns {
             refused_session: None,
             unproven: 0,
             attempts: Vec::new(),
+            connected: false,
         }
     }
 
@@ -222,6 +235,7 @@ impl SignIns {
     pub fn attempt(&mut self, now: u64) {
         self.attempts = self.recent(now).collect();
         self.attempts.push(now);
+        self.connected = false;
     }
 
     /// One from the future, before the clock was set back, counts from now on.
@@ -243,6 +257,20 @@ impl SignIns {
         (self.recent(now).count() >= HOURLY_ATTEMPTS).then_some(Hold::Attempts)
     }
 
+    /// How long the next attempt has to wait after those that failed, where no
+    /// process lasts that could keep a [`Round`]: the same waits, and after the
+    /// last of them always that one. `None` when it need not. A clock set back
+    /// makes no attempt wait; [`Self::hold`] still counts them.
+    pub fn wait(&self, now: u64) -> Option<u64> {
+        if self.connected {
+            return None;
+        }
+        let since = now.saturating_sub(ROUND_MILLIS);
+        let round = || self.attempts.iter().filter(|at| (since..=now).contains(at));
+        let due = round().max()? + RETRY_DELAYS[round().count().min(RETRY_DELAYS.len()) - 1];
+        (due > now).then(|| due - now)
+    }
+
     /// Takes in what a session of this profile came to. Seeing it again changes
     /// nothing.
     pub fn observe(&mut self, connection: &ConnectionSnapshot) {
@@ -252,10 +280,18 @@ impl SignIns {
         if session.profile_id != self.profile_id || session.profile_revision != self.revision {
             return;
         }
-        if connection.phase == ConnectionPhase::Connected {
-            self.forgive();
-        } else if let Some(failure) = refusal(connection) {
-            self.refused(session, failure);
+        match connection.phase {
+            ConnectionPhase::Connected => {
+                self.forgive();
+                self.connected = true;
+            }
+            ConnectionPhase::Failed => {
+                self.connected = false;
+                if let Some(failure) = refusal(connection) {
+                    self.refused(session, failure);
+                }
+            }
+            _ => {}
         }
     }
 

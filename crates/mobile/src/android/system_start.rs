@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 static NETWORK_CHANGES: AtomicU32 = AtomicU32::new(0);
 static CHANGED: Notify = Notify::const_new();
 
-/// The start, the network or what to connect with changed.
+/// The start, the session, the network or what to connect with changed.
 pub fn wake() {
     CHANGED.notify_one();
 }

@@ -376,6 +376,32 @@ impl Controller {
         }
     }
 
+    /// Calls `listener` whenever a session begins, ends or comes to another
+    /// phase. Must be called inside the runtime of [`Self::in_app`].
+    pub fn on_session_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        let Some(phone) = &self.phone else {
+            return;
+        };
+        let state = |snapshot: &ConnectionSnapshot| {
+            let session = snapshot.session.as_ref();
+            (session.map(|session| session.id.clone()), snapshot.phase)
+        };
+        let listener = Arc::new(listener);
+        for (_, snapshots) in phone.networks.snapshots() {
+            let (mut snapshots, listener) = (snapshots.clone(), listener.clone());
+            let mut last = state(&snapshots.borrow_and_update());
+            tokio::spawn(async move {
+                while snapshots.changed().await.is_ok() {
+                    let now = state(&snapshots.borrow_and_update());
+                    if now != last {
+                        last = now;
+                        listener();
+                    }
+                }
+            });
+        }
+    }
+
     async fn phone_command(&self, phone: &Phone, command: Command) -> Result<Reply, ErrorCode> {
         let networks = &phone.networks;
         let snapshot = match command {

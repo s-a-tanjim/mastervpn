@@ -213,7 +213,7 @@ pub(super) async fn connect_using(
         access(state, move |state| {
             state.profiles.remember_login(&id, &username, &password)?;
             #[cfg(any(mobile, test))]
-            automatic::new_login(&mut state.profiles, &id)?;
+            automatic::new_login(&mut state.profiles, &id);
             Ok(())
         })
         .await?;

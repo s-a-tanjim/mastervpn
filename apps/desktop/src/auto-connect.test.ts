@@ -1344,13 +1344,25 @@ describe("the rules a phone follows without a window", () => {
     },
   );
 
+  type Phases = Array<[ConnectionPhase, number]>;
+  const phasesOf = (phases: Array<Array<string | number>>) =>
+    history(...(phases as Phases));
+
   it.each(scenarios.sessions)(
     "agree on what stays after $phases with $protection",
-    ({ phases, protection, guarded }) => {
-      const failed = session("failed", {
-        protection,
-        history: history(...(phases as Array<[ConnectionPhase, number]>)),
-      });
+    ({ phases, protection, guarded, ...rest }) => {
+      const failed = session(
+        "failed",
+        {
+          protection,
+          cleanupRequired: rest.cleanupRequired ?? false,
+          history: {
+            ...phasesOf(phases),
+            truncated: rest.truncated ?? false,
+          },
+        },
+        rest.lockdown,
+      );
       const decision = decide({
         settings,
         problem: null,
@@ -1363,4 +1375,117 @@ describe("the rules a phone follows without a window", () => {
       expect(decision.reason === "guarded").toBe(guarded);
     },
   );
+
+  it.each(scenarios.made)(
+    "agree on whose session answers a Connect after $phases",
+    ({ phases, made, retryCount }) => {
+      const phase = (phases.at(-1)?.[0] ?? "preparing") as ConnectionPhase;
+      const reply = session(phase, {
+        retryCount: retryCount ?? 0,
+        history: phasesOf(phases),
+      });
+      expect(madeSession(reply) !== null).toBe(made);
+    },
+  );
+
+  type Step =
+    | "connected"
+    | "edit"
+    | "move"
+    | "restart"
+    | {
+        failed: {
+          failure: FailureCode;
+          earlier?: FailureCode;
+          connectedMillis?: number;
+          revision?: number;
+        };
+      }
+    | { attempts: number }
+    | { minutes: number }
+    | { expect: "ready" | "held" | "rejected" | "rejectedHere" };
+
+  it.each(scenarios.runs)("agree that $name", ({ protocol, steps }) => {
+    const protocols = { office: protocol as Protocol };
+    let now = 100 * 3_600_000;
+    let revision = 1;
+    let generation = 1;
+    let current = memory({ protocols, generation });
+    /** Sees an automatic session, and that it is gone, as the runner does. */
+    const see = (
+      id: string,
+      phase: ConnectionPhase,
+      patch: Partial<ConnectionSnapshot>,
+    ) => {
+      current = { ...current, session: { id, auto: true } };
+      const shown = status({
+        session: { id, profileId: "office", profileRevision: revision },
+        phase,
+        ...patch,
+      });
+      for (let seen = 0; seen < 2; seen++)
+        current = observeStatus(current, shown, now);
+      current = { ...current, session: null };
+    };
+    const outcome = () => {
+      current = observeNetwork(current, network({ generation }), now);
+      const { reason } = decide({
+        settings,
+        problem: null,
+        network: network({ generation }),
+        status: status(),
+        memory: current,
+        busy: false,
+        now,
+      });
+      if (reason === "ready") return "ready";
+      if (reason === "waiting" || reason === "gaveUp") return "held";
+      expect(reason).toBe("rejected");
+      return current.signIns.rejected.office.hereOnly
+        ? "rejectedHere"
+        : "rejected";
+    };
+    (steps as Step[]).forEach((step, index) => {
+      const id = `s${index}`;
+      if (step === "connected") see(id, "connected", {});
+      else if (step === "edit") revision++;
+      else if (step === "move") {
+        generation++;
+        current = observeNetwork(current, network({ generation }), now);
+      } else if (step === "restart") {
+        const signIns = parseSignIns(JSON.stringify(current.signIns));
+        current = memory({ signIns, protocols, generation });
+      } else if ("failed" in step) {
+        const { failure, earlier, connectedMillis } = step.failed;
+        const before = history(
+          [connectedMillis ? "connected" : "authenticating", 0],
+          ["failed", connectedMillis ?? 1],
+        );
+        see(id, "failed", {
+          session: {
+            id,
+            profileId: "office",
+            profileRevision: step.failed.revision ?? revision,
+          },
+          failure,
+          history: {
+            ...before,
+            events: before.events.map((event, at) =>
+              at === 0 ? { ...event, failure: earlier ?? null } : event,
+            ),
+          },
+        });
+      } else if ("attempts" in step) {
+        for (let attempt = 0; attempt < step.attempts; attempt++)
+          current = attemptStarted(current, "office", now);
+      } else if ("minutes" in step) now += Math.round(step.minutes * 60_000);
+      else expect([index, outcome()]).toEqual([index, step.expect]);
+      const signIns = currentSignIns(
+        current.signIns,
+        [{ id: "office", revision }],
+        now,
+      );
+      current = { ...current, signIns };
+    });
+  });
 });

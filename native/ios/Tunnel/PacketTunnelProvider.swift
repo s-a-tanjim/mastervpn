@@ -21,7 +21,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   ) {
     let asked = options?["request"] as? NSData
     host.requests.async {
-      let request: Data
+      var request: Data
       do {
         // The profiles are in the app's keychain. A start by iOS, on demand or
         // from its settings, has what the app left for it.
@@ -31,8 +31,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler(error)
         return
       }
+      // It can hold a profile. What iOS keeps of a start's options stays.
+      defer { request.resetBytes(in: 0..<request.count) }
       do {
-        try self.host.begin(self, completionHandler)
+        try self.host.begin(self, onDemand: asked == nil, completionHandler)
       } catch {
         completionHandler(error)
         return

@@ -30,6 +30,8 @@ declare global {
       photosDiscarded: number;
       /** What the system starts by itself, and each request left for it. */
       systemStart: SystemStart;
+      /** The system does not take what the window leaves it. */
+      refusesPrepared: boolean;
       prepared: Array<{
         profileId: string;
         input: {
@@ -94,6 +96,7 @@ async function phoneFixture(
         photosDiscarded: 0,
         systemStart: { refused: null, paused: false },
         prepared: [],
+        refusesPrepared: false,
         profiles: [
           {
             id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
@@ -188,6 +191,7 @@ async function phoneFixture(
                     args as Window["__PHONE__"]["prepared"][number],
                   ),
                 );
+                if (state.refusesPrepared) throw "The keychain is locked.";
                 return;
               case "discard_photos":
                 state.photosDiscarded += 1;
@@ -945,6 +949,34 @@ test("what the system connects with follows the routing map", async ({
   await expect.poll(async () => (await prepared(page))?.input).toBeNull();
   await visit(page, "Settings");
   await expect(page.getByText("Not on the routing map")).toBeVisible();
+});
+
+test("the system gets the request again that it did not take", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await page.evaluate(() => (window.__PHONE__.refusesPrepared = true));
+  await visit(page, "Settings");
+  await page.getByLabel("Always-on profile").selectOption({ index: 1 });
+  const failure = page.getByText("The keychain is locked.");
+  await expect(failure).toBeVisible();
+  const requests = () => page.evaluate(() => window.__PHONE__.prepared.length);
+  const change = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect(await requests()).toBe(1);
+  await change();
+  await expect.poll(requests).toBe(2);
+
+  await page.evaluate(() => (window.__PHONE__.refusesPrepared = false));
+  await change();
+  await expect.poll(requests).toBe(3);
+  const [first, , last] = await page.evaluate(() => window.__PHONE__.prepared);
+  expect(last).toEqual(first);
+
+  // It has it now.
+  await change();
+  await change();
+  expect(await requests()).toBe(3);
 });
 
 test("iOS's Connect On Demand says that a disconnect paused it", async ({

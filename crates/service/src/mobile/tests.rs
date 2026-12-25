@@ -1027,6 +1027,47 @@ async fn status_and_the_one_session_rule_are_the_desktops() {
 }
 
 #[tokio::test]
+async fn a_listener_hears_what_a_session_comes_to_and_no_traffic() {
+    let host = FakeHost::new();
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    controller.on_session_change({
+        let (changed, heard) = (changed.clone(), heard.clone());
+        move || {
+            heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            changed.notify_one();
+        }
+    });
+    let until = async |wanted: fn(&ConnectionSnapshot) -> bool| {
+        let waiting = async {
+            while !wanted(&snapshot(&controller).await) {
+                changed.notified().await;
+            }
+        };
+        tokio::time::timeout(SOON, waiting)
+            .await
+            .expect("it is heard");
+    };
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source, None, false))
+        .await
+        .unwrap();
+    until(connected).await;
+
+    // The statistics of the session change on.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = heard.load(std::sync::atomic::Ordering::Relaxed);
+    let statistics = snapshot(&controller).await.statistics;
+    wait_for(&controller, |now| now.statistics != statistics).await;
+    assert_eq!(heard.load(std::sync::atomic::Ordering::Relaxed), before);
+
+    disconnect(&controller).await;
+    until(idle).await;
+}
+
+#[tokio::test]
 async fn what_a_phone_cannot_do_is_refused() {
     let host = FakeHost::new();
     let controller = controller(&host);

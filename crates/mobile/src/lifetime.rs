@@ -6,11 +6,19 @@
 //! force for the first time, and a session that is over with nothing in force
 //! ends the extension. One that ends before its start was complete fails the
 //! start, once the app has read why.
+//!
+//! iOS tries again only what ended. So a session that iOS started on demand
+//! ends too when it failed with its settings still in force, unless it has to
+//! stay by the rules of automatic connections: it worked, or was refused. How
+//! soon iOS's next start may connect is [`crate::on_demand`]'s to say.
 use crate::envelope;
-use mastervpn_core::connection::model::{
-    ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState,
+use mastervpn_core::{
+    auto_connect::{Reach, is_guarded, reach, refusal},
+    connection::model::{
+        ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
+    },
 };
-use mastervpn_ipc::{Command, ErrorCode, Reply, Request, Response};
+use mastervpn_ipc::{Command, ControllerStatus, ErrorCode, Reply, Request, Response};
 use std::{
     sync::{Arc, Mutex as StdMutex, PoisonError},
     time::Duration,
@@ -35,12 +43,13 @@ impl<F: Future<Output = Result<Reply, ErrorCode>> + Send> Answer for F {}
 /// What the extension does for iOS. It must not wait for an answer to a
 /// message. `started` and `end` are called at most once each for a start.
 pub(crate) trait Extension {
-    /// The session connected or failed, or is another one that did.
-    fn came_to(&self, connection: &ConnectionSnapshot);
+    /// The session connected or failed, or is another one that did. `false` if
+    /// that could not be noted; it is told again then.
+    fn came_to(&self, connection: &ConnectionSnapshot) -> bool;
     /// The session's settings are in force: the start is complete.
     fn started(&self);
-    /// The session is over and nothing of it is in force. After a failure,
-    /// `reason` is the session's.
+    /// The session is over and nothing of it has to stay in force. After a
+    /// failure, `reason` is the session's.
     fn end(&self, reason: Option<FailureCode>);
 }
 
@@ -73,6 +82,54 @@ fn standing(connection: &ConnectionSnapshot) -> Standing {
 struct Session {
     started: bool,
     over: Option<Over>,
+    on_demand: Option<OnDemand>,
+}
+
+/// The session that iOS's own start made. A later one in the same extension is
+/// the user's.
+struct OnDemand {
+    session: String,
+    /// The controller's count of network changes when it was first seen failed.
+    failed_at: Option<u32>,
+}
+
+impl OnDemand {
+    fn by(session: &SessionIdentity) -> Self {
+        Self {
+            session: session.id.clone(),
+            failed_at: None,
+        }
+    }
+
+    /// Whether it failed and gives way to iOS's next attempt.
+    fn gives_way(&mut self, status: &ControllerStatus) -> bool {
+        let connection = &status.connection;
+        let is_this = |session: &SessionIdentity| session.id == self.session;
+        if connection.phase != ConnectionPhase::Failed
+            || !connection.session.as_ref().is_some_and(is_this)
+        {
+            return false;
+        }
+        let failed_at = *self.failed_at.get_or_insert(status.network_changes);
+        let may_retry = match refusal(connection).map(reach) {
+            None | Some(Reach::Retry) => true,
+            // Another network may lead to the real server.
+            Some(Reach::StopHere) => failed_at != status.network_changes,
+            Some(Reach::Stop) => false,
+        };
+        may_retry && !is_guarded(connection, false)
+    }
+}
+
+impl Session {
+    fn standing(&mut self, status: &ControllerStatus) -> Standing {
+        let gives_way = |on_demand: &mut OnDemand| on_demand.gives_way(status);
+        if self.on_demand.as_mut().is_some_and(gives_way) {
+            Standing::Over(status.connection.failure)
+        } else {
+            standing(&status.connection)
+        }
+    }
 }
 
 struct Over {
@@ -93,8 +150,11 @@ impl Over {
 enum Stage {
     /// No start, or one whose extension ends: no message is answered.
     Closed,
-    /// Waiting for the Connect that iOS handed over with the start.
-    Open,
+    /// Waiting for the Connect of the start: the app's, or with `on_demand` the
+    /// one it left for iOS.
+    Open {
+        on_demand: bool,
+    },
     Running(Session),
 }
 
@@ -121,13 +181,10 @@ impl<E: Extension> Lifetime<E> {
         }
     }
 
-    async fn connection<A: Answer>(
-        &self,
-        ask: &impl Fn(Command) -> A,
-    ) -> Option<ConnectionSnapshot> {
+    async fn status<A: Answer>(&self, ask: &impl Fn(Command) -> A) -> Option<ControllerStatus> {
         let status = ask(Command::Status {}).await.ok()?.into_status()?;
         self.see(&status.connection);
-        Some(status.connection)
+        Some(status)
     }
 
     fn see(&self, connection: &ConnectionSnapshot) {
@@ -139,21 +196,23 @@ impl<E: Extension> Lifetime<E> {
         if *seen == now {
             return;
         }
-        *seen = now;
-        if matches!(
+        let ended_up = matches!(
             connection.phase,
             ConnectionPhase::Connected | ConnectionPhase::Failed
-        ) {
-            self.extension.came_to(connection);
+        );
+        if !ended_up || self.extension.came_to(connection) {
+            *seen = now;
         }
     }
 
-    /// Opens a new start. `false` if an earlier one left a session that does
-    /// not end within `limit`; nothing is answered then.
+    /// Opens a new start, with `on_demand` one by iOS itself. `false` if an
+    /// earlier one left a session that does not end within `limit`; nothing is
+    /// answered then.
     pub(crate) async fn begin<A: Answer>(
         &self,
         ask: impl Fn(Command) -> A,
         limit: Duration,
+        on_demand: bool,
     ) -> bool {
         let mut stage = self.stage.lock().await;
         *stage = Stage::Closed;
@@ -161,7 +220,7 @@ impl<E: Extension> Lifetime<E> {
             .await
             .is_ok();
         if ended {
-            *stage = Stage::Open;
+            *stage = Stage::Open { on_demand };
         }
         ended
     }
@@ -194,23 +253,32 @@ impl<E: Extension> Lifetime<E> {
         envelope::answer(request, async |request| {
             let response = controller(request).await;
             if let Ok(Reply::Status(status)) = &response.result {
-                self.told(&mut stage, &status.connection);
+                self.told(&mut stage, status);
             }
             response
         })
         .await
     }
 
-    fn told(&self, stage: &mut Stage, connection: &ConnectionSnapshot) {
-        self.see(connection);
+    fn told(&self, stage: &mut Stage, status: &ControllerStatus) {
+        self.see(&status.connection);
         match stage {
-            Stage::Open if connection.session.is_some() => {
-                *stage = Stage::Running(Session::default());
+            Stage::Open { on_demand } => {
+                let Some(session) = &status.connection.session else {
+                    return;
+                };
+                *stage = Stage::Running(Session {
+                    on_demand: on_demand.then(|| OnDemand::by(session)),
+                    ..Default::default()
+                });
             }
-            Stage::Running(session) if matches!(standing(connection), Standing::Over(_)) => {
+            Stage::Running(session) => {
+                if !matches!(session.standing(status), Standing::Over(_)) {
+                    return;
+                }
                 session.over.get_or_insert_with(Over::now).read = true;
             }
-            _ => return,
+            Stage::Closed => return,
         }
         self.changed.notify_one();
     }
@@ -232,8 +300,8 @@ impl<E: Extension> Lifetime<E> {
         let Stage::Running(session) = &mut *stage else {
             return None;
         };
-        let connection = self.connection(ask).await?;
-        let reason = match standing(&connection) {
+        let status = self.status(ask).await?;
+        let reason = match session.standing(&status) {
             Standing::InForce => {
                 session.over = None;
                 if !session.started {
@@ -263,7 +331,8 @@ impl<E: Extension> Lifetime<E> {
     /// Disconnects the session, whatever it is doing, and returns once there is
     /// none. The caller sets the limit.
     async fn disconnect<A: Answer>(&self, ask: impl Fn(Command) -> A) {
-        while let Some(connection) = self.connection(&ask).await {
+        while let Some(status) = self.status(&ask).await {
+            let connection = status.connection;
             let Some(session) = connection.session else {
                 return;
             };
@@ -282,11 +351,14 @@ mod tests {
     use super::*;
     use ConnectionPhase::*;
     use ProtectionState::*;
-    use mastervpn_core::connection::model::SessionIdentity;
-    use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, frame};
-    use std::sync::MutexGuard;
+    use mastervpn_core::connection::model::{ConnectionHistory, ConnectionTransition};
+    use mastervpn_ipc::{PROTOCOL_VERSION, frame};
+    use std::sync::{
+        MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    fn status(connection: ConnectionSnapshot) -> Reply {
+    fn status(connection: ConnectionSnapshot, network_changes: u32) -> Reply {
         Reply::Status(Box::new(ControllerStatus {
             version: "test".into(),
             tunnel_available: true,
@@ -297,7 +369,7 @@ mod tests {
             connection,
             lockdown: None,
             app_rules: None,
-            network_changes: 0,
+            network_changes,
         }))
     }
 
@@ -307,6 +379,7 @@ mod tests {
     struct Controller {
         connection: StdMutex<ConnectionSnapshot>,
         disconnects: StdMutex<u32>,
+        network_changes: StdMutex<u32>,
         /// Disconnect changes nothing.
         hangs: bool,
     }
@@ -330,6 +403,31 @@ mod tests {
                 // What a controller on a desktop would ask for.
                 cleanup_required: phase == Failed,
                 ..Default::default()
+            };
+        }
+
+        /// The session `id` failed for `failure` with its traffic blocked, and
+        /// nothing to clean up.
+        fn fails(&self, id: &str, failure: FailureCode, connected: bool) {
+            let event = |phase, at: u64| ConnectionTransition {
+                sequence: at.to_string(),
+                elapsed_millis: at.to_string(),
+                unix_millis: None,
+                phase,
+                protection: Blocking,
+                cleanup_required: false,
+                retry_count: 0,
+                failure: None,
+            };
+            let before = if connected { Connected } else { Authenticating };
+            self.is(Failed, Blocking);
+            let mut connection = self.connection();
+            connection.session.as_mut().unwrap().id = id.into();
+            connection.failure = Some(failure);
+            connection.cleanup_required = false;
+            connection.history = ConnectionHistory {
+                truncated: false,
+                events: vec![event(before, 1), event(Failed, 2)],
             };
         }
 
@@ -357,11 +455,12 @@ mod tests {
                 _ if phase == Disconnecting => {
                     let cleaning = self.connection().clone();
                     self.is(Disconnected, Off);
-                    return Ok(status(cleaning));
+                    return Ok(status(cleaning, 0));
                 }
                 _ => {}
             }
-            Ok(status(self.connection().clone()))
+            let network_changes = *self.network_changes.lock().unwrap();
+            Ok(status(self.connection().clone(), network_changes))
         }
     }
 
@@ -375,11 +474,14 @@ mod tests {
     struct FakeExtension {
         told: StdMutex<Vec<Told>>,
         came_to: StdMutex<Vec<ConnectionPhase>>,
+        /// As when the keychain fails.
+        forgets: AtomicBool,
     }
 
     impl Extension for FakeExtension {
-        fn came_to(&self, connection: &ConnectionSnapshot) {
+        fn came_to(&self, connection: &ConnectionSnapshot) -> bool {
             self.came_to.lock().unwrap().push(connection.phase);
+            !self.forgets.load(Ordering::Relaxed)
         }
         fn started(&self) {
             self.told.lock().unwrap().push(Told::Started);
@@ -412,15 +514,19 @@ mod tests {
             phone
         }
 
-        async fn begin(&self) -> bool {
+        async fn begin(&self, on_demand: bool) -> bool {
             let ask = |command| self.controller.ask(command);
-            self.lifetime.begin(ask, SOON).await
+            self.lifetime.begin(ask, SOON, on_demand).await
         }
 
-        /// A start whose Connect was accepted.
+        /// A start by the app whose Connect was accepted.
         async fn connecting() -> Arc<Self> {
+            Self::started(false).await
+        }
+
+        async fn started(on_demand: bool) -> Arc<Self> {
             let phone = Self::new(Controller::default());
-            assert!(phone.begin().await);
+            assert!(phone.begin(on_demand).await);
             assert_eq!(phone.connects().await, Some(Ok(Preparing)));
             phone
         }
@@ -613,7 +719,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_new_start_first_ends_the_session_an_earlier_one_left() {
         let phone = in_force().await;
-        assert!(phone.begin().await);
+        assert!(phone.begin(false).await);
         assert_eq!(*phone.controller.disconnects.lock().unwrap(), 1);
         assert!(phone.controller.connection().session.is_none());
         // Its end is not taken for the new start's.
@@ -625,7 +731,7 @@ mod tests {
             ..Default::default()
         });
         phone.controller.is(Failed, Degraded);
-        assert!(!phone.begin().await);
+        assert!(!phone.begin(false).await);
         assert!(!phone.reads().await);
     }
 
@@ -647,6 +753,74 @@ mod tests {
         let ask = |command| phone.controller.ask(command);
         assert!(phone.lifetime.stop(ask, SOON).await);
         assert_eq!(came_to(), [Connected, Failed]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_could_not_be_noted_is_told_again() {
+        let phone = Phone::connecting().await;
+        let extension = &phone.lifetime.extension;
+        extension.forgets.store(true, Ordering::Relaxed);
+        phone.controller.is(Failed, Blocking);
+        phone.told_within(IN_FORCE * 3).await;
+        assert!(extension.came_to.lock().unwrap().len() > 2);
+        extension.forgets.store(false, Ordering::Relaxed);
+        phone.told_within(IN_FORCE * 2).await;
+        extension.came_to.lock().unwrap().clear();
+        phone.told_within(IN_FORCE * 3).await;
+        assert_eq!(*extension.came_to.lock().unwrap(), []);
+    }
+
+    const UNREACHABLE: FailureCode = FailureCode::PeerUnreachable;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ios_started_makes_way_for_its_next_attempt() {
+        let phone = Phone::started(true).await;
+        phone.controller.is(Authenticating, Blocking);
+        assert_eq!(phone.told_within(SOON).await, [Told::Started]);
+        phone.controller.fails("session", UNREACHABLE, false);
+        let ended = [Told::End(Some(UNREACHABLE))];
+        assert_eq!(phone.told_within(IN_FORCE * 2).await, ended);
+        assert!(!phone.reads().await);
+
+        // The user's own stays, with its block and its reason.
+        let phone = Phone::connecting().await;
+        phone.controller.is(Authenticating, Blocking);
+        assert_eq!(phone.told_within(SOON).await, [Told::Started]);
+        phone.controller.fails("session", UNREACHABLE, false);
+        assert_eq!(phone.told_within(IN_FORCE * 20).await, []);
+        assert!(phone.reads().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_of_the_users_in_an_extension_that_ios_started_stays() {
+        let phone = Phone::started(true).await;
+        phone.controller.fails("another", UNREACHABLE, false);
+        assert_eq!(phone.told_within(IN_FORCE * 20).await, [Told::Started]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ios_started_stays_once_it_worked_or_was_refused() {
+        for (failure, connected) in [
+            (UNREACHABLE, true),
+            (FailureCode::AuthenticationRejected, false),
+        ] {
+            let phone = Phone::started(true).await;
+            phone.controller.fails("session", failure, connected);
+            assert_eq!(phone.told_within(SOON).await, [Told::Started]);
+            *phone.controller.network_changes.lock().unwrap() += 1;
+            assert_eq!(phone.told_within(IN_FORCE * 20).await, [], "{failure:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_certificate_holds_a_session_of_ios_until_another_network() {
+        let phone = Phone::started(true).await;
+        let failure = FailureCode::CertificateRejected;
+        phone.controller.fails("session", failure, false);
+        assert_eq!(phone.told_within(IN_FORCE * 20).await, [Told::Started]);
+        *phone.controller.network_changes.lock().unwrap() += 1;
+        let ended = [Told::End(Some(failure))];
+        assert_eq!(phone.told_within(IN_FORCE * 2).await, ended);
     }
 
     #[tokio::test(start_paused = true)]

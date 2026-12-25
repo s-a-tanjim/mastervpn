@@ -114,22 +114,17 @@ pub(super) async fn set_auto_connect(
     state: State<'_, SharedState>,
 ) -> Result<Option<AutoConnectSettings>, String> {
     let settings = access(state.inner().clone(), move |s| {
+        #[cfg(desktop)]
         s.profiles.set_auto_connect(input.as_ref())?;
         #[cfg(mobile)]
-        {
-            let id = input.as_ref().map(|input| input.profile_id.as_str());
-            if let Err(error) = crate::network::automatic::chosen(&mut s.profiles, id) {
-                // Not a choice that the system could not act on.
-                s.profiles.set_auto_connect(None)?;
-                return Err(error);
-            }
-        }
+        crate::network::automatic::choose(&mut s.profiles, input.as_ref())?;
         settings(&s.profiles)
     })
-    .await?;
+    .await;
+    // Also after an error, which can have ended the last choice.
     #[cfg(mobile)]
     crate::phone::system_start_changed(&state).await;
-    Ok(settings)
+    settings
 }
 
 /// The standing approval to look up `names`, which the window showed.

@@ -45,13 +45,15 @@ With a profile chosen under **Connect On Demand** in Settings, the VPN configura
 | Item (`app.mastervpn.on-demand`) | Written | Deleted |
 | --- | --- | --- |
 | `request`: the framed Connect the app would send, with the profile, its keys and its sign-in | By the app, when the choice, the profile, its sign-in, the lookup approval, the map or the DNS settings change, and at each start of the app | When it is turned off, when the profile would need the user, and before the profile is deleted |
-| `sign-ins`: which sign-in was refused, and the attempts of the last hour | By both | When it is turned off, and before the profile is deleted |
+| `sign-ins`: which sign-in was refused, and the attempts of the last hour | By both | When it is turned off, another profile is chosen, and before the profile is deleted |
+| `paused`: the user wants no connection by iOS for now | By the app | As `sign-ins`, and with the next Connect |
 
-- Both are in the access group `app.mastervpn.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
+- All are in the access group `app.mastervpn.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
 - The group's name with its team is in both `Info.plist`s. In an unsigned build it has no team; then nothing is stored, choosing a profile fails, and a start by iOS fails with that reason.
 - The extension reads the request, counts an attempt and connects (`crates/mobile/src/on_demand.rs`). Without a request, or with a keychain it cannot read, the start fails and nothing is contacted.
-- **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in or chooses the profile again. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
-- **Disconnect** in the app first turns Connect On Demand off in iOS, which would otherwise connect again at once. Settings shows it as **Paused**, as it does when the user turned it off in iOS. The next Connect that the controller accepts turns it on again.
+- **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in, or chooses the profile after another or none. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
+- **After any other failure** of a session that iOS started and that never connected, the extension ends, and with it the block, so that iOS starts it again. Such a start fails at once until 30 s, 2 min or 5 min have passed since the last attempt. After a refused certificate the extension stays until another network. A session that had connected stays blocked until the user acts.
+- **Disconnect** in the app first turns Connect On Demand off in iOS, which would otherwise connect again at once. Settings shows it as **Paused**, as it does when the user turned it off in iOS. It stays so through changes to the profile, until the next Connect that the controller accepts, another choice of profile, or the switch in iOS's settings.
 - After an update of the app that changes the request's format, a start by iOS is refused until the app was opened once.
 
 ## Trust
@@ -125,12 +127,13 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 16. The app switcher shows the cover, also when the app is left by its gesture.
 17. `$(AppIdentifierPrefix)` is filled in in both `Info.plist`s and both lists of entitlements, the app's profiles stay in its own group, and the extension reads what the app stored, also while the phone is locked.
 18. iOS starts the extension on demand without a request, and saving `isOnDemandEnabled` while the VPN starts or runs does not end it.
-19. After Disconnect iOS does not connect again.
+19. After Disconnect iOS does not connect again, and after an extension that ended itself with an error it does.
 20. What apps can reach while iOS starts an extension that fails at once, again and again.
 
 ## Known gaps
 
-- Swift, Tauri's bridge and iOS copy a request on its way, and those copies of a profile are not wiped.
+- Tauri's bridge and iOS copy a request on its way and for the keychain, and those copies of a profile are not wiped.
+- Between the attempts of Connect On Demand nothing of a session that never connected blocks.
 - Keychain items use the default accessibility: readable while the phone is unlocked, and part of an encrypted backup. The `keyring` crate offers no choice.
 - iOS sends some of its own traffic outside any VPN, and closes no connection made before it. The app does not ask for `includeAllNetworks`.
 - Until the settings are applied nothing is blocked; iOS shows "connecting".

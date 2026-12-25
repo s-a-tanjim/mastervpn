@@ -26,35 +26,43 @@ pub(super) fn create_table(db: &Connection) -> Result<(), String> {
 }
 
 impl<V: CredentialStore> ProfileStore<V> {
-    /// The user chose a profile, or other traffic for it: what was stored for
-    /// the last choice is gone, also how its sign-ins went.
-    pub fn reset_system_start(&mut self, profile_id: Option<&str>) -> Result<(), String> {
+    /// The user chose a profile, or other traffic for the chosen one: the window
+    /// has to leave its request again. How the sign-ins went is kept while the
+    /// same profile is chosen. Says whether it is another one.
+    pub fn choose_system_start(&mut self, profile_id: Option<&str>) -> Result<bool, String> {
         let tx = self.db.transaction().map_err(database_error)?;
-        tx.execute("DELETE FROM system_start", [])
+        tx.execute(
+            "DELETE FROM system_start WHERE profile_id IS NOT ?1",
+            [profile_id],
+        )
+        .map_err(database_error)?;
+        let same = tx
+            .execute("UPDATE system_start SET input = NULL", [])
             .map_err(database_error)?;
-        if let Some(id) = profile_id {
-            tx.execute("INSERT INTO system_start VALUES (1, ?1, NULL, NULL)", [id])
-                .map_err(database_error)?;
+        if same == 0
+            && let Some(id) = profile_id
+        {
+            tx.execute(
+                "INSERT INTO system_start (slot, profile_id) VALUES (1, ?1)",
+                [id],
+            )
+            .map_err(database_error)?;
         }
-        tx.commit().map_err(database_error)
+        tx.commit().map_err(database_error)?;
+        Ok(same == 0)
     }
 
-    fn system_start_column<T: rusqlite::types::FromSql>(
-        &self,
-        column: &str,
-    ) -> Result<Option<T>, String> {
+    /// The request for this profile, unless the window has none.
+    pub fn system_start_input(&self, profile_id: &str) -> Result<Option<String>, String> {
         self.db
-            .query_row(&format!("SELECT {column} FROM system_start"), [], |r| {
-                r.get::<_, Option<T>>(0)
-            })
+            .query_row(
+                "SELECT input FROM system_start WHERE profile_id = ?1",
+                [profile_id],
+                |row| row.get(0),
+            )
             .optional()
             .map(Option::flatten)
             .map_err(database_error)
-    }
-
-    /// The request for the chosen profile, unless the window has none.
-    pub fn system_start_input(&self) -> Result<Option<String>, String> {
-        self.system_start_column("input")
     }
 
     pub fn set_system_start_input(
@@ -76,7 +84,13 @@ impl<V: CredentialStore> ProfileStore<V> {
 
     #[cfg(not(target_os = "ios"))]
     pub fn sign_ins(&self) -> Result<Option<SignIns>, String> {
-        self.system_start_column::<String>("sign_ins")?
+        self.db
+            .query_row("SELECT sign_ins FROM system_start", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map_err(database_error)?
+            .flatten()
             .map(|text| serde_json::from_str(&text).map_err(|_| DAMAGED.into()))
             .transpose()
     }
@@ -98,5 +112,10 @@ impl<V: CredentialStore> ProfileStore<V> {
         self.db
             .execute("UPDATE system_start SET sign_ins = '{}'", [])
             .unwrap();
+    }
+
+    /// Counts the changes made so far.
+    pub(crate) fn writes(&self) -> u64 {
+        self.db.total_changes()
     }
 }

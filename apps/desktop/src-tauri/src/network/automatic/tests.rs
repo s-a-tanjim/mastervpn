@@ -61,19 +61,21 @@ fn input(protocol: &Protocol, revision: u32) -> serde_json::Value {
     input
 }
 
+fn choice(profile_id: &str) -> AutoConnectInput {
+    AutoConnectInput {
+        profile_id: profile_id.into(),
+        traffic: AutoConnectTraffic::Selected,
+        destinations: vec!["198.51.100.0/24".into()],
+        allow_lan: true,
+    }
+}
+
 /// Saves a profile and chooses it, as the window does.
-fn choose(state: &SharedState, source: String) -> String {
+fn save_and_choose(state: &SharedState, source: String) -> String {
     profiles(state, |profiles| {
         let profile = parse_import(source.into()).unwrap();
         let record = profiles.save("Office", &profile, true).unwrap();
-        let choice = AutoConnectInput {
-            profile_id: record.id.clone(),
-            traffic: AutoConnectTraffic::Selected,
-            destinations: vec!["198.51.100.0/24".into()],
-            allow_lan: true,
-        };
-        profiles.set_auto_connect(Some(&choice)).unwrap();
-        chosen(profiles, Some(&record.id)).unwrap();
+        choose(profiles, Some(&choice(&record.id))).unwrap();
         let input = input(&record.summary.protocol, 1).to_string();
         store_input(profiles, &record.id, Some(&input)).unwrap();
         record.id
@@ -81,7 +83,7 @@ fn choose(state: &SharedState, source: String) -> String {
 }
 
 fn signed_in(state: &SharedState) -> String {
-    let id = choose(state, sstp("192.0.2.1"));
+    let id = save_and_choose(state, sstp("192.0.2.1"));
     profiles(state, |profiles| {
         profiles.remember_login(&id, "alice", "secret")
     })
@@ -112,6 +114,8 @@ enum Fate {
     /// The same with the traffic blocked.
     FailsBlocking(FailureCode),
     ConnectsThenFails,
+    /// The user connected the same profile a moment before.
+    Joins,
 }
 
 /// A controller whose sessions meet the fates given, the last one for good.
@@ -119,14 +123,21 @@ struct Server {
     fates: Mutex<VecDeque<Fate>>,
     connection: Mutex<ConnectionSnapshot>,
     sent: Mutex<Vec<Command>>,
+    /// Told of each change, as a phone's own controller does.
+    phone: Arc<FakePhone>,
 }
 
 impl Server {
     fn new(fates: impl IntoIterator<Item = Fate>) -> Arc<Self> {
+        Self::of(FakePhone::new(), fates)
+    }
+
+    fn of(phone: Arc<FakePhone>, fates: impl IntoIterator<Item = Fate>) -> Arc<Self> {
         Arc::new(Self {
             fates: Mutex::new(fates.into_iter().collect()),
             connection: Mutex::default(),
             sent: Mutex::default(),
+            phone,
         })
     }
 
@@ -136,6 +147,7 @@ impl Server {
 
     fn user_disconnects(&self) {
         *self.connection.lock().unwrap() = ConnectionSnapshot::default();
+        self.phone.changed.notify_one();
     }
 
     fn start(&self, profile_id: String, profile_revision: u32) {
@@ -148,6 +160,9 @@ impl Server {
             phase: ConnectionPhase::Preparing,
             ..Default::default()
         };
+        if matches!(self.fates.lock().unwrap().front(), Some(Fate::Joins)) {
+            self.connection.lock().unwrap().phase = ConnectionPhase::Authenticating;
+        }
     }
 
     fn goes_on(&self) {
@@ -159,6 +174,9 @@ impl Server {
             _ if connection.phase == ConnectionPhase::Preparing => fates.pop_front().unwrap(),
             _ => return,
         };
+        if connection.phase == ConnectionPhase::Preparing {
+            self.phone.changed.notify_one();
+        }
         match (connection.phase, fate) {
             (ConnectionPhase::Preparing, Fate::Connects) => {
                 connection.phase = ConnectionPhase::Connected;
@@ -279,7 +297,7 @@ impl Start {
         fates: impl IntoIterator<Item = Fate>,
         phone: Arc<FakePhone>,
     ) -> Self {
-        let server = Server::new(fates);
+        let server = Server::of(phone.clone(), fates);
         let running = tokio::spawn({
             let (state, server, phone) = (state.clone(), server.clone(), phone.clone());
             async move { run(&state, &server, &phone).await }
@@ -403,15 +421,120 @@ async fn another_choice_or_sign_in_forgets_a_refusal() {
     };
     observe(&state, &refused_once("one")).await.unwrap();
     assert_eq!(refused(&state).await.unwrap(), refusal);
-    profiles(&state, |profiles| new_login(profiles, "another")).unwrap();
+    profiles(&state, |profiles| new_login(profiles, "another"));
     assert_eq!(refused(&state).await.unwrap(), refusal);
-    profiles(&state, |profiles| new_login(profiles, &id)).unwrap();
+    profiles(&state, |profiles| new_login(profiles, &id));
     assert_eq!(refused(&state).await.unwrap(), None);
 
     observe(&state, &refused_once("two")).await.unwrap();
     assert_eq!(refused(&state).await.unwrap(), refusal);
-    profiles(&state, |profiles| chosen(profiles, Some(&id))).unwrap();
+    let choose = |choice: Option<AutoConnectInput>| {
+        profiles(&state, |profiles| choose(profiles, choice.as_ref())).unwrap();
+    };
+    // Off, and on again.
+    choose(None);
+    choose(Some(choice(&id)));
     assert_eq!(refused(&state).await.unwrap(), None);
+
+    observe(&state, &refused_once("three")).await.unwrap();
+    let other = parse_import(wireguard("192.0.2.1").into()).unwrap();
+    let other = profiles(&state, |profiles| profiles.save("Home", &other, true)).unwrap();
+    choose(Some(choice(&other.id)));
+    assert_eq!(refused(&state).await.unwrap(), None);
+    // One for the last choice is not kept for the next.
+    observe(&state, &refused_once("four")).await.unwrap();
+    choose(Some(choice(&id)));
+    assert_eq!(refused(&state).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn other_traffic_for_the_same_profile_forgives_nothing() {
+    let state = state();
+    let id = signed_in(&state);
+    let choose_again = |allow_lan| {
+        profiles(&state, |profiles| {
+            let choice = AutoConnectInput {
+                allow_lan,
+                ..choice(&id)
+            };
+            choose(profiles, Some(&choice)).unwrap();
+            // What the window left was for the traffic before.
+            assert!(profiles.system_start_input(&id).unwrap().is_none());
+            let input = input(&Protocol::SSTP, 1).to_string();
+            store_input(profiles, &id, Some(&input)).unwrap();
+        });
+    };
+    let held = async || {
+        let server = Server::new([Fate::Connects]);
+        let held = connect(&state, &server, NOW).await;
+        assert_eq!(server.sessions(), 0);
+        held.map(drop)
+    };
+    for attempt in 0..HOURLY_ATTEMPTS {
+        choose_again(attempt % 2 == 0);
+        let server = Server::new([Fate::Connects]);
+        connect(&state, &server, NOW).await.unwrap();
+    }
+    choose_again(false);
+    assert_eq!(held().await, Err(NotConnected::Held(Hold::Attempts)));
+
+    let failure = FailureCode::AuthenticationRejected;
+    let refused = ConnectionSnapshot {
+        session: Some(SessionIdentity {
+            id: "session".into(),
+            profile_id: id.clone(),
+            profile_revision: 1,
+        }),
+        phase: ConnectionPhase::Failed,
+        failure: Some(failure),
+        ..Default::default()
+    };
+    observe(&state, &refused).await.unwrap();
+    choose_again(true);
+    let refused = Err(NotConnected::Held(Hold::Refused(failure)));
+    assert_eq!(held().await, refused);
+}
+
+#[test]
+fn a_choice_that_the_system_could_not_act_on_is_none() {
+    let state = state();
+    let id = signed_in(&state);
+    profiles(&state, |profiles| {
+        profiles.damage_sign_ins();
+        assert!(choose(profiles, Some(&choice(&id))).is_err());
+        assert!(profiles.auto_connect().unwrap().is_none());
+        // Chosen after that it starts over.
+        choose(profiles, Some(&choice(&id))).unwrap();
+        assert!(profiles.auto_connect().unwrap().is_some());
+        assert!(profiles.sign_ins().unwrap().is_some());
+    });
+}
+
+#[tokio::test]
+async fn the_request_of_another_profile_is_never_read() {
+    let state = state();
+    let id = signed_in(&state);
+    profiles(&state, |profiles| {
+        assert!(profiles.system_start_input(&id).unwrap().is_some());
+        assert!(profiles.system_start_input("another").unwrap().is_none());
+    });
+}
+
+/// The extension can have noted more since they were read.
+#[tokio::test]
+async fn unchanged_sign_ins_are_not_stored_again() {
+    let state = state();
+    let id = signed_in(&state);
+    let writes = || profiles(&state, |profiles| profiles.writes());
+    let before = writes();
+    keep_sign_ins(&state).await.unwrap();
+    assert_eq!(writes(), before);
+
+    let edited = parse_import(sstp("192.0.2.2").into()).unwrap();
+    profiles(&state, |profiles| profiles.update(&id, 1, &edited)).unwrap();
+    let before = writes();
+    keep_sign_ins(&state).await.unwrap();
+    assert_eq!(writes(), before + 1);
 }
 
 async fn needs_user(state: &SharedState) {
@@ -436,7 +559,7 @@ async fn nothing_connects_without_a_choice_only_the_user_can_make() {
 
     // A password that is not saved.
     let state_ = state();
-    choose(&state_, sstp("192.0.2.1"));
+    save_and_choose(&state_, sstp("192.0.2.1"));
     needs_user(&state_).await;
 
     // A profile that was deleted.
@@ -445,7 +568,7 @@ async fn nothing_connects_without_a_choice_only_the_user_can_make() {
     profiles(&state_, |profiles| profiles.delete(&id)).unwrap();
     needs_user(&state_).await;
     assert!(profiles(&state_, |profiles| {
-        profiles.system_start_input().unwrap().is_none()
+        profiles.system_start_input(&id).unwrap().is_none()
     }));
 
     // Routing that is no longer valid.
@@ -468,7 +591,7 @@ async fn nothing_connects_without_a_choice_only_the_user_can_make() {
 #[tokio::test(start_paused = true)]
 async fn a_server_name_is_looked_up_only_with_the_standing_approval() {
     let state = state();
-    let id = choose(&state, wireguard("vpn.example.com"));
+    let id = save_and_choose(&state, wireguard("vpn.example.com"));
     // The window's own word for it is not one.
     let mut claimed = input(&Protocol::WireGuard, 1);
     claimed["allowBootstrapDns"] = true.into();
@@ -542,7 +665,7 @@ async fn a_refused_sign_in_is_not_tried_again_until_the_user_acts() {
     let server = Server::new([Fate::Connects]);
     connect(&state, &server, NOW).await.unwrap();
 
-    // One refused to the user counts too, until they choose the profile again.
+    // One refused to the user counts too.
     let refused = ConnectionSnapshot {
         phase: ConnectionPhase::Failed,
         failure,
@@ -550,21 +673,77 @@ async fn a_refused_sign_in_is_not_tried_again_until_the_user_acts() {
     };
     observe(&state, &refused).await.unwrap();
     assert_eq!(super::refused(&state).await.unwrap(), failure);
-    profiles(&state, |profiles| chosen(profiles, Some(&id))).unwrap();
-    assert_eq!(super::refused(&state).await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn a_sign_in_memory_that_cannot_be_read_stops_the_start() {
     let state = state();
-    signed_in(&state);
+    let id = signed_in(&state);
     profiles(&state, |profiles| profiles.damage_sign_ins());
+    // The user's own Connect goes on, also with another sign-in to save.
+    let own: RemoteAccessConnectInput = serde_json::from_value({
+        let mut input = input(&Protocol::SSTP, 1);
+        input["username"] = "alice".into();
+        input["password"] = "another".into();
+        input["rememberCredentials"] = true.into();
+        input
+    })
+    .unwrap();
+    let server = Server::new([Fate::Connects]);
+    remote_access::connect_using(state.clone(), id, own, &server)
+        .await
+        .unwrap();
+    assert_eq!(server.sessions(), 1);
+
     let server = Server::new([Fate::Connects]);
     assert!(matches!(
         connect(&state, &server, NOW).await,
         Err(NotConnected::User(_))
     ));
     assert_eq!(server.sessions(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_the_user_made_first_is_not_the_systems() {
+    let state = state();
+    let id = signed_in(&state);
+    // It is there before the Connect is sent, or when that arrives.
+    let there = Server::new([]);
+    there.start(id, 1);
+    let taken = Err(NotConnected::Taken);
+    assert_eq!(connect(&state, &there, NOW).await.map(drop), taken);
+    assert_eq!(there.sessions(), 0);
+    let joined = Server::new([Fate::Joins]);
+    assert_eq!(connect(&state, &joined, NOW).await.map(drop), taken);
+
+    let start = Start::new(&state, [Fate::Joins]);
+    let server = start.server.clone();
+    assert_eq!(start.end().await, End::Over);
+    assert!(server.connection.lock().unwrap().session.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_is_not_given_up_for_an_attempt_that_cannot_be_made() {
+    let state = state();
+    let id = signed_in(&state);
+    let failure = FailureCode::PeerUnreachable;
+    let start = Start::new(&state, [Fate::FailsBlocking(failure)]);
+    start.until(|start| start.shows(Notice::NotConnected)).await;
+    let session = |start: &Start| start.server.connection.lock().unwrap().session.clone();
+    let failed = session(&start);
+    // As after an edit, until the window leaves another request.
+    profiles(&state, |profiles| store_input(profiles, &id, None)).unwrap();
+    let sessions = start.server.sessions();
+    start.after(10).await;
+    assert!(failed.is_some());
+    assert_eq!(session(&start), failed);
+    assert_eq!(start.server.sessions(), sessions);
+
+    let input = input(&Protocol::SSTP, 1).to_string();
+    profiles(&state, |profiles| store_input(profiles, &id, Some(&input))).unwrap();
+    start.phone.changed.notify_one();
+    start.after(1).await;
+    assert_eq!(start.server.sessions(), sessions + 1);
 }
 
 #[tokio::test]
@@ -730,11 +909,10 @@ mod controller {
     #[tokio::test]
     async fn a_system_start_puts_the_stored_traffic_of_the_chosen_profile_in_force() {
         let state = state();
-        let id = choose(&state, wireguard("192.0.2.1"));
+        let id = save_and_choose(&state, wireguard("192.0.2.1"));
         let host = Arc::new(Host::default());
         let client = InApp(Controller::in_app(host.clone()).unwrap());
-        let status = connect(&state, &client, NOW).await.unwrap();
-        let session = status.connection.unwrap().session.unwrap();
+        let session = connect(&state, &client, NOW).await.unwrap();
         assert_eq!(session.profile_id, id);
         let settings = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
