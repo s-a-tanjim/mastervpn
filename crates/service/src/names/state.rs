@@ -13,7 +13,7 @@ use crate::other_vpns::OtherVpns;
 use mastervpn_core::{
     connection::model::{AddedResolverActivity, DomainActivity, ResolverActivity, SessionDns},
     domain::{
-        Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, MAX_ALIASES,
+        Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, RememberedNames,
         lookup::{LookupError, LookupRoutes, LookupTarget},
         reverse_network,
     },
@@ -28,7 +28,7 @@ use std::{
         Arc, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, MutexGuard, watch};
 
@@ -181,7 +181,7 @@ pub(crate) struct DomainState {
     added_direct: RwLock<Vec<(IpAddr, u32)>>,
     /// CNAME targets of names wired to a resolver inside the tunnel, which
     /// answers them too: a caching system resolver may ask for them by name.
-    tied: std::sync::Mutex<BTreeMap<String, LookupTarget>>,
+    tied: std::sync::Mutex<RememberedNames<LookupTarget>>,
     counters: std::sync::Mutex<Counters>,
     carriable: OnceLock<Carriable>,
     other_vpns: OnceLock<Arc<OtherVpns>>,
@@ -357,7 +357,7 @@ impl DomainState {
                 return follow(exit);
             }
             if let Some(target) = self.tied().get(name) {
-                return wire(*target);
+                return wire(target);
             }
             if let Some(ruling) = self.alias_ruling(name) {
                 return follow(ruling.exit);
@@ -379,24 +379,24 @@ impl DomainState {
         }
     }
 
-    fn tied(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, LookupTarget>> {
+    fn tied(&self) -> std::sync::MutexGuard<'_, RememberedNames<LookupTarget>> {
         self.tied.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ties the CNAME targets of a wired name to its resolver, unless the map
-    /// holds them itself. Only for resolvers inside the tunnel: one outside
+    /// Ties the CNAME targets of a wired name to its resolver until at least
+    /// `deadline`, unless the map holds them itself. Only for resolvers inside the tunnel: one outside
     /// it could claim any name by answering with it. `false` when a target
     /// did not fit.
-    pub fn tie(&self, target: LookupTarget, names: &[String]) -> bool {
+    pub fn tie(&self, target: LookupTarget, names: &[String], deadline: Instant) -> bool {
+        let now = Instant::now();
         let mut tied = self.tied();
         for name in names {
             if self.lookup.routes.wired(&self.rules, name).is_some() {
                 continue;
             }
-            if tied.len() >= MAX_ALIASES && !tied.contains_key(name) {
+            if !tied.insert(name, target, deadline, now) {
                 return false;
             }
-            tied.insert(name.clone(), target);
         }
         true
     }
@@ -738,14 +738,15 @@ impl DomainState {
         summary
     }
 
-    /// Ties an answer's CNAME targets to `ruling`; `false` when one did not
-    /// fit.
-    pub fn remember(&self, ruling: Ruling, names: &[String]) -> bool {
+    /// Ties an answer's CNAME targets to `ruling` until at least `deadline`;
+    /// `false` when one did not fit.
+    pub fn remember(&self, ruling: Ruling, names: &[String], deadline: Instant) -> bool {
+        let now = Instant::now();
         let mut aliases = self.aliases.lock().unwrap_or_else(PoisonError::into_inner);
         if ruling.local_only {
-            aliases.pushed.record(ruling.exit, names)
+            aliases.pushed.record(ruling.exit, names, deadline, now)
         } else {
-            aliases.ruled.record(ruling.exit, names)
+            aliases.ruled.record(ruling.exit, names, deadline, now)
         }
     }
 

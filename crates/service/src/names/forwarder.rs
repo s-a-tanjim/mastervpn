@@ -23,13 +23,15 @@ use mastervpn_core::{
         MAX_NEW_PER_ANSWER, Placement, expiry_deadline, is_app_dns,
         lookup::{LookupRoutes, LookupTarget, MAX_RESOLVERS},
         message::{
-            Answer, AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL,
-            inspect_answer, parse_query, reply_with, without_records,
+            Answer, AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, TYPE_A,
+            TYPE_AAAA, address_reply, inspect_answer, parse_query, reply_with, without_records,
         },
     },
     policy::is_local_address,
 };
+use socket2::{Domain, Socket, Type};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     future::Future,
     io,
@@ -62,6 +64,8 @@ const TCP_IDLE: Duration = Duration::from_secs(3);
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_TCP_CONNECTIONS: usize = 16;
 const MAX_UDP: usize = 4096;
+/// The TTL of an answer relayed without its CNAMEs (see [`without_aliases`]).
+const PLAIN_TTL: u32 = 60;
 /// Exact names looked up one after another at connect (see [`primed_names`]).
 const MAX_PRIMED: usize = 256;
 
@@ -230,19 +234,14 @@ pub(super) struct Listener {
 impl Listener {
     pub async fn bind(listen: IpAddr, index: u32) -> io::Result<Self> {
         let address = SocketAddr::new(listen, PORT);
-        let udp = UdpSocket::bind(address).await?;
+        let udp = UdpSocket::from_std(bound(address, Type::DGRAM)?.into())?;
         #[cfg(unix)]
         enable_packet_info(&udp, listen)?;
-        let tcp = if listen.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        tcp.set_reuseaddr(true)?;
-        tcp.bind(address)?;
+        let tcp = bound(address, Type::STREAM)?;
+        tcp.listen(32)?;
         Ok(Self {
             udp,
-            tcp: tcp.listen(32)?,
+            tcp: TcpListener::from_std(tcp.into())?,
             listen,
             loopback: loopback_index()?,
             index,
@@ -262,6 +261,48 @@ impl Listener {
             tokio::spawn(serve_udp(udp, answers.clone(), listen, [loopback, index])),
             tokio::spawn(serve_tcp(tcp, answers)),
         ]
+    }
+}
+
+/// A socket on `address` that no other program can share.
+fn bound(address: SocketAddr, kind: Type) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(address), kind, None)?;
+    // On Windows `SO_REUSEADDR` would let any account's socket bind the same
+    // address and take queries.
+    #[cfg(windows)]
+    take_exclusively(&socket)?;
+    // On Unix it only passes over connections of an earlier listener that are
+    // still closing; two listeners never share an address.
+    #[cfg(unix)]
+    if kind == Type::STREAM {
+        socket.set_reuse_address(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    Ok(socket)
+}
+
+/// Before it is bound, so nothing else binds the same address after it.
+#[cfg(windows)]
+fn take_exclusively(socket: &Socket) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
+    };
+    let enable: i32 = 1;
+    // SAFETY: a live socket and an i32 of the given size.
+    let result = unsafe {
+        setsockopt(
+            raw(socket) as SOCKET,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&enable as *const i32).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -308,6 +349,13 @@ async fn serve_tcp<A: Answers>(listener: TcpListener, answers: Arc<A>) {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
         };
+        // A connection still closing would keep the next listener from the
+        // address, which is taken exclusively: end it at once. Its replies
+        // were read by then, or the client's time was over.
+        #[cfg(windows)]
+        if stream.set_zero_linger().is_err() {
+            continue;
+        }
         if !peer.ip().is_loopback() {
             continue;
         }
@@ -395,9 +443,12 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
     if lookup.chosen == Chosen::Wire
         && answered_by == DomainExit::Tunnel
         && let Ok(answer) = inspect_answer(&query, &reply)
-        && !state.tie(lookup.target, &answer.aliases)
+        && !state.tie(lookup.target, &answer.aliases, alias_deadline(&answer))
     {
-        return Some(reply_with(&query, message, RCODE_SERVFAIL));
+        match without_aliases(&query, message, &answer) {
+            Some(plain) => reply = plain,
+            None => return Some(reply_with(&query, message, RCODE_SERVFAIL)),
+        }
     }
     let ruled = name.as_deref().and_then(|name| state.ruling(name));
     Some(match crossed.or(ruled) {
@@ -438,6 +489,37 @@ fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> Option
     }
 }
 
+/// How long an answer's CNAME targets are remembered at least: a cache may ask
+/// for them by name until then.
+fn alias_deadline(answer: &Answer) -> std::time::Instant {
+    expiry_deadline(Instant::now().into_std(), answer.alias_ttl())
+}
+
+/// `answer` as if its addresses were the queried name's own, for when its
+/// CNAME targets cannot be remembered: the client learns none of them, so it
+/// never asks for one. Only address queries have such a form.
+fn without_aliases(query: &Query, message: &[u8], answer: &Answer) -> Option<Vec<u8>> {
+    if !matches!(query.qtype, TYPE_A | TYPE_AAAA) {
+        return None;
+    }
+    if answer.truncated {
+        // Still truncated, so the client asks again over TCP.
+        let mut reply = reply_with(query, message, 0);
+        reply[2] |= 0x02;
+        return Some(reply);
+    }
+    if answer.rcode != 0 {
+        return Some(reply_with(query, message, answer.rcode));
+    }
+    let addresses: Vec<IpAddr> = answer.addresses.iter().map(|found| found.address).collect();
+    let ttl = answer
+        .addresses
+        .iter()
+        .filter_map(|found| answer.ttl(found.record))
+        .fold(PLAIN_TTL, u32::min);
+    Some(address_reply(query, message, &addresses, ttl))
+}
+
 /// The exit a ruled answer's CNAME targets keep, given whether the DNS server
 /// that answered is inside the tunnel. One outside it may not tie a name to
 /// Direct: its answer could otherwise carve any name out of the tunnel.
@@ -454,18 +536,24 @@ fn alias_exit(exit: DomainExit, answered_by: DomainExit) -> Option<DomainExit> {
 pub(crate) struct Decision {
     /// Addresses to install before relaying, with their placement.
     pub new: Vec<(IpAddr, Placement)>,
-    /// Direct addresses to forget first, to make room for `new`.
+    /// Direct addresses to forget first: to make room for `new`, or because
+    /// `new` moves them into the tunnel.
     pub evict: Vec<IpAddr>,
     /// Tunnel addresses that give up their route first, for the same.
     pub retire: Vec<IpAddr>,
+    /// Addresses of a tunnel-ruled name that need no route, to keep from
+    /// direct rules (see [`Learned::claim`]).
+    pub claim: Vec<IpAddr>,
     /// Answer records to remove from the relayed answer.
     pub withheld: BTreeSet<usize>,
     /// Fail the query: a tunnel-ruled address could not be placed.
     pub fail: bool,
 }
 
-/// `busy` marks addresses whose installation or removal is in flight; they
-/// are never evicted.
+/// Places an answer's addresses. Whatever a direct-ruled name resolves to, an
+/// address a tunnel-ruled name resolved to stays in the tunnel, and one that
+/// went direct before is taken back. `busy` marks addresses whose installation
+/// or removal is in flight; they are never evicted to make room.
 pub(crate) fn decide(
     state: &DomainState,
     learned: &Learned,
@@ -475,6 +563,7 @@ pub(crate) fn decide(
     busy: impl Fn(IpAddr) -> bool,
 ) -> Decision {
     let carriable = state.carriable();
+    let now = Instant::now().into_std();
     let mut decision = Decision::default();
     let mut room = MAX_LEARNED.saturating_sub(learned.len());
     let mut full = Vec::new();
@@ -488,16 +577,39 @@ pub(crate) fn decide(
         if state.other_vpn_takes(found.address) {
             continue;
         }
-        let placement = learned.placement_of(found.address).unwrap_or_else(|| {
-            if ruling.local_only && !is_local_address(found.address) {
-                Placement::Unchanged
-            } else {
-                state
-                    .rules()
-                    .place(ruling.exit, found.address, state.routes(), &carriable)
-            }
-        });
-        match learned.admit(placement, found.address) {
+        // What a direct rule would do with it, and whether this is the name of
+        // a tunnel rule that keeps it from that.
+        let place = |exit| {
+            state
+                .rules()
+                .place(exit, found.address, state.routes(), &carriable)
+        };
+        let unruled = ruling.local_only && !is_local_address(found.address);
+        let tunneled = ruling.exit == DomainExit::Tunnel && !unruled;
+        let known = learned.placement_of(found.address);
+        let reclaimed = tunneled && known == Some(Placement::Direct);
+        let placement = match known {
+            Some(_) if reclaimed && carriable.carries(found.address) => Placement::Tunnel,
+            Some(_) if reclaimed => Placement::Held,
+            Some(placement) => placement,
+            None if unruled => Placement::Unchanged,
+            None => match place(ruling.exit) {
+                Placement::Direct if learned.is_claimed(found.address, now) => Placement::Unchanged,
+                placement => placement,
+            },
+        };
+        if tunneled
+            && placement == Placement::Unchanged
+            && place(DomainExit::Direct) == Placement::Direct
+        {
+            decision.claim.push(found.address);
+        }
+        let admission = if reclaimed {
+            Admission::New
+        } else {
+            learned.admit(placement, found.address)
+        };
+        match admission {
             Admission::New | Admission::Full => {
                 let entry = (found.address, placement);
                 if decision.new.contains(&entry) || full.contains(&entry) {
@@ -509,6 +621,11 @@ pub(crate) fn decide(
                         decision.withheld.insert(found.record);
                     }
                     continue;
+                } else if reclaimed {
+                    // It takes its own room.
+                    fresh += 1;
+                    decision.evict.push(found.address);
+                    decision.new.push(entry);
                 } else if room > 0 {
                     fresh += 1;
                     room -= 1;
@@ -536,7 +653,7 @@ pub(crate) fn decide(
             })
             .into_iter();
         let mut retirable = learned
-            .retirable(full.len(), Instant::now().into_std(), |address| {
+            .retirable(full.len(), now, |address| {
                 named.contains(&address) || busy(address)
             })
             .into_iter();
@@ -570,24 +687,35 @@ async fn place<H: Host>(
     answered_by: DomainExit,
 ) -> Vec<u8> {
     let servfail = || reply_with(query, message, RCODE_SERVFAIL);
-    let Ok(answer) = inspect_answer(query, reply) else {
+    let Ok(mut answer) = inspect_answer(query, reply) else {
         return servfail();
     };
+    let mut reply = Cow::Borrowed(reply);
     let state = &shared.context.state;
     // A resolver that still caches this name's CNAME asks for the target by
     // name next time. A tunnel-ruled target that cannot be remembered would
-    // then go direct, so fail instead.
+    // then go direct, so the client does not learn it, or the query fails.
     if let Some(exit) = alias_exit(ruling.exit, answered_by)
-        && !state.remember(Ruling { exit, ..ruling }, &answer.aliases)
+        && !state.remember(
+            Ruling { exit, ..ruling },
+            &answer.aliases,
+            alias_deadline(&answer),
+        )
         && exit == DomainExit::Tunnel
     {
-        return servfail();
+        let Some(plain) = without_aliases(query, message, &answer) else {
+            return servfail();
+        };
+        let Ok(inspected) = inspect_answer(query, &plain) else {
+            return servfail();
+        };
+        (answer, reply) = (inspected, Cow::Owned(plain));
     }
     finish(
         shared,
         query,
         message,
-        reply,
+        &reply,
         ruling,
         &answer,
         &answer.addresses,
@@ -641,10 +769,10 @@ async fn finish<H: Host>(
     let servfail = || reply_with(query, message, RCODE_SERVFAIL);
     let state = &shared.context.state;
     let now = Instant::now().into_std();
+    // A resolver asked around the tunnel, this network's or an added one, is
+    // placed like any address: its rule protects everything else at it, and
+    // the forwarder's own sockets pass anyway.
     let mut upstream = shared.context.upstream.clone();
-    upstream.extend(state.direct_servers().iter().map(|server| server.address));
-    // An added direct resolver is placed like any address: its rule protects
-    // everything else at it, and the forwarder's own sockets pass anyway.
     upstream.extend(state.lookup().routes.servers(DomainExit::Tunnel));
     let Some(admitted) = admit(
         state,
@@ -691,6 +819,12 @@ async fn admit(
     });
     if decision.fail {
         return None;
+    }
+    let now = Instant::now().into_std();
+    for found in addresses {
+        if decision.claim.contains(&found.address) {
+            learned.claim(found.address, deadline(found), now);
+        }
     }
     if !decision.new.is_empty() {
         // Learned is the intended state: record before installing, so a
@@ -756,7 +890,8 @@ async fn sweep(state: &Arc<DomainState>, installs: &Installs, now: std::time::In
 pub(crate) struct Work {
     /// Addresses to protect or allow, then route.
     pub add: Vec<(IpAddr, Placement)>,
-    /// Direct addresses to forget, before `add`: route first, then guard.
+    /// Direct addresses to forget, before `add`: route first, then guard. One
+    /// that `add` names too moves into the tunnel.
     pub expire: Vec<IpAddr>,
     /// Tunnel addresses whose route goes, before `add`; the guard keeps
     /// protecting them (see [`Learned::retire`]).
@@ -842,6 +977,11 @@ impl Installs {
             done: batch.done.subscribe(),
         };
         for address in work.expire {
+            // Still to be installed: it never is, so nothing is removed.
+            if let Some(position) = batch.work.add.iter().position(|(new, _)| *new == address) {
+                batch.work.add.swap_remove(position);
+                continue;
+            }
             in_flight.insert(address, ticket.clone());
             batch.work.expire.push(address);
         }
@@ -1323,7 +1463,7 @@ pub(crate) fn primed_names<'a>(rules: &'a DomainRules, lookups: &LookupRoutes) -
 mod tests {
     use super::super::state::{DirectServer, LookupPolicy, guard_sets};
     use super::*;
-    use mastervpn_core::domain::{Carriable, DomainRules};
+    use mastervpn_core::domain::{Carriable, DomainRules, MAX_ALIASES};
     use mastervpn_core::policy::RoutePlan;
     use std::sync::atomic::AtomicBool;
 
@@ -1521,16 +1661,67 @@ mod tests {
         for (address, placement) in &decision.new {
             learned.record(*placement, *address);
         }
-        // Known addresses keep their first placement, even for a tunnel rule.
+        // Known addresses keep their placement for a direct rule.
         let again = decide(
             &state,
             &learned,
-            DomainExit::Tunnel.into(),
+            DomainExit::Direct.into(),
             &answer,
             &[],
             |_| false,
         );
         assert!(again.new.is_empty() && again.withheld.is_empty() && !again.fail);
+    }
+
+    #[test]
+    fn a_tunnel_rule_takes_an_address_back_and_keeps_it_in_either_order() {
+        let state = state(
+            &["example.com"],
+            &["video.test"],
+            &[],
+            &["0.0.0.0/0", "::/0"],
+            false,
+        );
+        let answer = found(&[("198.51.100.7", 0), ("2001:db8::7", 1), ("10.1.2.3", 2)]);
+        let (shared, uncarried) = (ip("198.51.100.7"), ip("2001:db8::7"));
+        let decide = |learned: &Learned, ruling: Ruling| {
+            super::decide(&state, learned, ruling, &answer, &[], |_| false)
+        };
+        let tunnel: Ruling = DomainExit::Tunnel.into();
+        let pushed = Ruling {
+            local_only: true,
+            ..tunnel
+        };
+
+        // Direct first: a tunnel rule moves it, or blocks what the tunnel
+        // cannot carry. A domain the server pushed moves no public address.
+        let mut learned = Learned::default();
+        learned.record(Placement::Direct, shared);
+        learned.record(Placement::Direct, uncarried);
+        let moved = decide(&learned, tunnel);
+        assert_eq!(moved.evict, [shared, uncarried]);
+        assert_eq!(
+            moved.new,
+            [(shared, Placement::Tunnel), (uncarried, Placement::Held)]
+        );
+        assert_eq!(moved.withheld, BTreeSet::from([1]));
+        assert_eq!(decide(&learned, pushed), Decision::default());
+
+        // Tunnel first: nothing to install, and a later direct answer leaves
+        // it there. A pushed domain claims nothing.
+        let learned = &mut Learned::default();
+        let claimed = decide(learned, tunnel);
+        assert_eq!(claimed.claim, [shared, uncarried]);
+        assert!(claimed.new.is_empty() && claimed.withheld.is_empty());
+        assert_eq!(decide(learned, pushed), Decision::default());
+        let direct: Ruling = DomainExit::Direct.into();
+        assert_eq!(decide(learned, direct).new.len(), 2);
+        let now = std::time::Instant::now();
+        learned.claim(shared, now, now);
+        assert_eq!(
+            decide(learned, direct).new,
+            [(uncarried, Placement::Direct)]
+        );
     }
 
     #[test]
@@ -1586,7 +1777,11 @@ mod tests {
         );
         assert_eq!(state.ruling(&target).map(|ruling| ruling.exit), None);
         // The resolver later asks for the target itself, not `api.video.test`.
-        assert!(state.remember(DomainExit::Direct.into(), std::slice::from_ref(&target)));
+        assert!(state.remember(
+            DomainExit::Direct.into(),
+            std::slice::from_ref(&target),
+            later()
+        ));
         assert_eq!(
             state.ruling(&target).map(|ruling| ruling.exit),
             Some(DomainExit::Direct)
@@ -1594,7 +1789,8 @@ mod tests {
         // A pattern still decides its own names.
         assert!(state.remember(
             DomainExit::Direct.into(),
-            &["www.intranet.test".to_string()]
+            &["www.intranet.test".to_string()],
+            later(),
         ));
         assert_eq!(
             state.ruling("www.intranet.test").map(|ruling| ruling.exit),
@@ -1633,6 +1829,26 @@ mod tests {
             decision.new,
             [("203.0.113.5".parse().unwrap(), Placement::Tunnel)]
         );
+    }
+
+    #[test]
+    fn nobody_shares_a_bound_address() {
+        for kind in [Type::DGRAM, Type::STREAM] {
+            let first = bound("127.0.0.1:0".parse().unwrap(), kind).unwrap();
+            if kind == Type::STREAM {
+                first.listen(1).unwrap();
+            }
+            let address = first.local_addr().unwrap().as_socket().unwrap();
+            assert!(bound(address, kind).is_err());
+            let sharing = Socket::new(Domain::IPV4, kind, None).unwrap();
+            sharing.set_reuse_address(true).unwrap();
+            assert!(sharing.bind(&address.into()).is_err());
+        }
+    }
+
+    /// A deadline no test reaches.
+    fn later() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(3600)
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -2128,7 +2344,11 @@ mod tests {
         }
         assert_eq!(followed(&split, None).await, DomainExit::Direct);
         // A placed tunnel address makes its reverse name use the tunnel too.
-        assert!(split.remember(DomainExit::Tunnel.into(), &["cdn.other.org".into()]));
+        assert!(split.remember(
+            DomainExit::Tunnel.into(),
+            &["cdn.other.org".into()],
+            later()
+        ));
         assert_eq!(
             followed(&split, Some("cdn.other.org")).await,
             DomainExit::Tunnel
@@ -2459,12 +2679,20 @@ mod tests {
             local_only: true,
         };
         let target = "lb.cloud.example".to_string();
-        assert!(state.remember(local_only, std::slice::from_ref(&target)));
+        assert!(state.remember(local_only, std::slice::from_ref(&target), later()));
         assert_eq!(state.ruling(&target), Some(local_only));
         // A direct tie does not take it out of the tunnel; a ruled one widens it.
-        assert!(state.remember(DomainExit::Direct.into(), std::slice::from_ref(&target)));
+        assert!(state.remember(
+            DomainExit::Direct.into(),
+            std::slice::from_ref(&target),
+            later()
+        ));
         assert_eq!(state.ruling(&target), Some(local_only));
-        assert!(state.remember(DomainExit::Tunnel.into(), std::slice::from_ref(&target)));
+        assert!(state.remember(
+            DomainExit::Tunnel.into(),
+            std::slice::from_ref(&target),
+            later()
+        ));
         assert_eq!(state.ruling(&target), Some(DomainExit::Tunnel.into()));
 
         // A direct answer leading into a pushed domain keeps its narrow ruling.
@@ -2751,6 +2979,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_address_both_exits_resolve_to_uses_the_tunnel() {
+        let shared = wired(None, &["0.0.0.0/0"]).await;
+        let host = &shared.context.host;
+        let ask = async |name: &'static str, server: &str, last: u8| {
+            let records = [(name, 1, vec![203, 0, 113, last])];
+            let reply = ask_with(&shared, name, &[server], &records).await;
+            assert_eq!(rcode(&reply), 0, "{name}");
+            host.applied.lock().unwrap().drain(..).collect::<Vec<_>>()
+        };
+        let address = ip("203.0.113.5");
+        let direct = ask("follows.example", NETWORK_DNS, 5).await;
+        assert_eq!(direct[0].add, [(address, Placement::Direct)]);
+        // Taken back before the tunnel-ruled name's answer is relayed.
+        assert_eq!(
+            ask("tunneled.example", HOME_DNS, 5).await,
+            [Work {
+                add: vec![(address, Placement::Tunnel)],
+                expire: vec![address],
+                ..Default::default()
+            }]
+        );
+        assert!(ask("follows.example", NETWORK_DNS, 5).await.is_empty());
+        let activity = shared.context.state.activity();
+        assert_eq!(
+            (activity.tunnel_addresses, activity.direct_addresses),
+            (1, 0)
+        );
+        // The tunnel-ruled name first: it needs no route and stays.
+        assert!(ask("tunneled.example", HOME_DNS, 6).await.is_empty());
+        assert!(ask("follows.example", NETWORK_DNS, 6).await.is_empty());
+        assert_eq!(shared.context.state.activity().direct_addresses, 0);
+    }
+
+    #[tokio::test]
+    async fn an_address_taken_back_before_its_install_never_goes_direct() {
+        let state = state(
+            &["example.com"],
+            &["video.test"],
+            &[],
+            &["0.0.0.0/0"],
+            false,
+        );
+        let installs = Installs::default();
+        let answer = found(&[("203.0.113.5", 0)]);
+        for exit in [DomainExit::Direct, DomainExit::Tunnel] {
+            let admitted = admit(&state, &installs, &[], exit.into(), &answer, soon).await;
+            assert_eq!(admitted.unwrap().tickets.len(), 1);
+        }
+        assert_eq!(
+            installs.pending().open.as_ref().unwrap().work,
+            Work {
+                add: vec![(ip("203.0.113.5"), Placement::Tunnel)],
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_names_address_is_placed_though_the_network_names_it_as_its_resolver() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let name = "tunneled.example";
+        let records = [
+            (name, 1, vec![192, 0, 2, 1]),
+            // The VPN's own resolver is the tunnel's already.
+            (name, 1, vec![10, 8, 0, 1]),
+        ];
+        ask_with(&shared, name, &[HOME_DNS], &records).await;
+        assert_eq!(
+            shared.context.host.applied.lock().unwrap()[0].add,
+            [(ip(NETWORK_DNS), Placement::Tunnel)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_room_for_cname_targets_a_tunnel_names_addresses_come_without_them() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let state = &shared.context.state;
+        let many: Vec<String> = (0..MAX_ALIASES)
+            .map(|index| format!("host{index}.example.net"))
+            .collect();
+        assert!(state.remember(DomainExit::Tunnel.into(), &many, later()));
+        let name = "tunneled.example";
+        let records = [
+            (name, 5, wire_name("lb.cloud.example")),
+            ("lb.cloud.example", 1, vec![203, 0, 113, 5]),
+        ];
+        let reply = ask_with(&shared, name, &[HOME_DNS], &records).await;
+        let query = parse_query(&exchange(name, &[]).0).unwrap();
+        let relayed = inspect_answer(&query, &reply).unwrap();
+        assert!(relayed.rcode == 0 && relayed.aliases.is_empty());
+        assert_eq!(relayed.addresses[0].address, ip("203.0.113.5"));
+        assert_eq!(relayed.ttl(0), Some(PLAIN_TTL));
+        assert_eq!(
+            shared.context.host.applied.lock().unwrap()[0].add,
+            [(ip("203.0.113.5"), Placement::Tunnel)]
+        );
+        // A truncated answer stays one; other queries have no such form.
+        let mut answer = inspect_answer(&query, &exchange(name, &records).1).unwrap();
+        answer.truncated = true;
+        let plain = without_aliases(&query, &[], &answer).unwrap();
+        assert!(inspect_answer(&query, &plain).unwrap().truncated);
+        let mut service = query.clone();
+        service.qtype = 65;
+        assert!(without_aliases(&service, &[], &answer).is_none());
+    }
+
+    #[tokio::test]
     async fn a_blocked_name_has_no_answer_and_nobody_is_asked() {
         let shared = wired(Some("blocked"), &["198.51.100.0/24"]).await;
         for name in ["blocked.example", "ads.blocked.example", "other.org"] {
@@ -2876,7 +3211,11 @@ mod tests {
             Some(DomainExit::Tunnel)
         );
         // Names on the map keep their own wires.
-        assert!(state.tie(LookupTarget::Custom(0), &["blocked.example".into()]));
+        assert!(state.tie(
+            LookupTarget::Custom(0),
+            &["blocked.example".into()],
+            later()
+        ));
         assert_eq!(
             state.lookup_for(Some("blocked.example")).await.target,
             LookupTarget::Blocked

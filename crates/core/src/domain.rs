@@ -12,6 +12,10 @@
 //! 3. The map's "everything else" exit.
 //!
 //! So a domain rule only redirects addresses that "everything else" governs.
+//!
+//! An address names on both exits resolve to has one placement, whichever
+//! answer came first: blocked comes before the tunnel, the tunnel before
+//! direct.
 pub mod lookup;
 pub mod message;
 
@@ -33,6 +37,9 @@ pub const MAX_LEARNED: usize = 4096;
 /// Tunnel-ruled addresses one session may keep protected after giving up
 /// their routes (see [`Learned::retire`]).
 pub const MAX_RETIRED: usize = 4096;
+/// Addresses one session remembers as a tunnel-ruled name's although the plan
+/// already routes them into the tunnel (see [`Learned::claim`]).
+pub const MAX_CLAIMED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
 pub const MAX_ALIASES: usize = 1024;
 /// New addresses one answer may add to the learned sets.
@@ -437,9 +444,13 @@ impl DomainRules {
             DomainExit::Tunnel if routed => Placement::Unchanged,
             DomainExit::Tunnel if carriable.carries(address) => Placement::Tunnel,
             DomainExit::Tunnel => Placement::Held,
-            // A local address keeps the tunnel: an answer cannot carve an
-            // internal network out of it.
-            DomainExit::Direct if routed && is_local_address(address) => Placement::Unchanged,
+            // A local address and one of the tunnel's own networks keep the
+            // tunnel: an answer cannot carve an internal network out of it.
+            DomainExit::Direct
+                if routed && (is_local_address(address) || carriable.is_own(address)) =>
+            {
+                Placement::Unchanged
+            }
             DomainExit::Direct if routed => Placement::Direct,
             DomainExit::Direct
                 if routes
@@ -487,6 +498,8 @@ fn share_a_name(left: &[DomainPattern], right: &[DomainPattern]) -> bool {
 pub struct Carriable {
     ipv4: bool,
     ipv6: bool,
+    /// The networks of the tunnel's own addresses.
+    own: Vec<IpNet>,
     authorized: Option<Vec<IpNet>>,
 }
 
@@ -499,8 +512,18 @@ impl Carriable {
             ipv6: tunnel_addresses
                 .iter()
                 .any(|address| address.addr().is_ipv6()),
+            own: tunnel_addresses
+                .iter()
+                .filter(|network| network.prefix_len() != 0)
+                .map(IpNet::trunc)
+                .collect(),
             authorized: authorized.map(|prefixes| IpNet::aggregate(&prefixes)),
         }
+    }
+
+    /// Whether `address` is the tunnel's own or in a network of its.
+    fn is_own(&self, address: IpAddr) -> bool {
+        self.own.iter().any(|network| network.contains(&address))
     }
 
     pub fn carries(&self, address: IpAddr) -> bool {
@@ -541,10 +564,10 @@ impl Placement {
     /// - `Direct` is learned only for an address the plan routes into the
     ///   tunnel (see [`DomainRules::place`]), so it falls back into the
     ///   tunnel: at worst a direct flow moves into the tunnel. Safe.
-    /// - `Tunnel` is learned only for an address the plan does *not* route
-    ///   into the tunnel, so without its host route it would leave directly.
-    ///   Never forgotten: it can only be retired, which keeps the guard's
-    ///   element (see [`Learned::retire`]).
+    /// - `Tunnel` is learned for an address the plan does *not* route into the
+    ///   tunnel, so without its host route it would leave directly, and for
+    ///   one taken back from a direct rule. Never forgotten: it can only be
+    ///   retired, which keeps the guard's element (see [`Learned::retire`]).
     /// - `Held` is protected precisely because its fallback is direct (or
     ///   unreachable); dropping the guard element could leak. Never expires.
     pub fn expires(self) -> bool {
@@ -575,6 +598,11 @@ pub struct Learned {
     /// retired. A direct address without an entry has not been seen in an
     /// answer yet and is evicted first.
     expiry: BTreeMap<IpAddr, Instant>,
+    /// Addresses of tunnel-ruled names that "everything else" routes into the
+    /// tunnel, and when each claim may give way (see [`Learned::claim`]).
+    claimed: BTreeMap<IpAddr, Instant>,
+    /// Until then an address whose claim found no room may be in use.
+    unclaimed_until: Option<Instant>,
     refused: u64,
 }
 
@@ -597,8 +625,8 @@ impl Learned {
         self.len() == 0
     }
 
-    /// Checks without recording. An address keeps its first placement for as
-    /// long as it stays learned.
+    /// Checks without recording. A learned address keeps its placement; only
+    /// a tunnel-ruled name moves one, out of Direct: forget it first.
     pub fn admit(&self, placement: Placement, address: IpAddr) -> Admission {
         if self.tunnel.contains(&address)
             || self.held.contains(&address)
@@ -644,6 +672,37 @@ impl Learned {
             }
             Placement::Unchanged | Placement::Blocked => {}
         }
+    }
+
+    /// Notes that a tunnel-ruled name resolved to `address`, which needs no
+    /// route of its own: until at least `deadline` no direct rule takes it out
+    /// of the tunnel. When the table is full an expired claim gives way; with
+    /// none, nothing new goes direct until this claim's time is over.
+    pub fn claim(&mut self, address: IpAddr, deadline: Instant, now: Instant) {
+        if let Some(known) = self.claimed.get_mut(&address) {
+            *known = (*known).max(deadline);
+            return;
+        }
+        if self.claimed.len() >= MAX_CLAIMED {
+            let oldest = self
+                .claimed
+                .iter()
+                .min_by_key(|(_, deadline)| **deadline)
+                .filter(|(_, deadline)| **deadline <= now)
+                .map(|(address, _)| *address);
+            let Some(oldest) = oldest else {
+                self.unclaimed_until = self.unclaimed_until.max(Some(deadline));
+                return;
+            };
+            self.claimed.remove(&oldest);
+        }
+        self.claimed.insert(address, deadline);
+    }
+
+    /// Whether a direct rule may not take `address` out of the tunnel: a
+    /// tunnel-ruled name resolved to it, or may have.
+    pub fn is_claimed(&self, address: IpAddr, now: Instant) -> bool {
+        self.claimed.contains_key(&address) || self.unclaimed_until.is_some_and(|until| now < until)
     }
 
     /// An answer named `address` again: keep it until at least `deadline`.
@@ -927,47 +986,103 @@ pub fn is_app_dns(name: &str) -> bool {
     })
 }
 
+/// Names learned from answers, at most [`MAX_ALIASES`], each with a value and
+/// the time a cache may still ask for it. When the table is full, names past
+/// their time give way, the oldest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RememberedNames<T> {
+    names: BTreeMap<String, (T, Instant)>,
+}
+
+impl<T> Default for RememberedNames<T> {
+    fn default() -> Self {
+        Self {
+            names: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Copy> RememberedNames<T> {
+    /// `name` must be normalized.
+    pub fn get(&self, name: &str) -> Option<T> {
+        self.names.get(name).map(|(value, _)| *value)
+    }
+
+    /// Remembers `name` until at least `deadline`. `false` when it did not
+    /// fit: a name another answer still needs never gives way.
+    pub fn insert(&mut self, name: &str, value: T, deadline: Instant, now: Instant) -> bool {
+        self.insert_over(name, value, deadline, now, |_| false)
+    }
+
+    /// As [`insert`](Self::insert), and names with a `spare` value give way
+    /// before their time.
+    fn insert_over(
+        &mut self,
+        name: &str,
+        value: T,
+        deadline: Instant,
+        now: Instant,
+        spare: impl Fn(T) -> bool,
+    ) -> bool {
+        if let Some(known) = self.names.get_mut(name) {
+            *known = (value, known.1.max(deadline));
+            return true;
+        }
+        if self.names.len() >= MAX_ALIASES {
+            let oldest = self
+                .names
+                .iter()
+                .filter(|(_, (value, deadline))| *deadline <= now || spare(*value))
+                .min_by_key(|(_, (_, deadline))| *deadline)
+                .map(|(name, _)| name.clone());
+            let Some(oldest) = oldest else {
+                return false;
+            };
+            self.names.remove(&oldest);
+        }
+        self.names.insert(name.to_owned(), (value, deadline));
+        true
+    }
+}
+
 /// CNAME targets of ruled names, learned from answers this session.
 ///
 /// A caching resolver keeps each record of a chain for its own TTL. When the
 /// address records expire before the CNAME (`api.example` for five minutes,
 /// its load balancer's addresses for one), the resolver asks for the target
 /// by name, which matches no pattern. The target therefore keeps the exit of
-/// the name that led to it.
+/// the name that led to it, for as long as that CNAME may be cached.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Aliases {
-    names: BTreeMap<String, DomainExit>,
+    names: RememberedNames<DomainExit>,
 }
 
 impl Aliases {
-    pub fn len(&self) -> usize {
-        self.names.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
     /// `name` must be normalized.
     pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
-        self.names.get(name).copied()
+        self.names.get(name)
     }
 
-    /// Ties `names` to `exit`. A name both exits lead to uses the tunnel, so
-    /// it can never fall back to direct. Returns `false` when a new name did
-    /// not fit within `MAX_ALIASES`.
-    pub fn record(&mut self, exit: DomainExit, names: &[String]) -> bool {
+    /// Ties `names` to `exit` until at least `deadline`. A name both exits
+    /// lead to uses the tunnel, so it can never fall back to direct. When the
+    /// table is full, tunnel names also take the room of direct ones. Returns
+    /// `false` when a name did not fit.
+    pub fn record(
+        &mut self,
+        exit: DomainExit,
+        names: &[String],
+        deadline: Instant,
+        now: Instant,
+    ) -> bool {
         let mut complete = true;
         for name in names {
-            if let Some(known) = self.names.get_mut(name) {
-                if exit == DomainExit::Tunnel {
-                    *known = exit;
-                }
-            } else if self.names.len() < MAX_ALIASES {
-                self.names.insert(name.clone(), exit);
-            } else {
-                complete = false;
-            }
+            let exit = match self.exit_for(name) {
+                Some(DomainExit::Tunnel) => DomainExit::Tunnel,
+                _ => exit,
+            };
+            complete &= self.names.insert_over(name, exit, deadline, now, |known| {
+                exit == DomainExit::Tunnel && known == DomainExit::Direct
+            });
         }
         complete
     }
@@ -990,24 +1105,72 @@ mod tests {
     #[test]
     fn cname_targets_keep_the_exit_of_the_name_that_led_to_them() {
         let names = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(60);
         let mut aliases = Aliases::default();
-        assert!(aliases.record(DomainExit::Direct, &names(&["lb.example.net", "edge.test"])));
+        let mut record = |exit, values: &[&str]| aliases.record(exit, &names(values), soon, now);
+        assert!(record(DomainExit::Direct, &["lb.example.net", "edge.test"]));
+        // A target both exits lead to uses the tunnel and stays there.
+        assert!(record(DomainExit::Tunnel, &["edge.test"]));
+        assert!(record(DomainExit::Direct, &["edge.test"]));
         assert_eq!(aliases.exit_for("lb.example.net"), Some(DomainExit::Direct));
         assert_eq!(aliases.exit_for("other.example.net"), None);
-        // A target both exits lead to uses the tunnel and stays there.
-        assert!(aliases.record(DomainExit::Tunnel, &names(&["edge.test"])));
-        assert!(aliases.record(DomainExit::Direct, &names(&["edge.test"])));
         assert_eq!(aliases.exit_for("edge.test"), Some(DomainExit::Tunnel));
-        assert_eq!(aliases.len(), 2);
+    }
 
-        let many = (0..MAX_ALIASES)
-            .map(|index| format!("host{index}.example"))
-            .collect::<Vec<_>>();
-        assert!(!aliases.record(DomainExit::Direct, &many));
-        assert_eq!(aliases.len(), MAX_ALIASES);
-        // Known names still record once the table is full.
-        assert!(aliases.record(DomainExit::Tunnel, &names(&["lb.example.net"])));
-        assert_eq!(aliases.exit_for("lb.example.net"), Some(DomainExit::Tunnel));
+    #[test]
+    fn a_full_table_of_cname_targets_gives_up_expired_and_direct_ones_only() {
+        let name = |text: &str| vec![text.to_string()];
+        let now = Instant::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let mut aliases = Aliases::default();
+        assert!(aliases.record(DomainExit::Direct, &name("direct.test"), later(900), now));
+        for index in 1..MAX_ALIASES as u64 {
+            let host = name(&format!("host{index}.example"));
+            assert!(aliases.record(DomainExit::Tunnel, &host, later(index), now));
+        }
+        // Nobody's time is over: a direct target finds no room, a tunnel one
+        // takes a direct one's.
+        assert!(!aliases.record(DomainExit::Direct, &name("late.test"), later(9), now));
+        assert!(aliases.record(DomainExit::Tunnel, &name("new.test"), later(5000), now));
+        assert_eq!(aliases.exit_for("direct.test"), None);
+        // Only tunnel targets still in use are left: none of them gives way,
+        // and known ones still record.
+        assert!(!aliases.record(DomainExit::Tunnel, &name("late.test"), later(9), now));
+        assert!(aliases.record(DomainExit::Tunnel, &name("host1.example"), later(50), now));
+        assert_eq!(aliases.exit_for("host2.example"), Some(DomainExit::Tunnel));
+        // Past its time the oldest does; one renewed meanwhile stays.
+        assert!(aliases.record(DomainExit::Tunnel, &name("late.test"), later(90), later(3)));
+        assert_eq!(aliases.exit_for("host2.example"), None);
+        for kept in ["host1.example", "host3.example", "late.test", "new.test"] {
+            assert_eq!(aliases.exit_for(kept), Some(DomainExit::Tunnel), "{kept}");
+        }
+        assert_eq!(aliases.names.names.len(), MAX_ALIASES);
+    }
+
+    #[test]
+    fn a_tunnel_names_address_is_claimed_against_direct_rules() {
+        let address = |index: u32| IpAddr::V4((0x0b00_0000 + index).into());
+        let now = Instant::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let mut learned = Learned::default();
+        for index in 0..MAX_CLAIMED as u32 {
+            learned.claim(address(index), later(10 + u64::from(index)), now);
+        }
+        // Claims take no route, and outlast their time while there is room.
+        assert!(learned.is_empty());
+        assert!(learned.is_claimed(address(0), later(100_000)));
+        let (extra, other) = (ip("203.0.113.5"), ip("203.0.113.6"));
+        assert!(!learned.is_claimed(extra, now));
+        // Without room for a claim nothing new goes direct for its time.
+        learned.claim(extra, later(8), now);
+        assert!(learned.is_claimed(extra, now) && learned.is_claimed(other, later(7)));
+        assert!(!learned.is_claimed(other, later(8)));
+        // An expired one gives way.
+        learned.claim(extra, later(90), later(10));
+        assert!(learned.is_claimed(extra, later(10)));
+        assert!(!learned.is_claimed(address(0), later(10)));
+        assert!(learned.is_claimed(address(1), later(10)));
     }
 
     #[test]
@@ -1770,10 +1933,22 @@ mod tests {
             map.place(DomainExit::Direct, ip("198.51.100.5"), &full, &dual),
             Placement::Direct
         );
+        // Nor one of the tunnel's own networks, public or not.
+        let public = Carriable::new(&["198.51.100.2/29".parse().unwrap()], None);
+        for (address, placement) in [
+            ("198.51.100.5", Placement::Unchanged),
+            ("198.51.100.9", Placement::Direct),
+        ] {
+            assert_eq!(
+                map.place(DomainExit::Direct, ip(address), &full, &public),
+                placement,
+                "{address}"
+            );
+        }
     }
 
     #[test]
-    fn learned_addresses_keep_their_first_placement_and_are_bounded() {
+    fn learned_addresses_keep_their_placement_and_are_bounded() {
         let mut learned = Learned::default();
         let address = ip("203.0.113.5");
         assert_eq!(learned.admit(Placement::Tunnel, address), Admission::New);

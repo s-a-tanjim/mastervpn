@@ -187,6 +187,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 | Learned addresses per session | 4096 |
 | New addresses per answer | 64 |
 | Remembered CNAME targets | 1024 |
+| Remembered addresses of tunnel names | 4096 |
 | Names pre-resolved at connect | 256 |
 | Direct-rule expiry | TTL + 15 min |
 | Tunnel-rule expiry, when the session's addresses are full | TTL + 15 min |
@@ -194,9 +195,9 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 - The forwarder listens on `127.77.x.y:53` and accepts only loopback sources from `lo` or the tunnel device. Upstream: 2 s per server, next one after 400 ms. Status counts a server as failed for each query it refused or left unanswered for its 2 s; one given up because another answered first is not counted.
 - Tunnel rules: host routes plus `domain_tunnel4/6`; an address the tunnel cannot carry is removed from the answer. Direct rules: `throw` routes plus `domain_direct4/6`, still subject to the DNS-port drops.
-- Precedence: hand-wired and local networks, then the longest name, then "everything else". A learned address keeps its first placement.
+- Precedence: hand-wired and local networks, then the longest name, then "everything else". A learned address keeps its placement, except that a tunnel-ruled name takes one back from Direct.
 - WireGuard `DNS =` search domains place every address; OpenVPN-pushed ones only local addresses.
-- The journal stores the rules, not learned addresses. CDN-shared addresses follow their first placement.
+- The journal stores the rules, not learned addresses. An address that names on both exits share uses the tunnel.
 
 ### Split DNS
 

@@ -130,6 +130,17 @@ impl Answer {
     pub fn ttl(&self, record: usize) -> Option<u32> {
         self.records.get(record).map(|record| record.ttl)
     }
+
+    /// The longest TTL, in seconds, of the CNAME records that led to
+    /// `aliases`: how long a cache may ask for one of them by name.
+    pub fn alias_ttl(&self) -> u32 {
+        self.records
+            .iter()
+            .filter(|record| record.kind == TYPE_CNAME && record.in_chain)
+            .map(|record| record.ttl)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
