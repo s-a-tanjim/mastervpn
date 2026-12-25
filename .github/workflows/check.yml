@@ -100,6 +100,17 @@ jobs:
         working-directory: apps/desktop
         run: |
           ../../scripts/android/build.sh --debug --apk --target aarch64
+          library=../../target/aarch64-linux-android/debug/libmastervpn_desktop.so
+          tools=$(echo "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+          exports=$("$tools/llvm-nm" --dynamic --defined-only --format=just-symbols "$library")
+          needed=$("$tools/llvm-readelf" --dynamic "$library" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          # Nothing of the engine's, for other libraries of the process to meet
+          # or to replace, and nothing that would have to ship beside it.
+          [[ -n $exports && -n $needed ]]
+          if grep -vE '^(Java_|JNI_)' <<< "$exports" || grep -vxE 'lib(android|dl|log|m|c)\.so' <<< "$needed"; then
+            echo "::error::The app's library exports or needs more than it should."
+            exit 1
+          fi
           cd src-tauri/gen/android
           ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
       - name: Free the disk space of the Android build
