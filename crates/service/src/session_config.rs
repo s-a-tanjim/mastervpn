@@ -14,8 +14,9 @@ use crate::{
     other_vpns::OtherVpns,
 };
 use ipnet::IpNet;
+#[cfg(mobile)]
+use mastervpn_core::app_rules::PackageRules;
 use mastervpn_core::{
-    app_rules::PackageRules,
     config::parse_profile,
     connection::model::FailureCode,
     domain::{Carriable, DomainRules},
@@ -115,6 +116,7 @@ pub struct Session {
     /// Other VPN software to keep reachable.
     pub(crate) other_vpns: Arc<OtherVpns>,
     /// Apps with their own exit, on Android.
+    #[cfg(mobile)]
     pub(crate) packages: Option<PackageRules>,
 }
 
@@ -235,10 +237,12 @@ impl Session {
             local: local.to_vec(),
             domains,
             other_vpns: Arc::default(),
+            #[cfg(mobile)]
             packages: None,
         })
     }
 
+    #[cfg(mobile)]
     pub(crate) fn with_packages(mut self, rules: Option<PackageRules>) -> Self {
         self.packages = rules;
         self
