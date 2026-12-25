@@ -160,6 +160,11 @@ jobs:
         env:
           XCODE_XCCONFIG_FILE: ${{ github.workspace }}/native/ios/unsigned.xcconfig
         run: npx tauri ios build --debug --target aarch64-sim --features openvpn-native --ci
+      # The Rust cache takes all of target/ and restores only a part of what is
+      # not cargo's.
+      - name: Keep the iOS engine out of the Rust cache
+        if: runner.os == 'macOS'
+        run: rm -rf target/openvpn-mobile
       - name: Check offline dependency inventories
         if: runner.os == 'Linux'
         run: |

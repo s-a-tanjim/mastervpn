@@ -65,16 +65,24 @@ ios*)
   ;;
 esac
 
-# Only the pinned commit, without the history. A repository of its own: git
-# would take a directory without one for a part of this checkout.
+# Whether $vcpkg is a checkout at the pinned commit. Its repository is named, as
+# git would otherwise answer for the one around a directory without any.
+at_pin() {
+  [[ -e $vcpkg/.git && $(git --git-dir="$vcpkg/.git" rev-parse --verify --quiet HEAD) == "$vcpkg_commit" ]]
+}
+
 vcpkg=${VCPKG_ROOT:-$work/vcpkg}
-if [[ -z ${VCPKG_ROOT:-} && ! -e $vcpkg/.git ]]; then
+if [[ -z ${VCPKG_ROOT:-} ]] &&
+  ! { at_pin && git --git-dir="$vcpkg/.git" --work-tree="$vcpkg" diff --quiet HEAD; }; then
+  # This script's own, so one that is missing, old or damaged (a cache of
+  # target/ may keep a part) is made again: the pinned commit, without the
+  # history. The packages come back from the binary cache.
   rm -rf "$vcpkg"
   git init --quiet "$vcpkg"
   git -C "$vcpkg" fetch --quiet --depth 1 https://github.com/microsoft/vcpkg.git "$vcpkg_commit"
   git -C "$vcpkg" checkout --quiet --detach FETCH_HEAD
 fi
-if [[ ! -e $vcpkg/.git || $(git -C "$vcpkg" rev-parse HEAD) != "$vcpkg_commit" ]]; then
+if ! at_pin; then
   echo "$vcpkg is not a vcpkg checkout at the pinned $vcpkg_commit." >&2
   exit 1
 fi
