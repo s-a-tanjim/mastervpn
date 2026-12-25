@@ -375,6 +375,52 @@ async fn other_names_ask_the_network_through_a_protected_socket() {
     assert_eq!(receive(&server.network).await, allowed);
 }
 
+/// In a split tunnel a direct name's address needs no route, unless a tunnel
+/// name has it too.
+#[tokio::test]
+async fn a_direct_name_of_a_split_tunnel_keeps_its_real_address() {
+    let host = android();
+    let dns = network_dns(&host).await;
+    let names = Some(DomainSelection {
+        tunnel: vec!["example.com".into()],
+        direct: vec!["video.test".into()],
+        fixed: vec![SPLIT[0].into()],
+    });
+    let (server, _controller) = connected_to(&host, Some(SPLIT), names, split()).await;
+    let apps = host.apps();
+    let ask_direct = async || {
+        let question = lookup(at(APP), "video.test", TYPE_A);
+        apps.send(&question).await.unwrap();
+        answer_once(&dns, &[REAL]).await;
+        answered(&apps, at(APP), "video.test", TYPE_A).await
+    };
+    assert_eq!(ask_direct().await, (0, vec![ip(REAL)]));
+    let told = a_tunnel_name_works(&apps, &server.network, "10.8.0.2", VPN_DNS).await;
+    assert_eq!(ask_direct().await, (0, vec![told]));
+}
+
+#[test]
+fn an_address_of_the_range_from_the_server_is_refused() {
+    let assigned = |address: &str| TunnelSettings {
+        addresses: networks(&[address]),
+        routes: Vec::new(),
+        blocked: Vec::new(),
+        dns_servers: Vec::new(),
+        search_domains: Vec::new(),
+        mtu: 1420,
+        apps: None,
+    };
+    let refused = Err(FailureCode::UnsupportedConfiguration);
+    let dns = [ip(NETWORK_DNS)];
+    assert_eq!(require_apart(&assigned("198.51.100.7/32"), &dns), Ok(()));
+    assert_eq!(require_apart(&assigned("198.19.0.7/32"), &dns), refused);
+    let inside = [ip("198.18.0.53")];
+    assert_eq!(
+        require_apart(&assigned("198.51.100.7/32"), &inside),
+        refused
+    );
+}
+
 #[tokio::test]
 async fn a_new_network_brings_its_own_dns_servers() {
     let host = android();
