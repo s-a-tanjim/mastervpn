@@ -15,6 +15,7 @@ use crate::{
 };
 use ipnet::IpNet;
 use mastervpn_core::{
+    app_rules::PackageRules,
     config::parse_profile,
     connection::model::FailureCode,
     domain::{Carriable, DomainRules},
@@ -87,7 +88,8 @@ pub(crate) fn refuse_unsupported(
         Some(ControllerFeature::WebSignIn) => {
             Err("Web sign-in is not supported by this controller yet.".into())
         }
-        // Refused before a request is parsed (`request_app_rules`).
+        // Decided before a profile is parsed (`request_app_rules`, and `apps`
+        // of the phones' controller).
         Some(ControllerFeature::AppRules) => {
             Err("Apps cannot have their own exit on this platform.".into())
         }
@@ -112,6 +114,8 @@ pub struct Session {
     pub(crate) domains: Option<Arc<DomainState>>,
     /// Other VPN software to keep reachable.
     pub(crate) other_vpns: Arc<OtherVpns>,
+    /// Apps with their own exit, on Android.
+    pub(crate) packages: Option<PackageRules>,
 }
 
 impl Session {
@@ -231,7 +235,13 @@ impl Session {
             local: local.to_vec(),
             domains,
             other_vpns: Arc::default(),
+            packages: None,
         })
+    }
+
+    pub(crate) fn with_packages(mut self, rules: Option<PackageRules>) -> Self {
+        self.packages = rules;
+        self
     }
 
     /// The other VPNs to keep reachable. Their names need the forwarder.

@@ -397,6 +397,10 @@ export type WireGuardConnectInput = {
    */
   appRules: AppMode | null;
   /**
+   * The apps set apart, where the system goes by their packages (Android).
+   */
+  apps?: Array<string>;
+  /**
    * Only with `destinations` from the same routing map.
    */
   domains: DomainRulesInput | null;
@@ -1043,6 +1047,7 @@ export type FailureCode =
   | "otherVpnInternet"
   | "otherVpnChanged"
   | "otherVpnTooWide"
+  | "appsMissing"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";

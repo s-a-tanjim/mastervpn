@@ -89,6 +89,7 @@ const failures: Record<FailureCode, string> = {
   otherVpnChanged: "The other VPN changed. Connect again.",
   otherVpnTooWide:
     "The other VPN is too wide to stay reachable. Connect again to block it.",
+  appsMissing: "None of the chosen apps is installed.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",
@@ -128,10 +129,13 @@ export function supportedFeatures(
   status: RuntimeStatus | null,
 ): ControllerFeature[] {
   if (status?.controllerReachable) return status.supportedFeatures;
-  // Only Linux can tell apps apart.
+  // Only Linux and Android can tell apps apart.
   return ALL_FEATURES.filter(
     (feature) =>
-      feature !== "appRules" || !status || status.platform === "linux",
+      feature !== "appRules" ||
+      !status ||
+      status.platform === "linux" ||
+      status.platform === "android",
   );
 }
 

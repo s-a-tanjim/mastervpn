@@ -798,6 +798,7 @@ impl Controller {
                     allow_lan,
                     other_vpns,
                     app_rules,
+                    apps,
                     domains,
                     dns,
                 } => {
@@ -805,6 +806,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if allow_lan {
@@ -1544,6 +1548,7 @@ mod tests {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 domains: None,
             },
             Command::Disconnect {

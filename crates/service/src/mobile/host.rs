@@ -1,7 +1,11 @@
 //! What the phone's system does for the controller.
 use crate::{session_config::Session, userspace_wireguard::DEFAULT_MTU};
 use ipnet::IpNet;
-use mastervpn_core::connection::model::FailureCode;
+use mastervpn_core::{
+    app_rules::{AppMode, PackageRules},
+    connection::model::FailureCode,
+    policy::everything_but,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     net::IpAddr,
@@ -22,6 +26,10 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// Whether the user lets this app run a VPN now. It only looks: asking the
     /// user is the app's, before it sends Connect.
     fn permitted(&self) -> bool;
+
+    /// Whether the system can leave chosen apps out of the VPN, or the VPN to
+    /// them alone ([`TunnelSettings::apps`]). iOS can only on managed devices.
+    fn sets_apps_apart(&self) -> bool;
 
     /// Whether the TUN gets IPv6 for these settings, which takes an MTU of
     /// [`IPV6_MINIMUM_MTU`]. Android refuses a family it carries nothing of by
@@ -62,11 +70,16 @@ pub struct TunnelSettings {
     pub routes: Vec<IpNet>,
     /// Networks that must enter the TUN too, where the controller drops their
     /// packets: outside it they would leave around the tunnel. They may belong
-    /// to a family the tunnel has no address of.
+    /// to a family the tunnel has no address of. A route inside one of them is
+    /// still carried.
     pub blocked: Vec<IpNet>,
     pub dns_servers: Vec<IpAddr>,
     pub search_domains: Vec<String>,
     pub mtu: u16,
+    /// The apps that alone get all this, or that get none of it. Without any
+    /// it is for the whole phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<PackageRules>,
 }
 
 impl TunnelSettings {
@@ -83,13 +96,24 @@ impl TunnelSettings {
     }
 
     pub(super) fn of(session: &Session) -> Self {
+        let routes = session.routes.destinations();
+        let blocked = match &session.packages {
+            // Such an app uses the tunnel and nothing else, so what the profile
+            // does not carry is not left to it either.
+            Some(apps) if apps.mode == AppMode::TunnelOnly => everything_but(&session.local)
+                .into_iter()
+                .filter(|network| !routes.iter().any(|route| route.contains(network)))
+                .collect(),
+            _ => session.routes.blocked().to_vec(),
+        };
         Self {
             addresses: session.wireguard.addresses().to_vec(),
-            routes: session.routes.destinations().to_vec(),
-            blocked: session.routes.blocked().to_vec(),
+            routes: routes.to_vec(),
+            blocked,
             dns_servers: session.dns.clone(),
             search_domains: session.wireguard.dns_search_domains().to_vec(),
             mtu: session.wireguard.mtu().unwrap_or(DEFAULT_MTU),
+            apps: session.packages.clone(),
         }
     }
 }
@@ -116,6 +140,10 @@ pub enum TunDescriptor {
 pub enum HostFailure {
     #[error("the system does not let this app run a VPN")]
     NotPermitted,
+    /// Of the apps that alone would use the VPN. The system would take an
+    /// empty list for every app.
+    #[error("none of the chosen apps is installed")]
+    AppsMissing,
     /// The system's own words, for the log.
     #[error("{0}")]
     System(String),

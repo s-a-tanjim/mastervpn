@@ -77,6 +77,11 @@ pub enum Command {
         /// apps, and where they run, is the controller's to find out.
         #[serde(default)]
         app_rules: Option<AppMode>,
+        /// The packages `app_rules` is about, for the controller inside the
+        /// Android app. A desktop's refuses them: it takes no app from a
+        /// caller.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        apps: Vec<String>,
         /// Hostname rules, bound to this request's profile revision.
         #[serde(default)]
         domains: Option<DomainSelection>,

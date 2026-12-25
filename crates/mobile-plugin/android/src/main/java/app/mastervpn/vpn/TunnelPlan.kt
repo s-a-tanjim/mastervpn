@@ -29,6 +29,8 @@ internal data class TunnelSettings(
     val dnsServers: List<String>,
     val searchDomains: List<String>,
     val mtu: Int,
+    /** `null` where the VPN is for every app. */
+    val apps: AppRules? = null,
 ) {
     companion object {
         fun parse(json: String): TunnelSettings {
@@ -41,12 +43,13 @@ internal data class TunnelSettings(
                 dnsServers = texts("dnsServers"),
                 searchDomains = texts("searchDomains"),
                 mtu = settings.getInt("mtu"),
+                apps = settings.optJSONObject("apps")?.let(AppRules::parse),
             )
         }
     }
 }
 
-private fun JSONArray.texts(): List<String> = List(length()) { getString(it) }
+internal fun JSONArray.texts(): List<String> = List(length()) { getString(it) }
 
 /** What `VpnService.Builder` is told, call by call. */
 internal data class TunnelPlan(
@@ -57,6 +60,7 @@ internal data class TunnelPlan(
     val mtu: Int,
     /** Families that keep working outside the VPN: `allowFamily`. */
     val untouched: Set<Family>,
+    val apps: AppRules?,
 )
 
 /**
@@ -86,5 +90,6 @@ internal fun planTunnel(settings: TunnelSettings): TunnelPlan {
         searchDomains = settings.searchDomains,
         mtu = settings.mtu,
         untouched = Family.entries.toSet() - carried - blocked,
+        apps = settings.apps,
     )
 }

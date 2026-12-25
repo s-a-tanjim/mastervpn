@@ -216,10 +216,14 @@ describe("controller features", () => {
     expect(supportedFeatures({ ...unreachable, platform: "linux" })).toEqual(
       ALL_FEATURES,
     );
-    // Only Linux can have it, so elsewhere it is not unknown.
-    expect(
-      supportedFeatures({ ...unreachable, platform: "macos" }),
-    ).not.toContain("appRules");
+    expect(supportedFeatures({ ...unreachable, platform: "android" })).toEqual(
+      ALL_FEATURES,
+    );
+    // The others cannot have it, so there it is not unknown.
+    for (const platform of ["macos", "windows", "ios"])
+      expect(supportedFeatures({ ...unreachable, platform })).not.toContain(
+        "appRules",
+      );
     const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
     expect(supportedFeatures(reachable)).toEqual([]);
   });

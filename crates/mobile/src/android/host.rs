@@ -1,12 +1,13 @@
 //! `VpnService` as the controller's [`TunnelHost`].
-use super::bridge::{self, BridgeError};
+use super::bridge;
 use mastervpn_service::mobile::{
     HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
-/// `NativeBridge.NOT_PERMITTED`.
+/// `NOT_PERMITTED` and `APPS_MISSING` of `NativeBridge`.
 const NOT_PERMITTED: RawFd = -1;
+const APPS_MISSING: RawFd = -2;
 
 /// Calls the Kotlin service. Where a call has no way to fail, a failed one
 /// gives the answer that claims least.
@@ -16,6 +17,10 @@ impl TunnelHost for AndroidHost {
     fn permitted(&self) -> bool {
         bridge::call(|env, class| env.call_static_method(class, "permitted", "()Z", &[])?.z())
             .unwrap_or(false)
+    }
+
+    fn sets_apps_apart(&self) -> bool {
+        true
     }
 
     /// As `planTunnel` in `TunnelPlan.kt` decides.
@@ -38,6 +43,7 @@ impl TunnelHost for AndroidHost {
         .map_err(system)?;
         match descriptor {
             NOT_PERMITTED => Err(HostFailure::NotPermitted),
+            APPS_MISSING => Err(HostFailure::AppsMissing),
             ..0 => Err(HostFailure::System("Android gave no TUN".into())),
             descriptor => Ok(Tun {
                 // SAFETY: Kotlin detached it from its ParcelFileDescriptor, so
@@ -57,11 +63,11 @@ impl TunnelHost for AndroidHost {
     }
 
     fn applied(&self) -> Option<TunnelSettings> {
-        serde_json::from_str(&text("applied").ok().flatten()?).ok()
+        serde_json::from_str(&bridge::text_of("applied").ok().flatten()?).ok()
     }
 
     fn underlying(&self) -> Underlying {
-        text("underlying")
+        bridge::text_of("underlying")
             .ok()
             .flatten()
             .and_then(|networks| serde_json::from_str(&networks).ok())
@@ -77,14 +83,4 @@ impl TunnelHost for AndroidHost {
 
 fn system(error: impl std::fmt::Display) -> HostFailure {
     HostFailure::System(error.to_string())
-}
-
-/// What a Kotlin method without arguments says, `None` for null.
-fn text(method: &str) -> Result<Option<String>, BridgeError> {
-    bridge::call(|env, class| {
-        let text = env
-            .call_static_method(class, method, "()Ljava/lang/String;", &[])?
-            .l()?;
-        bridge::text(env, text)
-    })
 }

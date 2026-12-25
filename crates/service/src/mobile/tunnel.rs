@@ -150,7 +150,12 @@ impl PhoneTunnel {
             })
             .map_err(|error| {
                 crate::log_error!("tunnel", "The VPN could not be established: {error}.");
-                FailureCode::ProtectionLost
+                match error {
+                    HostFailure::AppsMissing => FailureCode::AppsMissing,
+                    HostFailure::NotPermitted | HostFailure::System(_) => {
+                        FailureCode::ProtectionLost
+                    }
+                }
             })?;
         self.armed = Some(Armed {
             session,

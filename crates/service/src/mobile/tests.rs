@@ -13,12 +13,13 @@ use gotatun::{
 };
 use ipnet::IpNet;
 use mastervpn_core::{
+    app_rules::PackageRules,
     connection::model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState},
     model::{DnsChoice, Protocol},
 };
 use mastervpn_ipc::{
-    AppMode, Command, ControllerStatus, DomainSelection, ErrorCode, HostNetworkRequest,
-    PROTOCOL_VERSION, Reply, Request, Response,
+    AppMode, Command, ControllerFeature, ControllerStatus, DomainSelection, ErrorCode,
+    HostNetworkRequest, PROTOCOL_VERSION, Reply, Request, Response,
 };
 use std::{
     net::{IpAddr, UdpSocket},
@@ -45,6 +46,10 @@ struct System {
     refuses: bool,
     /// Blocking IPv6 takes an address of it, as on iOS.
     blocks_ipv6_itself: bool,
+    /// Apps can have their own exit, as on Android.
+    sets_apps_apart: bool,
+    /// None of the apps that alone would use the VPN is installed.
+    apps_missing: bool,
     applied: Option<TunnelSettings>,
     established: Vec<TunnelSettings>,
     /// The apps' end of the last TUN.
@@ -68,6 +73,8 @@ impl FakeHost {
             keeps_vpn: false,
             refuses: false,
             blocks_ipv6_itself: true,
+            sets_apps_apart: false,
+            apps_missing: false,
             applied: None,
             established: Vec::new(),
             apps: None,
@@ -98,12 +105,18 @@ impl TunnelHost for FakeHost {
     fn permitted(&self) -> bool {
         self.system().permitted
     }
+    fn sets_apps_apart(&self) -> bool {
+        self.system().sets_apps_apart
+    }
     fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
         settings.carries_ipv6() || (settings.blocks_ipv6() && !self.system().blocks_ipv6_itself)
     }
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
         if self.system().refuses {
             return Err(HostFailure::System("refused".into()));
+        }
+        if self.system().apps_missing {
+            return Err(HostFailure::AppsMissing);
         }
         let (apps, controller) = std::os::unix::net::UnixDatagram::pair().unwrap();
         apps.set_nonblocking(true).unwrap();
@@ -174,6 +187,7 @@ fn connect(source: String, destinations: Option<&[&str]>, allow_lan: bool) -> Co
         allow_lan,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         domains: None,
         dns: None,
     }
@@ -666,7 +680,7 @@ async fn a_vpn_the_system_keeps_is_not_reported_off() {
 fn settings(source: String, destinations: Option<&[&str]>, local: &[&str]) -> TunnelSettings {
     let destinations = destinations.map(|all| all.iter().map(|one| (*one).into()).collect());
     let session = Session::parse_supported(
-        FEATURES,
+        &[],
         source.into(),
         false,
         destinations,
@@ -687,6 +701,7 @@ fn a_session_becomes_exactly_these_settings() {
         dns_servers: vec!["10.8.0.1".parse().unwrap()],
         search_domains: vec!["corp.example".into()],
         mtu: 1420,
+        apps: None,
     };
     assert_eq!(settings(profile(BOTH_FAMILIES, 51820), None, &[]), full);
 
@@ -781,6 +796,159 @@ async fn local_networks_come_from_the_host() {
         host.system().established[0].routes,
         networks(&["10.8.0.1/32", "192.168.6.0/24"])
     );
+}
+
+const BROWSER: &str = "org.example.browser";
+const MAPS: &str = "org.example.maps";
+
+/// Android, with `apps` set apart from everything else.
+fn connect_apart(source: String, mode: AppMode, apps: &[&str], lan: bool) -> Command {
+    let mut command = connect(source, None, lan);
+    if let Command::Connect {
+        app_rules,
+        apps: sent,
+        ..
+    } = &mut command
+    {
+        *app_rules = Some(mode);
+        *sent = apps.iter().map(|app| (*app).into()).collect();
+    }
+    command
+}
+
+fn android() -> Arc<FakeHost> {
+    let host = FakeHost::new();
+    host.system().sets_apps_apart = true;
+    host
+}
+
+#[tokio::test]
+async fn chosen_apps_go_to_the_system_with_the_rest_of_the_settings() {
+    for mode in [AppMode::Direct, AppMode::TunnelOnly] {
+        let host = android();
+        let server = Server::start().await;
+        let controller = controller(&host);
+        let source = profile(BOTH_FAMILIES, server.port().await);
+        let whole = settings(source.clone(), None, &[]);
+        let status = ask(
+            &controller,
+            connect_apart(source, mode, &[MAPS, BROWSER], false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.supported_features, [ControllerFeature::AppRules]);
+        wait_for(&controller, connected).await;
+        let status = ask(&controller, Command::Status {}).await.unwrap();
+        let rules = status.app_rules.unwrap();
+        assert!(rules.mode == mode && rules.attached);
+        // A full tunnel leaves nothing to block for either kind.
+        let apps = PackageRules::new(mode, vec![BROWSER.into(), MAPS.into()]);
+        assert!(apps.is_some());
+        assert_eq!(
+            host.system().established,
+            [TunnelSettings { apps, ..whole }]
+        );
+
+        disconnect(&controller).await;
+        wait_for(&controller, idle).await;
+        let status = ask(&controller, Command::Status {}).await.unwrap();
+        assert!(status.app_rules.is_none());
+    }
+}
+
+/// The host's local networks are cut out of what is blocked too.
+#[tokio::test]
+async fn an_app_that_uses_only_the_tunnel_is_kept_from_what_that_does_not_carry() {
+    let split = |port| {
+        profile("10.8.0.2/32", port)
+            .replace("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 10.0.0.0/8")
+    };
+    for (mode, allow_lan) in [
+        (AppMode::Direct, false),
+        (AppMode::TunnelOnly, false),
+        (AppMode::TunnelOnly, true),
+    ] {
+        let host = android();
+        let (_server, port) = silent_server();
+        let controller = controller(&host);
+        ask(
+            &controller,
+            connect_apart(split(port), mode, &[BROWSER], allow_lan),
+        )
+        .await
+        .unwrap();
+        wait_for(&controller, |s| s.protection == ProtectionState::Blocking).await;
+        let settings = host.system().established[0].clone();
+        assert_eq!(settings.routes, networks(&["10.0.0.0/8"]));
+        let blocks = |address: &str| {
+            let address: IpAddr = address.parse().unwrap();
+            settings.blocked.iter().any(|one| one.contains(&address))
+        };
+        if mode == AppMode::Direct {
+            assert!(settings.blocked.is_empty());
+            continue;
+        }
+        assert!(blocks("198.51.100.7") && blocks("192.168.8.1"));
+        // Of a family the tunnel does not carry; Android blocks it itself.
+        assert!(blocks("2001:db8::7") && !settings.carries_ipv6());
+        assert_eq!(blocks("192.168.7.1"), !allow_lan);
+    }
+}
+
+#[tokio::test]
+async fn without_any_of_the_apps_that_alone_use_the_vpn_nothing_is_established() {
+    let host = android();
+    host.system().apps_missing = true;
+    let controller = controller(&host);
+    ask(
+        &controller,
+        connect_apart(
+            profile(BOTH_FAMILIES, 51820),
+            AppMode::TunnelOnly,
+            &[BROWSER],
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    let snapshot = wait_for(&controller, failed).await;
+    assert_failed_cleanly(&snapshot, FailureCode::AppsMissing);
+    let system = host.system();
+    assert!(system.established.is_empty() && system.applied.is_none());
+}
+
+#[tokio::test]
+async fn app_rules_that_cannot_hold_are_refused() {
+    let source = || profile(BOTH_FAMILIES, 51820);
+    let apart = |mode, apps: &[&str]| connect_apart(source(), mode, apps, false);
+    let mut without_mode = apart(AppMode::Direct, &[BROWSER]);
+    if let Command::Connect { app_rules, .. } = &mut without_mode {
+        *app_rules = None;
+    }
+    // Everything else would need these destinations, and has no VPN.
+    let mut with_destinations = apart(AppMode::TunnelOnly, &[BROWSER]);
+    if let Command::Connect { destinations, .. } = &mut with_destinations {
+        *destinations = Some(vec!["198.51.100.0/24".into()]);
+    }
+    let android = android();
+    let ios = FakeHost::new();
+    for (host, command) in [
+        (&ios, apart(AppMode::Direct, &[BROWSER])),
+        (&android, apart(AppMode::Direct, &[])),
+        (&android, apart(AppMode::TunnelOnly, &[])),
+        (&android, apart(AppMode::TunnelOnly, &["not a package"])),
+        (&android, without_mode),
+        (&android, with_destinations),
+    ] {
+        let controller = controller(host);
+        assert_eq!(
+            ask(&controller, command).await.unwrap_err(),
+            ErrorCode::AppRulesUnavailable
+        );
+        assert!(idle(&snapshot(&controller).await));
+    }
+    assert!(android.system().established.is_empty());
+    assert!(ios.system().established.is_empty());
 }
 
 #[tokio::test]
@@ -1006,9 +1174,13 @@ fn the_host_speaks_the_json_that_the_apps_do() {
             value
         );
     };
-    let text = include_str!("../../../../tests/fixtures/mobile/tunnel-settings.json");
-    let settings: TunnelSettings = serde_json::from_str(text).unwrap();
-    same_text(text, serde_json::to_value(settings).unwrap());
+    for text in [
+        include_str!("../../../../tests/fixtures/mobile/tunnel-settings.json"),
+        include_str!("../../../../tests/fixtures/mobile/tunnel-settings-apps.json"),
+    ] {
+        let settings: TunnelSettings = serde_json::from_str(text).unwrap();
+        same_text(text, serde_json::to_value(settings).unwrap());
+    }
     let text = include_str!("../../../../tests/fixtures/mobile/underlying.json");
     let underlying: Underlying = serde_json::from_str(text).unwrap();
     same_text(text, serde_json::to_value(underlying).unwrap());

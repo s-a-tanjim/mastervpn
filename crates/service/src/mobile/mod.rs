@@ -28,10 +28,16 @@ pub use last_session::LastSession;
 use mastervpn_ipc::ControllerFeature;
 
 /// What a connection on a phone may ask for beyond routing, reported in Status
-/// and enforced when a request is read. Everything on the desktop's list needs
-/// a DNS forwarder, a firewall or a system resolver that this controller does
-/// not have.
-const FEATURES: &[ControllerFeature] = &[];
+/// and enforced when a request is read. Everything else on the desktop's list
+/// needs a DNS forwarder, a firewall or a system resolver that this controller
+/// does not have.
+fn features(host: &dyn TunnelHost) -> &'static [ControllerFeature] {
+    if host.sets_apps_apart() {
+        &[ControllerFeature::AppRules]
+    } else {
+        &[]
+    }
+}
 
 #[cfg(test)]
 mod tests;

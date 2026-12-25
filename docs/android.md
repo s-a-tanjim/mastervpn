@@ -8,6 +8,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the TUN that `VpnService` hands over |
 | Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration per session (`TunnelPlan.kt`); see [Address families](#address-families) |
+| Apps with their own exit | The builder's list of allowed or of disallowed apps (`Apps.kt`); see [Apps](#apps) |
 | Guard | The TUN: from `establish` on, the session's networks enter it or go nowhere. It stays open between attempts |
 | WireGuard's own packets | `VpnService.protect` on each UDP socket before its first datagram |
 | Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
@@ -43,6 +44,23 @@ Android blocks an address family that a VPN names nothing of, unless the VPN let
 | names nothing of it | All of it stays outside (`allowFamily`) |
 
 IPv6 through the tunnel needs an MTU of 1280 or more; Connect fails with less.
+
+## Apps
+
+The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part of the session's one declaration. Android gives a VPN to a list of apps or to all but a list:
+
+| Everything else | The chosen apps | Builder |
+| --- | --- | --- |
+| Tunnel | Outside the VPN | `addDisallowedApplication` |
+| Direct | Alone in the VPN, with the profile's own routing; what that does not carry is blocked for them | `addAllowedApplication` |
+
+- With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
+- An app that is not installed is left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
+- MasterVPN is not in the list of apps and never named. With the apps alone in the VPN it is outside, else inside like any other app; its WireGuard sockets are protected either way.
+- The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
+- A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
+- An app's DNS goes where the app goes.
+- "Block connections without VPN" also blocks apps outside the VPN.
 
 ## Build
 
@@ -82,4 +100,4 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Not built
 
-Other protocols (their profiles can be imported and read), split DNS and domain rules, rules per app, auto-connect, connecting from always-on VPN, a release signature.
+Other protocols (their profiles can be imported and read), split DNS and domain rules, auto-connect, connecting from always-on VPN, a release signature.

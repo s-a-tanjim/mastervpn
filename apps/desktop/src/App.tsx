@@ -401,7 +401,7 @@ export function App() {
   };
 
   const routingFor = (profile: ProfileRecord, current = status) =>
-    connectRouting(routingMap, profile, supportedFeatures(current));
+    connectRouting(routingMap, profile, supportedFeatures(current), phone);
 
   const host: AutoConnectHost = {
     busy: (hidden) =>
@@ -673,6 +673,7 @@ export function App() {
       domains: input.domains,
       ...appliedLookups(input.dns, features),
       ...(input.appRules ? { appRules: input.appRules } : {}),
+      ...(input.apps ? { apps: input.apps } : {}),
     };
     setAppliedRouting(applied);
     storeApplied(applied);
@@ -1235,7 +1236,12 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
-          routing={connectRouting(routingMap, wireguard.profile, features)}
+          routing={connectRouting(
+            routingMap,
+            wireguard.profile,
+            features,
+            phone,
+          )}
           dns={dnsFor(wireguard.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1261,7 +1267,7 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
-          routing={connectRouting(routingMap, openVpn.profile, features)}
+          routing={connectRouting(routingMap, openVpn.profile, features, phone)}
           dns={dnsFor(openVpn.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1290,7 +1296,12 @@ export function App() {
       {remoteAccess && (
         <RemoteAccessConnect
           options={remoteAccess}
-          routing={connectRouting(routingMap, remoteAccess.profile, features)}
+          routing={connectRouting(
+            routingMap,
+            remoteAccess.profile,
+            features,
+            phone,
+          )}
           dns={dnsFor(remoteAccess.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={

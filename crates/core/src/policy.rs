@@ -167,6 +167,21 @@ fn subtract(prefix: IpNet, hole: &IpNet) -> Vec<IpNet> {
         .collect()
 }
 
+/// Every address of both families but those of `local`, as whole prefixes.
+pub fn everything_but(local: &[IpNet]) -> Vec<IpNet> {
+    let mut networks: Vec<IpNet> = vec![
+        "0.0.0.0/0".parse().expect("constant network"),
+        "::/0".parse().expect("constant network"),
+    ];
+    for hole in local {
+        networks = networks
+            .into_iter()
+            .flat_map(|prefix| subtract(prefix, hole))
+            .collect();
+    }
+    networks
+}
+
 /// The networks "local network access" leaves off the tunnel, from this
 /// computer's interface addresses (address, prefix length): private IPv4
 /// (RFC 1918) and link-local IPv4, and IPv6 unique-local networks. Public

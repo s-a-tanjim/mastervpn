@@ -17,13 +17,16 @@ import { HostRouting } from "../host-routes";
 import { loadAllowLan } from "../lan-access";
 import type { DnsSettings } from "../dns-settings";
 import { failureLabel } from "../connection";
+import { usePhone } from "../platform";
 import { vpnConflict, type OtherVpn } from "../other-vpns";
 import {
   UNSUPPORTED,
   checkMap,
   connectRouting,
   defaultMap,
+  isAppsAlone,
   lookedUpThroughTunnel,
+  offersMap,
   sameMap,
   sameRouting,
   unsupportedFeature,
@@ -123,6 +126,7 @@ export function Routing({
 }) {
   const [message, setMessage] = useState("");
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const phone = usePhone();
   // checkMap compiles the map once per profile, so it runs only when its
   // inputs change, not on every render.
   const base = useMemo(() => {
@@ -135,15 +139,17 @@ export function Routing({
     ? dns.servers
     : undefined;
   const check = useMemo(
-    () => checkMap(map, profiles, replacements),
-    [map, profiles, replacements],
+    () => checkMap(map, profiles, replacements, phone),
+    [map, profiles, replacements, phone],
   );
   const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
     () =>
-      saved && connected ? connectRouting(saved, connected, features) : null,
-    [saved, connected, features],
+      saved && connected
+        ? connectRouting(saved, connected, features, phone)
+        : null,
+    [saved, connected, features, phone],
   );
   if (!selected)
     return (
@@ -183,9 +189,9 @@ export function Routing({
   // A map applies when a connection starts, so a session from before it was
   // saved (or started with other routing) keeps what it started with.
   const inUse = Boolean(
-    offered?.destinations && live && sameRouting(live, offered),
+    offered && offersMap(offered) && live && sameRouting(live, offered),
   );
-  const unused = Boolean(offered?.destinations) && !inUse;
+  const unused = offersMap(offered) && !inUse;
   const change = (next: RoutingMap) => {
     setMessage("");
     onDraft(next);
@@ -327,6 +333,7 @@ export function Routing({
 
       <Outcome
         map={map}
+        appsAlone={isAppsAlone(map, phone)}
         profiles={profiles}
         selected={selected}
         blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
@@ -386,6 +393,7 @@ function shownIssues(
 
 function Outcome({
   map,
+  appsAlone,
   profiles,
   selected,
   blockAppDns,
@@ -398,6 +406,8 @@ function Outcome({
   onSelect,
 }: {
   map: RoutingMap;
+  /** Only the map's apps use the VPN. */
+  appsAlone: boolean;
   profiles: ProfileRecord[];
   selected: ProfileRecord;
   blockAppDns: boolean;
@@ -416,7 +426,7 @@ function Outcome({
   const compiled = use?.kind === "map" ? use.compiled : null;
   const marked =
     check.issues.some((issue) => issue.blocking && !issue.fit) ||
-    (!several && !compiled?.valid);
+    (!several && !appsAlone && !compiled?.valid);
   // While Connect is refused there is no session to describe.
   const conflict = vpnConflict(
     hostRouting?.host ?? null,
@@ -431,11 +441,13 @@ function Outcome({
     ? null
     : marked
       ? "Fix the marked parts of the map to see what it sends."
-      : !compiled
-        ? `${selected.name} is not on the map. It connects with the profile's own routing.`
-        : !compiled.valid
-          ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
-          : null;
+      : appsAlone
+        ? "Only the apps use the VPN. What the profile does not carry is blocked for them."
+        : !compiled
+          ? `${selected.name} is not on the map. It connects with the profile's own routing.`
+          : !compiled.valid
+            ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
+            : null;
   return (
     <Card
       className="routing-outcome gap-4"
