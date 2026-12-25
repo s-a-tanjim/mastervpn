@@ -104,7 +104,12 @@ jobs:
           ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
       - name: Free the disk space of the Android build
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android target/openvpn-mobile apps/desktop/src-tauri/gen/android
+        # The build leaves a Gradle daemon that still writes to ~/.gradle. What
+        # stays behind only costs space, so it does not fail the job.
+        run: |
+          (cd apps/desktop/src-tauri/gen/android && ./gradlew --stop) || true
+          sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android target/openvpn-mobile apps/desktop/src-tauri/gen/android ||
+            echo "::warning::Not all of the Android build could be removed."
       - run: npm run types:check
       - run: npm test
       # The desktop crate's lib unit-test executable cannot load on Windows
