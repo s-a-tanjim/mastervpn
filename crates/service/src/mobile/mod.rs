@@ -6,7 +6,8 @@
 //! routes, DNS servers and MTU as one declaration ([`TunnelSettings`]) and
 //! answers with a TUN. Establishing it **is** the guard: from then on the
 //! session's destinations enter the TUN or go nowhere, whether or not anything
-//! reads it ([`tunnel`]).
+//! reads it ([`vpn`]). WireGuard ([`tunnel`]) and SSTP ([`sstp`]) run on it, one
+//! at a time.
 //!
 //! The app implements [`TunnelHost`] over its system's VPN API, builds the
 //! controller with [`Controller::in_app`](crate::Controller::in_app) and asks
@@ -16,14 +17,18 @@
 mod controller;
 mod host;
 mod last_session;
+mod pump;
 mod socket;
+mod sstp;
 mod tun;
 mod tunnel;
+mod vpn;
 
 pub(crate) use controller::Phone;
 pub use controller::{answer_without_controller, idle_status};
 pub use host::{HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying};
 pub use last_session::LastSession;
+pub use mastervpn_sstp::tls::{SystemTrust, Trust};
 
 use mastervpn_ipc::ControllerFeature;
 

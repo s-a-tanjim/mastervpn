@@ -230,6 +230,7 @@ async fn connect_using(
                 allow_lan: input.allow_lan,
                 other_vpns: input.other_vpns,
                 app_rules: input.app_rules,
+                apps: input.apps,
                 destinations: routes
                     .destinations()
                     .iter()
@@ -329,6 +330,7 @@ mod tests {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             domains: None,
             dns: None,
             username: "alice".to_owned().into(),

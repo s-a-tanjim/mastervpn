@@ -23,6 +23,15 @@ pub enum Trust {
     /// The SHA-256 of the one certificate accepted, in place of a chain. Its
     /// dates are not looked at: the user chose this very certificate.
     Certificate([u8; 32]),
+    /// The system decides, where it does not hand out its authorities (iOS).
+    System(Arc<dyn SystemTrust>),
+}
+
+/// A system's own check of a server's certificate chain.
+pub trait SystemTrust: std::fmt::Debug + Send + Sync {
+    /// Whether the system's trusted authorities vouch for `chain`, DER with
+    /// the server's own certificate first, as that of the server `name`.
+    fn vouches(&self, chain: &[&[u8]], name: &str) -> bool;
 }
 
 /// The settings for one connection. Nothing is resumed: every connection
@@ -37,13 +46,18 @@ pub fn config(trust: Trust) -> Result<Arc<ClientConfig>, Error> {
                 .build()
                 .map_err(|error| Error::General(error.to_string()))?
         }
-        Trust::Certificate(hash) => Arc::new(Pinned {
-            hash,
+        Trust::Certificate(hash) => Arc::new(Named {
+            accepted: Accepted::Pin(hash),
+            provider: provider.clone(),
+        }),
+        Trust::System(system) => Arc::new(Named {
+            accepted: Accepted::By(system),
             provider: provider.clone(),
         }),
     };
     // `dangerous` is rustls' word for any verifier passed in: one is its own
-    // WebPKI verifier, the other is stricter than a chain.
+    // WebPKI verifier, and the other takes a pin, which is stricter than a
+    // chain, or the system's word for the chain.
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .dangerous()
@@ -59,24 +73,43 @@ pub fn server_name(host: &str) -> Option<ServerName<'static>> {
 }
 
 #[derive(Debug)]
-struct Pinned {
-    hash: [u8; 32],
+enum Accepted {
+    Pin([u8; 32]),
+    By(Arc<dyn SystemTrust>),
+}
+
+/// Checks that an accepted certificate names the server and that the server
+/// holds its key.
+#[derive(Debug)]
+struct Named {
+    accepted: Accepted,
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for Pinned {
+impl ServerCertVerifier for Named {
     fn verify_server_cert(
         &self,
         certificate: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         name: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if certificate_hash(certificate) != self.hash {
+        if let Accepted::Pin(hash) = self.accepted
+            && certificate_hash(certificate) != hash
+        {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         verify_server_name(&ParsedCertificate::try_from(certificate)?, name)?;
+        if let Accepted::By(system) = &self.accepted {
+            let chain: Vec<&[u8]> = std::iter::once(certificate)
+                .chain(intermediates)
+                .map(AsRef::as_ref)
+                .collect();
+            if !system.vouches(&chain, &name.to_str()) {
+                return Err(CertificateError::UnknownIssuer.into());
+            }
+        }
         Ok(ServerCertVerified::assertion())
     }
 

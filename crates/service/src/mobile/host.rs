@@ -4,8 +4,9 @@ use ipnet::IpNet;
 use mastervpn_core::{
     app_rules::{AppMode, PackageRules},
     connection::model::FailureCode,
-    policy::everything_but,
+    policy::{RoutePlan, everything_but},
 };
+use mastervpn_sstp::tls::Trust;
 use serde::{Deserialize, Serialize};
 use std::{
     net::IpAddr,
@@ -55,6 +56,10 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// The networks under the tunnel.
     fn underlying(&self) -> Underlying;
 
+    /// Whom the system trusts to vouch for a server's certificate. Asked for a
+    /// profile that names no authority of its own.
+    fn system_trust(&self) -> Result<Trust, HostFailure>;
+
     /// The session is over and an owned TUN is closed. When this returns, no
     /// route or DNS server of the tunnel is in force, and the app may leave
     /// the foreground. Also called when no TUN was ever established.
@@ -96,25 +101,36 @@ impl TunnelSettings {
     }
 
     pub(super) fn of(session: &Session) -> Self {
-        let routes = session.routes.destinations();
-        let blocked = match &session.packages {
-            // Such an app uses the tunnel and nothing else, so what the profile
-            // does not carry is not left to it either.
-            Some(apps) if apps.mode == AppMode::TunnelOnly => everything_but(&session.local)
-                .into_iter()
-                .filter(|network| !routes.iter().any(|route| route.contains(network)))
-                .collect(),
-            _ => session.routes.blocked().to_vec(),
-        };
         Self {
             addresses: session.wireguard.addresses().to_vec(),
-            routes: routes.to_vec(),
-            blocked,
+            routes: session.routes.destinations().to_vec(),
+            blocked: blocked(&session.routes, session.packages.as_ref(), &session.local),
             dns_servers: session.dns.clone(),
             search_domains: session.wireguard.dns_search_domains().to_vec(),
             mtu: session.wireguard.mtu().unwrap_or(DEFAULT_MTU),
             apps: session.packages.clone(),
         }
+    }
+}
+
+/// The networks that `routes` keeps from leaving around the tunnel, for these
+/// apps.
+pub(super) fn blocked(
+    routes: &RoutePlan,
+    apps: Option<&PackageRules>,
+    local: &[IpNet],
+) -> Vec<IpNet> {
+    match apps {
+        // Such an app uses the tunnel and nothing else, so what the session
+        // does not carry is not left to it either.
+        Some(apps) if apps.mode == AppMode::TunnelOnly => everything_but(local)
+            .into_iter()
+            .filter(|network| {
+                let mut carried = routes.destinations().iter();
+                !carried.any(|route| route.contains(network))
+            })
+            .collect(),
+        _ => routes.blocked().to_vec(),
     }
 }
 

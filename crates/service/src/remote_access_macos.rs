@@ -461,37 +461,6 @@ pub(crate) fn read_report(dir: &Path, verb: &str) -> Result<Option<Report>, ()> 
     Report::parse(&text, verb).map(Some).ok_or(())
 }
 
-/// The DNS servers the session publishes: the request's or the profile's
-/// replacements, else the server's; only those of a family the tunnel
-/// carries. None at all is `DnsMissing`.
-pub(crate) fn dns_servers(
-    replacements: &[IpAddr],
-    assigned: &[IpAddr],
-    carries_v4: bool,
-    carries_v6: bool,
-) -> Result<Vec<IpAddr>, FailureCode> {
-    let chosen = if replacements.is_empty() {
-        assigned
-    } else {
-        replacements
-    };
-    let servers: Vec<IpAddr> = chosen
-        .iter()
-        .copied()
-        .filter(|server| {
-            if server.is_ipv4() {
-                carries_v4
-            } else {
-                carries_v6
-            }
-        })
-        .collect();
-    if servers.is_empty() {
-        return Err(FailureCode::DnsMissing);
-    }
-    Ok(servers)
-}
-
 /// Each interface's addresses in `ifconfig -a` output: (name, address).
 pub(crate) fn interface_addresses(text: &str) -> Vec<(String, IpAddr)> {
     let mut found = Vec::new();
@@ -730,6 +699,7 @@ impl Leftovers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_access::dns_servers;
     use mastervpn_core::policy::RoutePlan;
     use mastervpn_core::{
         model::DnsChoice,
@@ -777,6 +747,7 @@ mod tests {
                 allow_lan: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
+                apps: Vec::new(),
                 destinations: destinations.iter().map(|value| (*value).into()).collect(),
                 domains,
                 dns,

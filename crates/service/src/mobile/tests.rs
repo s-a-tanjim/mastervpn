@@ -29,44 +29,56 @@ use std::{
 };
 use tokio::net::UnixDatagram;
 
-const OWNER: u32 = 1000;
-const PROFILE: &str = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+pub(super) const OWNER: u32 = 1000;
+pub(super) const PROFILE: &str = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
 const OTHER_PROFILE: &str = "0b1a5a0e-3f0c-4c6e-9f0b-6f9d8c1f2a11";
 const CLIENT_KEY: [u8; 32] = [1; 32];
 const SERVER_KEY: [u8; 32] = [2; 32];
 /// Longer than anything here takes but a handshake that never comes.
-const SOON: Duration = Duration::from_secs(20);
+pub(super) const SOON: Duration = Duration::from_secs(20);
 
-struct System {
-    permitted: bool,
-    protects: bool,
+pub(super) struct System {
+    pub(super) permitted: bool,
+    pub(super) protects: bool,
     /// The system goes on reporting the VPN after `release`.
-    keeps_vpn: bool,
+    pub(super) keeps_vpn: bool,
     /// The system refuses the next settings.
-    refuses: bool,
+    pub(super) refuses: bool,
     /// Blocking IPv6 takes an address of it, as on iOS.
-    blocks_ipv6_itself: bool,
+    pub(super) blocks_ipv6_itself: bool,
     /// Apps can have their own exit, as on Android.
-    sets_apps_apart: bool,
+    pub(super) sets_apps_apart: bool,
     /// None of the apps that alone would use the VPN is installed.
-    apps_missing: bool,
-    applied: Option<TunnelSettings>,
-    established: Vec<TunnelSettings>,
+    pub(super) apps_missing: bool,
+    pub(super) applied: Option<TunnelSettings>,
+    pub(super) established: Vec<TunnelSettings>,
     /// The apps' end of the last TUN.
-    apps: Option<std::os::unix::net::UnixDatagram>,
+    pub(super) apps: Option<std::os::unix::net::UnixDatagram>,
     /// The local port of each protected socket.
-    protected: Vec<u16>,
+    pub(super) protected: Vec<u16>,
     /// The server, read at each `protect`, and whether it had got anything.
-    silent_server: Option<UdpSocket>,
-    sent_before_protect: bool,
-    released: u32,
-    underlying: Underlying,
+    pub(super) silent_server: Option<UdpSocket>,
+    pub(super) sent_before_protect: bool,
+    pub(super) released: u32,
+    pub(super) underlying: Underlying,
+    /// The system refuses every settings after this many.
+    pub(super) refuses_after: Option<usize>,
+    /// Refusing settings ends the VPN that was up, as on iOS.
+    pub(super) refusal_ends_vpn: bool,
+    /// The system says that the first settings are in force, whatever it was
+    /// told since.
+    pub(super) reports_first: bool,
+    /// For each protected socket: whether it was connected already, and the
+    /// settings then in force.
+    pub(super) at_protect: Vec<(bool, Option<TunnelSettings>)>,
+    /// The one authority the system trusts.
+    pub(super) authority: Option<Vec<u8>>,
 }
 
-struct FakeHost(Mutex<System>);
+pub(super) struct FakeHost(Mutex<System>);
 
 impl FakeHost {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(System {
             permitted: true,
             protects: true,
@@ -86,15 +98,20 @@ impl FakeHost {
                 addresses: vec!["192.168.7.20/24".parse().unwrap()],
                 online: true,
             },
+            refuses_after: None,
+            refusal_ends_vpn: false,
+            reports_first: false,
+            at_protect: Vec::new(),
+            authority: None,
         })))
     }
 
-    fn system(&self) -> MutexGuard<'_, System> {
+    pub(super) fn system(&self) -> MutexGuard<'_, System> {
         self.0.lock().unwrap()
     }
 
     /// The apps' end of the TUN, for the test to be the apps.
-    fn apps(&self) -> UnixDatagram {
+    pub(super) fn apps(&self) -> UnixDatagram {
         let system = self.system();
         let apps = system.apps.as_ref().unwrap().try_clone().unwrap();
         UnixDatagram::from_std(apps).unwrap()
@@ -112,15 +129,19 @@ impl TunnelHost for FakeHost {
         settings.carries_ipv6() || (settings.blocks_ipv6() && !self.system().blocks_ipv6_itself)
     }
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
-        if self.system().refuses {
+        let mut system = self.system();
+        let refused = system.refuses_after;
+        if system.refuses || refused.is_some_and(|after| system.established.len() >= after) {
+            if system.refusal_ends_vpn {
+                system.applied = None;
+            }
             return Err(HostFailure::System("refused".into()));
         }
-        if self.system().apps_missing {
+        if system.apps_missing {
             return Err(HostFailure::AppsMissing);
         }
         let (apps, controller) = std::os::unix::net::UnixDatagram::pair().unwrap();
         apps.set_nonblocking(true).unwrap();
-        let mut system = self.system();
         system.established.push(settings.clone());
         system.applied = Some(settings.clone());
         system.apps = Some(apps);
@@ -139,15 +160,29 @@ impl TunnelHost for FakeHost {
         }
         // SAFETY: the controller keeps the socket open during this call.
         let socket = unsafe { BorrowedFd::borrow_raw(socket) };
-        let address = socket2::SockRef::from(&socket).local_addr().unwrap();
+        let socket = socket2::SockRef::from(&socket);
+        let address = socket.local_addr().unwrap();
+        let at = (socket.peer_addr().is_ok(), system.applied.clone());
+        system.at_protect.push(at);
         system.protected.push(address.as_socket().unwrap().port());
         system.protects
     }
     fn applied(&self) -> Option<TunnelSettings> {
-        self.system().applied.clone()
+        let system = self.system();
+        if system.reports_first && system.applied.is_some() {
+            return system.established.first().cloned();
+        }
+        system.applied.clone()
     }
     fn underlying(&self) -> Underlying {
         self.system().underlying.clone()
+    }
+    fn system_trust(&self) -> Result<Trust, HostFailure> {
+        self.system()
+            .authority
+            .clone()
+            .map(|authority| Trust::Authorities(vec![authority]))
+            .ok_or_else(|| HostFailure::System("no store".into()))
     }
     fn release(&self) {
         let mut system = self.system();
@@ -166,7 +201,7 @@ fn text(key: &[u8; 32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(key)
 }
 
-fn profile(addresses: &str, port: u16) -> String {
+pub(super) fn profile(addresses: &str, port: u16) -> String {
     format!(
         "[Interface]\nPrivateKey = {}\nAddress = {addresses}\nDNS = 10.8.0.1, corp.example\n\n\
          [Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:{port}\nAllowedIPs = 0.0.0.0/0, ::/0\n",
@@ -177,7 +212,7 @@ fn profile(addresses: &str, port: u16) -> String {
 
 const BOTH_FAMILIES: &str = "10.8.0.2/32, fd00::2/128";
 
-fn connect(source: String, destinations: Option<&[&str]>, allow_lan: bool) -> Command {
+pub(super) fn connect(source: String, destinations: Option<&[&str]>, allow_lan: bool) -> Command {
     Command::Connect {
         profile_id: PROFILE.into(),
         profile_revision: 1,
@@ -237,11 +272,11 @@ impl Server {
     }
 }
 
-fn networks(all: &[&str]) -> Vec<IpNet> {
+pub(super) fn networks(all: &[&str]) -> Vec<IpNet> {
     all.iter().map(|one| one.parse().unwrap()).collect()
 }
 
-fn packet(source: &str, destination: &str, payload: &[u8]) -> Vec<u8> {
+pub(super) fn packet(source: &str, destination: &str, payload: &[u8]) -> Vec<u8> {
     let length = payload.len() as u16;
     match (source.parse().unwrap(), destination.parse().unwrap()) {
         (IpAddr::V4(source), IpAddr::V4(destination)) => {
@@ -264,7 +299,7 @@ fn packet(source: &str, destination: &str, payload: &[u8]) -> Vec<u8> {
     }
 }
 
-async fn receive(socket: &UnixDatagram) -> Vec<u8> {
+pub(super) async fn receive(socket: &UnixDatagram) -> Vec<u8> {
     let mut packet = vec![0; 2048];
     let length = tokio::time::timeout(SOON, socket.recv(&mut packet))
         .await
@@ -274,23 +309,26 @@ async fn receive(socket: &UnixDatagram) -> Vec<u8> {
     packet
 }
 
-fn controller(host: &Arc<FakeHost>) -> Controller {
+pub(super) fn controller(host: &Arc<FakeHost>) -> Controller {
     Controller::in_app_of(host.clone(), OWNER).unwrap()
 }
 
-async fn ask(controller: &Controller, command: Command) -> Result<ControllerStatus, ErrorCode> {
+pub(super) async fn ask(
+    controller: &Controller,
+    command: Command,
+) -> Result<ControllerStatus, ErrorCode> {
     let reply = controller.handle_in_app(command).await?;
     Ok(reply.into_status().expect("a status"))
 }
 
-async fn snapshot(controller: &Controller) -> ConnectionSnapshot {
+pub(super) async fn snapshot(controller: &Controller) -> ConnectionSnapshot {
     ask(controller, Command::Status {})
         .await
         .unwrap()
         .connection
 }
 
-async fn wait_for(
+pub(super) async fn wait_for(
     controller: &Controller,
     wanted: impl Fn(&ConnectionSnapshot) -> bool,
 ) -> ConnectionSnapshot {
@@ -309,17 +347,17 @@ async fn wait_for(
     }
 }
 
-fn connected(snapshot: &ConnectionSnapshot) -> bool {
+pub(super) fn connected(snapshot: &ConnectionSnapshot) -> bool {
     snapshot.phase == ConnectionPhase::Connected
 }
 
-fn idle(snapshot: &ConnectionSnapshot) -> bool {
+pub(super) fn idle(snapshot: &ConnectionSnapshot) -> bool {
     snapshot.session.is_none()
         && snapshot.phase == ConnectionPhase::Disconnected
         && snapshot.protection == ProtectionState::Off
 }
 
-async fn disconnect(controller: &Controller) {
+pub(super) async fn disconnect(controller: &Controller) {
     let session_id = snapshot(controller).await.session.unwrap().id;
     ask(controller, Command::Disconnect { session_id })
         .await
@@ -546,19 +584,19 @@ async fn without_permission_no_vpn_is_established() {
 
 /// An attempt that ended before anything was in force: the user reads why, and
 /// has nothing to restore.
-fn assert_failed_cleanly(failed: &ConnectionSnapshot, reason: FailureCode) {
+pub(super) fn assert_failed_cleanly(failed: &ConnectionSnapshot, reason: FailureCode) {
     assert_eq!(failed.phase, ConnectionPhase::Failed);
     assert_eq!(failed.failure, Some(reason));
     assert_eq!(failed.protection, ProtectionState::Off);
     assert!(!failed.cleanup_required);
 }
 
-fn failed(snapshot: &ConnectionSnapshot) -> bool {
+pub(super) fn failed(snapshot: &ConnectionSnapshot) -> bool {
     snapshot.phase == ConnectionPhase::Failed
 }
 
 /// Connects are spaced out.
-async fn pause_between_connects() {
+pub(super) async fn pause_between_connects() {
     tokio::time::sleep(Duration::from_millis(510)).await;
 }
 
@@ -816,7 +854,7 @@ fn connect_apart(source: String, mode: AppMode, apps: &[&str], lan: bool) -> Com
     command
 }
 
-fn android() -> Arc<FakeHost> {
+pub(super) fn android() -> Arc<FakeHost> {
     let host = FakeHost::new();
     host.system().sets_apps_apart = true;
     host
@@ -958,7 +996,10 @@ async fn status_and_the_one_session_rule_are_the_desktops() {
     let controller = controller(&host);
     let status = ask(&controller, Command::Status {}).await.unwrap();
     assert!(status.tunnel_available && idle(&status.connection));
-    assert_eq!(status.supported_protocols, [Protocol::WireGuard]);
+    assert_eq!(
+        status.supported_protocols,
+        [Protocol::WireGuard, Protocol::SSTP]
+    );
     assert!(status.unavailable_protocols.is_empty());
     assert!(status.supported_features.is_empty());
     assert!(status.lockdown.is_none() && status.app_rules.is_none());

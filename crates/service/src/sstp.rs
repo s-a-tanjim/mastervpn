@@ -1,10 +1,11 @@
-//! SSTP for the Linux and macOS controllers: the sans-IO client in
+//! SSTP for the Linux, macOS and phone controllers: the sans-IO client in
 //! `mastervpn-sstp` driven by one thread that owns the TLS connection and the
-//! tunnel device. UNVERIFIED on a real Mac.
+//! tunnel device. UNVERIFIED on a real Mac and on a phone.
 //!
 //! Nothing outlives the controller: the device goes with its last descriptor
 //! and the socket with the process. Addresses, routes, DNS and the guard are
-//! the platform's, as for the other protocols.
+//! the platform's, as for the other protocols, and so is what keeps the
+//! connection out of the tunnel.
 use crate::remote_access::{Request, ppp_failure};
 use mastervpn_core::connection::model::FailureCode;
 use mastervpn_sstp::{
@@ -42,12 +43,39 @@ const FULL: usize = 256 * 1024;
 /// side answer without ever reading gets here.
 const FLOODED: usize = 1024 * 1024;
 
-/// What packets on the device begin with: nothing on Linux, the address
-/// family on macOS.
-#[cfg(target_os = "linux")]
-const HEADER: &[u8] = &[];
-#[cfg(target_os = "macos")]
-const HEADER: &[u8] = &[0, 0, 0, libc::AF_INET as u8];
+/// The tunnel device's end that the client reads and writes.
+pub(crate) struct Device {
+    pub descriptor: OwnedFd,
+    pub framing: Framing,
+}
+
+/// What packets on the device begin with.
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    /// Nothing: Linux, and the phones' packet pump.
+    #[cfg(any(target_os = "linux", mobile))]
+    Bare,
+    /// The address family: a utun of macOS.
+    #[cfg(target_os = "macos")]
+    Utun,
+}
+
+impl Framing {
+    fn header(self) -> &'static [u8] {
+        match self {
+            #[cfg(any(target_os = "linux", mobile))]
+            Self::Bare => &[],
+            #[cfg(target_os = "macos")]
+            Self::Utun => &[0, 0, 0, libc::AF_INET as u8],
+        }
+    }
+}
+
+/// The connection's socket. Whatever keeps it out of the tunnel is the
+/// caller's to do before [`Client::start`], which connects it.
+pub(crate) fn socket() -> io::Result<Socket> {
+    Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+}
 
 /// Everything one call needs, taken from a checked request.
 pub(crate) struct Settings {
@@ -61,11 +89,11 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    /// `authorities` reads the system's trusted roots; it is asked only when
-    /// the profile names no authority and no certificate of its own.
+    /// `system_trust` gives what the system trusts; it is asked only when the
+    /// profile names no authority and no certificate of its own.
     pub fn new<E>(
         request: &Request,
-        authorities: impl FnOnce() -> Result<Vec<Vec<u8>>, E>,
+        system_trust: impl FnOnce() -> Result<Trust, E>,
     ) -> Result<Option<Self>, E> {
         let profile = &request.profile;
         let Some(port) = profile.tls_port() else {
@@ -73,7 +101,7 @@ impl Settings {
         };
         let trust = match (profile.certificate_pin(), profile.ca_certificates()) {
             (Some(hash), _) => Trust::Certificate(*hash),
-            (None, []) => Trust::Authorities(authorities()?),
+            (None, []) => system_trust()?,
             (None, own) => Trust::Authorities(own.to_vec()),
         };
         Ok(Some(Self {
@@ -119,22 +147,22 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 
 impl Client {
     /// Starts the call to `server`, which the guard must already pass, for
-    /// the tunnel `device`. On Linux `mark` routes the connection around the
-    /// tunnel.
+    /// the tunnel `device`. `socket` is already kept out of the tunnel.
     pub fn start(
         settings: Settings,
         server: Ipv4Addr,
-        mark: Option<u32>,
-        device: OwnedFd,
+        socket: Socket,
+        device: Device,
     ) -> io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new().name("sstp".into()).spawn({
             let (shared, stop) = (shared.clone(), stop.clone());
             move || {
-                let device = File::from(device);
+                let header = device.framing.header();
+                let device = File::from(device.descriptor);
                 let server = SocketAddrV4::new(server, settings.port);
-                let ended = match run(settings, server, mark, &device, &shared, &stop) {
+                let ended = match run(settings, server, socket, (&device, header), &shared, &stop) {
                     Ok(()) => FailureCode::ControllerStopped,
                     Err(end) => {
                         crate::log_error!("engine", "SSTP: {end}.");
@@ -164,7 +192,7 @@ impl Client {
     }
 
     /// Bytes received and sent through the tunnel.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", mobile, test))]
     pub fn counters(&self) -> (u64, u64) {
         let shared = lock(&self.shared);
         (shared.received, shared.sent)
@@ -258,6 +286,8 @@ struct Call<'a> {
     /// Encrypted bytes the socket has not taken yet.
     pending: Vec<u8>,
     device: &'a File,
+    /// What each packet on the device begins with.
+    header: &'static [u8],
     session: Option<Session>,
     config: Option<Config>,
     started: Instant,
@@ -266,8 +296,8 @@ struct Call<'a> {
 fn run(
     settings: Settings,
     server: SocketAddrV4,
-    mark: Option<u32>,
-    device: &File,
+    socket: Socket,
+    (device, header): (&File, &'static [u8]),
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
 ) -> Result<(), End> {
@@ -285,7 +315,7 @@ fn run(
         certificate: [0; 32],
         correlation: random()?,
     };
-    let Some(stream) = connect(server, mark, stop).map_err(End::Connect)? else {
+    let Some(stream) = connect(socket, server, stop).map_err(End::Connect)? else {
         return Ok(());
     };
     // SAFETY: a live descriptor; F_SETFL takes an int.
@@ -301,6 +331,7 @@ fn run(
         tls,
         pending: Vec::new(),
         device,
+        header,
         session: None,
         config: Some(config_session),
         started: Instant::now(),
@@ -319,20 +350,7 @@ fn run(
 }
 
 /// Connects without blocking, so a stop is noticed: `None` then.
-fn connect(
-    server: SocketAddrV4,
-    mark: Option<u32>,
-    stop: &AtomicBool,
-) -> io::Result<Option<Socket>> {
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    // The guard and the routing rules know the connection by its mark, so it
-    // is set before the first packet.
-    #[cfg(target_os = "linux")]
-    if let Some(mark) = mark {
-        socket.set_mark(mark)?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = mark;
+fn connect(socket: Socket, server: SocketAddrV4, stop: &AtomicBool) -> io::Result<Option<Socket>> {
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
     match socket.connect(&server.into()) {
@@ -483,7 +501,7 @@ impl Call<'_> {
             };
             // IPv6 and anything else is dropped: SSTP carries IPv4 only here,
             // and the guard blocks IPv6 for the session.
-            if let Some(packet) = buffer[..read].strip_prefix(HEADER)
+            if let Some(packet) = buffer[..read].strip_prefix(self.header)
                 && packet.first().is_some_and(|byte| byte >> 4 == 4)
                 && let Some(session) = &mut self.session
                 && session.send_ip(packet, self.started.elapsed())
@@ -502,7 +520,7 @@ impl Call<'_> {
                 Output::Ip(packet) => {
                     // A full or not yet configured device drops the packet,
                     // as any link does; one that is gone fails the next read.
-                    if self.device.write(&[HEADER, &packet].concat()).is_ok() {
+                    if self.device.write(&[self.header, &packet].concat()).is_ok() {
                         lock(shared).received += packet.len() as u64;
                     }
                 }
@@ -563,4 +581,4 @@ fn retry(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

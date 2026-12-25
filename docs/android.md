@@ -1,16 +1,17 @@
 # Android app
 
-In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard only, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
+In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard and SSTP, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the TUN that `VpnService` hands over |
-| Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration per session (`TunnelPlan.kt`); see [Address families](#address-families) |
+| SSTP | Our own [client](remote-access.md#sstp-client); see [SSTP](#sstp) |
+| Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration (`TunnelPlan.kt`), with SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Apps with their own exit | The builder's list of allowed or of disallowed apps (`Apps.kt`); see [Apps](#apps) |
 | Guard | The TUN: from `establish` on, the session's networks enter it or go nowhere. It stays open between attempts |
-| WireGuard's own packets | `VpnService.protect` on each UDP socket before its first datagram |
+| The engines' own packets | `VpnService.protect` on each socket before its first datagram or its connection |
 | Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
 | Permission | Android's own question, before Connect is sent; without it nothing is sent |
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
@@ -34,6 +35,20 @@ The app, its window and the VPN controller are one process. The window is the de
 - Settings shows "Always-on VPN" and "Block connections without VPN" while the VPN runs, the only time Android tells them, and opens the system's page to change them.
 - After Android has ended the process nothing reconnects. An always-on VPN is started by Android without a session and stops at once; "Block connections without VPN" then keeps blocking.
 
+## SSTP
+
+The server assigns the address only once it is reached, and until then the session's networks have to be blocked. So `crates/service/src/mobile/sstp.rs` establishes twice:
+
+1. A placeholder: the plan's routes and blocked networks, the address `192.0.0.8`, which is also the DNS server and answers nothing, and an MTU of 1280. The session is shown as blocking.
+2. The TCP connection, on a socket that the system has protected. A refusal fails the attempt with nothing sent.
+3. When PPP is up, the negotiated address, DNS servers and MTU. Only after the system reports them in force do packets pass.
+
+- **Packets** go between the TUN and the client's socket pair through `mobile/pump.rs`. To the server go only those for the session's networks, and from it come only those for the session's address.
+- **Retries** keep what is in force and establish again only if the server assigns something else. When the device gets another IPv4 address, the call is made again at once.
+- **If the negotiated settings are refused**, the session fails. It is shown as blocking while the system still has the earlier ones, else as off and in need of a cleanup.
+- **Trust:** the authorities of Android's own store (`AndroidCAStore`, `Authorities.kt`), without the ones the user turned off and without the ones the user or an administrator added. A profile's own CA or certificate replaces them, as on [Linux](remote-access.md#profiles).
+- The server needs an IPv4 address and the device an IPv4 network: an IPv6-only network with NAT64 is not enough.
+
 ## Address families
 
 Android blocks an address family that a VPN names nothing of, unless the VPN lets it pass. For each family of a session:
@@ -53,11 +68,11 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 | Everything else | The chosen apps | Builder |
 | --- | --- | --- |
 | Tunnel | Outside the VPN | `addDisallowedApplication` |
-| Direct | Alone in the VPN, with the profile's own routing; what that does not carry is blocked for them | `addAllowedApplication` |
+| Direct | Alone in the VPN, with the profile's own routing, for SSTP all IPv4; what that does not carry is blocked for them | `addAllowedApplication` |
 
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
 - An app that is not installed is left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
-- MasterVPN is not in the list of apps and never named. With the apps alone in the VPN it is outside, else inside like any other app; its WireGuard sockets are protected either way.
+- MasterVPN is not in the list of apps and never named. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
 - The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
 - A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
 - An app's DNS goes where the app goes.
@@ -109,4 +124,4 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Not built
 
-Other protocols (their profiles can be imported and read), split DNS and domain rules, auto-connect, connecting from always-on VPN, a release signature.
+Protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, auto-connect, connecting from always-on VPN, a release signature.

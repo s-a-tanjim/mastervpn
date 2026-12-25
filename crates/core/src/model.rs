@@ -672,6 +672,10 @@ pub struct RemoteAccessConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]

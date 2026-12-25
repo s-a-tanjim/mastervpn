@@ -15,29 +15,34 @@ macro_rules! fixture {
         include_str!(concat!("../../../../tests/fixtures/sstp/", $name))
     };
 }
-const CA: &str = fixture!("ca.crt");
+pub(crate) const CA: &str = fixture!("ca.crt");
 const SERVER: &str = fixture!("server.crt");
+/// As this system's controller has it.
+#[cfg(target_os = "linux")]
+const FRAMING: Framing = Framing::Bare;
+#[cfg(target_os = "macos")]
+const FRAMING: Framing = Framing::Utun;
 const PACKET: &[u8] = b"\x45an IPv4 packet";
 
-fn der(pem: &str) -> Vec<u8> {
+pub(crate) fn der(pem: &str) -> Vec<u8> {
     CertificateDer::from_pem_slice(pem.as_bytes())
         .unwrap()
         .to_vec()
 }
 
 #[derive(Clone, Copy)]
-struct Server {
-    certificate: &'static str,
+pub(crate) struct Server {
+    pub(crate) certificate: &'static str,
     /// The certificate the server believes it presented, when a relay
     /// presented another one.
-    behind_relay: bool,
-    hashes: u8,
-    dns: Ipv4Addr,
+    pub(crate) behind_relay: bool,
+    pub(crate) hashes: u8,
+    pub(crate) dns: Ipv4Addr,
     /// Drops the connection at the first packet from the tunnel.
-    hangs_up: bool,
+    pub(crate) hangs_up: bool,
 }
 
-const HONEST: Server = Server {
+pub(crate) const HONEST: Server = Server {
     certificate: SERVER,
     behind_relay: false,
     hashes: 3,
@@ -53,10 +58,19 @@ impl Server {
         let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
             unreachable!()
         };
-        (address, std::thread::spawn(move || self.serve(listener)))
+        (
+            address,
+            std::thread::spawn(move || self.serve(&listener, |packet| vec![packet])),
+        )
     }
 
-    fn serve(self, listener: TcpListener) -> bool {
+    /// One connection, and what the network behind the server sends back for
+    /// each packet.
+    pub(crate) fn serve(
+        self,
+        listener: &TcpListener,
+        mut network: impl FnMut(Vec<u8>) -> Vec<Vec<u8>>,
+    ) -> bool {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -124,7 +138,7 @@ impl Server {
             if self.hangs_up && !echoes.is_empty() {
                 return connected;
             }
-            for packet in echoes {
+            for packet in echoes.into_iter().flat_map(&mut network) {
                 peer.send_ip(&packet);
             }
         }
@@ -149,7 +163,11 @@ fn call(address: SocketAddrV4, trust: Trust, password: &str) -> (Client, UnixDat
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let settings = settings(address.port(), trust, password);
-    let client = Client::start(settings, *address.ip(), None, device.into()).unwrap();
+    let device = Device {
+        descriptor: device.into(),
+        framing: FRAMING,
+    };
+    let client = Client::start(settings, *address.ip(), socket().unwrap(), device).unwrap();
     (client, tunnel)
 }
 
@@ -184,15 +202,15 @@ async fn a_call_comes_up_over_tls_carries_packets_and_ends() {
 
         // IPv6 stays behind; IPv4 makes the round trip.
         tunnel
-            .send(&[HEADER, b"\x60an IPv6 packet"].concat())
+            .send(&[FRAMING.header(), b"\x60an IPv6 packet"].concat())
             .unwrap();
         let mut buffer = [0; 2048];
         for size in [PACKET.len(), 1400] {
             let mut packet = PACKET.to_vec();
             packet.resize(size, 7);
-            tunnel.send(&[HEADER, &packet].concat()).unwrap();
+            tunnel.send(&[FRAMING.header(), &packet].concat()).unwrap();
             let read = tunnel.recv(&mut buffer).unwrap();
-            assert_eq!(buffer[..read], [HEADER, &packet].concat());
+            assert_eq!(buffer[..read], [FRAMING.header(), &packet].concat());
         }
         let bytes = (PACKET.len() + 1400) as u64;
         // A packet is counted just after the device has it.
@@ -233,7 +251,7 @@ async fn the_link_outlives_a_lost_call_until_it_is_stopped() {
     let (address, server) = server.listen();
     let (mut client, tunnel) = call(address, authority(), "secret");
     outcome(&client).unwrap();
-    tunnel.send(&[HEADER, PACKET].concat()).unwrap();
+    tunnel.send(&[FRAMING.header(), PACKET].concat()).unwrap();
     assert!(server.join().unwrap());
     let waiting = Instant::now();
     let ended = loop {
@@ -374,6 +392,7 @@ fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() 
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             destinations: vec!["0.0.0.0/0".into()],
             domains: None,
             dns: None,
@@ -389,7 +408,7 @@ fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() 
             .unwrap()
     };
     let system = Settings::new::<()>(&request(serde_json::json!({ "port": 8443 })), || {
-        Ok(pem::bundle(CA))
+        Ok(Trust::Authorities(pem::bundle(CA)))
     })
     .unwrap()
     .unwrap();
