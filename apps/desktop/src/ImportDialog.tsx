@@ -14,6 +14,7 @@ import type {
   ImportPreview,
   ProfileRecord,
   MaterialKind,
+  Protocol,
   UnavailableProtocol,
 } from "./bindings/models";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
@@ -46,12 +47,13 @@ import {
 } from "./profile";
 import { readQrImage } from "./qr-image";
 import { MaterialPicker } from "./MaterialPicker";
-import { RemoteAccessForm } from "./RemoteAccessForm";
+import { offeredProtocols, RemoteAccessForm } from "./RemoteAccessForm";
 
 export function ImportDialog({
   onClose,
   onSave,
   openVpnAvailable = false,
+  supported = [],
   unavailable,
   dtls,
 }: {
@@ -59,12 +61,15 @@ export function ImportDialog({
   onSave: (profile: ProfileRecord) => void;
   /** Whether the connected controller can start OpenVPN sessions. */
   openVpnAvailable?: boolean;
+  /** Protocols the connected controller runs. */
+  supported?: Protocol[];
   /** Protocols the connected controller cannot run, and why. */
   unavailable?: UnavailableProtocol[];
   /** Whether this system can use DTLS. */
   dtls: boolean;
 }) {
   const phone = usePhone();
+  const servers = offeredProtocols(phone, supported);
   const input = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
@@ -120,7 +125,9 @@ export function ImportDialog({
       if (input.current) input.current.value = "";
       setError(
         profiles.length === 0
-          ? "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
+          ? phone
+            ? "Include one WireGuard .conf file."
+            : "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
           : "Select one VPN configuration at a time, together with its certificate and key files.",
       );
       return;
@@ -551,6 +558,7 @@ export function ImportDialog({
       ) : manual ? (
         <RemoteAccessForm
           busy={busy}
+          protocols={servers}
           unavailable={unavailable}
           dtls={dtls}
           error={error}
@@ -623,8 +631,9 @@ export function ImportDialog({
                   : "Drop your VPN configuration here"}
             </h3>
             <p className="max-w-sm text-sm text-muted-foreground">
-              WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the
-              certificate and key files too if your profile came with them.
+              {phone
+                ? "WireGuard .conf"
+                : "WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the certificate and key files too if your profile came with them."}
             </p>
             <div className="flex flex-wrap justify-center gap-2">
               <Button
@@ -653,16 +662,18 @@ export function ImportDialog({
                   </Button>
                 </>
               )}
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setError("");
-                  setManual(true);
-                }}
-                disabled={busy || !isDesktop()}
-              >
-                Add server
-              </Button>
+              {servers.length > 0 && (
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setError("");
+                    setManual(true);
+                  }}
+                  disabled={busy || !isDesktop()}
+                >
+                  Add server
+                </Button>
+              )}
             </div>
           </div>
           {pasted !== null && (
@@ -699,7 +710,7 @@ export function ImportDialog({
             </p>
           )}
           {error && <FormError>{error}</FormError>}
-          {!openVpnAvailable && (
+          {!openVpnAvailable && !phone && (
             <p className="text-xs leading-relaxed text-muted-foreground">
               This controller cannot start OpenVPN connections; you can still
               save an OpenVPN profile.
