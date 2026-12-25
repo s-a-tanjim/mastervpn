@@ -59,13 +59,18 @@ pub mod openconnect_report;
 /// What the Windows and macOS OpenConnect engines decide alike.
 #[cfg(any(windows, target_os = "macos", test))]
 mod openconnect_session;
-#[cfg(desktop)]
+/// The OpenVPN engine's binding on macOS and phones.
+#[cfg(any(target_os = "macos", mobile))]
+mod openvpn_engine;
+#[cfg(any(target_os = "macos", mobile))]
+mod openvpn_plan;
+#[cfg(networked)]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "openvpn-native")),
     allow(dead_code, reason = "only the engine binding reads the pin")
 )]
 mod openvpn_server;
-#[cfg(any(windows, target_os = "macos", all(test, desktop)))]
+#[cfg(any(windows, target_os = "macos", mobile, all(test, desktop)))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
 #[cfg_attr(
@@ -554,6 +559,35 @@ impl<W, O, R> Networks<W, O, R> {
         }
     }
 
+    /// What an OpenVPN server asks the user before it goes on.
+    async fn authentication(
+        &self,
+        owner: u32,
+        session_id: String,
+    ) -> Result<mastervpn_core::model::AuthenticationPrompt, ErrorCode> {
+        let handle = self
+            .openvpn
+            .as_ref()
+            .ok_or(ErrorCode::NetworkingUnavailable)?;
+        let offer = handle
+            .authentication(owner, session_id.clone())
+            .await
+            .map_err(control_error)?;
+        Ok(mastervpn_core::model::AuthenticationPrompt {
+            session_id,
+            challenge_id: offer.id.to_string(),
+            prompt: offer.challenge.prompt().to_owned().into(),
+            echo: offer.challenge.echo(),
+            response_required: offer.challenge.response_required(),
+            expires_in_millis: offer
+                .expires_in
+                .as_millis()
+                .max(1)
+                .try_into()
+                .map_err(|_| ErrorCode::NetworkingUnavailable)?,
+        })
+    }
+
     async fn open_sign_in(
         &self,
         owner: u32,
@@ -857,6 +891,9 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
+                    if !configuration.apps.is_empty() {
+                        return Err(ErrorCode::AppRulesUnavailable);
+                    }
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
                     let local = if configuration.allow_lan {
@@ -966,28 +1003,8 @@ impl Controller {
                         .map_err(control_error)?
                 }
                 Command::Authentication { session_id } => {
-                    let Some(handle) = &networks.openvpn else {
-                        return Err(ErrorCode::NetworkingUnavailable);
-                    };
-                    let offer = handle
-                        .authentication(owner, session_id.clone())
-                        .await
-                        .map_err(control_error)?;
-                    return Ok(Reply::Authentication(
-                        mastervpn_core::model::AuthenticationPrompt {
-                            session_id,
-                            challenge_id: offer.id.to_string(),
-                            prompt: offer.challenge.prompt().to_owned().into(),
-                            echo: offer.challenge.echo(),
-                            response_required: offer.challenge.response_required(),
-                            expires_in_millis: offer
-                                .expires_in
-                                .as_millis()
-                                .max(1)
-                                .try_into()
-                                .map_err(|_| ErrorCode::NetworkingUnavailable)?,
-                        },
-                    ));
+                    let prompt = networks.authentication(owner, session_id).await?;
+                    return Ok(Reply::Authentication(prompt));
                 }
                 Command::AnswerAuthentication {
                     session_id,

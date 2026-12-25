@@ -75,7 +75,7 @@ pub async fn resolve(
 
 /// The approved lookup, as `name`, for an OpenVPN remote or proxy: the first
 /// answer the remote's transport family allows, pinned for the session.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", mobile, test))]
 pub async fn resolve_remote(
     remote: &mastervpn_core::openvpn::remote::Remote,
     name: &str,

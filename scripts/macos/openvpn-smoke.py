@@ -59,7 +59,7 @@ SERVER_WAITS, SHORT_WINDOW = 120, 60
 # Only the user who started a session gets its page. The CLI connects as root and has no command
 # for the page, so this asks for it, as root. It prints the answer.
 OPEN_PAGE = """import json, socket, struct, sys
-body = json.dumps({"protocolVersion": 39, "requestId": 19, "command": json.loads(sys.argv[1])}).encode()
+body = json.dumps({"protocolVersion": 40, "requestId": 19, "command": json.loads(sys.argv[1])}).encode()
 with socket.socket(socket.AF_UNIX) as control:
     control.settimeout(20)
     control.connect("/var/run/mastervpn/control.sock")

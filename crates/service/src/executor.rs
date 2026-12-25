@@ -151,7 +151,6 @@ pub(crate) struct Handle<C> {
 }
 
 impl<C> Handle<C> {
-    #[cfg_attr(not(desktop), allow(dead_code))]
     pub async fn authentication(
         &self,
         owner: u32,
@@ -168,7 +167,6 @@ impl<C> Handle<C> {
             .map_err(|_| Error::Unavailable)?;
         response.await.map_err(|_| Error::Unavailable)?
     }
-    #[cfg_attr(not(desktop), allow(dead_code))]
     pub async fn answer_authentication(
         &self,
         owner: u32,

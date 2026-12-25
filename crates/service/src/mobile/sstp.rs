@@ -53,8 +53,6 @@ use uuid::Uuid;
 /// How long the call may take to come up.
 const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(100);
-/// How often the VPN is checked while the device has no network.
-const OFFLINE_POLL: Duration = Duration::from_secs(1);
 
 struct Running {
     client: Client,
@@ -131,7 +129,8 @@ impl PhoneSstp {
         self.stop_engine().await;
         let server = config.server.get().copied().and_then(ipv4_server);
         let server = server.ok_or(FailureCode::UnsupportedConfiguration)?;
-        let from = self.wait_for_network(cancel).await?;
+        let network = &mut self.network;
+        let underlying = self.vpn.wait_for_network(network, cancel).await?;
         let request = config.clone();
         let settings = ask(self.vpn.host(), move |host| {
             Settings::new(&request, || host.system_trust())
@@ -172,30 +171,9 @@ impl PhoneSstp {
             client,
             link: Some(link),
             pump: None,
-            from,
+            from: ipv4_addresses(&underlying),
         });
         Ok(Event::TunnelStarted)
-    }
-
-    /// Waits while the device has no network, so that being offline uses up no
-    /// attempts. Returns the device's IPv4 addresses.
-    async fn wait_for_network(
-        &mut self,
-        mut cancel: watch::Receiver<bool>,
-    ) -> Result<Vec<Ipv4Addr>, FailureCode> {
-        loop {
-            self.network.mark_unchanged();
-            let underlying = ask(self.vpn.host(), |host| host.underlying()).await?;
-            if underlying.online {
-                return Ok(ipv4_addresses(&underlying));
-            }
-            self.vpn.require_in_force().await?;
-            tokio::select! {
-                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-                _ = tokio::time::sleep(OFFLINE_POLL) => {}
-                Ok(()) = self.network.changed() => {}
-            }
-        }
     }
 
     async fn verify(
@@ -215,7 +193,7 @@ impl PhoneSstp {
             own: settings.addresses.iter().map(IpNet::addr).collect(),
         };
         let end = running.link.take().ok_or(FailureCode::EngineFailed)?;
-        let pump = Pump::start(tun.clone(), end, filter).map_err(|error| {
+        let pump = Pump::start(tun.clone(), end, false, filter).map_err(|error| {
             crate::log_error!("engine", "Packets cannot be moved: {error}.");
             FailureCode::EngineFailed
         })?;

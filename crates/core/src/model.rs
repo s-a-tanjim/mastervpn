@@ -614,6 +614,10 @@ pub struct OpenVpnConnectInput {
     /// The apps set apart: those in this mode's slice.
     #[serde(default)]
     pub app_rules: Option<crate::app_rules::AppMode>,
+    /// The apps set apart, where the system goes by their packages (Android).
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub apps: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -1133,7 +1137,7 @@ pub enum UnavailableReason {
     /// Linux: the service was started without capabilities that the protocol
     /// needs, by their names in capabilities(7).
     MissingCapabilities { capabilities: Vec<String> },
-    /// Windows and macOS: the package was built without this protocol.
+    /// The package or the phone app was built without this protocol.
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,

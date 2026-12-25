@@ -3,7 +3,7 @@
 //! it reports as protected is always what the system says.
 use super::{
     HostFailure, TunnelHost, TunnelSettings,
-    host::{IPV6_MINIMUM_MTU, ask},
+    host::{IPV6_MINIMUM_MTU, Underlying, ask},
     tun::OpenTun,
 };
 use ipnet::IpNet;
@@ -14,6 +14,7 @@ use mastervpn_core::{
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -23,6 +24,9 @@ use uuid::Uuid;
 /// `TunnelPlan.swift` has the same two.
 const PLACEHOLDER_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
 const PLACEHOLDER_IPV6: Ipv6Addr = Ipv6Addr::new(0xfdb3, 0x5c1e, 0x9a47, 0, 0, 0, 0, 1);
+
+/// How often the VPN is checked while the device has no network.
+const OFFLINE_POLL: Duration = Duration::from_secs(1);
 
 /// Settings that hold the session's networks before the engine knows its
 /// address: they block. The DNS server is the device's own placeholder
@@ -212,6 +216,28 @@ impl Vpn {
         match self.state().await? {
             VpnState::InForce => Ok(()),
             VpnState::Changed | VpnState::Ended => Err(FailureCode::ProtectionLost),
+        }
+    }
+
+    /// Waits behind the VPN while the device has no network, so that being
+    /// offline uses up no attempts. `changes` tells of other networks.
+    pub(super) async fn wait_for_network(
+        &self,
+        changes: &mut watch::Receiver<()>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Underlying, FailureCode> {
+        loop {
+            changes.mark_unchanged();
+            let underlying = ask(&self.host, |host| host.underlying()).await?;
+            if underlying.online {
+                return Ok(underlying);
+            }
+            self.require_in_force().await?;
+            tokio::select! {
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(OFFLINE_POLL) => {}
+                Ok(()) = changes.changed() => {}
+            }
         }
     }
 

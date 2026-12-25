@@ -1,4 +1,4 @@
-//! The validated, pinned input for one OpenVPN session on Windows and macOS.
+//! The validated, pinned input for one OpenVPN session on Windows, macOS and phones.
 //! Linux has its own richer configuration (`wireguard/openvpn/configuration.rs`);
 //! this one is built for every target in tests so Linux CI checks its rules.
 //!
@@ -16,6 +16,8 @@ use crate::{
     sign_in::SignIn,
 };
 use ipnet::IpNet;
+#[cfg(mobile)]
+use mastervpn_core::app_rules::PackageRules;
 use mastervpn_core::{
     connection::{RetryPolicy, model::FailureCode},
     domain::DomainRules,
@@ -47,6 +49,9 @@ pub struct OpenVpnSession {
     pub(crate) domains: Option<Arc<DomainState>>,
     /// Other VPN software to keep reachable.
     pub(crate) other_vpns: Arc<OtherVpns>,
+    /// The apps set apart, on a phone that can.
+    #[cfg(mobile)]
+    pub(crate) packages: Option<PackageRules>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     /// A static-challenge answer is used once; a retry cannot replay it.
@@ -83,7 +88,7 @@ impl OpenVpnSession {
 
     /// [`Self::parse_excluding`] for a given feature list, so each platform's
     /// is tested on any host.
-    fn parse_supported(
+    pub(crate) fn parse_supported(
         supported: &[mastervpn_ipc::ControllerFeature],
         input: OpenVpnInput,
         local: &[IpNet],
@@ -191,10 +196,17 @@ impl OpenVpnSession {
             dns_servers,
             domains,
             other_vpns,
+            #[cfg(mobile)]
+            packages: None,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
         })
+    }
+
+    #[cfg(mobile)]
+    pub(crate) fn with_packages(self, packages: Option<PackageRules>) -> Self {
+        Self { packages, ..self }
     }
 
     pub(crate) fn sign_in(&self) -> Option<&Arc<SignIn>> {
@@ -268,6 +280,7 @@ mod tests {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,

@@ -18,7 +18,7 @@ use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 39;
+pub const PROTOCOL_VERSION: u16 = 40;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -234,6 +234,9 @@ pub struct OpenVpnInput {
     /// Set the caller's apps apart, as in `Connect`.
     #[serde(default)]
     pub app_rules: Option<AppMode>,
+    /// As in `Connect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
     pub destinations: Vec<String>,
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]

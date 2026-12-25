@@ -119,6 +119,7 @@ fn input() -> OpenVpnConnectInput {
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         domains: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
