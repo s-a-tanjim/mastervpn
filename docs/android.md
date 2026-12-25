@@ -53,6 +53,14 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 (cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug)
 ```
 
+The release build has no signature, so Android does not install it:
+
+```sh
+scripts/android/build.sh --apk --target aarch64
+```
+
+It is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
+
 `apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
 
 ## Known gaps
