@@ -22,6 +22,8 @@ const VPN_DNS: &str = "10.8.0.1:53";
 const APP: &str = "10.8.0.2:40000";
 /// The network's own DNS server, and an address on the Internet.
 const NETWORK_DNS: &str = "192.0.2.53";
+/// That network's handle.
+const NETWORK: i64 = 7;
 const REAL: &str = "203.0.113.5";
 const REAL_V6: &str = "2001:db8:5::5";
 const SPLIT: &[&str] = &["10.8.0.0/24"];
@@ -144,6 +146,24 @@ pub(in crate::mobile) async fn a_tunnel_name_works(
     told[0]
 }
 
+/// What an app is told when the VPN's DNS server says that [`NAME`] is at
+/// [`REAL_V6`].
+pub(in crate::mobile) async fn a_tunnel_names_ipv6(
+    apps: &UnixDatagram,
+    network: &UnixDatagram,
+    own: &str,
+    dns: &str,
+) -> Vec<IpAddr> {
+    let app = SocketAddr::new(ip(own), 40_000);
+    apps.send(&lookup(app, NAME, TYPE_AAAA)).await.unwrap();
+    let asked = receive(network).await;
+    let reply = vpn_answer(&asked, at(dns), &[REAL_V6]).expect("a lookup");
+    network.send(&reply).await.unwrap();
+    let (code, told) = answered(apps, app, NAME, TYPE_AAAA).await;
+    assert_eq!(code, 0);
+    told
+}
+
 /// A phone, its server and the controller, connected.
 async fn connected_to(
     host: &Arc<FakeHost>,
@@ -169,6 +189,7 @@ async fn network_dns(host: &FakeHost) -> UdpSocket {
         .push((ip(NETWORK_DNS), server.local_addr().unwrap()));
     system.underlying.dns_servers = vec![ip(NETWORK_DNS)];
     system.underlying.interface = Some("lo".into());
+    system.underlying.handle = Some(NETWORK);
     server
 }
 
@@ -354,6 +375,7 @@ async fn other_names_ask_the_network_through_a_protected_socket() {
     {
         let system = host.system();
         assert_eq!(system.protected.last(), Some(&client.port()));
+        assert_eq!(system.bound, [(client.port(), NETWORK)]);
         // Protected before it was connected.
         assert!(system.at_protect.iter().all(|(connected, _)| !connected));
     }
@@ -369,6 +391,12 @@ async fn other_names_ask_the_network_through_a_protected_socket() {
     apps.send(&lookup(at(APP), other, TYPE_A)).await.unwrap();
     let (code, addresses) = answered(&apps, at(APP), other, TYPE_A).await;
     assert_eq!((code, addresses), (RCODE_SERVFAIL, Vec::new()));
+    // Nor where it cannot be tied to the network whose server it is.
+    host.system().protects = true;
+    host.system().underlying.handle = Some(8);
+    apps.send(&lookup(at(APP), other, TYPE_A)).await.unwrap();
+    let (code, _) = answered(&apps, at(APP), other, TYPE_A).await;
+    assert_eq!(code, RCODE_SERVFAIL);
     assert!(dns.try_recv(&mut [0; 512]).is_err());
     let allowed = packet("10.8.0.2", "10.8.0.7", b"allowed");
     apps.send(&allowed).await.unwrap();
@@ -450,6 +478,41 @@ async fn a_new_network_brings_its_own_dns_servers() {
     assert!(first.try_recv(&mut [0; 512]).is_err());
 }
 
+/// Without waiting for the next full look at the session, which takes the new
+/// network's.
+#[tokio::test]
+async fn the_servers_of_a_network_are_forgotten_as_soon_as_it_is_left() {
+    let system = android();
+    let changes = watch::Sender::new(());
+    let host: Arc<dyn TunnelHost> = system.clone();
+    let (_apps, _tun, state, names, _path) = alone_on(&host, &changes).await;
+    let network = &names.network;
+    let servers = || state.direct_addresses().into_iter().collect::<Vec<_>>();
+    let server = ip(NETWORK_DNS);
+    let mut home = Underlying {
+        online: true,
+        dns_servers: vec![server],
+        handle: Some(NETWORK),
+        ..Default::default()
+    };
+    take_servers(&state, &home);
+    *network.held() = home.handle;
+    assert_eq!(network.of(server).unwrap(), Some(NETWORK));
+
+    // The other network cannot carry names, so nothing takes their place.
+    home.addresses = networks(&["198.18.7.7/24"]);
+    system.system().underlying = home;
+    changes.send_replace(());
+    tokio::time::timeout(SOON, async {
+        while !servers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(network.of(server).is_err());
+}
+
 #[tokio::test]
 async fn blocked_names_exist_nowhere_and_an_added_resolver_is_asked() {
     let host = android();
@@ -524,6 +587,40 @@ async fn an_address_the_tunnel_cannot_carry_is_told_to_nobody() {
     assert_eq!((code, told), (0, Vec::new()));
 }
 
+/// Each leads to the device, its link, or over IPv4 to the real host: nothing
+/// that the TUN's routes hold.
+#[tokio::test]
+async fn an_address_that_no_route_holds_is_not_told_for_a_tunnel_name() {
+    let host = android();
+    let dns = network_dns(&host).await;
+    let names = tunnel_names(&["example.com"]);
+    let (server, _controller) = connected_to(&host, Some(SPLIT), names, split()).await;
+    let apps = host.apps();
+    let around_v4 = ["127.0.0.1", "169.254.7.7", "0.0.0.0"];
+    let around_v6 = ["::ffff:203.0.113.5", "::ffff:198.18.0.2", "fe80::1", "::1"];
+    let cases = [
+        (TYPE_A, &around_v4[..], REAL, "198.18.0.2"),
+        (TYPE_AAAA, &around_v6[..], REAL_V6, "fdb3:5c1e:9a47:1::2"),
+    ];
+    for (qtype, around, real, instead) in cases {
+        let all: Vec<&str> = around.iter().copied().chain([real]).collect();
+        apps.send(&lookup(at(APP), NAME, qtype)).await.unwrap();
+        let asked = receive(&server.network).await;
+        let reply = vpn_answer(&asked, at(VPN_DNS), &all).unwrap();
+        server.network.send(&reply).await.unwrap();
+        let (code, told) = answered(&apps, at(APP), NAME, qtype).await;
+        assert_eq!((code, told), (0, vec![ip(instead)]));
+    }
+
+    // Of any other name they are what its owner says, but not where the IPv4
+    // address has another in its place.
+    let other = "www.example.org";
+    apps.send(&lookup(at(APP), other, TYPE_AAAA)).await.unwrap();
+    answer_once(&dns, &["::ffff:203.0.113.5", "::ffff:203.0.113.6", "::1"]).await;
+    let (_, told) = answered(&apps, at(APP), other, TYPE_AAAA).await;
+    assert_eq!(told, ["::ffff:203.0.113.6", "::1"].map(ip));
+}
+
 #[tokio::test]
 async fn private_dns_refuses_a_session_with_names_and_ends_one() {
     let host = android();
@@ -534,7 +631,7 @@ async fn private_dns_refuses_a_session_with_names_and_ends_one() {
     let named = || connect_named(port, Some(SPLIT), tunnel_names(&["example.com"]), None);
     ask(&controller, named()).await.unwrap();
     let refused = wait_for(&controller, failed).await;
-    assert_failed_cleanly(&refused, FailureCode::UnsupportedConfiguration);
+    assert_failed_cleanly(&refused, FailureCode::PrivateDns);
     assert!(host.system().established.is_empty());
     disconnect(&controller).await;
     wait_for(&controller, idle).await;
@@ -558,7 +655,7 @@ async fn private_dns_refuses_a_session_with_names_and_ends_one() {
         snapshot.phase == ConnectionPhase::Failed && !snapshot.cleanup_required
     })
     .await;
-    assert_eq!(ended.failure, Some(FailureCode::UnsupportedConfiguration));
+    assert_eq!(ended.failure, Some(FailureCode::PrivateDns));
     // Lookups fail, rather than leave by another way.
     assert_eq!(ended.protection, ProtectionState::Blocking);
 }
@@ -575,6 +672,57 @@ async fn a_network_in_the_range_refuses_the_session() {
     let refused = wait_for(&controller, failed).await;
     assert_failed_cleanly(&refused, FailureCode::UnsupportedConfiguration);
     assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
+async fn a_network_in_the_range_blocks_a_session_until_the_device_is_on_another() {
+    let host = android();
+    let names = tunnel_names(&["example.com"]);
+    let (server, controller) = connected_to(&host, Some(SPLIT), names, None).await;
+    let home = host.system().underlying.addresses.clone();
+    host.system().underlying.addresses = networks(&["198.18.7.7/24"]);
+    controller.network_changed();
+    wait_for(&controller, |snapshot| snapshot.retry_count == 1).await;
+    // Longer than an attempt would take, and none is used up.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let waiting = snapshot(&controller).await;
+    assert_eq!(waiting.phase, ConnectionPhase::Preparing);
+    assert_eq!(waiting.protection, ProtectionState::Blocking);
+    assert_eq!(waiting.retry_count, 1);
+
+    host.system().underlying.addresses = home;
+    controller.network_changed();
+    let back = wait_for(&controller, connected).await;
+    assert_eq!(back.protection, ProtectionState::Enforcing);
+    let apps = host.apps();
+    a_tunnel_name_works(&apps, &server.network, "10.8.0.2", VPN_DNS).await;
+    let system = host.system();
+    assert_eq!((system.established.len(), system.released), (1, 0));
+}
+
+#[tokio::test]
+async fn a_system_that_tells_no_networks_gets_no_names() {
+    let host = android();
+    host.system().tells_no_networks = true;
+    let first = controller(&host);
+    let names = || tunnel_names(&["example.com"]);
+    ask(&first, connect_named(51820, Some(SPLIT), names(), None))
+        .await
+        .unwrap();
+    let refused = wait_for(&first, failed).await;
+    assert_failed_cleanly(&refused, FailureCode::EngineFailed);
+    assert!(host.system().established.is_empty());
+
+    let host = android();
+    let (_server, controller) = connected_to(&host, Some(SPLIT), names(), None).await;
+    host.system().tells_no_networks = true;
+    controller.network_changed();
+    let ended = wait_for(&controller, |snapshot| {
+        snapshot.phase == ConnectionPhase::Failed && !snapshot.cleanup_required
+    })
+    .await;
+    assert_eq!(ended.failure, Some(FailureCode::EngineFailed));
+    assert_eq!(ended.protection, ProtectionState::Blocking);
 }
 
 #[tokio::test]
@@ -596,9 +744,9 @@ async fn what_a_phone_could_only_ignore_is_refused_at_connect() {
         (None, direct(&[])),
         (Some(&["0.0.0.0/0", "::/0"]), direct(&[])),
         (Some(&["203.0.113.0/24"]), direct(&[])),
-        // The range, or something that has it or a part of it.
+        // A part of a range, or something that has all of one.
         (Some(&["198.18.0.0/16"]), tunneled()),
-        (Some(&["198.0.0.0/8"]), tunneled()),
+        (Some(&["198.19.4.0/24"]), tunneled()),
         (Some(&["fdb3:5c1e:9a47::/48"]), tunneled()),
     ];
     for (index, (destinations, names)) in refused.into_iter().enumerate() {
@@ -662,8 +810,22 @@ async fn iphones_list_none_of_this_and_refuse_it() {
     }
 }
 
-/// The names side alone on a TUN, without an engine.
 async fn alone() -> (
+    UnixDatagram,
+    Arc<OpenTun>,
+    Arc<DomainState>,
+    PhoneNames,
+    NamesPath,
+) {
+    let host: Arc<dyn TunnelHost> = android();
+    alone_on(&host, &watch::Sender::new(())).await
+}
+
+/// The names side alone on a TUN, without an engine.
+async fn alone_on(
+    host: &Arc<dyn TunnelHost>,
+    changes: &watch::Sender<()>,
+) -> (
     UnixDatagram,
     Arc<OpenTun>,
     Arc<DomainState>,
@@ -690,7 +852,7 @@ async fn alone() -> (
         Some(carriable),
         Default::default(),
     );
-    let settings = with_resolver(TunnelSettings {
+    let settings = TunnelSettings {
         addresses: own,
         routes: Vec::new(),
         blocked: Vec::new(),
@@ -698,9 +860,11 @@ async fn alone() -> (
         search_domains: Vec::new(),
         mtu: 1420,
         apps: None,
-    });
-    let host: Arc<dyn TunnelHost> = android();
-    let (names, path) = PhoneNames::start(&state, &host, &tun, &settings, &[ip("10.8.0.1")])
+    };
+    let settings = with_resolver(settings, &state);
+    let dns = [ip("10.8.0.1")];
+    let changes = changes.subscribe();
+    let (names, path) = PhoneNames::start(&state, host, &tun, &settings, &dns, &changes)
         .await
         .unwrap();
     (apps, tun, state, names, path)
@@ -764,6 +928,27 @@ async fn waiting_lookups_are_bounded_and_forgotten() {
     assert_eq!(waiting.len(), MAX_WAITING);
     drop(waiting);
     assert!(gate.waiting().is_empty());
+}
+
+#[tokio::test]
+async fn a_finished_lookup_does_not_forget_a_later_one_at_its_port() {
+    let (_apps, _tun, _state, _names, path) = alone().await;
+    let gate = &path.gate;
+    let query = read_query(&question(NAME, TYPE_A)).unwrap();
+    let register = || {
+        gate.register(ip("10.8.0.2"), at(VPN_DNS), 7, query.clone())
+            .unwrap()
+    };
+    let (first, client, _answered) = register();
+    // Its reply frees the port, which the next one takes.
+    gate.waiting().remove(&client.port()).unwrap();
+    let (second, other, _answered) = register();
+    let mut moved = gate.waiting().remove(&other.port()).unwrap();
+    moved.client = client;
+    gate.waiting().insert(client.port(), moved);
+    drop(first);
+    assert!(gate.waiting().contains_key(&client.port()));
+    drop(second);
 }
 
 #[tokio::test(start_paused = true)]

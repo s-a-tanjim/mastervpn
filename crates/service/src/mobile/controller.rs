@@ -2,7 +2,7 @@
 //! API, one at a time, asked by function calls.
 use super::{
     TunnelHost, features,
-    host::ask,
+    host::{ask, underlying},
     ikev2::{self, PhoneIkev2},
     names::unsupported,
     openvpn::PhoneOpenVpn,
@@ -189,7 +189,7 @@ impl Phone {
 
     /// The networks the device is attached to, for local network access.
     async fn local_networks(&self) -> Result<Vec<IpNet>, ErrorCode> {
-        let underlying = ask(&self.host, |host| host.underlying())
+        let underlying = underlying(&self.host)
             .await
             .map_err(|_| ErrorCode::NetworkingUnavailable)?;
         let addresses: Vec<_> = underlying

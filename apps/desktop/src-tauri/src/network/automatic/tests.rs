@@ -990,11 +990,11 @@ mod controller {
         fn applied(&self) -> Option<TunnelSettings> {
             self.applied.lock().unwrap().clone()
         }
-        fn underlying(&self) -> Underlying {
-            Underlying {
+        fn underlying(&self) -> Result<Underlying, HostFailure> {
+            Ok(Underlying {
                 online: true,
                 ..Default::default()
-            }
+            })
         }
         fn system_trust(&self) -> Result<Trust, HostFailure> {
             Err(HostFailure::System("no store".into()))

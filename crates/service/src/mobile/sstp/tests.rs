@@ -10,6 +10,7 @@ use crate::{
     },
     sstp::tests::{CA, HONEST, Server, der},
 };
+use ipnet::IpNet;
 use mastervpn_core::{
     app_rules::PackageRules,
     connection::{

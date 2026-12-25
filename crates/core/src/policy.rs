@@ -210,7 +210,10 @@ pub fn local_networks(addresses: &[(IpAddr, u8)]) -> Vec<IpNet> {
     IpNet::aggregate(&networks)
 }
 
-pub(crate) fn usable_unicast(address: IpAddr) -> bool {
+/// Whether a packet to `address` goes to one host, by way of the routes: not to
+/// the device itself, its link alone, a group, or an IPv4 host under an IPv6
+/// name.
+pub fn usable_unicast(address: IpAddr) -> bool {
     !address.is_unspecified()
         && !address.is_multicast()
         && !address.is_loopback()

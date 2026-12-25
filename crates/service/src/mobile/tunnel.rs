@@ -24,7 +24,7 @@
 //! that the VPN is gone, the session ends ([`Vpn`]).
 use super::{
     TunnelHost, TunnelSettings,
-    host::ask,
+    host::underlying,
     names::{self, PhoneNames},
     socket::ProtectedSockets,
     tun::{TunReader, TunWriter},
@@ -82,7 +82,7 @@ impl PhoneTunnel {
     }
 
     async fn prepare(
-        &self,
+        &mut self,
         config: &Session,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
@@ -91,7 +91,7 @@ impl PhoneTunnel {
             .require_applicable(TunnelSettings::of(config))
             .await?;
         if config.domains.is_some() {
-            names::usable_network(self.vpn.host()).await?;
+            names::await_usable(&self.vpn, &mut self.network, cancel).await?;
         }
         if config.endpoints.get().is_none() {
             if self.vpn.is_up() {
@@ -123,8 +123,8 @@ impl PhoneTunnel {
         let public_keys = peers.iter().map(|peer| peer.public_key).collect();
         let path = match &config.domains {
             Some(state) => {
-                let host = self.vpn.host();
-                let started = PhoneNames::start(state, host, tun, settings, &config.dns);
+                let (host, network) = (self.vpn.host(), &self.network);
+                let started = PhoneNames::start(state, host, tun, settings, &config.dns, network);
                 let (names, path) = started.await?;
                 self.names = Some(names);
                 Some(path)
@@ -327,7 +327,7 @@ impl crate::executor::Platform for PhoneTunnel {
             return Ok(Some(sample));
         }
         self.handshake = sample.handshake;
-        if !ask(self.vpn.host(), |host| host.underlying()).await?.online {
+        if !underlying(self.vpn.host()).await?.online {
             // Without any network no peer can answer: the session blocks until
             // there is one, and the peer's silence is measured from then.
             self.liveness = Liveness::default();

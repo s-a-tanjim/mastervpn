@@ -39,7 +39,9 @@ pub fn is_held(start: i32) -> bool {
 
 /// Whether a network is there to reach a server over.
 pub fn is_online() -> bool {
-    super::AndroidHost.underlying().online
+    super::AndroidHost
+        .underlying()
+        .is_ok_and(|networks| networks.online)
 }
 
 /// Android's "Block connections without VPN", while the service runs.

@@ -63,6 +63,10 @@ pub(super) struct System {
     pub(super) sent_before_protect: bool,
     pub(super) released: u32,
     pub(super) underlying: Underlying,
+    /// A call for the networks fails.
+    pub(super) tells_no_networks: bool,
+    /// The local port of each socket tied to a network, and that one.
+    pub(super) bound: Vec<(u16, i64)>,
     /// The system refuses every settings after this many.
     pub(super) refuses_after: Option<usize>,
     /// Refusing settings ends the VPN that was up, as on iOS.
@@ -105,6 +109,8 @@ impl FakeHost {
                 online: true,
                 ..Default::default()
             },
+            tells_no_networks: false,
+            bound: Vec::new(),
             refuses_after: None,
             refusal_ends_vpn: false,
             reports_first: false,
@@ -184,8 +190,21 @@ impl TunnelHost for FakeHost {
         }
         system.applied.clone()
     }
-    fn underlying(&self) -> Underlying {
-        self.system().underlying.clone()
+    fn underlying(&self) -> Result<Underlying, HostFailure> {
+        let system = self.system();
+        if system.tells_no_networks {
+            return Err(HostFailure::System("no answer".into()));
+        }
+        Ok(system.underlying.clone())
+    }
+    fn bind(&self, socket: RawFd, network: i64) -> bool {
+        // SAFETY: the controller keeps the socket open during this call.
+        let socket = unsafe { BorrowedFd::borrow_raw(socket) };
+        let address = socket2::SockRef::from(&socket).local_addr().unwrap();
+        let port = address.as_socket().unwrap().port();
+        let mut system = self.system();
+        system.bound.push((port, network));
+        system.underlying.handle == Some(network)
     }
     fn whereabouts(&self, server: SocketAddr) -> SocketAddr {
         let system = self.system();
@@ -1316,9 +1335,13 @@ fn the_host_speaks_the_json_that_the_apps_do() {
         let settings: TunnelSettings = serde_json::from_str(text).unwrap();
         same_text(text, serde_json::to_value(settings).unwrap());
     }
-    let text = include_str!("../../../../tests/fixtures/mobile/underlying.json");
-    let underlying: Underlying = serde_json::from_str(text).unwrap();
-    same_text(text, serde_json::to_value(underlying).unwrap());
+    for text in [
+        include_str!("../../../../tests/fixtures/mobile/underlying.json"),
+        include_str!("../../../../tests/fixtures/mobile/underlying-android.json"),
+    ] {
+        let underlying: Underlying = serde_json::from_str(text).unwrap();
+        same_text(text, serde_json::to_value(underlying).unwrap());
+    }
     for text in [
         include_str!("../../../../tests/fixtures/mobile/ikev2-connected.json"),
         include_str!("../../../../tests/fixtures/mobile/ikev2-failed.json"),

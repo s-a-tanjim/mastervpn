@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     Controller,
     mobile::{
-        names::tests::{a_tunnel_name_works, tunnel_names},
+        names::tests::{a_tunnel_name_works, a_tunnel_names_ipv6, tunnel_names},
         tests::{ask, *},
     },
     openvpn_engine::{Handle, Info},
@@ -345,6 +345,92 @@ async fn other_settings_of_the_next_attempt_replace_those_in_force() {
     let system = host.system();
     assert_eq!((system.established.len(), system.released), (3, 0));
     assert_eq!(system.established[2].addresses, networks(&["10.9.0.7/32"]));
+}
+
+/// An app keeps an IPv6 address of a name. After the next attempt brings IPv4
+/// alone, packets to it still enter the TUN, and end there.
+#[tokio::test]
+async fn an_address_told_earlier_does_not_leave_around_a_tunnel_without_its_family() {
+    let mut both = fake::offer(ADDRESS, &[DNS], 1400);
+    both.address_count = 2;
+    both.addresses[1] = abi::Address {
+        local: fake::ip("fd00:9::2"),
+        prefix: 64,
+        ..Default::default()
+    };
+    let carries_both = {
+        let mut offer = both;
+        offer.route_count = 2;
+        offer.routes[1] = abi::Route {
+            network: fake::ip("2001:db8:7::"),
+            prefix: 48,
+            metric: -1,
+            exclude: 0,
+        };
+        offer
+    };
+    // The server assigns no IPv6 address, or one that it routes nothing to.
+    for without in [fake::offer(ADDRESS, &[DNS], 1400), both] {
+        let attempt = |tun| Attempt {
+            tun: Some(tun),
+            ..Attempt::good()
+        };
+        let attempts = vec![
+            attempt(carries_both),
+            attempt(without),
+            attempt(carries_both),
+        ];
+        let (host, office, controller) = phone(attempts);
+        host.system().sets_apps_apart = true;
+        let mut named = input(FIXTURE, &["10.0.0.0/8"]);
+        named.domains = tunnel_names(&["example.com"]);
+        ask(&controller, command(named)).await.unwrap();
+        wait_for(&controller, connected).await;
+        let look_up = async || {
+            let (apps, engine) = (host.apps(), office.packets());
+            a_tunnel_names_ipv6(&apps, &engine, ADDRESS, "192.0.2.53:53").await
+        };
+        let told = look_up().await;
+        assert_eq!(told, ["fdb3:5c1e:9a47:1::2".parse::<IpAddr>().unwrap()]);
+        let to_it = packet("fd00:9::2", "fdb3:5c1e:9a47:1::2", b"kept");
+        host.apps().send(&to_it).await.unwrap();
+        let there = packet("fd00:9::2", "2001:db8:5::5", b"kept");
+        assert_eq!(receive(&office.packets()).await, there);
+
+        let again = async |retries| {
+            office.fail(1);
+            wait_for(&controller, |snapshot| {
+                connected(snapshot) && snapshot.retry_count == retries
+            })
+            .await;
+        };
+        again(1).await;
+        {
+            let system = host.system();
+            let settings = system.established.last().unwrap();
+            let placeholder = "fdb3:5c1e:9a47::1/128".parse().unwrap();
+            assert_eq!(settings.addresses[1..], [placeholder]);
+            let range = "fdb3:5c1e:9a47:1::/64".parse().unwrap();
+            assert!(settings.routes.contains(&range), "{settings:?}");
+        }
+        let (apps, engine) = (host.apps(), office.packets());
+        for source in ["fdb3:5c1e:9a47::1", "fd00:9::2"] {
+            let kept = packet(source, "fdb3:5c1e:9a47:1::2", b"kept");
+            apps.send(&kept).await.unwrap();
+        }
+        // Nor does the server reach the address that only holds the range.
+        let foreign = packet("2001:db8:5::5", "fdb3:5c1e:9a47::1", b"foreign");
+        engine.send(&foreign).await.unwrap();
+        // In order, so either would come before the lookup.
+        assert_eq!(look_up().await, Vec::<IpAddr>::new());
+
+        // With IPv6 back, the address leads where it led.
+        again(2).await;
+        assert_eq!(look_up().await, told);
+        host.apps().send(&to_it).await.unwrap();
+        assert_eq!(receive(&office.packets()).await, there);
+        assert_eq!(host.system().released, 0);
+    }
 }
 
 async fn prompt(

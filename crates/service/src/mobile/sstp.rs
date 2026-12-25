@@ -21,10 +21,10 @@
 //!    negotiates others.
 use super::{
     TunnelHost, TunnelSettings,
-    host::{Underlying, ask, blocked},
+    host::{Underlying, ask, blocked, underlying},
     names::{self, PhoneNames},
     pump::{self, Filter, Pump},
-    vpn::{Vpn, placeholder},
+    vpn::{Vpn, own_addresses, placeholder},
 };
 use crate::{
     executor::Depth,
@@ -32,7 +32,6 @@ use crate::{
     remote_access::{Request, dns_servers},
     sstp::{Client, Device, Framing, Settings, socket},
 };
-use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
         Action, CounterSample, Effect, Event, RetryPolicy, Verification,
@@ -88,7 +87,7 @@ impl PhoneSstp {
     }
 
     async fn prepare(
-        &self,
+        &mut self,
         config: &Request,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
@@ -104,7 +103,7 @@ impl PhoneSstp {
         settings.mtu = config.profile.mtu().unwrap_or(settings.mtu);
         self.vpn.require_applicable(settings).await?;
         if config.names.is_some() {
-            names::usable_network(self.vpn.host()).await?;
+            names::await_usable(&self.vpn, &mut self.network, cancel).await?;
         }
         if config.server.get().is_none() {
             if self.vpn.is_up() {
@@ -193,7 +192,7 @@ impl PhoneSstp {
         let (settings, dns) = negotiated_settings(config, &link)?;
         self.vpn.require_applicable(settings.clone()).await?;
         if let Some(state) = &config.names {
-            state.set_carriable(Carriable::new(&settings.addresses, None));
+            state.replace_carriable(Carriable::new(&settings.addresses, None));
         }
         // The TUN is free: no pump runs before this succeeded.
         self.vpn.replace(settings).await?;
@@ -201,13 +200,14 @@ impl PhoneSstp {
         let (tun, settings) = self.vpn.current()?;
         let filter = Filter {
             carried: settings.routes.clone(),
-            own: settings.addresses.iter().map(IpNet::addr).collect(),
+            own: own_addresses(settings),
         };
         let end = running.link.take().ok_or(FailureCode::EngineFailed)?;
         let path = match &config.names {
             Some(state) => {
-                let host = self.vpn.host();
-                let (names, path) = PhoneNames::start(state, host, tun, settings, &dns).await?;
+                let (host, network) = (self.vpn.host(), &self.network);
+                let started = PhoneNames::start(state, host, tun, settings, &dns, network);
+                let (names, path) = started.await?;
                 running.names = Some(names);
                 Some(path)
             }
@@ -260,7 +260,7 @@ impl PhoneSstp {
             return Ok(());
         }
         self.network.mark_unchanged();
-        let underlying = ask(self.vpn.host(), |host| host.underlying()).await?;
+        let underlying = underlying(self.vpn.host()).await?;
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
         if underlying.online && ipv4_addresses(&underlying) != running.from {
             crate::log_info!(
@@ -299,8 +299,8 @@ fn first_settings(config: &Request) -> Result<TunnelSettings, FailureCode> {
     let routes = carried(config)?;
     let apps = config.packages.clone();
     let blocked = blocked(&routes, apps.as_ref(), &config.local);
-    let routes = match config.names {
-        Some(_) => names::held_routes(routes.destinations()),
+    let routes = match &config.names {
+        Some(state) => names::held_routes(routes.destinations(), state),
         None => routes.destinations().to_vec(),
     };
     Ok(placeholder(&routes, blocked, apps))
@@ -335,11 +335,11 @@ fn negotiated_settings(
             .map_or(link.mtu, |mtu| mtu.min(link.mtu)),
         apps: config.packages.clone(),
     };
-    if config.names.is_none() {
+    let Some(state) = &config.names else {
         return Ok((settings, dns_servers));
-    }
+    };
     names::require_apart(&settings, &dns_servers)?;
-    Ok((names::with_resolver(settings), dns_servers))
+    Ok((names::with_resolver(settings, state), dns_servers))
 }
 
 fn ipv4_addresses(underlying: &Underlying) -> Vec<Ipv4Addr> {
