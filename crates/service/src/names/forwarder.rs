@@ -15,6 +15,9 @@
 //! alone decides there.
 //!
 //! What touches the platform's guard, routes and sockets is a [`Host`].
+//!
+//! On phones no socket leads here: the app's own controller takes the queries
+//! from the TUN and asks [`Forwarder::answer`].
 use super::state::{Change, Chosen, DomainState, Lookup, Ruling};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use mastervpn_core::{
@@ -47,7 +50,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{Notify, watch},
-    task::JoinSet,
+    task::{AbortHandle, JoinSet},
     time::{Instant, MissedTickBehavior},
 };
 
@@ -148,6 +151,9 @@ struct Shared<H> {
 /// Its address is free for the next forwarder only after [`Self::stop`].
 pub(crate) struct Forwarder<H> {
     tasks: JoinSet<()>,
+    /// The installer and expiry tasks among them.
+    #[cfg_attr(not(mobile), allow(dead_code))]
+    background: [AbortHandle; 2],
     shared: Arc<Shared<H>>,
 }
 
@@ -163,6 +169,12 @@ impl<H> Forwarder<H> {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn host(&self) -> &H {
         &self.shared.context.host
+    }
+
+    /// Whether its own tasks still run; they never end by themselves.
+    #[cfg(mobile)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.background.iter().all(|task| !task.is_finished())
     }
 
     /// Ends the lookups under way too, and returns once the sockets are closed.
@@ -183,6 +195,37 @@ impl<H: Host> Forwarder<H> {
     }
 
     fn serving(listener: Listener, context: Context<H>) -> Self {
+        Self::run(context, |shared| listener.serve(shared))
+    }
+
+    /// One that only [`Self::answer`] asks.
+    #[cfg(mobile)]
+    pub fn without_listener(
+        state: Arc<DomainState>,
+        upstream: Vec<IpAddr>,
+        host: H,
+    ) -> Result<Self, StartError> {
+        if upstream.is_empty() {
+            return Err(StartError::InvalidConfiguration);
+        }
+        let context = Context {
+            state,
+            upstream,
+            listen: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            index: 0,
+            host,
+        };
+        Ok(Self::run(context, |_| JoinSet::new()))
+    }
+
+    /// The reply for one query, or `None` to stay silent (malformed input).
+    #[cfg(mobile)]
+    pub async fn answer(&self, message: &[u8]) -> Option<Vec<u8>> {
+        answer(&self.shared, message, false).await
+    }
+
+    /// `serve` starts the tasks that take queries.
+    fn run(context: Context<H>, serve: impl FnOnce(Arc<Shared<H>>) -> JoinSet<()>) -> Self {
         context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
@@ -193,25 +236,31 @@ impl<H: Host> Forwarder<H> {
         });
         let installer = shared.clone();
         let sweeper = shared.clone();
-        let mut tasks = listener.serve(shared.clone());
-        tasks.spawn(async move {
-            installer.installs.run(&installer.context.host).await;
-        });
-        tasks.spawn(async move {
-            let mut ticker =
-                tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                sweep(
-                    &sweeper.context.state,
-                    &sweeper.installs,
-                    Instant::now().into_std(),
-                )
-                .await;
-            }
-        });
-        Self { tasks, shared }
+        let mut tasks = serve(shared.clone());
+        let background = [
+            tasks.spawn(async move {
+                installer.installs.run(&installer.context.host).await;
+            }),
+            tasks.spawn(async move {
+                let mut ticker =
+                    tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    sweep(
+                        &sweeper.context.state,
+                        &sweeper.installs,
+                        Instant::now().into_std(),
+                    )
+                    .await;
+                }
+            }),
+        ];
+        Self {
+            tasks,
+            background,
+            shared,
+        }
     }
 }
 
@@ -2031,6 +2080,27 @@ mod tests {
 
         assert_eq!(*under_way.borrow(), 0);
         Listener::bind_to(address, 9).unwrap();
+    }
+
+    #[cfg(mobile)]
+    #[tokio::test]
+    async fn a_forwarder_that_lost_a_task_is_not_running() {
+        for lost in 0..2 {
+            let rules = state(&["example.com"], &[], &[], &["10.200.0.0/24"], false);
+            let forwarder =
+                Forwarder::without_listener(rules, vec![ip(VPN_DNS)], Unanswered::default())
+                    .unwrap();
+            tokio::task::yield_now().await;
+            assert!(forwarder.is_running());
+            forwarder.background[lost].abort();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while forwarder.is_running() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     /// Answers with the query itself, once the gate is open.
