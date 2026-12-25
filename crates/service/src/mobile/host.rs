@@ -1,0 +1,127 @@
+//! What the phone's system does for the controller.
+use crate::{session_config::Session, userspace_wireguard::DEFAULT_MTU};
+use ipnet::IpNet;
+use mastervpn_core::connection::model::FailureCode;
+use serde::{Deserialize, Serialize};
+use std::{
+    net::IpAddr,
+    os::fd::{OwnedFd, RawFd},
+    sync::Arc,
+};
+
+/// The system's VPN API, implemented by the app: over JNI on `VpnService`
+/// (Android), over C callbacks on `NEPacketTunnelProvider` (iOS).
+///
+/// Calls may block; the controller makes them on threads kept for that, one
+/// at a time but for [`protect`](Self::protect) and
+/// [`underlying`](Self::underlying).
+pub trait TunnelHost: Send + Sync + 'static {
+    /// Whether the user lets this app run a VPN now. It only looks: asking the
+    /// user is the app's, before it sends Connect.
+    fn permitted(&self) -> bool;
+
+    /// Brings the TUN up with exactly these settings, replacing one that is
+    /// up. On an error nothing of these settings is in force.
+    fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure>;
+
+    /// Keeps a socket's traffic out of the tunnel, before anything is sent on
+    /// it. `false` when the system refused. iOS keeps the sockets of a tunnel
+    /// extension out by itself, so there it is always `true`.
+    fn protect(&self, socket: RawFd) -> bool;
+
+    /// The settings in force now, as the system or its last notice says, equal
+    /// to what [`establish`](Self::establish) was given. `None` before that,
+    /// after [`release`](Self::release), and once the system ended the VPN (the
+    /// user turned it off, or another app's VPN took over).
+    fn applied(&self) -> Option<TunnelSettings>;
+
+    /// The networks under the tunnel.
+    fn underlying(&self) -> Underlying;
+
+    /// The session is over and an owned TUN is closed. When this returns, no
+    /// route or DNS server of the tunnel is in force, and the app may leave
+    /// the foreground. Also called when no TUN was ever established.
+    fn release(&self);
+}
+
+/// One tunnel as the system is told of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TunnelSettings {
+    pub addresses: Vec<IpNet>,
+    /// The networks the tunnel carries.
+    pub routes: Vec<IpNet>,
+    /// Networks that must enter the TUN too, where the controller drops their
+    /// packets: outside it they would leave around the tunnel. They may belong
+    /// to a family the tunnel has no address of.
+    pub blocked: Vec<IpNet>,
+    pub dns_servers: Vec<IpAddr>,
+    pub search_domains: Vec<String>,
+    pub mtu: u16,
+}
+
+impl TunnelSettings {
+    pub(super) fn of(session: &Session) -> Self {
+        Self {
+            addresses: session.wireguard.addresses().to_vec(),
+            routes: session.routes.destinations().to_vec(),
+            blocked: session.routes.blocked().to_vec(),
+            dns_servers: session.dns.clone(),
+            search_domains: session.wireguard.dns_search_domains().to_vec(),
+            mtu: session.wireguard.mtu().unwrap_or(DEFAULT_MTU),
+        }
+    }
+}
+
+/// An established TUN.
+#[derive(Debug)]
+pub struct Tun {
+    pub descriptor: TunDescriptor,
+    /// Whether each packet has the 4-byte address family of a `utun` before it
+    /// (iOS).
+    pub family_header: bool,
+}
+
+#[derive(Debug)]
+pub enum TunDescriptor {
+    /// Android: closing it ends the VPN, which the controller does.
+    Owned(OwnedFd),
+    /// iOS: the system closes it. It must stay open until
+    /// [`TunnelHost::release`] is called.
+    Borrowed(RawFd),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HostFailure {
+    #[error("the system does not let this app run a VPN")]
+    NotPermitted,
+    /// The system's own words, for the log.
+    #[error("{0}")]
+    System(String),
+}
+
+/// The device's networks, without the tunnel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Underlying {
+    /// The device's own address on each network, with that network's prefix
+    /// length.
+    pub addresses: Vec<IpNet>,
+    /// Whether any network is up.
+    pub online: bool,
+}
+
+/// Asks the host off the threads that carry packets. A host that panics gave
+/// no answer.
+pub(super) async fn ask<T: Send + 'static>(
+    host: &Arc<dyn TunnelHost>,
+    question: impl FnOnce(&dyn TunnelHost) -> T + Send + 'static,
+) -> Result<T, FailureCode> {
+    let host = host.clone();
+    tokio::task::spawn_blocking(move || question(host.as_ref()))
+        .await
+        .map_err(|_| {
+            crate::log_error!("host", "A call to the system's VPN interface failed.");
+            FailureCode::EngineFailed
+        })
+}

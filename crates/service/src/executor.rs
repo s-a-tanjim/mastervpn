@@ -151,6 +151,7 @@ pub(crate) struct Handle<C> {
 }
 
 impl<C> Handle<C> {
+    #[cfg_attr(not(desktop), allow(dead_code))]
     pub async fn authentication(
         &self,
         owner: u32,
@@ -167,6 +168,7 @@ impl<C> Handle<C> {
             .map_err(|_| Error::Unavailable)?;
         response.await.map_err(|_| Error::Unavailable)?
     }
+    #[cfg_attr(not(desktop), allow(dead_code))]
     pub async fn answer_authentication(
         &self,
         owner: u32,
@@ -537,6 +539,20 @@ impl<P: Platform> Executor<P> {
         self.changes = monitor
             .as_ref()
             .map(crate::macos::changes::Monitor::changes);
+        self.run().await
+    }
+
+    /// A phone app passes on what its system tells it: a changed network, and
+    /// that the VPN itself may have changed or ended. Each requests an
+    /// immediate full check; the heartbeat covers a notice that never comes.
+    #[cfg(mobile)]
+    pub async fn run_with_notices(
+        mut self,
+        network: watch::Receiver<()>,
+        vpn: watch::Receiver<()>,
+    ) -> ConnectionSnapshot {
+        self.changes = Some(network);
+        self.firewall_changes = Some(vpn);
         self.run().await
     }
 

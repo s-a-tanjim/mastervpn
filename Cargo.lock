@@ -1740,7 +1740,7 @@ dependencies = [
  "ip_network_table",
  "ipnetwork",
  "libc",
- "nix 0.31.3",
+ "nix 0.31.4",
  "parking_lot",
  "rand 0.10.5",
  "rand 0.9.5",
@@ -1782,7 +1782,7 @@ dependencies = [
  "gotatun-crypto",
  "gotatun-packet",
  "hmac 0.13.0",
- "nix 0.31.3",
+ "nix 0.31.4",
  "parking_lot",
  "portable-atomic",
  "rand 0.10.5",
@@ -2915,9 +2915,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -3291,7 +3291,7 @@ checksum = "9cf20a545b305cf1da722b236b5155c9bb35f1d5ceb28c048bd96ca842f41b5b"
 dependencies = [
  "android_system_properties",
  "log",
- "nix 0.31.3",
+ "nix 0.31.4",
  "objc2",
  "objc2-foundation",
  "objc2-ui-kit",
@@ -3850,7 +3850,7 @@ dependencies = [
  "netlink-packet-route",
  "netlink-proto",
  "netlink-sys",
- "nix 0.31.3",
+ "nix 0.31.4",
  "tokio",
 ]
 
@@ -5313,7 +5313,7 @@ dependencies = [
  "ipnet",
  "libc",
  "log",
- "nix 0.31.3",
+ "nix 0.31.4",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

@@ -11,9 +11,9 @@ pub(crate) fn boot_time() -> Option<Duration> {
     Some(Duration::from_nanos(value.checked_mul(100)?))
 }
 
-/// macOS: `CLOCK_MONOTONIC_RAW` is the continuous clock, which keeps counting
-/// while the Mac sleeps (`CLOCK_UPTIME_RAW` is the one that stops).
-#[cfg(target_os = "macos")]
+/// macOS and iOS: `CLOCK_MONOTONIC_RAW` is the continuous clock, which keeps
+/// counting while the device sleeps (`CLOCK_UPTIME_RAW` is the one that stops).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn boot_time() -> Option<Duration> {
     let mut value = libc::timespec {
         tv_sec: 0,
@@ -26,7 +26,7 @@ pub(crate) fn boot_time() -> Option<Duration> {
     duration(value)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn boot_time() -> Option<Duration> {
     let mut value = libc::timespec {
         tv_sec: 0,
@@ -39,7 +39,7 @@ pub(crate) fn boot_time() -> Option<Duration> {
     duration(value)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn duration(value: libc::timespec) -> Option<Duration> {
     if value.tv_sec < 0 || !(0..1_000_000_000).contains(&value.tv_nsec) {
         return None;

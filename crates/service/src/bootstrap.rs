@@ -1,5 +1,5 @@
 //! Endpoint lookup before protection, for profiles that name their server.
-//! Shared by the Windows and macOS controllers; Linux shares only
+//! Shared by the Windows, macOS and phone controllers; Linux shares only
 //! [`ask_servers`]. UNVERIFIED on macOS.
 //!
 //! Runs only when the user approved it for this connection and only while no
@@ -151,6 +151,7 @@ async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Asking this computer's DNS servers directly, under lockdown.
+#[cfg(desktop)]
 mod direct {
     use crate::names::state::DirectServer;
     use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
@@ -252,6 +253,7 @@ mod direct {
         Ok(answers.into_iter().flatten().flatten().take(64).collect())
     }
 }
+#[cfg(desktop)]
 pub(crate) use direct::ask_servers;
 
 /// Reading the hosts file under lockdown, as the system resolver would

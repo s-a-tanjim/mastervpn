@@ -1,6 +1,8 @@
 pub mod client;
 pub mod crash;
 pub mod frame;
+#[cfg(any(target_os = "android", target_os = "ios", feature = "in-process", test))]
+pub mod in_process;
 #[cfg(windows)]
 pub mod network_devices;
 #[cfg(windows)]

@@ -38,34 +38,24 @@ use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
     other_vpns::{OtherVpn, Pace, Yield},
-    session_config::{Session, key},
+    session_config::Session,
     session_journal::{Journal, Record},
+    userspace_wireguard::{self, DEFAULT_MTU, HANDSHAKE_POLL, HANDSHAKE_WAIT},
 };
 use gotatun::{
-    device::{DefaultDeviceTransports, Device, Peer},
-    noise::PresharedKey,
+    device::{DefaultDeviceTransports, Device},
     tun::tun_async_device::TunDevice,
-    x25519::{PublicKey, StaticSecret},
+    x25519::StaticSecret,
 };
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
-    model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
+    model::{FailureCode, ProtectionState, SessionRouting},
 };
-use std::{
-    net::IpAddr,
-    path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{net::IpAddr, path::PathBuf, time::Instant};
 use tokio::{sync::watch, task::JoinHandle};
 
 /// The session input shared with the Windows controller.
 pub type Configuration = Session;
-
-/// 1500 less the WireGuard header and IPv6 outer header.
-const DEFAULT_MTU: u16 = 1420;
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(45);
-/// How often the first handshake is looked for.
-const HANDSHAKE_POLL: Duration = Duration::from_millis(500);
 
 impl Configuration {
     fn policy(&self, others: Vec<OtherVpn>) -> Policy {
@@ -117,31 +107,6 @@ impl Configuration {
         } else {
             self.dns.clone()
         }
-    }
-
-    fn peers(&self) -> Result<Vec<Peer>, FailureCode> {
-        let keys = self.keys()?;
-        self.wireguard
-            .peers()
-            .iter()
-            .zip(self.endpoints()?)
-            .zip(keys.preshared)
-            .map(|((peer, endpoint), preshared)| {
-                let mut built =
-                    Peer::new(PublicKey::from(*key(peer.public_key())?)).with_endpoint(*endpoint);
-                for network in peer.allowed_ips() {
-                    built = built.with_allowed_ip(
-                        ipnetwork::IpNetwork::new(network.addr(), network.prefix_len())
-                            .map_err(|_| FailureCode::UnsupportedConfiguration)?,
-                    );
-                }
-                if let Some(preshared) = preshared {
-                    built = built.with_preshared_key(PresharedKey::copy_from(&preshared));
-                }
-                built.keepalive = peer.persistent_keepalive();
-                Ok(built)
-            })
-            .collect()
     }
 }
 
@@ -386,7 +351,7 @@ impl MacTunnel {
             {
                 return Event::Failed(code);
             }
-            match self.sample(config).await {
+            match self.sample().await {
                 Ok(sample) if sample.handshake.is_some_and(|h| h.handshaken_peers > 0) => {
                     break sample;
                 }
@@ -469,34 +434,9 @@ impl MacTunnel {
         other_vpns::check(&config.other_vpns, &links, self.guard.as_mut()).await
     }
 
-    async fn sample(&self, config: &Configuration) -> Result<CounterSample, FailureCode> {
+    async fn sample(&self) -> Result<CounterSample, FailureCode> {
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let peers = running
-            .device
-            .read(async |device| device.peers().await)
-            .await;
-        let now = SystemTime::now();
-        let latest = peers
-            .iter()
-            .filter_map(|p| p.stats.last_handshake)
-            .filter_map(|elapsed| now.checked_sub(elapsed))
-            .filter_map(|at| at.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .max();
-        Ok(CounterSample {
-            received_bytes: peers.iter().map(|p| p.stats.rx_bytes as u64).sum(),
-            sent_bytes: peers.iter().map(|p| p.stats.tx_bytes as u64).sum(),
-            handshake: Some(HandshakeSample {
-                handshaken_peers: peers
-                    .iter()
-                    .filter(|p| p.stats.last_handshake.is_some())
-                    .count() as u32,
-                peer_count: config.wireguard.peers().len() as u32,
-                latest_unix_seconds: latest,
-            }),
-            latency: None,
-            direct: None,
-        })
+        Ok(userspace_wireguard::sample(&running.device).await)
     }
 
     /// A network change can take the endpoint's host route away with its
@@ -603,20 +543,8 @@ impl crate::executor::Platform for MacTunnel {
                 ..DomainState::session_routing(&config.routes, Some(state), &config.dns)
             });
         }
-        let mut routing = config.routes.summary();
+        let mut routing = config.routing();
         routing.other_vpns = config.other_vpns.summary();
-        routing.dns = Some(SessionDns {
-            tunnel: config
-                .dns
-                .iter()
-                .map(|address| ResolverActivity {
-                    address: address.to_string(),
-                    ..Default::default()
-                })
-                .collect(),
-            vpn_names: config.wireguard.dns_search_domains().to_vec(),
-            ..Default::default()
-        });
         Some(routing)
     }
 
@@ -684,7 +612,7 @@ impl crate::executor::Platform for MacTunnel {
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-        let mut sample = self.sample(config).await?;
+        let mut sample = self.sample().await?;
         if depth == Depth::Counters {
             sample.handshake = self.handshake;
             return Ok(Some(sample));

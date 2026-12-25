@@ -1,0 +1,824 @@
+//! The whole phone controller on this computer: a fake system hands it one end
+//! of a socket pair as its TUN, and a second gotatun on loopback is the server.
+use super::{
+    tun::{OpenTun, TunReader, TunWriter},
+    *,
+};
+use crate::{Controller, session_config::Session};
+use base64::Engine as _;
+use gotatun::{
+    device::{Device, Peer},
+    udp::socket::UdpSocketFactory,
+    x25519::{PublicKey, StaticSecret},
+};
+use ipnet::IpNet;
+use mastervpn_core::{
+    connection::model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState},
+    model::{DnsChoice, Protocol},
+};
+use mastervpn_ipc::{
+    AppMode, Command, ControllerStatus, DomainSelection, ErrorCode, HostNetworkRequest, Reply,
+};
+use std::{
+    net::{IpAddr, UdpSocket},
+    os::fd::{BorrowedFd, OwnedFd, RawFd},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::net::UnixDatagram;
+
+const OWNER: u32 = 1000;
+const PROFILE: &str = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+const OTHER_PROFILE: &str = "0b1a5a0e-3f0c-4c6e-9f0b-6f9d8c1f2a11";
+const CLIENT_KEY: [u8; 32] = [1; 32];
+const SERVER_KEY: [u8; 32] = [2; 32];
+/// Longer than anything here takes but a handshake that never comes.
+const SOON: Duration = Duration::from_secs(20);
+
+struct System {
+    permitted: bool,
+    protects: bool,
+    /// The system goes on reporting the VPN after `release`.
+    keeps_vpn: bool,
+    applied: Option<TunnelSettings>,
+    established: Vec<TunnelSettings>,
+    /// The apps' end of the last TUN.
+    apps: Option<std::os::unix::net::UnixDatagram>,
+    /// The local port of each protected socket.
+    protected: Vec<u16>,
+    /// The server, read at each `protect`, and whether it had got anything.
+    silent_server: Option<UdpSocket>,
+    sent_before_protect: bool,
+    released: u32,
+    underlying: Underlying,
+}
+
+struct FakeHost(Mutex<System>);
+
+impl FakeHost {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(System {
+            permitted: true,
+            protects: true,
+            keeps_vpn: false,
+            applied: None,
+            established: Vec::new(),
+            apps: None,
+            protected: Vec::new(),
+            silent_server: None,
+            sent_before_protect: false,
+            released: 0,
+            underlying: Underlying {
+                addresses: vec!["192.168.7.20/24".parse().unwrap()],
+                online: true,
+            },
+        })))
+    }
+
+    fn system(&self) -> MutexGuard<'_, System> {
+        self.0.lock().unwrap()
+    }
+
+    /// The apps' end of the TUN, for the test to be the apps.
+    fn apps(&self) -> UnixDatagram {
+        let system = self.system();
+        let apps = system.apps.as_ref().unwrap().try_clone().unwrap();
+        UnixDatagram::from_std(apps).unwrap()
+    }
+}
+
+impl TunnelHost for FakeHost {
+    fn permitted(&self) -> bool {
+        self.system().permitted
+    }
+    fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
+        let (apps, controller) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        apps.set_nonblocking(true).unwrap();
+        let mut system = self.system();
+        system.established.push(settings.clone());
+        system.applied = Some(settings.clone());
+        system.apps = Some(apps);
+        Ok(Tun {
+            descriptor: TunDescriptor::Owned(OwnedFd::from(controller)),
+            family_header: false,
+        })
+    }
+    fn protect(&self, socket: RawFd) -> bool {
+        let mut system = self.system();
+        if let Some(server) = &system.silent_server {
+            // Time for a datagram that was wrongly sent already.
+            std::thread::sleep(Duration::from_millis(100));
+            let arrived = server.recv(&mut [0; 2048]).is_ok();
+            system.sent_before_protect |= arrived;
+        }
+        // SAFETY: the controller keeps the socket open during this call.
+        let socket = unsafe { BorrowedFd::borrow_raw(socket) };
+        let address = socket2::SockRef::from(&socket).local_addr().unwrap();
+        system.protected.push(address.as_socket().unwrap().port());
+        system.protects
+    }
+    fn applied(&self) -> Option<TunnelSettings> {
+        self.system().applied.clone()
+    }
+    fn underlying(&self) -> Underlying {
+        self.system().underlying.clone()
+    }
+    fn release(&self) {
+        let mut system = self.system();
+        system.released += 1;
+        if !system.keeps_vpn {
+            system.applied = None;
+        }
+    }
+}
+
+fn public(private: [u8; 32]) -> PublicKey {
+    PublicKey::from(&StaticSecret::from(private))
+}
+
+fn text(key: &[u8; 32]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(key)
+}
+
+fn profile(addresses: &str, port: u16) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {addresses}\nDNS = 10.8.0.1, corp.example\n\n\
+         [Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:{port}\nAllowedIPs = 0.0.0.0/0, ::/0\n",
+        text(&CLIENT_KEY),
+        text(public(SERVER_KEY).as_bytes()),
+    )
+}
+
+const BOTH_FAMILIES: &str = "10.8.0.2/32, fd00::2/128";
+
+fn connect(source: String, destinations: Option<&[&str]>, allow_lan: bool) -> Command {
+    Command::Connect {
+        profile_id: PROFILE.into(),
+        profile_revision: 1,
+        source: source.into(),
+        allow_bootstrap_dns: false,
+        destinations: destinations.map(|all| all.iter().map(|one| (*one).into()).collect()),
+        allow_lan,
+        other_vpns: Vec::new(),
+        app_rules: None,
+        domains: None,
+        dns: None,
+    }
+}
+
+/// The server's end: another gotatun, with a TUN of its own.
+struct Server {
+    device: Device<(UdpSocketFactory, TunWriter, TunReader)>,
+    network: UnixDatagram,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let (network, tun) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        network.set_nonblocking(true).unwrap();
+        let tun = Arc::new(
+            OpenTun::new(Tun {
+                descriptor: TunDescriptor::Owned(OwnedFd::from(tun)),
+                family_header: false,
+            })
+            .unwrap(),
+        );
+        let everything = networks(&["0.0.0.0/0", "::/0"]);
+        let client = Peer::new(public(CLIENT_KEY)).with_allowed_ips([
+            "10.8.0.2/32".parse::<ipnetwork::IpNetwork>().unwrap(),
+            "fd00::2/128".parse().unwrap(),
+        ]);
+        let device = gotatun::device::build()
+            .with_default_udp()
+            .with_ip_pair(
+                TunWriter(tun.clone()),
+                TunReader::new(tun, everything, 1420),
+            )
+            .with_private_key(StaticSecret::from(SERVER_KEY))
+            .with_peer(client)
+            .build()
+            .await
+            .unwrap();
+        Self {
+            device,
+            network: UnixDatagram::from_std(network).unwrap(),
+        }
+    }
+
+    async fn port(&self) -> u16 {
+        self.device.read(async |device| device.listen_port()).await
+    }
+}
+
+fn networks(all: &[&str]) -> Vec<IpNet> {
+    all.iter().map(|one| one.parse().unwrap()).collect()
+}
+
+fn packet(source: &str, destination: &str, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u16;
+    match (source.parse().unwrap(), destination.parse().unwrap()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            let mut packet = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 253, 0, 0];
+            packet[2..4].copy_from_slice(&(20 + length).to_be_bytes());
+            packet.extend(source.octets());
+            packet.extend(destination.octets());
+            packet.extend(payload);
+            packet
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            let mut packet = vec![0x60, 0, 0, 0, 0, 0, 253, 64];
+            packet[4..6].copy_from_slice(&length.to_be_bytes());
+            packet.extend(source.octets());
+            packet.extend(destination.octets());
+            packet.extend(payload);
+            packet
+        }
+        _ => panic!("one family per packet"),
+    }
+}
+
+async fn receive(socket: &UnixDatagram) -> Vec<u8> {
+    let mut packet = vec![0; 2048];
+    let length = tokio::time::timeout(SOON, socket.recv(&mut packet))
+        .await
+        .expect("a packet arrives")
+        .unwrap();
+    packet.truncate(length);
+    packet
+}
+
+fn controller(host: &Arc<FakeHost>) -> Controller {
+    Controller::in_app_of(host.clone(), OWNER).unwrap()
+}
+
+async fn ask(controller: &Controller, command: Command) -> Result<ControllerStatus, ErrorCode> {
+    let reply = controller.handle_in_app(command).await?;
+    Ok(reply.into_status().expect("a status"))
+}
+
+async fn snapshot(controller: &Controller) -> ConnectionSnapshot {
+    ask(controller, Command::Status {})
+        .await
+        .unwrap()
+        .connection
+}
+
+async fn wait_for(
+    controller: &Controller,
+    wanted: impl Fn(&ConnectionSnapshot) -> bool,
+) -> ConnectionSnapshot {
+    let waiting = async {
+        loop {
+            let snapshot = snapshot(controller).await;
+            if wanted(&snapshot) {
+                return snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    match tokio::time::timeout(SOON, waiting).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => panic!("still {:?}", snapshot(controller).await),
+    }
+}
+
+fn connected(snapshot: &ConnectionSnapshot) -> bool {
+    snapshot.phase == ConnectionPhase::Connected
+}
+
+fn idle(snapshot: &ConnectionSnapshot) -> bool {
+    snapshot.session.is_none()
+        && snapshot.phase == ConnectionPhase::Disconnected
+        && snapshot.protection == ProtectionState::Off
+}
+
+async fn disconnect(controller: &Controller) {
+    let session_id = snapshot(controller).await.session.unwrap().id;
+    ask(controller, Command::Disconnect { session_id })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn packets_cross_both_ways_until_disconnect_closes_the_tun() {
+    let host = FakeHost::new();
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source, None, false))
+        .await
+        .unwrap();
+    let snapshot = wait_for(&controller, connected).await;
+    assert_eq!(snapshot.protection, ProtectionState::Enforcing);
+    let handshake = snapshot.statistics.unwrap().handshake.unwrap();
+    assert_eq!((handshake.handshaken_peers, handshake.peer_count), (1, 1));
+
+    let apps = host.apps();
+    let request = packet("10.8.0.2", "198.51.100.7", b"request");
+    apps.send(&request).await.unwrap();
+    assert_eq!(receive(&server.network).await, request);
+    let reply = packet("198.51.100.7", "10.8.0.2", b"reply");
+    server.network.send(&reply).await.unwrap();
+    assert_eq!(receive(&apps).await, reply);
+
+    disconnect(&controller).await;
+    wait_for(&controller, idle).await;
+    assert!(apps.send(&request).await.is_err(), "the TUN is closed");
+    let system = host.system();
+    assert_eq!((system.released, system.established.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_blocked_destination_never_reaches_a_peer_that_would_take_it() {
+    let host = FakeHost::new();
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source, Some(&["0.0.0.0/0"]), false))
+        .await
+        .unwrap();
+    wait_for(&controller, connected).await;
+    let blocked = host.system().established[0].blocked.clone();
+    let destination: IpAddr = "2001:db8::7".parse().unwrap();
+    assert!(blocked.iter().any(|network| network.contains(&destination)));
+
+    let apps = host.apps();
+    apps.send(&packet("fd00::2", "2001:db8::7", b"blocked"))
+        .await
+        .unwrap();
+    let allowed = packet("10.8.0.2", "198.51.100.7", b"allowed");
+    apps.send(&allowed).await.unwrap();
+    // In order, so the blocked one would have come first.
+    assert_eq!(receive(&server.network).await, allowed);
+}
+
+fn silent_server() -> (UdpSocket, u16) {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    (server, port)
+}
+
+#[tokio::test]
+async fn the_socket_is_protected_before_its_first_datagram() {
+    let host = FakeHost::new();
+    let (server, port) = silent_server();
+    host.system().silent_server = Some(server.try_clone().unwrap());
+    let controller = controller(&host);
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, port), None, false),
+    )
+    .await
+    .unwrap();
+    let server = tokio::net::UdpSocket::from_std(server).unwrap();
+    let (_, sender) = tokio::time::timeout(SOON, server.recv_from(&mut [0; 2048]))
+        .await
+        .expect("a handshake arrives")
+        .unwrap();
+    let system = host.system();
+    assert!(!system.sent_before_protect);
+    assert_eq!(system.protected, [sender.port()]);
+}
+
+#[tokio::test]
+async fn an_unprotected_socket_fails_the_attempt_and_sends_nothing() {
+    let host = FakeHost::new();
+    let (server, port) = silent_server();
+    host.system().protects = false;
+    let controller = controller(&host);
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, port), None, false),
+    )
+    .await
+    .unwrap();
+    let failed = wait_for(&controller, |s| s.phase == ConnectionPhase::Failed).await;
+    assert_eq!(failed.failure, Some(FailureCode::EngineFailed));
+    // The TUN is still there, and still takes its networks.
+    assert_eq!(failed.protection, ProtectionState::Blocking);
+    host.apps().send(b"swallowed").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(server.recv(&mut [0; 2048]).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_is_retried_behind_the_open_tun() {
+    let host = FakeHost::new();
+    let (_server, port) = silent_server();
+    let controller = controller(&host);
+    let phone = controller.phone.as_ref().unwrap();
+    let mut snapshots = phone.snapshots();
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, port), None, false),
+    )
+    .await
+    .unwrap();
+    let mut armed = false;
+    let mut waited_blocking = false;
+    loop {
+        snapshots.changed().await.unwrap();
+        let snapshot = snapshots.borrow_and_update().clone();
+        armed |= snapshot.protection == ProtectionState::Blocking;
+        assert!(
+            !armed || snapshot.protection != ProtectionState::Off,
+            "{snapshot:?}"
+        );
+        waited_blocking |= snapshot.phase == ConnectionPhase::Reconnecting
+            && !snapshot.cleanup_required
+            && snapshot.protection == ProtectionState::Blocking;
+        // The second attempt is over too.
+        if snapshot.retry_count == 2 {
+            assert_eq!(snapshot.failure, Some(FailureCode::PeerUnreachable));
+            break;
+        }
+    }
+    assert!(armed && waited_blocking);
+    host.apps().send(b"swallowed").await.unwrap();
+    let system = host.system();
+    assert_eq!((system.established.len(), system.released), (1, 0));
+    assert_eq!(system.protected.len(), 2);
+}
+
+#[tokio::test]
+async fn a_revoked_vpn_ends_the_session() {
+    // With the system's notice, and by the periodic check without one.
+    for notice in [true, false] {
+        let host = FakeHost::new();
+        let server = Server::start().await;
+        let controller = controller(&host);
+        let source = profile(BOTH_FAMILIES, server.port().await);
+        ask(&controller, connect(source, None, false))
+            .await
+            .unwrap();
+        wait_for(&controller, connected).await;
+        // A notice alone ends nothing: the host is asked.
+        controller.vpn_revoked();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(connected(&snapshot(&controller).await));
+
+        let apps = host.apps();
+        host.system().applied = None;
+        if notice {
+            controller.vpn_revoked();
+        }
+        let started = std::time::Instant::now();
+        wait_for(&controller, idle).await;
+        assert!(!notice || started.elapsed() < Duration::from_secs(3));
+        assert!(apps.send(b"closed").await.is_err());
+        assert!(host.system().released >= 1);
+    }
+}
+
+#[tokio::test]
+async fn a_changed_network_gets_a_new_protected_socket_and_the_tunnel_goes_on() {
+    let host = FakeHost::new();
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source, None, false))
+        .await
+        .unwrap();
+    wait_for(&controller, connected).await;
+    let before = ask(&controller, Command::Status {}).await.unwrap();
+    controller.network_changed();
+    tokio::time::timeout(SOON, async {
+        while host.system().protected.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = packet("10.8.0.2", "198.51.100.7", b"after");
+    host.apps().send(&request).await.unwrap();
+    assert_eq!(receive(&server.network).await, request);
+    let after = ask(&controller, Command::Status {}).await.unwrap();
+    assert!(connected(&after.connection));
+    assert_eq!(after.network_changes, before.network_changes + 1);
+    assert_eq!(host.system().established.len(), 1);
+}
+
+#[tokio::test]
+async fn without_permission_no_vpn_is_established() {
+    let host = FakeHost::new();
+    host.system().permitted = false;
+    let controller = controller(&host);
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, 51820), None, false),
+    )
+    .await
+    .unwrap();
+    let failed = wait_for(&controller, |s| s.phase == ConnectionPhase::Failed).await;
+    assert_eq!(failed.failure, Some(FailureCode::ProtectionLost));
+    assert_eq!(failed.protection, ProtectionState::Off);
+    assert!(!failed.cleanup_required);
+    assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
+async fn a_vpn_the_system_keeps_is_not_reported_off() {
+    let host = FakeHost::new();
+    host.system().keeps_vpn = true;
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source, None, false))
+        .await
+        .unwrap();
+    wait_for(&controller, connected).await;
+    disconnect(&controller).await;
+    let failed = wait_for(&controller, |s| s.phase == ConnectionPhase::Failed).await;
+    assert_eq!(failed.protection, ProtectionState::Degraded);
+    assert!(failed.cleanup_required);
+    host.system().keeps_vpn = false;
+    disconnect(&controller).await;
+    wait_for(&controller, idle).await;
+}
+
+fn settings(source: String, destinations: Option<&[&str]>, local: &[&str]) -> TunnelSettings {
+    let destinations = destinations.map(|all| all.iter().map(|one| (*one).into()).collect());
+    let session = Session::parse_supported(
+        FEATURES,
+        source.into(),
+        false,
+        destinations,
+        &networks(local),
+        None,
+        None,
+    )
+    .unwrap();
+    TunnelSettings::of(&session)
+}
+
+#[test]
+fn a_session_becomes_exactly_these_settings() {
+    let full = TunnelSettings {
+        addresses: networks(&["10.8.0.2/32", "fd00::2/128"]),
+        routes: networks(&["0.0.0.0/0", "::/0"]),
+        blocked: Vec::new(),
+        dns_servers: vec!["10.8.0.1".parse().unwrap()],
+        search_domains: vec!["corp.example".into()],
+        mtu: 1420,
+    };
+    assert_eq!(settings(profile(BOTH_FAMILIES, 51820), None, &[]), full);
+
+    // The profile's DNS server stays in the tunnel, whatever is selected.
+    let office: Option<&[&str]> = Some(&["192.168.0.0/21"]);
+    assert_eq!(
+        settings(profile(BOTH_FAMILIES, 51820), office, &[]),
+        TunnelSettings {
+            routes: networks(&["10.8.0.1/32", "192.168.0.0/21"]),
+            ..full.clone()
+        }
+    );
+    assert_eq!(
+        settings(profile(BOTH_FAMILIES, 51820), office, &["192.168.7.0/24"]),
+        TunnelSettings {
+            routes: networks(&[
+                "10.8.0.1/32",
+                "192.168.0.0/22",
+                "192.168.4.0/23",
+                "192.168.6.0/24",
+            ]),
+            ..full.clone()
+        }
+    );
+
+    // IPv4 alone: all IPv6 but the link's own scope is blocked.
+    let ipv4_only = settings(profile("10.8.0.2/32", 51820), Some(&["0.0.0.0/0"]), &[]);
+    let blocked = networks(&[
+        "::/1",
+        "8000::/2",
+        "c000::/3",
+        "e000::/4",
+        "f000::/5",
+        "f800::/6",
+        "fc00::/7",
+        "fe00::/9",
+        "fec0::/10",
+    ]);
+    assert_eq!(
+        ipv4_only,
+        TunnelSettings {
+            addresses: networks(&["10.8.0.2/32"]),
+            routes: networks(&["0.0.0.0/0"]),
+            blocked,
+            ..full
+        }
+    );
+}
+
+#[test]
+fn settings_cross_to_the_app_as_strict_json() {
+    let sent = settings(
+        profile(BOTH_FAMILIES, 51820),
+        Some(&["198.51.100.0/24"]),
+        &[],
+    );
+    let json = serde_json::to_value(&sent).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "addresses": ["10.8.0.2/32", "fd00::2/128"],
+            "routes": ["10.8.0.1/32", "198.51.100.0/24"],
+            "blocked": [],
+            "dnsServers": ["10.8.0.1"],
+            "searchDomains": ["corp.example"],
+            "mtu": 1420,
+        })
+    );
+    let mut more = json.clone();
+    more["more"] = true.into();
+    assert_eq!(
+        serde_json::from_value::<TunnelSettings>(json).unwrap(),
+        sent
+    );
+    assert!(serde_json::from_value::<TunnelSettings>(more).is_err());
+}
+
+#[tokio::test]
+async fn local_networks_come_from_the_host() {
+    let host = FakeHost::new();
+    let (_server, port) = silent_server();
+    let controller = controller(&host);
+    let office: Option<&[&str]> = Some(&["192.168.6.0/23"]);
+    ask(
+        &controller,
+        connect(profile(BOTH_FAMILIES, port), office, true),
+    )
+    .await
+    .unwrap();
+    wait_for(&controller, |s| s.protection == ProtectionState::Blocking).await;
+    assert_eq!(
+        host.system().established[0].routes,
+        networks(&["10.8.0.1/32", "192.168.6.0/24"])
+    );
+}
+
+#[tokio::test]
+async fn status_and_the_one_session_rule_are_the_desktops() {
+    let host = FakeHost::new();
+    let server = Server::start().await;
+    let controller = controller(&host);
+    let status = ask(&controller, Command::Status {}).await.unwrap();
+    assert!(status.tunnel_available && idle(&status.connection));
+    assert_eq!(status.supported_protocols, [Protocol::WireGuard]);
+    assert!(status.unavailable_protocols.is_empty());
+    assert!(status.supported_features.is_empty());
+    assert!(status.lockdown.is_none() && status.app_rules.is_none());
+
+    let source = profile(BOTH_FAMILIES, server.port().await);
+    ask(&controller, connect(source.clone(), None, false))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ask(&controller, connect(source.clone(), None, false)).await,
+        Err(ErrorCode::RateLimited)
+    ));
+    wait_for(&controller, connected).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut other = connect(source, None, false);
+    if let Command::Connect { profile_id, .. } = &mut other {
+        *profile_id = OTHER_PROFILE.into();
+    }
+    assert!(matches!(
+        ask(&controller, other).await,
+        Err(ErrorCode::Busy)
+    ));
+    disconnect(&controller).await;
+    wait_for(&controller, idle).await;
+}
+
+#[tokio::test]
+async fn what_a_phone_cannot_do_is_refused() {
+    let host = FakeHost::new();
+    let controller = controller(&host);
+    let session_id = || PROFILE.to_owned();
+    for (command, expected) in [
+        (
+            Command::SetLockdown {
+                enabled: true,
+                allow_lan: false,
+            },
+            ErrorCode::NetworkingUnavailable,
+        ),
+        (
+            Command::PauseLockdown { seconds: 5 },
+            ErrorCode::NetworkingUnavailable,
+        ),
+        (
+            Command::HostNetwork {
+                request: HostNetworkRequest::State {},
+            },
+            ErrorCode::NetworkingUnavailable,
+        ),
+        (Command::EnsureAppRules {}, ErrorCode::AppRulesUnavailable),
+        (
+            Command::Authentication {
+                session_id: session_id(),
+            },
+            ErrorCode::NetworkingUnavailable,
+        ),
+        (
+            Command::OpenSignIn {
+                session_id: session_id(),
+                host: "sso.example.com".into(),
+                approve: true,
+            },
+            ErrorCode::NetworkingUnavailable,
+        ),
+    ] {
+        assert_eq!(ask(&controller, command).await.unwrap_err(), expected);
+    }
+
+    type Change = fn(&mut Command);
+    let changes: [(Change, ErrorCode); 4] = [
+        (
+            |command| {
+                if let Command::Connect { app_rules, .. } = command {
+                    *app_rules = Some(AppMode::Direct);
+                }
+            },
+            ErrorCode::AppRulesUnavailable,
+        ),
+        (
+            |command| {
+                if let Command::Connect { other_vpns, .. } = command {
+                    other_vpns.push("tun9".into());
+                }
+            },
+            ErrorCode::InvalidProfile,
+        ),
+        (
+            |command| {
+                if let Command::Connect { domains, .. } = command {
+                    *domains = Some(DomainSelection {
+                        tunnel: vec!["example.com".into()],
+                        ..Default::default()
+                    });
+                }
+            },
+            ErrorCode::InvalidProfile,
+        ),
+        (
+            |command| {
+                if let Command::Connect { dns, .. } = command {
+                    *dns = Some(DnsChoice {
+                        split: true,
+                        ..Default::default()
+                    });
+                }
+            },
+            ErrorCode::InvalidProfile,
+        ),
+    ];
+    for (change, expected) in changes {
+        let mut command = connect(profile(BOTH_FAMILIES, 51820), None, false);
+        change(&mut command);
+        assert_eq!(ask(&controller, command).await.unwrap_err(), expected);
+        // Connects are spaced out.
+        tokio::time::sleep(Duration::from_millis(510)).await;
+    }
+    assert!(idle(&snapshot(&controller).await));
+    assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
+async fn no_socket_leads_to_an_apps_controller_and_no_call_to_a_services() {
+    let app = controller(&FakeHost::new());
+    for uid in [0, OWNER, crate::SHARED_OWNER] {
+        assert!(!app.permits(uid));
+        let answer = app.handle(uid, mastervpn_ipc::Request::status(1)).await;
+        assert!(matches!(answer.result, Err(ErrorCode::PermissionDenied)));
+    }
+    let service = Controller::new(OWNER).unwrap();
+    assert!(matches!(
+        service.handle_in_app(Command::Status {}).await,
+        Err(ErrorCode::PermissionDenied)
+    ));
+    for owner in [0, u32::MAX] {
+        assert!(Controller::in_app_of(FakeHost::new(), owner).is_err());
+    }
+}
+
+#[tokio::test]
+async fn the_log_is_the_shared_one_and_holds_no_key() {
+    let controller = controller(&FakeHost::new());
+    let bad = profile(BOTH_FAMILIES, 51820).replace("[Peer]", "[Peer]\nPostUp = id");
+    assert!(ask(&controller, connect(bad, None, false)).await.is_err());
+    let Ok(Reply::Logs(batch)) = controller
+        .handle_in_app(Command::Logs { after: None })
+        .await
+    else {
+        panic!("expected log records");
+    };
+    assert!(!batch.records.is_empty());
+    assert!(
+        batch
+            .records
+            .iter()
+            .all(|record| !record.message.contains(&text(&CLIENT_KEY)))
+    );
+}
