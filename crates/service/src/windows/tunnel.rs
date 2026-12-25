@@ -14,7 +14,8 @@
 //! 2. `ArmProtection`: install the WFP guard **before** any adapter exists.
 //! 3. `StartTunnel`: create the adapter, set keys/peers, addresses, metric,
 //!    routes and DNS, bring it up, then permit its LUID in the guard.
-//! 4. `VerifyPolicy`: wait for a handshake and check routes and the guard.
+//! 4. `VerifyPolicy`: wait for a handshake and check routes, that Windows
+//!    follows them, and the guard.
 //! 5. `CancelAndReconcile`: withdraw the tunnel permit, close the adapter
 //!    (Windows removes its addresses and routes), and release the guard only
 //!    when the state machine asks (explicit Disconnect).
@@ -32,6 +33,7 @@ use super::{
     names::{self, WinHost},
     net, other_vpns,
     ras::PublishedDns,
+    route_check,
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
@@ -356,6 +358,9 @@ impl WindowsTunnel {
                     if let Err(code) = self.check_others(config) {
                         return Event::Failed(code);
                     }
+                    if let Err(code) = self.routes_followed().await {
+                        return Event::Failed(code);
+                    }
                     self.liveness = Liveness::default();
                     self.handshake = statistics.handshake;
                     return Event::Verified(Verification {
@@ -410,6 +415,11 @@ impl WindowsTunnel {
         } else {
             Err(FailureCode::PolicyVerificationFailed)
         }
+    }
+
+    async fn routes_followed(&self) -> Result<(), FailureCode> {
+        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
+        route_check::followed(adapter.luid(), &self.routes).await
     }
 
     /// `Ok(None)` until the first handshake.
@@ -602,6 +612,7 @@ impl crate::executor::Platform for WindowsTunnel {
         // First: a conflict explains whatever else it breaks.
         self.check_others(config)?;
         self.check_routes(self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?)?;
+        self.routes_followed().await?;
         if let Some(state) = &config.domains {
             names::check(state, self.forwarder.as_ref()).await?;
         }

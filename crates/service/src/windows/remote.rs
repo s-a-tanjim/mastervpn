@@ -43,6 +43,7 @@ use super::{
     openconnect::{self, Assigned, Connection},
     other_vpns,
     ras::{self, PublishedDns},
+    route_check,
     sign_in::{self, Window},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
@@ -678,8 +679,9 @@ impl WindowsRemote {
         )
     }
 
-    /// The guard, and the routes on the connection's interface.
-    fn verify_host(&self) -> Result<(), FailureCode> {
+    /// The guard, and the routes on the connection's interface, which Windows
+    /// follows.
+    async fn verify_host(&mut self) -> Result<(), FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
@@ -707,7 +709,7 @@ impl WindowsRemote {
         {
             return Err(FailureCode::Transport);
         }
-        Ok(())
+        route_check::followed(link.luid, &link.routes).await
     }
 
     /// The host check of a connected session. Windows takes a connection's
@@ -724,7 +726,7 @@ impl WindowsRemote {
         cancel: &watch::Receiver<bool>,
     ) -> Result<(), FailureCode> {
         const GRACE: Duration = Duration::from_secs(6);
-        let Err(error) = self.verify_host() else {
+        let Err(error) = self.verify_host().await else {
             return Ok(());
         };
         if error != FailureCode::PolicyVerificationFailed {
@@ -784,9 +786,10 @@ impl WindowsRemote {
             if self.progress()? {
                 self.attempt(config).leave().await?;
                 self.configure(config).await?;
-                self.verify_host()?;
-                self.check_names().await?;
+                // First: a conflict explains whatever else it breaks.
                 self.check_others(config)?;
+                self.verify_host().await?;
+                self.check_names().await?;
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,

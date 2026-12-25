@@ -59,6 +59,7 @@ mod ras;
 mod record;
 mod registry;
 mod remote;
+mod route_check;
 pub mod service;
 mod sign_in;
 pub mod store;

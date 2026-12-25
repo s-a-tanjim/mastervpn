@@ -10,7 +10,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
 | AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos), a service of its own, over Wintun; status reports `notInBuild` without it, `engineNotLoaded` if it was changed. Not yet run |
-| Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), split so that none ends at an address of this computer: Windows makes a host route of a route's last address, and IKEv2 and PPTP then send nothing; `SetInterfaceDnsSettings` |
+| Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), [everything as two halves](#routes); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
 | State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB); a copy in the [Event Log](#event-log) |
@@ -104,6 +104,13 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 - **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.
 - **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. The guard goes whatever the state of the data directory. A major upgrade keeps both.
 
+## Routes
+
+- **Everything is two routes,** `0.0.0.0/1` and `128.0.0.0/1`, `::/1` and `8000::/1` (`routes_windows.rs`, for every engine). Beside the default route of a dialled line (PPPoE) Windows ignores a `/0` of ours, even with the lowest metric; a longer prefix wins there too.
+- **None ends at an address of this computer:** Windows makes a host route of a route's last address, and IKEv2 and PPTP then send nothing.
+- **Followed, not only present** (`windows/route_check.rs`): Connected and each full check require that the routes are on the tunnel, and that `GetBestRoute2` picks the tunnel for one address per family that no other route may rightly take: outside every equal or more specific route of another interface, but an equal half of everything counts as lost. A split tunnel may have no such address and is then not asked. If Windows picks another interface for 2 s, the session ends with `policyVerificationFailed`, the guard stays, and the log names the interface.
+- The log says at Connect when this computer reaches the Internet over a dialled line, and of which kind.
+
 ## Names
 
 The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. In the VM, name rules, split DNS (split and full tunnel, and a resolver change mid-session) and Block app DNS pass for all five protocols (`names-*`, `split-dns*`, `block-app-dns` in [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py)).
@@ -159,7 +166,7 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Master
 
 ## OpenVPN
 
-The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenSSL, without Core's own Windows TUN. The service binds Core's socket with `IP_UNICAST_IF` to the interface `GetBestRoute2` picks for the server, checks the pushed settings against the selection, creates the Wintun adapter, sets addresses, routes and DNS, permits it, and lends the session to Core. Connected follows a check of guard, routes and binding. A CRV1 challenge is answered as on Linux: the asking handle is joined with its challenge kept, the adapter is removed under the guard, and the answer goes to a fresh handle; failures after a challenge end the session. A reconnect inside the engine ends the attempt; the executor retries.
+The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenSSL, without Core's own Windows TUN. The service binds Core's socket with `IP_UNICAST_IF` to the interface `GetBestRoute2` picks for the server, checks the pushed settings against the selection, creates the Wintun adapter, sets addresses, routes and DNS, permits it, and lends the session to Core. Connected follows a check of guard, [routes](#routes) and binding. A CRV1 challenge is answered as on Linux: the asking handle is joined with its challenge kept, the adapter is removed under the guard, and the answer goes to a fresh handle; failures after a challenge end the session. A reconnect inside the engine ends the attempt; the executor retries.
 
 ## Packaging
 

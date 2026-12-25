@@ -4,6 +4,7 @@
 use super::{
     name_rules, names, net, ras,
     registry::Key,
+    uplink,
     wfp::{self, BlockedTunnel, Guard, OtherTunnel, Others},
 };
 use crate::{
@@ -43,7 +44,7 @@ struct Snapshot {
 pub(super) struct Seen {
     pub adapters: Vec<(ras::Adapter, Origin)>,
     devices: Vec<Device>,
-    connections: Vec<RasConnection>,
+    pub connections: Vec<RasConnection>,
 }
 
 impl Seen {
@@ -275,9 +276,16 @@ pub(super) fn pin_found(
     withdraw(others, &seen.present(), guard)?;
     // SAFETY: reading the integer view of the LUID union.
     let link = link.map(|link| unsafe { link.Value });
+    let line = uplink::dialled_line(&seen, link);
     let snapshot = read(seen, link).map_err(unread)?;
     let pinned = others.pinned().is_some();
     if !pinned {
+        if let Some(line) = line {
+            crate::log_info!(
+                "routing",
+                "This computer reaches the Internet over a dialled line ({line})."
+            );
+        }
         for seen in &snapshot.untrusted {
             crate::log_warn!("routing", "{seen}");
         }

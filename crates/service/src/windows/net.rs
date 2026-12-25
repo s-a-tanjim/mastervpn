@@ -9,7 +9,7 @@
 //! ordering, mirroring the Linux design where systemd-resolved routing domains
 //! are not treated as a leak barrier.
 
-use crate::remote_access_windows::without_own_addresses;
+use crate::routes_windows::laid;
 use ipnet::IpNet;
 use std::{io, mem, net::IpAddr};
 use windows_sys::{
@@ -106,10 +106,9 @@ fn route_row(luid: NET_LUID_LH, destination: IpNet, metric: u32) -> MIB_IPFORWAR
     row
 }
 
-/// Route `destination` through the tunnel. Full tunnel uses `0.0.0.0/0` and
-/// `::/0` on the tunnel with interface metric 0, as wireguard-windows does;
-/// WireGuardNT is expected to keep its own UDP socket off the tunnel (see the
-/// endpoint-loop item in docs/windows.md).
+/// Route exactly `destination` through the tunnel. WireGuardNT is expected to
+/// keep its own UDP socket off the tunnel (see the endpoint-loop item in
+/// docs/windows.md).
 pub fn add_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
     // SAFETY: fully initialized row.
     match unsafe { CreateIpForwardEntry2(&route_row(luid, destination, 0)) } {
@@ -118,11 +117,11 @@ pub fn add_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
     }
 }
 
-/// Routes `destinations` through the tunnel, but for this computer's own
-/// addresses ([`without_own_addresses`]). Returns the routes made, which a
+/// Routes `destinations` through the tunnel, everything as two halves, but for
+/// this computer's own addresses ([`laid`]). Returns the routes made, which a
 /// check compares with the table.
 pub fn add_routes(luid: NET_LUID_LH, destinations: &[IpNet]) -> io::Result<Vec<IpNet>> {
-    let routes = without_own_addresses(destinations, &addresses_beside(luid)?);
+    let routes = laid(destinations, &addresses_beside(luid)?);
     for route in &routes {
         add_route(luid, *route)?;
     }
@@ -362,7 +361,7 @@ pub fn best_interface(destination: IpAddr) -> io::Result<(u32, NET_LUID_LH)> {
     if loopback || route.InterfaceIndex == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no route to the VPN server",
+            "no route to the address",
         ));
     }
     Ok((route.InterfaceIndex, route.InterfaceLuid))

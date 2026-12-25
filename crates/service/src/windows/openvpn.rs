@@ -47,6 +47,7 @@ use super::{
     openvpn_engine::{self, Engine, Library},
     other_vpns,
     ras::PublishedDns,
+    route_check,
     sign_in::{self, Window},
     store::{Journal, Record},
     uplink,
@@ -658,7 +659,8 @@ impl WindowsOpenVpn {
         Some(sample)
     }
 
-    /// Routes on the adapter, the guard and the transport's interface.
+    /// Routes on the adapter, that Windows follows them, the guard and the
+    /// transport's interface.
     async fn verify_host(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
@@ -690,7 +692,7 @@ impl WindowsOpenVpn {
         {
             return Err(FailureCode::Transport);
         }
-        Ok(())
+        route_check::followed(tunnel.adapter.luid(), &tunnel.routes).await
     }
 
     async fn verify(

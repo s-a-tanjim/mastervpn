@@ -76,10 +76,11 @@ impl RasConnection {
         self.entry.eq_ignore_ascii_case(guid)
     }
 
-    fn line(&self) -> bool {
+    /// The kind of line to the Internet it is, one of [`LINES`].
+    pub fn line(&self) -> Option<&'static str> {
         LINES
-            .iter()
-            .any(|line| self.device.eq_ignore_ascii_case(line))
+            .into_iter()
+            .find(|line| self.device.eq_ignore_ascii_case(line))
     }
 }
 
@@ -129,7 +130,7 @@ impl Origin {
                 .iter()
                 .filter(|connection| connection.on(guid))
                 .peekable();
-            return if own.peek().is_some() && own.all(RasConnection::line) {
+            return if own.peek().is_some() && own.all(|connection| connection.line().is_some()) {
                 Self::Line
             } else {
                 Self::Dialled
@@ -794,6 +795,8 @@ mod tests {
             let guid = OFFICE.to_ascii_lowercase();
             Origin::of(PPP, &guid, luid(PPP, 1).unwrap(), &devices(), connections)
         };
+        assert_eq!(connection(OFFICE, "PPPOE").line(), Some("PPPoE"));
+        assert_eq!(connection(OFFICE, "vpn").line(), None);
         for line in ["PPPoE", "modem", "ISDN"] {
             let connections = [connection(OFFICE, line), connection(TAP, "vpn")];
             assert_eq!(judge(&connections), Origin::Line, "{line}");

@@ -75,6 +75,8 @@ mod remote_access_macos;
 mod remote_access_windows;
 #[cfg(any(windows, test))]
 mod restore_windows;
+#[cfg(any(windows, test))]
+mod routes_windows;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]

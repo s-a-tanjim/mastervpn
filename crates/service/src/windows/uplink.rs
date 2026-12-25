@@ -12,16 +12,36 @@ use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 /// The LUID values of its interfaces, up or not. `session` is that of the
 /// session's own one.
 pub(super) fn interfaces(session: Option<u64>) -> io::Result<Vec<u64>> {
+    Ok(interfaces_of(&Seen::read()?, session))
+}
+
+fn interfaces_of(seen: &Seen, session: Option<u64>) -> Vec<u64> {
     let own = names::own_adapters();
-    Ok(Seen::read()?
-        .adapters
-        .into_iter()
+    seen.adapters
+        .iter()
         .filter(|(adapter, origin)| {
             origin.may_be_uplink(adapter.kind)
                 && !windows::ours(adapter.view.luid, origin, session, &own)
         })
         .map(|(adapter, _)| adapter.view.luid)
-        .collect())
+        .collect()
+}
+
+/// The kind of dialled line that holds its default route, if one does. For the
+/// log only, so what cannot be read counts as none.
+pub(super) fn dialled_line(seen: &Seen, session: Option<u64>) -> Option<&'static str> {
+    let interfaces = interfaces_of(seen, session);
+    let (luid, _) = [false, true]
+        .into_iter()
+        .find_map(|ipv6| windows::uplink(&net::default_routes(ipv6).ok()?, &interfaces))?;
+    let (adapter, _) = seen
+        .adapters
+        .iter()
+        .find(|(adapter, origin)| adapter.view.luid == luid && *origin == windows::Origin::Line)?;
+    seen.connections
+        .iter()
+        .find(|connection| connection.on(&adapter.guid))?
+        .line()
 }
 
 /// Its default route of one family: the interface's LUID value and the next
