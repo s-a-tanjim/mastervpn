@@ -2,8 +2,8 @@
 # Builds the Android app; arguments go to `tauri android build`, for example
 #   scripts/android/build.sh --debug --apk --target aarch64
 # The Android project is generated, not committed: this makes it when it is
-# missing, gives it the app's icon in place of Tauri's, and pins the Gradle it
-# downloads.
+# missing, gives it the app's icon in place of Tauri's, and pins the Gradle, the
+# plugins and the libraries it downloads.
 set -euo pipefail
 
 # The Gradle that the installed Tauri asks for. Its published checksum:
@@ -33,6 +33,9 @@ fi
 sed -i.unpinned '/^distributionSha256Sum=/d' "$wrapper"
 rm "$wrapper.unpinned"
 echo "distributionSha256Sum=$gradle_sha256" >> "$wrapper"
+
+# Gradle takes no artifact whose checksum is not in it.
+cp ../../scripts/android/verification-metadata.xml "$project/gradle/"
 
 # After `--` for cargo, also for the builds that Gradle starts.
 npx tauri android build "$@" -- --locked

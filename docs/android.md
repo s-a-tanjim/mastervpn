@@ -63,6 +63,14 @@ It is not debuggable, allows no cleartext traffic, and R8 shrinks and renames it
 
 `apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
 
+The script pins what Gradle downloads: Gradle itself, and each plugin and library by the SHA-256 in `scripts/android/verification-metadata.xml`. One that differs or is not listed fails the build. After an update of Tauri, a plugin or a library, write the file again and review the difference:
+
+```sh
+scripts/android/pin-dependencies.sh
+```
+
+The list has the Android build tool of Linux on x86-64, so the app builds only there.
+
 ## Known gaps
 
 - The process ends if the user closes a window in the instant in which it is being opened: wry then looks for an activity that is gone (`InnerWebView::new` in wry 0.57.4). A script for a destroyed window is dropped.
@@ -70,7 +78,7 @@ It is not debuggable, allows no cleartext traffic, and R8 shrinks and renames it
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
-- The build pins Gradle by its checksum, but not the plugins and libraries Gradle downloads: there is no dependency verification.
+- The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
 ## Not built
 
