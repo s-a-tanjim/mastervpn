@@ -115,9 +115,9 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/linux/build_control
   --openvpn-library target/openvpn-release/libmastervpn_openvpn.so
 ```
 
-The builder requires the controller's build information to list both
-protocols and its runtime search path to be exactly `$ORIGIN`, so it loads only
-the library installed beside it.
+The builder requires the library to have the ABI version the controller expects,
+the controller's build information to list both protocols and its runtime search
+path to be exactly `$ORIGIN`, so it loads only the library installed beside it.
 
 **Who can connect.** There is nothing to configure. polkit decides per request:
 users signed in at the active local session may connect, disconnect and answer

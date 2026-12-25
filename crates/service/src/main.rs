@@ -273,10 +273,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(windows)]
         ["windows-service"] => mastervpn_service::windows::service::run_dispatcher()?,
         // UNVERIFIED: releases MasterVPN's retained traffic filters. For the
-        // installer and administrators; needs an elevated prompt.
+        // uninstaller, which adds the option, and administrators; needs an
+        // elevated prompt.
         #[cfg(windows)]
-        ["windows-restore-networking"] => {
-            mastervpn_service::windows::restore_networking()?;
+        ["windows-restore-networking", options @ ..] if matches!(options, [] | ["--uninstall"]) => {
+            use mastervpn_service::windows::{Reason, restore_networking};
+            restore_networking(if options.is_empty() {
+                Reason::Recovery
+            } else {
+                Reason::Uninstall
+            })?;
             println!("MasterVPN traffic protection was released.");
         }
         // UNVERIFIED macOS entry points; see docs/macos.md. The daemon is

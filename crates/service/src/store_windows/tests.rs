@@ -863,7 +863,15 @@ fn restore_answers_for_every_state_of_the_store() {
 
     let disk = used();
     let (remains, moved) = inspected(&disk);
-    assert!(matches!(remains, Remains::Ours(Ok(()))) && moved == 0);
+    assert!(
+        matches!(
+            remains,
+            Remains::Ours {
+                settled: Ok(()),
+                trusted: true
+            }
+        ) && moved == 0
+    );
     assert_eq!(disk.texts(&store()).len(), 3);
 
     // Its access list lets nobody in, not even the service.
@@ -873,7 +881,15 @@ fn restore_answers_for_every_state_of_the_store() {
         ("lockdown.json", file(shut), "our setting"),
     ]);
     let (remains, moved) = inspected(&disk);
-    assert!(matches!(remains, Remains::Ours(Ok(()))) && moved == 0);
+    assert!(
+        matches!(
+            remains,
+            Remains::Ours {
+                settled: Ok(()),
+                trusted: true
+            }
+        ) && moved == 0
+    );
     assert!(disk.is_ours());
 
     for disk in [
@@ -888,7 +904,15 @@ fn restore_answers_for_every_state_of_the_store() {
 
     let disk = accepted_with_planted_children();
     let (remains, moved) = inspected(&disk);
-    assert!(matches!(remains, Remains::Ours(Ok(()))) && moved == 2);
+    assert!(
+        matches!(
+            remains,
+            Remains::Ours {
+                settled: Ok(()),
+                trusted: true
+            }
+        ) && moved == 2
+    );
 
     // Held open: reported, and nothing in it is anybody's business.
     let disk = planted();
@@ -898,14 +922,26 @@ fn restore_answers_for_every_state_of_the_store() {
     let disk = accepted_with_planted_children();
     disk.nodes.borrow_mut()[1].held = true;
     let (remains, _) = inspected(&disk);
-    assert!(matches!(remains, Remains::Ours(Err(_))));
+    assert!(matches!(
+        remains,
+        Remains::Ours {
+            settled: Err(_),
+            ..
+        }
+    ));
 }
 
 #[test]
 fn restore_finds_the_routes_of_a_store_that_others_were_let_into_or_took() {
     let disk = let_in();
     let (remains, _) = inspected(&disk);
-    assert!(matches!(remains, Remains::Ours(Ok(()))));
+    assert!(matches!(
+        remains,
+        Remains::Ours {
+            settled: Ok(()),
+            trusted: false
+        }
+    ));
     assert!(disk.is_ours());
     let kept = disk.texts(&store());
     assert!(kept.contains(&("learned-routes".to_owned(), "our routes")));
@@ -932,6 +968,29 @@ fn restore_finds_the_routes_of_a_store_that_others_were_let_into_or_took() {
     disk.fails = Some(3);
     let (remains, moved) = inspected(&disk);
     assert!(matches!(remains, Remains::Nothing { routes: Err(_), .. }) && moved == 0);
+}
+
+/// What a recovery keeps the record for.
+#[test]
+fn a_start_after_restore_keeps_only_a_directory_it_would_have_kept_before() {
+    let disk = used();
+    let kept = disk.texts(&store());
+    let (remains, _) = inspected(&disk);
+    assert!(matches!(remains, Remains::Ours { trusted: true, .. }));
+    assert!(taken_over(&disk).unwrap().is_empty());
+    assert_eq!(disk.texts(&store()), kept);
+
+    // Closed by the first try. Without the record, the next start moves it.
+    let disk = let_in();
+    for known in [true, false] {
+        let (remains, _) = inspected_as(&disk, known);
+        assert!(matches!(remains, Remains::Ours { trusted: false, .. }));
+    }
+    assert_eq!(start(&disk, false).unwrap().len(), 1);
+
+    // Closed, but never known to be the service's.
+    let (remains, _) = inspected_as(&used(), false);
+    assert!(matches!(remains, Remains::Ours { trusted: false, .. }));
 }
 
 #[test]

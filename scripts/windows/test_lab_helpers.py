@@ -1221,7 +1221,7 @@ class LocalAttacks(unittest.TestCase):
                     skipped.append(name)
                 except InterruptedError:
                     pass
-        self.assertEqual(skipped, ["planted-children", "planted-held-open", "planted-restore", "planted-unreadable-restore",
+        self.assertEqual(skipped, ["planted-children", "planted-held-open", "planted-restore", "planted-kept-by-restore", "planted-unreadable-restore",
                                    "planted-oplock", "planted-old-handle", "planted-taken-setting"])
         self.assertLessEqual({"planted-empty-locked", "planted-locked-directory"}, set(planted) - set(skipped))
 
@@ -1250,6 +1250,15 @@ class LocalAttacks(unittest.TestCase):
         self.assertLess(step, attacks.RESTORE_LIMIT)
         hosts = re.search(r"const HOSTS_LIMIT: Duration = Duration::from_secs\((\d+)\);", (source / "ras.rs").read_text())
         self.assertLess(int(hosts[1]), attacks.DISCONNECT_LIMIT)
+
+    def test_the_uninstall_forgets_the_service_record(self):
+        root = HERE.parents[1]
+        wix = "{http://schemas.microsoft.com/wix/2006/wi}"
+        commands = [action.get("ExeCommand") for action in ElementTree.parse(root / "packaging/windows/service-fragment.wxs").iter(wix + "CustomAction")
+                    if action.get("Id") == "MasterVPNRestoreNetworking"]
+        self.assertEqual(commands, ["windows-restore-networking --uninstall"])
+        self.assertIn('["windows-restore-networking", options @ ..] if matches!(options, [] | ["--uninstall"])',
+                      (root / "crates/service/src/main.rs").read_text())
 
     def test_a_start_that_must_fail(self):
         clock = [0.0]

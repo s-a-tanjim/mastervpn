@@ -390,9 +390,15 @@ fn content(files: &impl Files, store: &Path, name: &str) -> io::Result<Option<Ve
 /// What "Restore networking" may clean up at `store`.
 #[derive(Debug)]
 pub(crate) enum Remains {
-    /// The service's directory. An error if something in it is not the
-    /// service's and could not be moved aside.
-    Ours(io::Result<()>),
+    /// The service's directory.
+    Ours {
+        /// An error if something in it is not the service's and could not be
+        /// moved aside.
+        settled: io::Result<()>,
+        /// Whether a start would have kept the directory as it was found. By
+        /// now its access list no longer tells: it is closed to others.
+        trusted: bool,
+    },
     /// No directory of the service's: the path is free, or held something
     /// foreign.
     Nothing {
@@ -448,7 +454,10 @@ pub(crate) fn inspect(
         Err(error) => return nothing(Err(error)),
     };
     if ours(&description) {
-        return Remains::Ours(settle_contents(files, store, store, moved));
+        return Remains::Ours {
+            settled: settle_contents(files, store, store, moved),
+            trusted: store_fate(known, &description) == StoreFate::Keep,
+        };
     }
     let routes = match store_fate(known, &description) {
         StoreFate::Replace([]) | StoreFate::Keep => Ok(None),

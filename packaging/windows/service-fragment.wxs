@@ -148,7 +148,7 @@
          keeps the guard and the key. Return="check" rolls the
          uninstall back if the filters could not be released. -->
     <CustomAction Id="MasterVPNRestoreNetworking" FileKey="MasterVPNServiceExeFile"
-                  ExeCommand="windows-restore-networking" Execute="deferred"
+                  ExeCommand="windows-restore-networking --uninstall" Execute="deferred"
                   Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />

@@ -1,8 +1,9 @@
 //! What the service remembers outside its data directory: in the registry,
 //! where the access list of `HKEY_LOCAL_MACHINE\SOFTWARE` lets only LocalSystem
 //! and administrators write. The service makes the key; the installer has no
-//! part in it. It survives an upgrade, and `windows-restore-networking`, which
-//! an uninstall runs, removes it.
+//! part in it. It survives an upgrade. An uninstall removes it, and so does
+//! `windows-restore-networking` unless the data directory is still the
+//! service's own (`restore_windows.rs`).
 //!
 //! Not below `SOFTWARE\MasterVPN`: that key may be volatile, made with the
 //! session flag's (`store::set_session_flag`), and would take the record with

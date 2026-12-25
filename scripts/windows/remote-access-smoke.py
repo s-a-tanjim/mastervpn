@@ -393,7 +393,7 @@ def halt():
 
 
 def restore_networking():
-    """What the uninstaller runs. It ends the setting too, which would bring lockdown's filters back."""
+    """What an administrator runs. It ends the setting too, which would bring lockdown's filters back."""
     program = re.search(r'BINARY_PATH_NAME\s*:\s*"([^"]+)"', run("sc", "qc", "MasterVPN"))
     if program:
         code, text = run_status(program[1], "windows-restore-networking", timeout=120)

@@ -11,7 +11,7 @@ lockdown off. Only hosts-oplock needs the lab server; without it, it is skipped.
 The run makes an ordinary user, mvpn-lab, and removes it. tokens.py acts as that user, or as the one
 signed in, without starting programs of theirs. The planted-* cases put the service's data directory
 aside and back, and with it what the service remembers in the registry; with --msi they uninstall
-MasterVPN, plant, and install it. Of these, --msi skips planted-children, planted-restore,
+MasterVPN, plant, and install it. Of these, --msi skips planted-children, planted-restore, planted-kept-by-restore,
 planted-unreadable-restore, planted-oplock, planted-old-handle and planted-taken-setting, which change
 or run an installed program, and planted-held-open, as no installation succeeds while the service
 cannot start; the two locked directories and planted-loosened run both ways. Whatever a case ends in, the filters of lockdown are then deleted
@@ -643,7 +643,7 @@ def case_planted_held_open():
 
 
 def restore():
-    """Runs the uninstaller's `windows-restore-networking`; it has to succeed and leave no filter."""
+    """Runs an administrator's `windows-restore-networking`; it has to succeed and leave no filter."""
     path = re.match(r'"([^"]+)"', installer.service()["path"])
     expect(path, f"the service's path is not quoted: {installer.service()['path']}")
     code, text = smoke.run_status(path.group(1), "windows-restore-networking", timeout=120)
@@ -663,6 +663,32 @@ def case_planted_restore():
         make_junction()
         restore()
         expect(contents(TARGET) == PLANTED_BYTES, f"deleted through the junction, left: {sorted(contents(TARGET))}")
+
+
+def case_planted_kept_by_restore():
+    """After `windows-restore-networking` the service starts with the data directory it had, log included.
+    One that an administrator let an ordinary user into in the meantime is moved aside instead."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+    log = DATA / "service.log"
+    with lab_token(), without_data():
+        before = aside()
+        begin()
+        stop_service()
+        logged = log.read_bytes()
+        expect(logged, "the service logged nothing")
+        restore()
+        expect(installer.service_record() == ["OwnDirectory"], f"the service's record is {installer.service_record()}")
+        begin()
+        expect(aside() == before, f"moved aside after windows-restore-networking: {moved_since(before)}")
+        expect(log.read_bytes().startswith(logged), "service.log lost what it held before windows-restore-networking")
+
+        stop_service()
+        loosen(DATA)
+        restore()
+        expect(not installer.service_record(), f"the service's record is {installer.service_record()}")
+        begin()
+        expect([path.name for path in moved_since(before)] == ["MasterVPN"], "a directory others were let into was kept")
 
 
 def lock_down():
@@ -991,6 +1017,7 @@ CASES = {
     "planted-file": case_planted_file,
     "planted-held-open": case_planted_held_open,
     "planted-restore": case_planted_restore,
+    "planted-kept-by-restore": case_planted_kept_by_restore,
     "planted-unreadable-restore": case_planted_unreadable_restore,
     "planted-beside-lockdown": case_planted_beside_lockdown,
     "planted-oplock": case_planted_oplock,
