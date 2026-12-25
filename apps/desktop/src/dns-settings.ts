@@ -66,10 +66,12 @@ export const isAppDns = (name: string): boolean =>
 /** Stored beside the routing map (`mastervpn-routing-map`). */
 const KEY = "mastervpn-routing-dns";
 
-export function loadDns(): DnsSettings {
+/** On a phone nothing is on that the user did not turn on. */
+export function loadDns(phone = false): DnsSettings {
+  const unset = phone ? { ...DEFAULT_DNS, blockAppDns: false } : DEFAULT_DNS;
   try {
     const value: unknown = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (typeof value !== "object" || value === null) return DEFAULT_DNS;
+    if (typeof value !== "object" || value === null) return unset;
     const { blockAppDns, servers } = value as Record<string, unknown>;
     const read: Record<string, string[]> = {};
     if (typeof servers === "object" && servers !== null)
@@ -82,11 +84,12 @@ export function loadDns(): DnsSettings {
           read[id] = addresses;
       }
     return {
-      blockAppDns: blockAppDns !== false,
+      blockAppDns:
+        typeof blockAppDns === "boolean" ? blockAppDns : unset.blockAppDns,
       servers: read,
     };
   } catch {
-    return DEFAULT_DNS;
+    return unset;
   }
 }
 
@@ -138,7 +141,8 @@ export function loadRouting(): { map: RoutingMap | null; tunnelDns: boolean } {
  * whose `ConnectRouting.lookups` replace the rest: only what the controller
  * builds (`features`), and never servers for WireGuard. The stored settings
  * stay as they are, for a controller that builds the rest. `tunnelDns` is
- * whether everything else is wired to the VPN's DNS.
+ * whether everything else is wired to the VPN's DNS; on a phone it always is,
+ * except by a map (`splitsDns`).
  */
 export function dnsChoice(
   settings: DnsSettings,

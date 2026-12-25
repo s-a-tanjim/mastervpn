@@ -4,11 +4,13 @@ import type {
   AppMode,
   ConnectionPhase,
   ConnectionSnapshot,
+  DnsChoice,
+  DomainRulesInput,
   LogRecord,
   ProfileRecord,
 } from "../../apps/desktop/src/bindings/models";
 import type { SystemStart } from "../../apps/desktop/src/bridge";
-import { PHONE, quitFixture, type Host } from "./quit-fixture";
+import { IPHONE, PHONE, quitFixture, type Host } from "./quit-fixture";
 
 declare global {
   interface Window {
@@ -19,6 +21,8 @@ declare global {
         destinations: string[] | null;
         appRules: AppMode | null;
         apps?: string[];
+        domains: DomainRulesInput | null;
+        dns: DnsChoice;
         username?: string;
         password?: string;
       }>;
@@ -818,6 +822,122 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
   await page.screenshot({ path: test.info().outputPath("changed.png") });
 });
 
+const PLAIN_DNS = {
+  split: false,
+  blockAppDns: false,
+  servers: [],
+  resolvers: [],
+  assignments: [],
+  fallback: null,
+};
+
+/** Adds a destination with these entries, for one exit. */
+async function addDestination(page: Page, entries: string, exit: string) {
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).tap();
+  const input = map.getByLabel("Networks, names and groups");
+  await input.fill(entries);
+  await input.press("Enter");
+  const rule = map.locator(".routing-rule[data-open]");
+  await rule.getByRole("radio", { name: exit }).tap();
+}
+
+async function sendEverythingElseDirect(page: Page) {
+  const fallback = page.locator(".routing-fallback");
+  await fallback.getByRole("button", { name: /Everything else/ }).tap();
+  await fallback.getByRole("radio", { name: "Direct" }).tap();
+}
+
+async function connectWithMap(page: Page) {
+  await page.getByRole("button", { name: "Save routing" }).tap();
+  await visit(page, "Overview");
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  return dialog;
+}
+
+test("a phone's session has no resolver of ours unless something needs one", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "DNS", exact: true }).tap();
+  await expect(map.getByRole("switch", { name: /app DNS/i })).not.toBeChecked();
+  await visit(page, "Overview");
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({ domains: null, dns: PLAIN_DNS });
+});
+
+test("names go through the tunnel, and lookups where they are wired", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const map = page.getByRole("region", { name: "Routing map" });
+  await addDestination(page, "wiki.example.com", "Tunnel");
+  await sendEverythingElseDirect(page);
+  await expect(map.getByText(/unsupported|full tunnel/)).toHaveCount(0);
+
+  await map.getByRole("button", { name: "DNS", exact: true }).tap();
+  const appDns = map.getByRole("switch", { name: /app DNS/i });
+  await appDns.tap();
+  await expect(appDns).toBeChecked();
+  const fallback = map.locator(".routing-fallback");
+  if (!(await fallback.getByRole("combobox").isVisible()))
+    await fallback.getByRole("button", { name: /Everything else/ }).tap();
+  await fallback
+    .getByRole("combobox")
+    .selectOption({ label: "This network's DNS" });
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await map
+    .locator(".routing-canvas")
+    .screenshot({ path: test.info().outputPath("names-dns.png") });
+
+  const dialog = await connectWithMap(page);
+  await expect(dialog.getByText(/1 pattern through the tunnel/)).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("connect.png") });
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({
+    destinations: [],
+    domains: { tunnel: ["wiki.example.com"], direct: [] },
+    dns: { ...PLAIN_DNS, split: true, blockAppDns: true, fallback: "network" },
+  });
+});
+
+for (const { system, host, reason } of [
+  {
+    system: "Android",
+    host: PHONE,
+    reason: "No direct names in a full tunnel",
+  },
+  { system: "iOS", host: IPHONE, reason: "Name rules unsupported" },
+])
+  test(`${system} refuses a direct name in a full tunnel before Connect`, async ({
+    page,
+  }) => {
+    await phoneFixture(page, { host });
+    await visit(page, "Routing");
+    await addDestination(page, "video.test", "Direct");
+    await expect(page.getByText(reason)).toBeVisible();
+    expect(await overflow(page)).toEqual([]);
+    await page.screenshot({ path: test.info().outputPath("map.png") });
+    const dialog = await connectWithMap(page);
+    await expect(dialog.getByText(reason)).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Connect", exact: true }),
+    ).toBeDisabled();
+    await page.screenshot({ path: test.info().outputPath("connect.png") });
+  });
+
 test("overlapping destinations scroll in their own table", async ({ page }) => {
   await phoneFixture(page);
   await visit(page, "Routing");
@@ -1041,7 +1161,7 @@ test("the system gets the request again that it did not take", async ({
 test("iOS's Connect On Demand says that a disconnect paused it", async ({
   page,
 }) => {
-  await phoneFixture(page, { host: { ...PHONE, platform: "ios" } });
+  await phoneFixture(page, { host: IPHONE });
   await page.evaluate(() => (window.__PHONE__.alwaysOn = null));
   await visit(page, "Settings");
   await expect(page.getByText("Always-on")).toHaveCount(0);

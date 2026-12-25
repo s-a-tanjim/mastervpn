@@ -18,7 +18,18 @@ export type Host = Pick<
 export const PHONE: Host = {
   platform: "android",
   supportedProtocols: ["WireGuard", "SSTP"],
-  supportedFeatures: ["appRules"],
+  supportedFeatures: [
+    "appRules",
+    "nameRules",
+    "splitDns",
+    "blockAppDns",
+    "dnsRoutes",
+  ],
+};
+export const IPHONE: Host = {
+  ...PHONE,
+  platform: "ios",
+  supportedFeatures: [],
 };
 
 type NativeEvent = { event: string; id: number; payload: string | null };

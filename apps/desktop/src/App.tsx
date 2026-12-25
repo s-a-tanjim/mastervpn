@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -205,7 +206,11 @@ export function App() {
   const [oldTunnelDns, setOldTunnelDns] = useState(stored.tunnelDns);
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
-  const [dnsSettings, setDnsSettings] = useState(loadDns);
+  const [changedDns, setChangedDns] = useState<DnsSettings | null>(null);
+  const dnsSettings = useMemo(
+    () => changedDns ?? loadDns(phone),
+    [changedDns, phone],
+  );
   const hostNetwork = useHostNetwork();
   const [blockedVpns, setBlockedVpns] = useState(loadBlockedVpns);
   const [closeToTray, setCloseToTray] = useState<boolean | null>(null);
@@ -234,7 +239,8 @@ export function App() {
       dnsSettings,
       profile,
       current,
-      routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns,
+      phone ||
+        (routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns),
     );
   // Flatpak and Snap start their apps themselves, so they are told apart
   // before one starts.
@@ -695,7 +701,7 @@ export function App() {
 
   /** DNS choices apply from the next connection, without saving the map. */
   function changeDns(next: DnsSettings) {
-    setDnsSettings(next);
+    setChangedDns(next);
     if (!storeDns(next))
       setError(
         "DNS settings could not be stored on this device. They apply until you quit MasterVPN.",
@@ -714,7 +720,7 @@ export function App() {
       session,
       destinations: input.destinations,
       domains: input.domains,
-      ...appliedLookups(input.dns, features),
+      ...appliedLookups(input.dns, features, phone),
       ...(input.appRules ? { appRules: input.appRules } : {}),
       ...(input.apps ? { apps: input.apps } : {}),
     };

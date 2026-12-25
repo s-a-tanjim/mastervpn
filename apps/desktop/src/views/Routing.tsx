@@ -179,7 +179,7 @@ export function Routing({
   const unsupported = Object.values(check.uses)
     .map((use) =>
       use.kind === "map" && use.compiled.valid
-        ? unsupportedFeature(map, use.compiled, features)
+        ? unsupportedFeature(map, use.compiled, features, phone)
         : null,
     )
     .find((feature) => feature !== null);
@@ -688,6 +688,7 @@ function DomainLimits({
   wireguard: boolean;
   blockAppDns: boolean;
 }) {
+  const phone = usePhone();
   return (
     <details className="routing-limits group text-xs text-muted-foreground">
       <summary className="tap-target inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
@@ -717,8 +718,9 @@ function DomainLimits({
         </li>
         <li>
           Names resolved before you connect follow the new rules after their
-          next lookup. MasterVPN flushes the system DNS cache and looks up exact
-          names when you connect.
+          next lookup.
+          {!phone &&
+            " MasterVPN flushes the system DNS cache and looks up exact names when you connect."}
         </li>
         <li>
           Whoever answers DNS for a name you send direct decides which addresses
