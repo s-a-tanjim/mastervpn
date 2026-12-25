@@ -107,7 +107,7 @@ def ask(command):
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(8)
         stream.connect(CONTROL)
-        body = json.dumps({"protocolVersion": 40, "requestId": 7, "command": command}).encode()
+        body = json.dumps({"protocolVersion": 41, "requestId": 7, "command": command}).encode()
         stream.sendall(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(stream, 4))[0]
         require(0 < length <= 131072, "Oversized response.")

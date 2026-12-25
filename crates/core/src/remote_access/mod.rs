@@ -8,6 +8,7 @@
 pub mod openconnect;
 pub mod pem;
 mod sswan;
+pub mod system_ikev2;
 #[cfg(test)]
 mod tests;
 pub mod vici;
@@ -263,6 +264,8 @@ pub enum Platform {
     Linux,
     Windows,
     MacOs,
+    Android,
+    Ios,
 }
 
 impl Platform {
@@ -271,6 +274,10 @@ impl Platform {
             Self::Windows
         } else if cfg!(target_os = "macos") {
             Self::MacOs
+        } else if cfg!(target_os = "android") {
+            Self::Android
+        } else if cfg!(target_os = "ios") {
+            Self::Ios
         } else {
             Self::Linux
         }
@@ -752,6 +759,10 @@ impl RemoteAccessProfile {
                     None
                 }
             }
+            (Platform::Android, RemoteProtocol::Ikev2) => system_ikev2::refusal(self),
+            // Nothing iOS documents says that its client refuses a server
+            // without a certificate, or which routes and DNS are in force.
+            (Platform::Ios, RemoteProtocol::Ikev2) => Some("MasterVPN has no IKEv2 on iOS."),
             _ => None,
         }
     }
@@ -1114,6 +1125,12 @@ fn windows_identity(identity: &str, server: &Server) -> bool {
     let name = identity.trim_end_matches('.');
     matches!(server, Server::Name(server) if server.eq_ignore_ascii_case(name))
         && name.len() <= MAX_WINDOWS_PHONE
+        && dns_name(name)
+}
+
+/// Whether this is a whole DNS name, with at least one dot.
+fn dns_name(name: &str) -> bool {
+    name.len() <= 253
         && name.contains('.')
         && name.split('.').all(|label| {
             !label.is_empty()

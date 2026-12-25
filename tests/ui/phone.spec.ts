@@ -6,8 +6,10 @@ import type {
   ConnectionSnapshot,
   DnsChoice,
   DomainRulesInput,
+  FailureCode,
   LogRecord,
   ProfileRecord,
+  UnavailableReason,
 } from "../../apps/desktop/src/bindings/models";
 import type { SystemStart } from "../../apps/desktop/src/bridge";
 import { IPHONE, PHONE, quitFixture, type Host } from "./quit-fixture";
@@ -65,17 +67,22 @@ async function phoneFixture(
     phase = "disconnected",
     second,
     protocol = "WireGuard",
+    noIkev2,
+    failure,
   }: {
     host?: Host;
     phase?: ConnectionPhase;
     /** The name of a second profile. */
     second?: string;
-    protocol?: "WireGuard" | "OpenVPN" | "SSTP";
+    protocol?: "WireGuard" | "OpenVPN" | "SSTP" | "IKEv2";
+    /** Why the controller has no IKEv2. */
+    noIkev2?: UnavailableReason;
+    failure?: FailureCode;
   } = {},
 ) {
   await quitFixture(page, host);
   await page.addInitScript(
-    ({ phase, second, protocol, longMessage }) => {
+    ({ phase, second, protocol, noIkev2, failure, longMessage }) => {
       Object.defineProperty(window, "isTauri", { value: true });
       const summary: ProfileRecord["summary"] = {
         protocol,
@@ -130,7 +137,7 @@ async function phoneFixture(
                 profileRevision: 1,
               },
         protection:
-          state.phase === "disconnected"
+          state.phase === "disconnected" || protocol === "IKEv2"
             ? "off"
             : state.phase === "connected"
               ? "enforcing"
@@ -138,7 +145,7 @@ async function phoneFixture(
         sequence: "1",
         cleanupRequired: false,
         retryCount: 0,
-        failure: null,
+        failure: state.phase === "failed" ? (failure ?? null) : null,
         statistics: null,
         history: { events: [], truncated: false },
         routing: null,
@@ -148,7 +155,9 @@ async function phoneFixture(
         version: "test",
         controllerAvailable: true,
         controllerReachable: true,
-        unavailableProtocols: [],
+        unavailableProtocols: noIkev2
+          ? [{ protocol: "IKEv2" as const, reason: noIkev2 }]
+          : [],
         appRules: null,
         lockdown: null,
         checks: [],
@@ -315,7 +324,14 @@ async function phoneFixture(
         },
       });
     },
-    { phase, second, protocol, longMessage: LONG_MESSAGE },
+    {
+      phase,
+      second,
+      protocol,
+      noIkev2,
+      failure,
+      longMessage: LONG_MESSAGE,
+    },
   );
   await page.goto("/");
 }
@@ -709,6 +725,109 @@ test("an SSTP profile connects with its credentials, for chosen apps alone", asy
     username: "alice",
     password: "secret",
   });
+});
+
+const IKEV2: Host = {
+  ...PHONE,
+  supportedProtocols: ["WireGuard", "SSTP", "IKEv2"],
+};
+
+test("an IKEv2 server is added with what Android's client takes", async ({
+  page,
+}) => {
+  await phoneFixture(page, { host: IKEV2 });
+  await visit(page, "Connections");
+  await page.getByRole("button", { name: "Import profile" }).tap();
+  await page
+    .getByRole("dialog", { name: "Add a connection" })
+    .getByRole("button", { name: "Add server" })
+    .tap();
+  const type = page.getByLabel("Type");
+  await expect(type.locator("option")).toHaveText(["IKEv2/IPsec", "SSTP"]);
+  await expect(page.getByLabel("Sign in with").locator("option")).toHaveText([
+    "Username and password",
+    "Pre-shared key",
+  ]);
+  await expect(page.getByLabel("DNS servers")).toHaveCount(0);
+  await expect(page.getByText("Legacy algorithms")).toHaveCount(0);
+  // What another protocol was given does not come along unseen.
+  await type.selectOption("SSTP");
+  await page.getByLabel("DNS servers").fill("10.8.0.1");
+  await type.selectOption("IKEv2");
+  await page.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  expect(await tooSmall(page)).toEqual([]);
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("server.png") });
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expectInViewport(page, "Review your connection");
+  const [sent] = await page.evaluate(() => window.__PHONE__.previews);
+  expect(JSON.parse(sent)).toEqual({
+    format: "mastervpn-remote-access",
+    version: 1,
+    protocol: "IKEv2",
+    server: "vpn.example.com",
+    dnsServers: [],
+    legacyCrypto: false,
+    ikev2: { auth: "eapMschapv2" },
+  });
+});
+
+test("an IKEv2 session has no protection and no traffic to show", async ({
+  page,
+}) => {
+  await phoneFixture(page, { host: IKEV2, protocol: "IKEv2" });
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await dialog.getByRole("textbox", { name: "Username" }).fill("alice");
+  await dialog.getByRole("textbox", { name: "Password" }).fill("secret");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const status = page.getByRole("region", { name: "Connection status" });
+  await expect(status).toContainText("Connected");
+  await expect(status).toContainText("Protection off");
+  await expect(page.getByRole("region", { name: /traffic/i })).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({ appRules: null, domains: null });
+  expect(sent.dns).toMatchObject({ split: false, blockAppDns: false });
+});
+
+test("chosen apps do not go into an IKEv2 session unsaid", async ({ page }) => {
+  await phoneFixture(page, { host: IKEV2, protocol: "IKEv2" });
+  await chooseOneApp(page);
+  await visit(page, "Overview");
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await expect(dialog).toContainText("App rules unsupported");
+  await expect(
+    dialog.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeDisabled();
+});
+
+test("a refused IKEv2 sign-in may be a refused certificate", async ({
+  page,
+}) => {
+  await phoneFixture(page, {
+    host: IKEV2,
+    protocol: "IKEv2",
+    phase: "failed",
+    failure: "authenticationRejected",
+  });
+  await expect(page.getByRole("alert")).toHaveText(
+    "The server refused the sign-in, or its certificate was not accepted.",
+  );
+});
+
+test("a phone without IKEv2 says why beside the profile", async ({ page }) => {
+  await phoneFixture(page, {
+    protocol: "IKEv2",
+    noIkev2: { kind: "needsSystemVersion", version: 13 },
+  });
+  await expect(page.locator("#protocol-state")).toHaveText("Needs Android 13");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeDisabled();
+  await visit(page, "Diagnostics");
+  await expect(page.locator("main main")).toContainText("Needs Android 13.");
 });
 
 test("a destination's exit is chosen in the list and sent on connect", async ({

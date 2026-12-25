@@ -1141,6 +1141,12 @@ pub enum UnavailableReason {
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,
+    /// Android: the protocol runs in the system's own client, which older
+    /// versions do not have.
+    NeedsSystemVersion { version: u32 },
+    /// The device's system has no client for this protocol, or none that
+    /// MasterVPN uses.
+    NotOnThisDevice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

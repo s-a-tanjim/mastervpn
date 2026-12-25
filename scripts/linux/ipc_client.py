@@ -9,7 +9,7 @@ import time
 
 SOCKET = Path("/run/mastervpn/control.sock")
 # crates/ipc/src/lib.rs
-PROTOCOL_VERSION = 40
+PROTOCOL_VERSION = 41
 # crates/ipc/src/frame.rs: MAX_REPLY_BYTES, and MAX_LOG_BYTES for logs.
 MAX_REPLY, MAX_LOGS = 128 * 1024, 256 * 1024
 

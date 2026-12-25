@@ -10,6 +10,14 @@ const RSA_KEY: &str = include_str!("../../../../tests/fixtures/openvpn/rsa.key")
 const SSTP_CA: &str = include_str!("../../../../tests/fixtures/sstp/ca.crt");
 const EXPIRED: &str = include_str!("../../../../tests/fixtures/openvpn/expired.crt");
 
+const EVERY_PLATFORM: [Platform; 5] = [
+    Platform::Linux,
+    Platform::Windows,
+    Platform::MacOs,
+    Platform::Android,
+    Platform::Ios,
+];
+
 fn document(protocol: &str) -> Value {
     let mut value = json!({
         "format": FORMAT,
@@ -494,7 +502,7 @@ fn sstp_trusts_a_ca_or_one_certificate_instead_of_the_system() {
 fn windows_checks_an_sstp_server_against_its_own_roots() {
     let mut value = document("SSTP");
     let sstp = parse(&value).unwrap();
-    for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+    for platform in EVERY_PLATFORM {
         assert!(sstp.unsupported_on(platform).is_none());
     }
     for trust in [
@@ -1103,7 +1111,7 @@ fn openconnect_runs_on_every_platform() {
     for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
         let section = json!({ "port": 443, "signIn": "password" });
         let profile = parse(&openconnect(protocol, section)).unwrap();
-        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+        for platform in EVERY_PLATFORM {
             assert!(profile.unsupported_on(platform).is_none());
         }
     }

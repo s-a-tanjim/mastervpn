@@ -10,6 +10,7 @@ import {
   remoteAccessDocument,
   type RemoteAccessDraft,
 } from "./RemoteAccessForm";
+import { PhoneContext } from "./platform";
 import { isProfileFile, nameFromFile, protocolTags } from "./profile";
 import type {
   OpenConnectSettings,
@@ -413,5 +414,60 @@ describe("profile helpers", () => {
     expect(protocolTags({ protocol: "OpenVPN", legacyCrypto: true })).toEqual(
       [],
     );
+  });
+});
+
+describe("IKEv2 settings that a phone's own client does not take", () => {
+  const show = (phone: boolean, field: React.ReactNode) =>
+    renderToStaticMarkup(
+      <PhoneContext.Provider value={phone}>{field}</PhoneContext.Provider>,
+    );
+
+  it("are not in the form for a new server", () => {
+    const form = (
+      <RemoteAccessForm
+        busy={false}
+        error=""
+        protocols={["IKEv2", "SSTP"]}
+        dtls={false}
+        onBack={() => {}}
+        onContinue={() => {}}
+      />
+    );
+    for (const text of [
+      'value="certificate"',
+      "DNS servers",
+      "Legacy algorithms",
+    ]) {
+      expect(show(true, form)).not.toContain(text);
+      expect(show(false, form)).toContain(text);
+    }
+  });
+
+  it("can only be removed from a saved profile", () => {
+    const fields = (dns: string) => (
+      <RemoteAccessFields
+        settings={{
+          remoteProtocol: "IKEv2",
+          server: "vpn.example.com",
+          dnsServers: [],
+          mtu: null,
+          remoteId: null,
+          port: null,
+          certificateSha256: null,
+          openconnect: null,
+        }}
+        dns={dns}
+        busy={false}
+        dtls={false}
+        onChange={() => {}}
+        onDns={() => {}}
+      />
+    );
+    expect(show(true, fields(""))).not.toContain("DNS servers");
+    expect(show(true, fields("10.8.0.1"))).toContain("DNS servers");
+    expect(show(false, fields(""))).toContain("DNS servers");
+    expect(show(true, fields(""))).toContain('min="1280"');
+    expect(show(false, fields(""))).toContain('min="576"');
   });
 });
