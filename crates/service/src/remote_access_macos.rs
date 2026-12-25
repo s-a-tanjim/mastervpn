@@ -142,6 +142,8 @@ pub(crate) fn transport(
 /// kernel-libipsec reads. `install_routes = no` keeps charon's own routing
 /// table logic off; kernel-libipsec still routes the negotiated remote
 /// selectors into the utun, so those are the selection ([`remote_selectors`]).
+/// `syslog` keeps charon's own messages, which quote the server, out of the
+/// system log; without it charon would log there by default.
 pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
     let dir = dir.display();
     // kernel-pfroute's default, 1400, unless the profile sets one.
@@ -156,6 +158,11 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
   retransmit_tries = 3
   retransmit_timeout = 2.0
   close_ike_on_child_failure = yes
+  syslog {{
+    daemon {{
+      default = -1
+    }}
+  }}
   plugins {{
     vici {{
       socket = unix://{dir}/charon.vici
@@ -880,6 +887,8 @@ mod tests {
         assert!(text.contains("install_routes = no"));
         assert!(text.contains("install_virtual_ip = yes"));
         assert!(text.contains("updown {\n      dns_handler = yes\n    }"));
+        // charon's messages quote the server: none goes to the system log.
+        assert!(text.contains("syslog {\n    daemon {\n      default = -1\n    }\n  }"));
         assert!(text.contains("port = 0\n") && text.contains("port_nat_t = 0"));
     }
 

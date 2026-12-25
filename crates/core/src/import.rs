@@ -155,8 +155,9 @@ impl ImportedProfile {
     /// Options this import dropped, each with its reason.
     pub fn ignored_options(&self) -> Vec<crate::model::IgnoredOption> {
         match self {
-            Self::WireGuard(_) | Self::RemoteAccess(_) => vec![],
+            Self::WireGuard(_) => vec![],
             Self::OpenVpn(profile) => profile.ignored_options(),
+            Self::RemoteAccess(profile) => profile.ignored_options().to_vec(),
         }
     }
 
@@ -231,6 +232,6 @@ fn remote_access_import(
     if canonical {
         RemoteAccessProfile::parse_with(Zeroizing::new(source.to_owned()), allow_legacy)
     } else {
-        RemoteAccessProfile::from_document(remote_access::from_sswan(source)?, allow_legacy)
+        RemoteAccessProfile::from_sswan(source, allow_legacy)
     }
 }

@@ -12,14 +12,12 @@ mod sswan;
 mod tests;
 pub mod vici;
 
-pub use sswan::from_sswan;
-
 use crate::{
     authentication::displayable,
     config::{ImportError, MAX_PROFILE_BYTES},
     model::{
-        OpenConnectSettings, OpenVpnWebSignIn, ProfileSummary, Protocol, RemoteAccessSettings,
-        RoutingMode,
+        IgnoredOption, OpenConnectSettings, OpenVpnWebSignIn, ProfileSummary, Protocol,
+        RemoteAccessSettings, RoutingMode,
     },
 };
 use openconnect::{OpenConnectDocument, OpenConnectSignIn};
@@ -290,6 +288,7 @@ pub struct RemoteAccessProfile {
     client_key: Option<pem::PrivateKey>,
     certificate_dates: Vec<pem::Dates>,
     legacy: Vec<&'static str>,
+    ignored: Vec<IgnoredOption>,
     summary: ProfileSummary,
 }
 
@@ -570,8 +569,22 @@ impl RemoteAccessProfile {
             client_key,
             certificate_dates,
             legacy,
+            ignored: Vec::new(),
             summary,
         })
+    }
+
+    /// Import a strongSwan `.sswan` file.
+    pub fn from_sswan(text: &str, allow_legacy: bool) -> Result<Self, ImportError> {
+        let (document, ignored) = sswan::read(text)?;
+        let mut profile = Self::from_document(document, allow_legacy)?;
+        profile.ignored = ignored;
+        Ok(profile)
+    }
+
+    /// Settings a `.sswan` import left out. The stored source has none.
+    pub fn ignored_options(&self) -> &[IgnoredOption] {
+        &self.ignored
     }
 
     pub fn summary(&self) -> &ProfileSummary {
@@ -998,6 +1011,55 @@ fn check_psk(psk: Option<&str>) -> Result<(), ImportError> {
     }
 }
 
+/// What an accepted algorithm name does in a proposal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// A cipher that also proves its data whole (AEAD).
+    Combined,
+    /// A cipher that leaves that to an integrity algorithm.
+    Cipher,
+    Integrity,
+    Prf,
+    Group,
+    Sequence,
+}
+
+fn part(algorithm: &str) -> Part {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| algorithm.starts_with(prefix));
+    if algorithm.contains("gcm") || algorithm.contains("ccm") || starts(&["chacha20"]) {
+        Part::Combined
+    } else if starts(&["prf"]) {
+        Part::Prf
+    } else if starts(&["sha", "aesxcbc", "aescmac"]) {
+        Part::Integrity
+    } else if starts(&["aes", "camellia", "3des"]) {
+        Part::Cipher
+    } else if starts(&["esn", "noesn"]) {
+        Part::Sequence
+    } else {
+        Part::Group
+    }
+}
+
+/// Whether what the proposal's algorithms agree on is always both encrypted and
+/// protected against changes. strongSwan accepts an ESP proposal that is not
+/// (`check_proposal`), and drops the other incomplete ones.
+fn complete(algorithms: &[&str], ike: bool) -> bool {
+    let has = |wanted| {
+        algorithms
+            .iter()
+            .any(|&algorithm| part(algorithm) == wanted)
+    };
+    // The server chooses the cipher: with both kinds it could choose the one
+    // that leaves the integrity algorithm out.
+    let protected = match (has(Part::Combined), has(Part::Cipher)) {
+        (true, false) => true,
+        (false, true) => has(Part::Integrity),
+        _ => false,
+    };
+    protected && (!ike || (has(Part::Group) && (has(Part::Prf) || has(Part::Integrity))))
+}
+
 fn check_proposals(
     proposals: &[String],
     ike: bool,
@@ -1021,7 +1083,7 @@ fn check_proposals(
                 "Write each proposal in strongSwan's form, such as aes256gcm16-prfsha256-ecp256.",
             ));
         }
-        for token in tokens {
+        for &token in &tokens {
             if let Some(&name) = LEGACY_ALGORITHMS.iter().find(|&&name| name == token) {
                 if !legacy.contains(&name) {
                     legacy.push(name);
@@ -1029,6 +1091,13 @@ fn check_proposals(
             } else if !ALGORITHMS.contains(&token) {
                 return Err(error("A proposal names an algorithm that is not accepted."));
             }
+        }
+        if !complete(&tokens, ike) {
+            return Err(error(if ike {
+                "Each IKE proposal needs a cipher, an integrity algorithm or PRF, and a key exchange group."
+            } else {
+                "Each ESP proposal needs a cipher with integrity, such as aes256gcm16 or aes256-sha256."
+            }));
         }
     }
     Ok(())

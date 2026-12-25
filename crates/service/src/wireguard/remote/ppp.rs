@@ -10,10 +10,12 @@ use crate::wireguard::{
     journal::ChildRecord,
     process::Role,
 };
+use mastervpn_core::remote_access::ipv4_server;
 use std::{
     ffi::OsStr,
     io::Read,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -118,9 +120,8 @@ autodial = no
 /// and the IPsec transport policy (physical address to server) then never
 /// matches and the guard drops the packets.
 pub(super) fn local_address(server: IpAddr, mark: u32) -> Result<IpAddr, EngineError> {
-    use std::os::fd::AsRawFd;
-    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|_| EngineError::NotRunning)?;
+    let socket =
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| EngineError::NotRunning)?;
     let value = mark as libc::c_int;
     // SAFETY: the descriptor is live; the value is a c_int of the stated size.
     let set = unsafe {
@@ -144,21 +145,28 @@ pub(super) fn local_address(server: IpAddr, mark: u32) -> Result<IpAddr, EngineE
         .ok_or(EngineError::NotRunning)
 }
 
-/// The failure pppd's log describes. The authentication texts are pppd
-/// 2.4.9's, checked against a live server ("MS-CHAP authentication failed:
-/// Access denied", "CHAP authentication failed"); the rest are UNVERIFIED.
+/// The failure pppd's log describes, by how pppd's own lines begin (2.4.9 to
+/// 2.5.2). The server's text comes only later in a line, with its control
+/// characters escaped, so it cannot begin one. The refused sign-in was seen
+/// with a live server; the others are UNVERIFIED.
 pub(super) fn classify_log(log: &str) -> Option<FailureCode> {
-    let has = |needles: &[&str]| needles.iter().any(|needle| log.contains(needle));
-    // Not a bare "MS-CHAP": pppd also logs "MS-CHAP authentication succeeded".
-    if has(&["authentication failed", "Authentication failed"]) {
-        Some(FailureCode::AuthenticationRejected)
-    } else if has(&[
-        "MPPE required",
-        "Couldn't negotiate",
-        "No network protocols",
+    let begins = |beginnings: &[&str]| {
+        log.lines()
+            .any(|line| beginnings.iter().any(|text| line.starts_with(text)))
+    };
+    if begins(&[
+        "MS-CHAP authentication failed",
+        "MS-CHAPv2 mutual authentication failed",
+        "CHAP authentication failed",
     ]) {
+        Some(FailureCode::AuthenticationRejected)
+    } else if begins(&["MPPE required"]) {
         Some(FailureCode::UnsupportedConfiguration)
-    } else if has(&["LCP: timeout", "Connection terminated", "Modem hangup"]) {
+    } else if begins(&[
+        "LCP: timeout sending",
+        "Connection terminated.",
+        "Modem hangup",
+    ]) {
         Some(FailureCode::PeerUnreachable)
     } else {
         None
@@ -189,9 +197,85 @@ pub(super) fn login_rejected(dir: &Path) -> bool {
     classify_log(&read_log(dir)) == Some(FailureCode::AuthenticationRejected)
 }
 
+/// Makes `address` its own peer on `link`. pppd gives the link the address the
+/// server chose for itself, and for it the kernel keeps a host route in the main
+/// table, which would take that one host into the tunnel whatever the user
+/// selected. An address without another peer has no such route
+/// (`fib_add_ifaddr`), and setting the peer removes the one there was.
+fn drop_peer(link: &str, address: Ipv4Addr) -> std::io::Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    set_peer(&socket, link, address)?;
+    for request in [libc::SIOCGIFADDR, libc::SIOCGIFDSTADDR] {
+        if link_address(&socket, link, request)? != address {
+            return Err(std::io::Error::other("the link has another address"));
+        }
+    }
+    Ok(())
+}
+
+/// A request about `link`'s address, all zero but for the name.
+fn link_request(link: &str) -> std::io::Result<libc::ifreq> {
+    // SAFETY: an all-zero ifreq is a valid value of the plain C struct.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    // The last byte stays zero.
+    if link.is_empty() || link.len() >= request.ifr_name.len() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in request.ifr_name.iter_mut().zip(link.bytes()) {
+        *to = from as libc::c_char;
+    }
+    Ok(request)
+}
+
+fn set_peer(socket: &UdpSocket, link: &str, peer: Ipv4Addr) -> std::io::Result<()> {
+    let mut request = link_request(link)?;
+    let address = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(peer).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: a sockaddr_in is as large as the sockaddr it is written over;
+    // the descriptor is live and the kernel reads one ifreq.
+    let result = unsafe {
+        (&raw mut request.ifr_ifru)
+            .cast::<libc::sockaddr_in>()
+            .write_unaligned(address);
+        libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFDSTADDR, &raw const request)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn link_address(socket: &UdpSocket, link: &str, which: libc::Ioctl) -> std::io::Result<Ipv4Addr> {
+    let mut request = link_request(link)?;
+    // SAFETY: the descriptor is live; the kernel fills the one ifreq, whose
+    // union then holds a sockaddr_in.
+    let (result, address) = unsafe {
+        let result = libc::ioctl(socket.as_raw_fd(), which, &raw mut request);
+        let address = (&raw const request.ifr_ifru)
+            .cast::<libc::sockaddr_in>()
+            .read_unaligned();
+        (result, address)
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if address.sin_family != libc::AF_INET as libc::sa_family_t {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)))
+}
+
 /// Watches the hook's reports for a PPP link.
 struct Link {
     dir: Option<PathBuf>,
+    /// Its interface name.
+    name: String,
     up: bool,
 }
 
@@ -201,7 +285,8 @@ impl Link {
         !self.up && self.dir.as_deref().is_some_and(login_rejected)
     }
 
-    /// The report once up; a down report, or the up one vanishing, ends it.
+    /// The report once up, with the server's own address off the link; a down
+    /// report, or the up one vanishing, ends it.
     fn poll(&mut self) -> Result<Option<Report>, EngineError> {
         let dir = self.dir.as_deref().ok_or(EngineError::NotRunning)?;
         if helpers::read_report(dir, "down")?.is_some() {
@@ -215,7 +300,21 @@ impl Link {
         if report.is_none() && self.up {
             return Err(EngineError::RemoteFailure(FailureCode::Transport));
         }
-        if report.is_some() && !self.up {
+        if let Some(report) = &report
+            && !self.up
+        {
+            let address = report
+                .addresses
+                .iter()
+                .find_map(|address| ipv4_server(*address))
+                .ok_or(EngineError::InvalidConfiguration)?;
+            drop_peer(&self.name, address).map_err(|error| {
+                crate::log_error!(
+                    "engine",
+                    "The server's address could not be taken off the link: {error}."
+                );
+                EngineError::NotRunning
+            })?;
             self.up = true;
             // The password is not needed once the link is up.
             let _ = std::fs::remove_file(dir.join("ppp-options"));
@@ -246,6 +345,7 @@ impl Pptp {
             pppd: None,
             link: Link {
                 dir: None,
+                name: String::new(),
                 up: false,
             },
         })
@@ -263,6 +363,7 @@ impl Pptp {
         );
         let path = helpers::write_private(session.dir, "ppp-options", options.as_bytes())?;
         self.link.dir = Some(session.dir.to_path_buf());
+        self.link.name = session.link.to_owned();
         let helper = helpers::spawn(
             &pppd()?,
             &[OsStr::new("file"), path.as_os_str()],
@@ -321,6 +422,7 @@ impl L2tp {
             dialled: false,
             link: Link {
                 dir: None,
+                name: String::new(),
                 up: false,
             },
         })
@@ -348,6 +450,7 @@ impl L2tp {
             .as_bytes(),
         )?;
         self.link.dir = Some(session.dir.to_path_buf());
+        self.link.name = session.link.to_owned();
         let control = session.dir.join("l2tp-control");
         let pid = session.dir.join("xl2tpd.pid");
         let helper = helpers::spawn(
@@ -431,6 +534,31 @@ async fn dial(control: &Path) -> Result<(), EngineError> {
                 tokio::time::sleep(Duration::from_millis(50)).await
             }
             Err(_) => return Err(EngineError::RemoteFailure(FailureCode::EngineFailed)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_without_a_peer_keeps_its_address() {
+        // Loopback's address is its own peer: what `drop_peer` leaves.
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        for which in [libc::SIOCGIFADDR, libc::SIOCGIFDSTADDR] {
+            assert_eq!(
+                link_address(&socket, "lo", which).unwrap(),
+                Ipv4Addr::LOCALHOST
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_gone_or_misnamed_is_refused() {
+        let address = Ipv4Addr::new(192, 0, 2, 7);
+        for name in ["", "mvpp0123456789ab", "mvppnotthere"] {
+            assert!(drop_peer(name, address).is_err(), "{name}");
         }
     }
 }

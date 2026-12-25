@@ -355,10 +355,16 @@ static void check_control_policy(const char *fixture) {
         CHECK(mastervpn::ControlPolicyTest::accumulated(*own_session) == before + 2);
     }
     // Unrelated authentication controls still use Core's own handling.
-    openvpn_io::io_context context;
-    PushTestNotify notify;
-    openvpn::ClientProto::Session::Ptr session = new openvpn::ClientProto::Session(context, *session_config, &notify);
-    mastervpn::ControlPolicyTest::deliver(*session, "AUTH_FAILED,synthetic");
-    CHECK(session->fatal() == openvpn::Error::AUTH_FAILED && notify.terminated == 1);
+    // One the server calls temporary is final too: without a fatal error Core
+    // would connect again and send the password again.
+    for (const char *refusal : {
+        "AUTH_FAILED", "AUTH_FAILED,synthetic", "AUTH_FAILED,TEMP", "AUTH_FAILED,TEMP:synthetic",
+        "AUTH_FAILED,TEMP[backoff 1,advance no]:synthetic", "AUTH_FAILED,TEMP[backoff 0,advance remote]"}) {
+        openvpn_io::io_context context;
+        PushTestNotify notify;
+        openvpn::ClientProto::Session::Ptr session = new openvpn::ClientProto::Session(context, *session_config, &notify);
+        mastervpn::ControlPolicyTest::deliver(*session, refusal);
+        CHECK(session->fatal() == openvpn::Error::AUTH_FAILED && notify.terminated == 1);
+    }
     std::puts("OpenVPN raw push policy: exact directives, limits, continuations, token refresh, and Core fatal rejection passed.");
 }

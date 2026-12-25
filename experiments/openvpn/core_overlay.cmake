@@ -88,6 +88,14 @@ set(policy_member [=[
 ]=])
 patch_header(core_header_text "${member_anchor}" "${member_anchor}\n${policy_member}")
 patch_header(core_header_text "creds->get_password(), buf" "creds->take_auth_password(), buf")
+# AUTH_FAILED,TEMP: Core would sign in again by itself, with the password, as
+# often as the server asks. A refused sign-in ends the attempt, whatever the
+# server calls it.
+set(temporary_anchor "            log_reason = \"AUTH_FAILED_TEMP:\" + parse_auth_failed_temp(std::string(reason, 4));")
+patch_header(core_header_text "${temporary_anchor}" "${temporary_anchor}
+            // MasterVPN: a temporary refusal is final like any other.
+            fatal_ = Error::AUTH_FAILED;
+            fatal_reason_ = reason;")
 write_overlay(client/cliproto OPENVPN_CLIENT_CLIPROTO_H "${core_header_text}")
 
 set(creds_header "${OPENVPN3_SOURCE_DIR}/openvpn/client/clicreds.hpp")

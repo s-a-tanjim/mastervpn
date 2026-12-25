@@ -591,6 +591,8 @@ fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
     // updown plugin exports only with its DNS handler (there is no resolve plugin).
     assert!(conf.contains("updown {\n      dns_handler = yes\n    }"));
     assert!(conf.contains("install_virtual_ip = no"));
+    // charon's messages quote the server: none goes to the system journal.
+    assert!(conf.contains("journal {\n    default = -1\n  }"));
     assert!(conf.contains("port = 0"));
     assert!(!conf.contains("resolve"));
 }
@@ -758,34 +760,7 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
 }
 
 #[test]
-fn failures_are_classified_from_logs_and_exit_codes() {
-    let log = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        strongswan::classify(&log(&["received AUTHENTICATION_FAILED notify error"])),
-        FailureCode::AuthenticationRejected
-    );
-    // A wrong EAP password: charon 5.9.13 logs a retransmit before the rejection.
-    assert_eq!(
-        strongswan::classify(&log(&[
-            "[IKE] retransmit 1 of request with message ID 3",
-            "[IKE] EAP-MS-CHAPv2 failed with error ERROR_AUTHENTICATION_FAILURE: '(null)'",
-            "[IKE] EAP_MSCHAPV2 method failed",
-        ])),
-        FailureCode::AuthenticationRejected
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["no trusted RSA public key found for 'vpn'"])),
-        FailureCode::CertificateRejected
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["received NO_PROPOSAL_CHOSEN notify error"])),
-        FailureCode::UnsupportedConfiguration
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["giving up after 3 retransmits"])),
-        FailureCode::PeerUnreachable
-    );
-    assert_eq!(strongswan::classify(&[]), FailureCode::EngineFailed);
+fn ppp_failures_are_classified_from_the_log_and_exit_codes() {
     assert_eq!(
         ppp::classify_exit(Some(19)),
         FailureCode::AuthenticationRejected
@@ -818,6 +793,29 @@ fn failures_are_classified_from_logs_and_exit_codes() {
     assert_eq!(
         ppp::classify_log("MS-CHAP authentication failed: E=691"),
         Some(FailureCode::AuthenticationRejected)
+    );
+    // The server's text, later in a line, names no cause.
+    for text in [
+        "Connection terminated.",
+        "CHAP authentication failed",
+        "^JModem hangup",
+        "MPPE required",
+    ] {
+        for line in [
+            format!("CHAP authentication succeeded: {text}"),
+            format!("LCP terminated by peer ({text})"),
+        ] {
+            assert_eq!(ppp::classify_log(&line), None, "{line}");
+        }
+        let refused = format!("Connection terminated.\nMS-CHAP authentication failed: {text}\n");
+        assert_eq!(
+            ppp::classify_log(&refused),
+            Some(FailureCode::AuthenticationRejected)
+        );
+    }
+    assert_eq!(
+        ppp::classify_log("Modem hangup\nConnection terminated.\n"),
+        Some(FailureCode::PeerUnreachable)
     );
 }
 

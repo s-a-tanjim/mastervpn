@@ -260,9 +260,9 @@ fn the_server_id_names_one_server() {
 #[test]
 fn oversized_profiles_are_refused_before_and_after_normalization() {
     let sswan = json!({ "type": "ikev2-eap", "remote": { "addr": "vpn.example.com" } });
-    assert!(from_sswan(&sswan.to_string()).is_ok());
+    assert!(RemoteAccessProfile::from_sswan(&sswan.to_string(), false).is_ok());
     let padded = format!("{sswan}{}", " ".repeat(MAX_PROFILE_BYTES));
-    assert!(from_sswan(&padded).is_err());
+    assert!(RemoteAccessProfile::from_sswan(&padded, false).is_err());
     // A document that did not come from text is bounded in its stored form.
     let mut value = document("IKEv2");
     let pem = format!("{CA}{}", "\n".repeat(MAX_PROFILE_BYTES / 2));
@@ -717,7 +717,10 @@ fn sswan_refuses_what_it_cannot_map() {
         for (key, item) in extra.as_object().unwrap() {
             value[key] = item.clone();
         }
-        assert!(from_sswan(&value.to_string()).is_err(), "{value}");
+        assert!(
+            RemoteAccessProfile::from_sswan(&value.to_string(), false).is_err(),
+            "{value}"
+        );
     }
     let der = {
         use base64::Engine;
@@ -732,9 +735,174 @@ fn sswan_refuses_what_it_cannot_map() {
         )
     };
     let value = json!({ "type": "ikev2-eap", "remote": { "addr": "192.0.2.1", "cert": der } });
-    let document = from_sswan(&value.to_string()).unwrap();
-    let profile = RemoteAccessProfile::from_document(document, false).unwrap();
+    let profile = RemoteAccessProfile::from_sswan(&value.to_string(), false).unwrap();
     assert_eq!(profile.ca_certificates().len(), 1);
+}
+
+#[test]
+fn sswan_settings_are_left_out_by_name_or_refused() {
+    let import = |extra: Value| {
+        let mut value = json!({
+            "uuid": "8e5a3b9c-0000-4000-8000-000000000001",
+            "name": "Example",
+            "type": "ikev2-eap",
+            "remote": { "addr": "vpn.example.com" },
+        });
+        for (key, item) in extra.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        RemoteAccessProfile::from_sswan(&value.to_string(), false)
+    };
+    let remote = |mut settings: Value| {
+        settings["addr"] = json!("vpn.example.com");
+        json!({ "remote": settings })
+    };
+    let ignored = |extra: Value| -> Vec<String> {
+        let profile = import(extra).unwrap();
+        // Only the import knows: what is stored has none of it.
+        let stored = RemoteAccessProfile::parse(profile.source().clone()).unwrap();
+        assert!(stored.ignored_options().is_empty());
+        let options = profile.ignored_options();
+        assert!(options.iter().all(|option| !option.reason.is_empty()));
+        options.iter().map(|option| option.option.clone()).collect()
+    };
+    assert!(ignored(json!({})).is_empty());
+    assert_eq!(
+        ignored(json!({
+            "split-tunneling": { "subnets": ["192.0.2.0/24"], "block-ipv6": true },
+            "apps": ["com.example.app"],
+            "local": { "eap_id": "alice", "shared_secret": "PRIVATE-sentinel" },
+        })),
+        [
+            "apps",
+            "split-tunneling",
+            "local.eap_id",
+            "local.shared_secret"
+        ]
+    );
+    // What is checked anyway needs no word; turning a check off has no effect.
+    let checked = json!({ "crl": true, "ocsp": true, "strict": false });
+    assert!(ignored(remote(json!({ "revocation": checked }))).is_empty());
+    assert_eq!(
+        ignored(remote(
+            json!({ "certreq": false, "revocation": { "ocsp": false } })
+        )),
+        ["remote.certreq", "remote.revocation.ocsp"]
+    );
+    for (extra, named) in [
+        (
+            remote(json!({ "revocation": { "strict": true } })),
+            "remote.revocation.strict",
+        ),
+        (
+            remote(json!({ "revocation": { "pin": "x" } })),
+            "remote.revocation.pin",
+        ),
+        (
+            remote(json!({ "cert_policy": "1.2.3" })),
+            "remote.cert_policy",
+        ),
+        (json!({ "kill-switch": true }), "kill-switch"),
+        (json!({ "local": { "aaa_id": "x" } }), "local.aaa_id"),
+    ] {
+        let refusal = import(extra).err().unwrap().to_string();
+        assert!(refusal.contains(named), "{refusal}");
+    }
+    // A name that does not look like one is not repeated.
+    for name in ["PRIVATE sentinel".to_owned(), "a".repeat(33), String::new()] {
+        let refusal = import(json!({ name.clone(): 1 }))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refusal.ends_with("not supported."), "{refusal}");
+    }
+}
+
+#[test]
+fn every_proposal_has_encryption_and_integrity() {
+    let check = |list: &str, proposal: &str| {
+        let mut value = document("IKEv2");
+        value["ikev2"][list] = json!([proposal]);
+        RemoteAccessProfile::parse_with(Zeroizing::new(value.to_string()), true).is_ok()
+    };
+    for good in [
+        "aes256gcm16",
+        "aes128ccm12-x25519",
+        "chacha20poly1305-esn",
+        "aes256-sha256",
+        "aes256-aes128-sha256-modp2048-noesn",
+        "camellia256-aesxcbc",
+        "aes128ctr-aescmac",
+        "3des-sha1",
+    ] {
+        assert!(check("espProposals", good), "{good}");
+    }
+    for bad in [
+        "aes256",
+        "aes",
+        "aes256ctr",
+        "camellia256",
+        "3des",
+        "aes256-esn",
+        "aes256-modp2048",
+        // A PRF protects nothing in ESP, and strongSwan drops it.
+        "aes256-prfsha256",
+        // Integrity or a group without encryption.
+        "sha256",
+        "modp2048",
+        // The server could choose the cipher without integrity.
+        "aes256gcm16-aes256",
+        "aes256gcm16-aes256-sha256",
+    ] {
+        assert!(!check("espProposals", bad), "{bad}");
+    }
+    for good in [
+        "aes256gcm16-prfsha256-ecp256",
+        "aes256-sha256-modp2048",
+        "aes256-sha256-prfsha384-x25519",
+        "3des-sha1-modp1024",
+    ] {
+        assert!(check("ikeProposals", good), "{good}");
+    }
+    for bad in [
+        "aes256-modp2048",
+        "aes256-prfsha256-modp2048",
+        "aes256gcm16-ecp256",
+        "aes256-sha256",
+        "sha256-modp2048",
+        "aes256gcm16-aes256-prfsha256-ecp256",
+    ] {
+        assert!(!check("ikeProposals", bad), "{bad}");
+    }
+    // The app's own proposals pass their own check.
+    for (ike, list) in [
+        (true, IKEV2_PROPOSALS),
+        (true, L2TP_PROPOSALS),
+        (true, LEGACY_PROPOSALS),
+        (false, IKEV2_ESP_PROPOSALS),
+        (false, L2TP_ESP_PROPOSALS),
+        (false, LEGACY_ESP_PROPOSALS),
+    ] {
+        for proposal in list {
+            let algorithms: Vec<_> = proposal.split('-').collect();
+            assert!(complete(&algorithms, ike), "{proposal}");
+        }
+    }
+    // Every accepted name has the part its kind gives it.
+    for (name, expected) in [
+        ("sha", Part::Integrity),
+        ("prfaescmac", Part::Prf),
+        ("curve25519", Part::Group),
+        ("ecp224bp", Part::Group),
+        ("camellia", Part::Cipher),
+        ("aes192ccm64", Part::Combined),
+        ("noesn", Part::Sequence),
+    ] {
+        assert!(
+            ALGORITHMS.contains(&name) && part(name) == expected,
+            "{name}"
+        );
+    }
 }
 
 #[test]

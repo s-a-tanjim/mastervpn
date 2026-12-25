@@ -307,6 +307,23 @@ fn check_remote_access(profile: &RemoteAccessProfile) {
             "{algorithm}"
         );
     }
+    // No ESP that an observer could change unnoticed.
+    for proposal in &esp {
+        let combined = |name: &str| {
+            ["gcm", "ccm", "poly1305"]
+                .iter()
+                .any(|kind| name.contains(kind))
+        };
+        let integrity = |name: &str| {
+            ["sha", "aesxcbc", "aescmac"]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+        };
+        assert!(
+            proposal.split('-').any(combined) || proposal.split('-').any(integrity),
+            "{proposal}"
+        );
+    }
 }
 
 /// Input: PEM text in a certificate or key field.

@@ -1,0 +1,1 @@
+{"format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2", "server": "vpn.example.com", "ikev2": {"auth": "eapMschapv2", "espProposals": ["aes256"]}}

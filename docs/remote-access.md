@@ -87,7 +87,7 @@ Windows Server RRAS is not available in this lab. It would add what CHR cannot: 
 
 ## Profiles
 
-A JSON document, written by **Add server** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read.
+A JSON document, written by **Add server** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read. Their routing, app, proxy and keepalive settings, `certreq`, the EAP sign-in and a revocation check turned off are listed as ignored in the import; `remote.revocation.strict` and any unknown setting are refused by name.
 
 ```json
 { "format": "mastervpn-remote-access", "version": 1,
@@ -102,7 +102,7 @@ A JSON document, written by **Add server** in the import dialog; strongSwan `.ss
 - IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; `%any`, wildcards, address networks and ranges, and typed or hexadecimal forms that can hide one (`{1}:`, `fqdn:#…`) are refused. With `caCertificates`, only those authorities vouch; without, the system's.
 - L2TP, PPTP and SSTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
 - SSTP proves the server by a certificate for its name, or address when it has no name, against the system's trusted roots. `caCertificates` replaces those roots. `certificateSha256`, the SHA-256 of the whole certificate, replaces the chain and the dates: only that certificate is accepted, and it must still name the server. Both together are refused, and Windows refuses either (**Windows roots only**). No setting names a proxy or turns a check off.
-- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
+- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused, and so is a proposal without both encryption and integrity, for IKE and ESP alike. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
 
 ### OpenConnect profiles
 
