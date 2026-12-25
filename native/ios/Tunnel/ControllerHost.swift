@@ -25,6 +25,7 @@ final class ControllerHost {
   /// Completes the start that iOS waits for, once.
   private var starting: ((Error?) -> Void)?
   private var isAccepting = false
+  /// What `establish` was last given, unless iOS has taken it back.
   private var applied: Data?
 
   private init() {}
@@ -99,17 +100,15 @@ final class ControllerHost {
     guard let provider = locked({ self.provider }) else {
       throw StartError.failed("The tunnel is ending.")
     }
-    do {
-      try apply(settings, to: provider)
-    } catch {
-      // It may have come into force after the wait.
-      try? apply(nil, to: provider)
-      throw error
-    }
-    locked {
-      // Not after a stop.
-      if self.provider === provider { applied = json }
-    }
+    try putInForce(
+      settings, from: json,
+      change: { try apply($0, to: provider) },
+      record: { inForce in
+        locked {
+          // Not after a stop.
+          if self.provider === provider { applied = inForce }
+        }
+      })
   }
 
   /// Leaves `applied` as it is if iOS refuses, which the controller reports.

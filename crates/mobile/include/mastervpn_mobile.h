@@ -30,12 +30,13 @@ typedef struct {
   void *_Nullable context;
   // Applies `TunnelSettings` (crates/service/src/mobile/host.rs) and returns
   // once the system did. Rust then finds the utun, which stays the system's and
-  // open until `release`. `false` if nothing is in force; `failure` then takes
-  // a message.
+  // open until `release`. `false` if it did not; `failure` then takes a message,
+  // and `applied` is nothing unless some settings may still be in force.
   bool (*_Nonnull establish)(void *_Nullable context,
                              const uint8_t *_Nonnull settings, size_t length,
                              MasterVpnBytes *_Nonnull failure);
   // The settings in force, byte for byte as `establish` got them, or nothing.
+  // Those that the system did not take back count as in force.
   MasterVpnBytes (*_Nonnull applied)(void *_Nullable context);
   // `Underlying` of the same file.
   MasterVpnBytes (*_Nonnull underlying)(void *_Nullable context);
