@@ -3,7 +3,7 @@ import XCTest
 @testable import MasterVPNShared
 
 final class UnderlyingTests: XCTestCase {
-  /// A Rust test and a Kotlin one read the same file.
+  /// A Rust test reads the same file.
   func testWritesWhatRustReads() throws {
     let underlying = Underlying(
       addresses: ["192.0.2.23/24", "2001:db8:1::23/64"], online: true,

@@ -58,8 +58,14 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// user turned it off, or another app's VPN took over).
     fn applied(&self) -> Option<TunnelSettings>;
 
-    /// The networks under the tunnel.
-    fn underlying(&self) -> Underlying;
+    /// The networks under the tunnel, or that the system does not tell of them.
+    fn underlying(&self) -> Result<Underlying, HostFailure>;
+
+    /// Ties a protected socket to the network with this
+    /// [`handle`](Underlying::handle): it uses that one or none.
+    fn bind(&self, _socket: RawFd, _network: i64) -> bool {
+        false
+    }
 
     /// Where a DNS server outside the tunnel really is, in a test: that may
     /// not listen on port 53.
@@ -130,8 +136,8 @@ impl TunnelSettings {
             mtu: session.wireguard.mtu().unwrap_or(DEFAULT_MTU),
             apps: session.packages.clone(),
         };
-        match session.domains {
-            Some(_) => with_resolver(settings),
+        match &session.domains {
+            Some(state) => with_resolver(settings, state),
             None => settings,
         }
     }
@@ -208,8 +214,12 @@ pub struct Underlying {
     /// That network's interface, for link-local servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
+    /// The system's name for that network, where it lets a socket be tied to
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<i64>,
     /// Android sends every lookup to a provider that the user named, encrypted,
-    /// and so past any resolver of the VPN's.
+    /// and so past any resolver of the VPN's. On whatever network.
     pub private_dns: bool,
 }
 
@@ -226,4 +236,14 @@ pub(super) async fn ask<T: Send + 'static>(
             crate::log_error!("host", "A call to the system's VPN interface failed.");
             FailureCode::EngineFailed
         })
+}
+
+/// The device's networks. One that is not told of is as good as none for an
+/// engine, which waits for another.
+pub(super) async fn underlying(host: &Arc<dyn TunnelHost>) -> Result<Underlying, FailureCode> {
+    let told = ask(host, |host| host.underlying()).await?;
+    Ok(told.unwrap_or_else(|error| {
+        crate::log_warn!("host", "The networks are not known: {error}.");
+        Underlying::default()
+    }))
 }

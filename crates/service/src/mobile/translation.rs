@@ -16,20 +16,30 @@ use std::{
 /// Internet or in a home has an address of it. Other Android VPN apps route it
 /// for the same purpose. The reserved 240.0.0.0/4 would be as free, but systems
 /// may refuse it as a route.
-pub(crate) const RANGE_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15);
+const RANGE_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15);
 /// A subnet of the network that is only this app's, beside the placeholder
 /// address of [`vpn`](super::vpn).
-pub(crate) const RANGE_V6: Ipv6Net =
+const RANGE_V6: Ipv6Net =
     Ipv6Net::new_assert(Ipv6Addr::new(0xfdb3, 0x5c1e, 0x9a47, 1, 0, 0, 0, 0), 64);
 /// The first address of a range is the resolver's; these follow it.
 const FIRST: u32 = 2;
 
-pub(crate) fn ranges() -> [IpNet; 2] {
-    [RANGE_V4.into(), RANGE_V6.into()]
+pub(crate) fn range(ipv4: bool) -> IpNet {
+    if ipv4 {
+        RANGE_V4.into()
+    } else {
+        RANGE_V6.into()
+    }
 }
 
+pub(crate) fn ranges() -> [IpNet; 2] {
+    [true, false].map(range)
+}
+
+/// Also of an IPv4 address in its IPv6 form, which a socket for both families
+/// sends to over IPv4.
 pub(crate) fn in_range(address: IpAddr) -> bool {
-    match address {
+    match address.to_canonical() {
         IpAddr::V4(address) => RANGE_V4.contains(&address),
         IpAddr::V6(address) => RANGE_V6.contains(&address),
     }
@@ -123,13 +133,23 @@ impl Translation {
         entry.live = false;
     }
 
+    /// Whether an address of this family's range was ever given: an app may
+    /// still send to it.
+    pub fn has_given(&self, ipv4: bool) -> bool {
+        let table = self.read();
+        (if ipv4 { table.given_v4 } else { table.given_v6 }) > 0
+    }
+
     /// What the apps are told for a real address, in answers and as the source
     /// of packets from the tunnel. Nobody else may name an address of a range.
+    /// One that has another in its place is not told in its IPv6 form either.
     pub fn for_apps(&self, real: IpAddr) -> Readdressed {
         if in_range(real) {
             return Readdressed::Withheld;
         }
-        match self.read().entries.get(&real) {
+        let canonical = real.to_canonical();
+        match self.read().entries.get(&canonical) {
+            Some(_) if canonical != real => Readdressed::Withheld,
             None => Readdressed::Same,
             Some(Entry {
                 translated: Some(translated),
@@ -205,9 +225,26 @@ mod tests {
             assert_eq!(table.for_apps(ip(address)), Readdressed::Withheld);
             assert!(!table.assign(ip(address)));
         }
-        assert_eq!(table.for_tunnel(ip("198.20.0.1")), Readdressed::Same);
+        assert_eq!(table.for_tunnel(ip("203.0.113.1")), Readdressed::Same);
         assert_eq!(resolver(true), ip("198.18.0.1"));
         assert_eq!(resolver(false), ip("fdb3:5c1e:9a47:1::1"));
+    }
+
+    #[test]
+    fn the_ipv6_form_of_an_ipv4_address_leads_around_no_translation() {
+        let table = Translation::default();
+        assert!(table.assign(ip("203.0.113.5")));
+        for (address, told) in [
+            ("::ffff:203.0.113.5", Readdressed::Withheld),
+            ("::ffff:198.18.0.2", Readdressed::Withheld),
+            ("::ffff:203.0.113.6", Readdressed::Same),
+        ] {
+            assert_eq!(table.for_apps(ip(address)), told, "{address}");
+        }
+        assert_eq!(
+            table.for_tunnel(ip("::ffff:198.18.0.2")),
+            Readdressed::Withheld
+        );
     }
 
     #[test]

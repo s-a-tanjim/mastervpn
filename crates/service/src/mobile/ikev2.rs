@@ -16,7 +16,7 @@
 //!    both.
 use super::{
     HostFailure, TunnelHost,
-    host::ask,
+    host::{ask, underlying},
     system_ikev2::{
         Ikev2Settings, SystemIkev2, SystemSession, SystemVpn, SystemVpnEvent, SystemVpnState,
         VpnNetwork,
@@ -129,7 +129,7 @@ impl PhoneIkev2 {
     pub(super) async fn start(&mut self, config: &Request) -> Result<Event, FailureCode> {
         let server = config.server.get().ok_or(FailureCode::EngineFailed)?;
         let ipv4 = server.is_ipv4();
-        let own = ask(&self.host, |host| host.underlying()).await?.addresses;
+        let own = underlying(&self.host).await?.addresses;
         let mut own = own.iter().map(IpNet::addr);
         let settings = Ikev2Settings::new(config, own.find(|own| own.is_ipv4() == ipv4))?;
         let session = self.session.clone().ok_or(FailureCode::EngineFailed)?;

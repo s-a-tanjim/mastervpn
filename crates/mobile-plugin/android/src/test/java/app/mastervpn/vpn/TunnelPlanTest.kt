@@ -123,10 +123,11 @@ class TunnelPlanTest {
                 dnsServers = listOf("192.0.2.53", "fe80::53"),
                 searchDomains = listOf("home.example"),
                 interfaceName = "wlan0",
-                privateDns = false,
+                handle = 7,
+                privateDns = true,
             )
         val written = JSONObject(underlying.toJson())
-        val expected = JSONObject(File(fixtures, "underlying.json").readText())
+        val expected = JSONObject(File(fixtures, "underlying-android.json").readText())
         assertEquals(expected.keys().asSequence().toSet(), written.keys().asSequence().toSet())
         for (name in expected.keys()) {
             assertEquals(expected[name].toString(), written[name].toString())

@@ -31,10 +31,10 @@
 //! that this client can do one.
 use super::{
     TunnelHost, TunnelSettings,
-    host::{ask, blocked},
+    host::{ask, blocked, underlying},
     names::{self, PhoneNames},
     pump::{self, Filter, Pump},
-    vpn::{Vpn, placeholder},
+    vpn::{Vpn, own_addresses, placeholder},
 };
 use crate::{
     executor::Depth,
@@ -149,7 +149,7 @@ impl PhoneOpenVpn {
             self.authentication_seen = false;
         }
         if config.domains.is_some() {
-            names::usable_network(self.vpn.host()).await?;
+            names::await_usable(&self.vpn, &mut self.network, cancel).await?;
         }
         config.prepare_target(clean, cancel).await?;
         // A fresh, unstarted handle for every attempt.
@@ -172,8 +172,8 @@ impl PhoneOpenVpn {
 
     async fn arm(&mut self, session: Uuid, config: &OpenVpnSession) -> Result<Event, FailureCode> {
         let routes = config.routes.destinations();
-        let routes = match config.domains {
-            Some(_) => names::held_routes(routes),
+        let routes = match &config.domains {
+            Some(state) => names::held_routes(routes, state),
             None => routes.to_vec(),
         };
         let settings = placeholder(
@@ -326,23 +326,23 @@ impl PhoneOpenVpn {
             plan(config, &offer, target)?
         };
         let settings = pushed_settings(config, &plan)?;
-        self.vpn.require_applicable(settings.clone()).await?;
         let dns = plan.dns().servers();
         let settings = match &config.domains {
             Some(state) => {
                 names::require_apart(&settings, dns)?;
-                state.set_carriable(Carriable::new(&settings.addresses, None));
+                state.replace_carriable(Carriable::new(&settings.addresses, None));
                 state.set_vpn_names(plan.domains().to_vec());
-                names::with_resolver(settings)
+                names::with_resolver(settings, state)
             }
             None => settings,
         };
+        self.vpn.require_applicable(settings.clone()).await?;
         // The TUN is free: no pump runs before this succeeded.
         self.vpn.replace(settings).await?;
         let (tun, settings) = self.vpn.current()?;
         let filter = Filter {
             carried: settings.routes.clone(),
-            own: settings.addresses.iter().map(IpNet::addr).collect(),
+            own: own_addresses(settings),
         };
         let failed = |error: std::io::Error| {
             crate::log_error!("engine", "Packets cannot be moved: {error}.");
@@ -351,8 +351,8 @@ impl PhoneOpenVpn {
         let (link, end) = pump::link().map_err(failed)?;
         let (names, path) = match &config.domains {
             Some(state) => {
-                let host = self.vpn.host();
-                let started = PhoneNames::start(state, host, tun, settings, dns).await?;
+                let (host, network) = (self.vpn.host(), &self.network);
+                let started = PhoneNames::start(state, host, tun, settings, dns, network).await?;
                 (Some(started.0), Some(started.1))
             }
             None => (None, None),
@@ -448,7 +448,7 @@ impl PhoneOpenVpn {
             return Ok(());
         }
         self.network.mark_unchanged();
-        let underlying = ask(self.vpn.host(), |host| host.underlying()).await?;
+        let underlying = underlying(self.vpn.host()).await?;
         let kept = |address| underlying.addresses.contains(address);
         if underlying.online && !self.from.iter().all(kept) {
             crate::log_info!(

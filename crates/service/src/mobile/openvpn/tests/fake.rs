@@ -65,7 +65,7 @@ impl Attempt {
     }
 }
 
-fn ip(address: &str) -> abi::Ip {
+pub(super) fn ip(address: &str) -> abi::Ip {
     let mut bytes = [0; 16];
     let family = match address.parse().unwrap() {
         IpAddr::V4(address) => {

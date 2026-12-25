@@ -9,6 +9,12 @@ use mastervpn_service::mobile::{
 };
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
+#[link(name = "android")]
+unsafe extern "C" {
+    /// Of `android/multinetwork.h`, with a `net_handle_t`.
+    fn android_setsocknetwork(network: u64, socket: RawFd) -> i32;
+}
+
 /// `NOT_PERMITTED` and `APPS_MISSING` of `NativeBridge`.
 const NOT_PERMITTED: RawFd = -1;
 const APPS_MISSING: RawFd = -2;
@@ -70,12 +76,15 @@ impl TunnelHost for AndroidHost {
         serde_json::from_str(&bridge::text_of("applied").ok().flatten()?).ok()
     }
 
-    fn underlying(&self) -> Underlying {
-        bridge::text_of("underlying")
-            .ok()
-            .flatten()
-            .and_then(|networks| serde_json::from_str(&networks).ok())
-            .unwrap_or_default()
+    fn underlying(&self) -> Result<Underlying, HostFailure> {
+        let networks = bridge::text_of("underlying").map_err(system)?;
+        serde_json::from_str(&networks.unwrap_or_default()).map_err(system)
+    }
+
+    /// `Network.bindSocket` takes a socket of Java's only.
+    fn bind(&self, socket: RawFd, network: i64) -> bool {
+        // SAFETY: takes two numbers, and the caller keeps the socket open.
+        unsafe { android_setsocknetwork(network as u64, socket) == 0 }
     }
 
     /// Checked as on a desktop, against the authorities of Android's own store.

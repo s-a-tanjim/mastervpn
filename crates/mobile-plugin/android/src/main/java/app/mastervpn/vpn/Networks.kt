@@ -27,8 +27,6 @@ internal data class KnownNetwork(
     val dnsServers: List<String> = emptyList(),
     val searchDomains: List<String> = emptyList(),
     val interfaceName: String? = null,
-    /** The user named a provider in Android's Private DNS. */
-    val privateDns: Boolean = false,
 ) {
     /** In the order Android prefers them. */
     enum class Kind { ETHERNET, WIFI, OTHER, CELLULAR }
@@ -50,6 +48,9 @@ internal data class Underlying(
     val dnsServers: List<String> = emptyList(),
     val searchDomains: List<String> = emptyList(),
     val interfaceName: String? = null,
+    /** `Network.getNetworkHandle`. */
+    val handle: Long? = null,
+    /** The user named a provider in Android's Private DNS, on whatever network. */
     val privateDns: Boolean = false,
 ) {
     fun toJson(): String =
@@ -60,13 +61,14 @@ internal data class Underlying(
             .put("searchDomains", JSONArray(searchDomains))
             // Nothing is put for null.
             .put("interface", interfaceName)
+            .put("handle", handle)
             .put("privateDns", privateDns)
             .toString()
 
     companion object {
-        fun of(network: KnownNetwork?): Underlying =
+        fun of(network: KnownNetwork?, privateDns: Boolean): Underlying =
             if (network == null) {
-                Underlying(emptyList(), online = false)
+                Underlying(emptyList(), online = false, privateDns = privateDns)
             } else {
                 Underlying(
                     network.addresses,
@@ -74,15 +76,21 @@ internal data class Underlying(
                     network.dnsServers,
                     network.searchDomains,
                     network.interfaceName,
-                    network.privateDns,
+                    network.id,
+                    privateDns,
                 )
             }
     }
 }
 
-/** Whether the controller has to look at the network again. */
-internal fun moved(before: KnownNetwork?, now: KnownNetwork?): Boolean =
-    before?.id != now?.id || Underlying.of(before) != Underlying.of(now)
+/**
+ * Whether the user named a provider in Private DNS. Each network tells of this
+ * setting of the whole phone, by the provider's name in [providers]; without a
+ * network its [last] state holds.
+ */
+internal fun namesProvider(providers: Collection<String?>, last: Boolean): Boolean =
+    if (providers.isEmpty()) last else providers.any { it != null }
+
 
 /** Of `LinkProperties.getDomains`, one text for all. */
 internal fun searchDomains(domains: String?): List<String> =
@@ -95,7 +103,7 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
 
     private val capabilities = HashMap<Network, NetworkCapabilities>()
     private val links = HashMap<Network, LinkProperties>()
-    private var current: KnownNetwork? = null
+    private var current = Underlying(emptyList(), online = false)
     private lateinit var connectivity: ConnectivityManager
 
     fun watch(context: Context) {
@@ -109,7 +117,7 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
     }
 
     @Synchronized
-    fun underlying(): Underlying = Underlying.of(current)
+    fun underlying(): Underlying = current
 
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
         update { this.capabilities[network] = capabilities }
@@ -127,8 +135,13 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
             synchronized(this) {
                 change()
                 val before = current
-                current = preferred(capabilities.keys.mapNotNull(::known))
-                moved(before, current)
+                val providers = links.values.map { it.privateDnsServerName }
+                current =
+                    Underlying.of(
+                        preferred(capabilities.keys.mapNotNull(::known)),
+                        namesProvider(providers, before.privateDns),
+                    )
+                current != before
             }
         if (hasMoved) NativeBridge.tellNetworkChanged()
     }
@@ -154,7 +167,6 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
             link.dnsServers.map(::literal),
             searchDomains(link.domains),
             link.interfaceName,
-            link.privateDnsServerName != null,
         )
     }
 

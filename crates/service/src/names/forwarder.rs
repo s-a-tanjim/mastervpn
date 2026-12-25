@@ -113,6 +113,13 @@ pub(crate) trait Host: Apply + Send + Sync + 'static {
             }
         }
     }
+
+    /// Whether no client may learn `address` of a name that uses the tunnel,
+    /// though the rules leave it where it is: for a platform on which nothing
+    /// but its routes keeps a packet to it in the tunnel.
+    fn withholds(&self, _address: IpAddr) -> bool {
+        false
+    }
 }
 
 pub(crate) struct Context<H> {
@@ -920,10 +927,18 @@ async fn finish<H: Host>(
     if !wait(admitted.tickets).await {
         return servfail();
     }
-    if admitted.withheld.is_empty() {
+    let mut withheld = admitted.withheld;
+    if tunneled(&ruling) {
+        let host = &shared.context.host;
+        let kept = addresses
+            .iter()
+            .filter(|found| host.withholds(found.address));
+        withheld.extend(kept.map(|found| found.record));
+    }
+    if withheld.is_empty() {
         return reply.to_vec();
     }
-    without_records(query, reply, answer, &admitted.withheld).unwrap_or_else(|_| servfail())
+    without_records(query, reply, answer, &withheld).unwrap_or_else(|_| servfail())
 }
 
 struct Admitted {

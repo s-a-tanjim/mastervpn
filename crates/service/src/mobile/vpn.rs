@@ -3,7 +3,7 @@
 //! it reports as protected is always what the system says.
 use super::{
     HostFailure, TunnelHost, TunnelSettings,
-    host::{IPV6_MINIMUM_MTU, Underlying, ask},
+    host::{IPV6_MINIMUM_MTU, Underlying, ask, underlying},
     tun::OpenTun,
 };
 use ipnet::IpNet;
@@ -25,6 +25,23 @@ use uuid::Uuid;
 const PLACEHOLDER_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
 const PLACEHOLDER_IPV6: Ipv6Addr = Ipv6Addr::new(0xfdb3, 0x5c1e, 0x9a47, 0, 0, 0, 0, 1);
 
+pub(super) fn placeholder_address(ipv4: bool) -> IpAddr {
+    if ipv4 {
+        PLACEHOLDER_IPV4.into()
+    } else {
+        PLACEHOLDER_IPV6.into()
+    }
+}
+
+/// The addresses that the server knows the device by. Nothing in the tunnel
+/// reaches a placeholder, or comes from one.
+pub(super) fn own_addresses(settings: &TunnelSettings) -> Vec<IpAddr> {
+    let addresses = settings.addresses.iter().map(IpNet::addr);
+    addresses
+        .filter(|address| *address != placeholder_address(address.is_ipv4()))
+        .collect()
+}
+
 /// How often the VPN is checked while the device has no network.
 const OFFLINE_POLL: Duration = Duration::from_secs(1);
 
@@ -37,7 +54,8 @@ pub(super) fn placeholder(
     blocked: Vec<IpNet>,
     apps: Option<PackageRules>,
 ) -> TunnelSettings {
-    let addresses: Vec<IpAddr> = [PLACEHOLDER_IPV4.into(), PLACEHOLDER_IPV6.into()]
+    let addresses: Vec<IpAddr> = [true, false]
+        .map(placeholder_address)
         .into_iter()
         .filter(|address: &IpAddr| {
             routes
@@ -224,12 +242,23 @@ impl Vpn {
     pub(super) async fn wait_for_network(
         &self,
         changes: &mut watch::Receiver<()>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Underlying, FailureCode> {
+        self.wait_until(changes, cancel, |underlying| Ok(underlying.online))
+            .await
+    }
+
+    /// Waits behind the VPN for a network that is `ready`.
+    pub(super) async fn wait_until(
+        &self,
+        changes: &mut watch::Receiver<()>,
         mut cancel: watch::Receiver<bool>,
+        ready: impl Fn(&Underlying) -> Result<bool, FailureCode>,
     ) -> Result<Underlying, FailureCode> {
         loop {
             changes.mark_unchanged();
-            let underlying = ask(&self.host, |host| host.underlying()).await?;
-            if underlying.online {
+            let underlying = underlying(&self.host).await?;
+            if ready(&underlying)? {
                 return Ok(underlying);
             }
             self.require_in_force().await?;

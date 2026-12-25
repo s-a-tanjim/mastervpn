@@ -3,6 +3,7 @@ package app.mastervpn.vpn
 import app.mastervpn.vpn.KnownNetwork.Kind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,25 +32,37 @@ class PreferredNetworkTest {
     @Test
     fun whatLookupsNeedIsReportedAndItsChangeIsAMove() {
         val wifi = network(1, Kind.WIFI)
-        assertFalse(moved(wifi, wifi.copy(validated = false)))
-        assertFalse(moved(null, null))
-        assertTrue(moved(wifi, null))
-        assertTrue(moved(wifi, wifi.copy(id = 2)))
+        fun of(network: KnownNetwork?) = Underlying.of(network, privateDns = false)
+        assertEquals(of(wifi), of(wifi.copy(validated = false)))
+        assertNotEquals(of(wifi), of(null))
         for (other in
             listOf(
+                wifi.copy(id = 2),
                 wifi.copy(addresses = listOf("192.0.2.9/24")),
                 wifi.copy(dnsServers = listOf("192.0.2.53")),
                 wifi.copy(searchDomains = listOf("home.example")),
                 wifi.copy(interfaceName = "wlan0"),
-                wifi.copy(privateDns = true),
             )) {
-            assertTrue(moved(wifi, other))
+            assertNotEquals(of(wifi), of(other))
         }
-        val told = Underlying.of(wifi.copy(dnsServers = listOf("192.0.2.53"), privateDns = true))
+        val told = of(wifi.copy(dnsServers = listOf("192.0.2.53")))
         assertEquals(listOf("192.0.2.53"), told.dnsServers)
-        assertTrue(told.online && told.privateDns)
-        assertFalse(Underlying.of(null).online)
-        assertFalse("interface" in Underlying.of(wifi).toJson())
+        assertEquals(1L, told.handle)
+        assertTrue(told.online)
+        assertFalse("interface" in of(wifi).toJson())
+    }
+
+    /** It is the phone's setting, which no change of the network turns off. */
+    @Test
+    fun aProviderForPrivateDnsIsReportedOnEveryNetworkAndOnNone() {
+        assertTrue(namesProvider(listOf(null, "dns.example"), last = false))
+        assertFalse(namesProvider(listOf(null), last = true))
+        assertTrue(namesProvider(emptyList(), last = true))
+        assertFalse(namesProvider(emptyList(), last = false))
+        val offline = Underlying.of(null, privateDns = true)
+        assertTrue(offline.privateDns)
+        assertFalse(offline.online)
+        assertNotEquals(offline, Underlying.of(null, privateDns = false))
     }
 
     @Test

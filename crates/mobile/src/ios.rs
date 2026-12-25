@@ -157,8 +157,9 @@ impl TunnelHost for IosHost {
         json((self.calls.applied)(self.calls.context))
     }
 
-    fn underlying(&self) -> Underlying {
-        json((self.calls.underlying)(self.calls.context)).unwrap_or_default()
+    fn underlying(&self) -> Result<Underlying, HostFailure> {
+        json((self.calls.underlying)(self.calls.context))
+            .ok_or_else(|| HostFailure::System("iOS does not tell".into()))
     }
 
     fn system_trust(&self) -> Result<Trust, HostFailure> {

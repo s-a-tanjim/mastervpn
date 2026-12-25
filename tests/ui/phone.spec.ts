@@ -838,7 +838,7 @@ test("a destination's exit is chosen in the list and sent on connect", async ({
   const map = page.getByRole("region", { name: "Routing map" });
   await expect(map.locator(".routing-wires")).toBeHidden();
   await map.getByRole("button", { name: "Add destination" }).tap();
-  await map.getByLabel("Networks, names and groups").fill("192.0.2.0/24");
+  await map.getByLabel("Networks, names and groups").fill("192.0.2.0/25");
   await map.getByLabel("Networks, names and groups").press("Enter");
   const rule = map
     .locator(".routing-rule")
@@ -869,9 +869,9 @@ test("a destination's exit is chosen in the list and sent on connect", async ({
   await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
   await expect(dialog).toHaveCount(0);
   const [sent] = await page.evaluate(() => window.__PHONE__.connections);
-  // Everything but 192.0.2.0/24, and no wider.
-  expect(sent.destinations).toContain("192.0.3.0/24");
-  expect(sent.destinations).not.toContain("192.0.2.0/24");
+  // Everything but 192.0.2.0/25, and no wider.
+  expect(sent.destinations).toContain("192.0.2.128/25");
+  expect(sent.destinations).not.toContain("192.0.2.0/25");
   expect(sent.destinations).not.toContain("0.0.0.0/0");
 });
 
