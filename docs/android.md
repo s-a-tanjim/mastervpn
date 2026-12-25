@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 13 or later. App ID `app.mastervpn.mobile`.
+In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.mastervpn.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -81,20 +81,20 @@ The server assigns the address here too, so the session starts behind the placeh
 - **The engine never holds the TUN.** It gets one end of a socket pair once the system reports the pushed settings in force, and is ended before the pump that empties the pair.
 - **Retries** use a new engine and a new connection, and end as on a desktop: a refused sign-in is final. When the device loses the address it connected from, it connects again at once.
 - **Sign-in:** username and password, a profile's own challenge, and codes the server asks for. A sign-in at a web page needs a way out of the VPN for the browser, which a phone does not have: such profiles are refused.
-- **At a start by Android** a profile with a challenge is not offered. One whose server asks for a code blocks until the user opens the app and answers, or the question expires, which counts as a refused sign-in.
+- **At a start by Android** a profile with a challenge is not offered. One whose server asks for a code blocks until the user opens the app and answers, or the question expires, which counts as a refused sign-in. Android's next start then connects nothing until the user does, also if the process ended before the answer.
 
 A build without the engine shows OpenVPN as "Not in this build".
 
 ## IKEv2
 
-Android's own client (`VpnManager`) runs the session, from a profile the app hands it for that session (`mobile/ikev2.rs`, `SystemVpn.kt`). Its packets, keys and routes never reach the app, so the session has **no traffic protection**: it shows "Protection off" and no traffic figures. The protocol needs Android 13 and a device with IPsec tunnels, else it is tagged "Needs Android 13" or "Not on this device".
+Android's own client (`VpnManager`) runs the session, from a profile the app hands it for that session (`mobile/ikev2.rs`, `SystemVpn.kt`). Its packets, keys and routes never reach the app, so the session has **no traffic protection**: it shows "Protection off" and no traffic figures. The protocol needs Android 14 and a device with IPsec tunnels, else it is tagged "Needs Android 14" or "Not on this device". On Android 13 the end of a session beside an always-on VPN leaves the app without any VPN.
 
 - **Connected** is shown while Android says so for this session and its VPN network carries every selected network, leaves the other family out or refuses it, and has a DNS server that a carried network holds. A server that grants less, or no such DNS server, fails the session. The first connection has 45 seconds.
-- **A lost connection** is Android's to repair and shown as "Reconnecting". On Android 13 it tries again only when the network changes. A final error, or the VPN turned off in the system's settings, ends the session.
-- **The server** is the address found at Connect; Android gets the name only as the identity that the server must prove. It proves it with a certificate, from the profile's one CA or an authority of Android's, or with the pre-shared key. With a key and no client identity in the profile, the client names itself by the device's address.
-- **The profile**, with the password or key, is stopped and then deleted on Disconnect, after a failure and before the app deletes the connection. One that does not stop stays, as an unfinished cleanup: Android turns its always-on VPN off when a running one is deleted. If the app's process ends, the session goes on; the next start of the app shows it as failed until Disconnect, or removes it at once if it is over.
+- **A lost connection** is Android's to repair and shown as "Reconnecting". A final error, or the VPN turned off in the system's settings, ends the session.
+- **The server** is the address found at Connect; Android gets the name only as the identity that the server must prove. It proves it with a certificate or with the pre-shared key. If the profile has a CA, only that one vouches for the certificate. Without one Android's client trusts every authority on the device, those that the user or an administrator added included; the app can take none out, so Connect is refused while there is an added one (`serverAuthorityNeeded`). One added during a session counts from its next sign-in. With a key and no client identity in the profile, the client names itself by the device's address.
+- **The profile**, with the password or key, is stopped and then deleted on Disconnect, after a failure and before the app deletes the connection, which waits until the session is gone and is refused otherwise. One that does not stop stays, as an unfinished cleanup that no other session connects beside: Android turns its always-on VPN off when a running one is deleted. If the app's process ends, the session goes on, and Android keeps the profile. When the user opens the app it shows the session as failed until Disconnect, or removes it at once if it is over or its record cannot be read. If Android tells of a final error before that, the app removes it without being opened.
 - **Android's events** reach `VpnEventService`, which is not exported. Those of another session are dropped.
-- **Not beside another session** of the app, and not while MasterVPN is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs, so a session that finds it on ends.
+- **Not beside another session** of the app, and not while MasterVPN is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs. If it was on when the app last learned of it, Connect is refused once, before Android gets the profile; the next one finds out whether the user has turned it off, and a session that finds it on ends.
 
 Refused with a reason:
 
@@ -127,8 +127,8 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 | Direct | Alone in the VPN, with the profile's own routing, for OpenVPN and SSTP all IPv4; what that does not carry is blocked for them | `addAllowedApplication` |
 
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
-- An app that is not installed is left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
-- MasterVPN is not in the list of apps and never named. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
+- An app that is not installed is left out, and so is one that Android does not show to MasterVPN, for example since an update took its launcher icon away: the rule does not reach it. Diagnostics says how many were left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
+- MasterVPN is not in the list of apps, a request that names it is refused, and Android is never given it. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
 - The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
 - A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
 - An app's DNS goes where the app goes.
@@ -139,15 +139,15 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 Hostnames on the [routing map](routing-map.md), this network's DNS, added resolvers and Block app DNS work with WireGuard, OpenVPN and SSTP (`crates/service/src/mobile/names.rs`). Android fixes a VPN's routes when it is established, so an address that a name resolves to later cannot get a route. Instead:
 
 1. The session declares one DNS server, `198.18.0.1` (`fdb3:5c1e:9a47:1::1` where the tunnel has no IPv4 address), and routes that address's range: `198.18.0.0/15`, and `fdb3:5c1e:9a47:1::/64` where the tunnel has IPv6.
-2. The controller reads the queries from the TUN and answers them with the desktops' [forwarder](ARCHITECTURE.md#7-dns-and-domain-rules). A lookup through the tunnel is a packet it gives to the engine. One around the tunnel uses a socket that Android has protected.
-3. An app is told an address of the range for each address of a tunnel name, with a TTL of at most 60 s. In packets to it the controller puts the real address, and in those from the real one the address the app knows.
+2. The controller reads the queries from the TUN and answers them with the desktops' [forwarder](ARCHITECTURE.md#7-dns-and-domain-rules). A lookup through the tunnel is a packet it gives to the engine. One around the tunnel uses a socket that Android has protected and tied to the network the server belongs to; when the device leaves that network its servers are forgotten at once.
+3. An app is told an address of the range for each address of a tunnel name, with a TTL of at most 60 s. In packets to it the controller puts the real address, and in those from the real one the address the app knows. An address that no tunnel route can hold (loopback, link-local, IPv4 written as IPv6) is not told for a tunnel name.
 
 - **A session that needs none of this** has the VPN's own DNS servers and no such range. Block app DNS starts off, and names that go direct are looked up by the VPN until something is wired to **This network's DNS**.
 - **Direct names** work only while everything else goes direct. With a full tunnel the map says so and Connect is refused.
 - **Apps alone in the VPN** use its DNS, with or without Block app DNS.
-- **Private DNS** with a provider's hostname refuses such a session, and ends one if it is turned on later, blocked. "Automatic" is no obstacle: TCP to the resolver is reset, so Android should ask on port 53.
-- **A network inside a range**, the device's, the profile's or one on the map, refuses the session.
-- An address keeps its translation until the session ends, also over retries. Between attempts lookups are not answered.
+- **Private DNS** with a provider's hostname refuses such a session, and ends one if it is turned on later, blocked (`privateDns`). So does an Android that does not tell of its networks. "Automatic" is no obstacle: TCP to the resolver is reset, so Android should ask on port 53.
+- **A network inside a range**, the device's, the profile's or one on the map, refuses the session. One that the device joins during a session blocks it until the device is on another.
+- An address keeps its translation until the session ends, also over retries. If a later attempt's tunnel has nothing of its family, the family's range stays routed and packets to it are dropped. Between attempts lookups are not answered.
 
 ## QR code
 
@@ -170,7 +170,7 @@ The release build has no signature, so Android does not install it:
 scripts/android/build.sh --apk --target aarch64
 ```
 
-The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64` and `x86_64`; the app is for no other.
+The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64` and `x86_64`; the app is for no other. A release must start from an empty `target/openvpn-mobile`, as what is there already is only checked in part. OpenSSL's directories (`ENGINESDIR`, `MODULESDIR`) in the library hold the build's path; nothing uses them. CI checks that the app's library exports only `Java_` and `JNI_` functions and needs none outside the system.
 
 The release build is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
 
@@ -196,13 +196,17 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 - An image from **Choose files** belongs to the user and is not deleted.
 - The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
-- An [IKEv2](#ikev2) session blocks nothing while it connects, and after a final error traffic goes outside at once, unless "Block connections without VPN" is on.
+- An [IKEv2](#ikev2) session blocks nothing while it connects, and after a final error traffic goes outside at once. Anyone on the network path can cause such an error: the answers that begin a connection prove nothing. "Block connections without VPN" cannot be combined with IKEv2, as it needs the always-on VPN.
+- An always-on VPN that the user turns on during an IKEv2 session ends that session at the next look at it.
+- With a provider in Private DNS, lookups during an IKEv2 session go to that provider, for a split selection outside the tunnel.
+- Clearing the app's data deletes its record of an IKEv2 session. What Android then keeps of the profile and its sign-in is `UNVERIFIED`.
 - Android reports a refused IKEv2 sign-in and a certificate it did not accept with the same code. The app says that it was one of the two.
 - An IKEv2 session for IPv4 networks only blocks all IPv6, also with a split selection.
 - Android takes the IKEv2 password only as a Java `String`, which nothing can wipe, and keeps the profile in its own store for the session.
 - With [names](#names), an app that asks a DNS server of its own is not caught: outside the tunnel unless the session carries that server's address. Nor is an address that an app knew before.
 - The resolver answers over UDP only. An answer that does not fit loses addresses, or fails.
-- A translated address that an app still holds after Disconnect leads nowhere, for up to 60 s.
+- At most 64 lookups are worked on at a time; one app can use them all up, and those of others then fail.
+- After Disconnect, or the end of the process, a translated address that an app still holds leads outside. No host on the Internet has it, but a hostile local network can answer there. Its TTL is at most 60 s, which apps may ignore.
 - A browser that guards local networks (Chrome's Local Network Access) may take a translated address for a local one and ask the user.
 
 ## Not built

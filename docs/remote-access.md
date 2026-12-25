@@ -4,7 +4,7 @@ One engine per platform runs these protocols under the same controller, guard, r
 
 | | Linux | Windows | macOS | Android | iOS |
 |---|---|---|---|---|---|
-| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon | [Android's client](android.md#ikev2), from Android 13 | – |
+| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon | [Android's client](android.md#ikev2), from Android 14 | – |
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration | – | – |
 | PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun | – | – |
 | SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun | [`crates/sstp`](android.md#sstp) | [`crates/sstp`](ios.md#trust) |

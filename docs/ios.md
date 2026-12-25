@@ -52,7 +52,7 @@ With a profile chosen under **Connect On Demand** in Settings, the VPN configura
 - All are in the access group `app.mastervpn.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
 - The group's name with its team is in both `Info.plist`s. In an unsigned build it has no team; then nothing is stored, choosing a profile fails, and a start by iOS fails with that reason.
 - The extension reads the request, counts an attempt and connects (`crates/mobile/src/on_demand.rs`). Without a request, or with a keychain it cannot read, the start fails and nothing is contacted.
-- **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in, or chooses the profile after another or none. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
+- **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in, or chooses the profile after another or none. So is a question that only the user can answer, in a session that iOS started. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
 - **After any other failure** of a session that iOS started and that never connected, the extension ends, and with it the block, so that iOS starts it again. Such a start fails at once until 30 s, 2 min or 5 min have passed since the last attempt. After a refused certificate the extension stays until another network. A session that had connected stays blocked until the user acts.
 - **Disconnect** in the app first turns Connect On Demand off in iOS, which would otherwise connect again at once. Settings shows it as **Paused**, as it does when the user turned it off in iOS. It stays so through changes to the profile, until the next Connect that the controller accepts, another choice of profile, or the switch in iOS's settings.
 - After an update of the app that changes the request's format, a start by iOS is refused until the app was opened once.
@@ -100,14 +100,14 @@ Without an account, for the simulator, which has no packet tunnels:
 XCODE_XCCONFIG_FILE="$PWD/../../native/ios/unsigned.xcconfig" npx tauri ios build --debug --target aarch64-sim
 ```
 
-For OpenVPN, build its engine before the app, and the app with the feature. Never run on a Mac so far:
+The extension always has OpenVPN. For the app to offer it, build the engine before the app, and the app with the feature. Never run on a Mac so far:
 
 ```sh
 ../../packaging/mobile/build-openvpn.sh ios-sim    # for a device: ios
 npx tauri ios build --debug --target aarch64-sim --features openvpn-native
 ```
 
-`build-library.sh` gives the extension the engine it finds under `target/openvpn-mobile`, and warns when there is none. The feature is for the app itself, which says what the extension can run while no extension does.
+`build-library.sh` builds the engine for the extension's target each time, which needs CMake and does only what is not up to date. The feature is for the app itself, which says what the extension can run while no extension does; its library needs the engine too, hence the first line. A release must start from an empty `target/openvpn-mobile`.
 
 `xcodebuild` alone cannot build the app: its build script asks the Tauri command that started it for options. `swift test --package-path native/ios`, from the repository's root, tests the Swift that needs no iOS.
 
