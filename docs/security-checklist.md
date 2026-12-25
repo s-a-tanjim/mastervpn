@@ -252,7 +252,7 @@ Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The hos
 - **MOB-6** An endpoint's name is looked up only with the user's consent and only while no TUN exists.
 - **MOB-7** What a phone cannot enforce (lockdown, rules per app or domain, resolver choices, other VPNs, host configuration, other protocols) is refused, never ignored.
 - **MOB-8** Keys stay in zeroizing types. The settings handed to the system hold no key and no endpoint, and the log carries no secret.
-- **MOB-9** A profile that is pasted cannot be read from a screenshot or the list of recent apps. Not built: Android would need `FLAG_SECURE`.
+- **MOB-9** A profile that is pasted cannot be read from a screenshot or the list of recent apps. On Android every activity's window, also a rebuilt one, gets `FLAG_SECURE` before its `onCreate`; what Android then shows is `UNVERIFIED`. On iOS every window is covered while the app is not active, which is for the app switcher and `UNVERIFIED`; a screenshot or a recording of the active app shows the profile, a `FAIL` that no app can prevent for screenshots.
 
 **Android**
 

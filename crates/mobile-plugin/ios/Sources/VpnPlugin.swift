@@ -16,6 +16,7 @@ final class VpnPlugin: Plugin {
   private struct Address: Decodable { let url: String }
 
   private let tunnel = TunnelSession()
+  private let windowCover = WindowCover()
 
   /// iOS asks the user when the app first saves a VPN configuration.
   @objc public func askToConnect(_ invoke: Invoke) {
