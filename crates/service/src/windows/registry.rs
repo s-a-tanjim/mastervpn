@@ -8,10 +8,10 @@ use windows_sys::Win32::{
     },
     System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ,
-        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-        RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_REG_DWORD,
+        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegGetValueW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     },
 };
 
@@ -142,6 +142,16 @@ impl Key {
     /// `None` when the subkey lacks the value or it is of another type.
     pub(super) fn text(&self, subkey: &str, name: &str) -> io::Result<Option<String>> {
         self.read(subkey, name, RRF_RT_REG_SZ)
+    }
+
+    /// A text whose `%names%` are left as they stand: [`Self::text`] puts in what
+    /// this process's environment says.
+    pub(super) fn unexpanded(&self, subkey: &str, name: &str) -> io::Result<Option<String>> {
+        self.read(
+            subkey,
+            name,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+        )
     }
 
     /// The entries of a list, separated by NUL.

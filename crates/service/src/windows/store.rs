@@ -28,6 +28,7 @@ use super::{
     pipe::Descriptor,
     public_files::open_now,
     record::{self, Fact},
+    system_folders,
 };
 use crate::{
     bounded::within,
@@ -93,11 +94,14 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// Where the service keeps its files: `%ProgramData%\MasterVPN`.
+pub(super) fn directory() -> io::Result<PathBuf> {
+    Ok(system_folders::program_data()?.join("MasterVPN"))
+}
+
+/// The same for a service that runs: [`ensure_directory`] found the directory,
+/// so the usual place stands in for an error that cannot come.
 pub fn directory_path() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("MasterVPN")
+    directory().unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\MasterVPN"))
 }
 
 /// Runs `action` with the backup and restore privileges on this thread. Only
@@ -387,7 +391,7 @@ pub(super) fn interrupt(thread: &JoinHandle<()>) {
 /// its path, with the paths untrusted objects were moved to. Returns within
 /// [`LIMIT`] whatever others do with what is there.
 pub fn ensure_directory() -> io::Result<(PathBuf, Vec<PathBuf>)> {
-    let path = directory_path();
+    let path = directory()?;
     let store = path.clone();
     let moved = within(LIMIT, interrupt, move || {
         let known = record::holds(Fact::OwnDirectory)?;
@@ -414,11 +418,11 @@ pub fn ensure_directory() -> io::Result<(PathBuf, Vec<PathBuf>)> {
 /// "Restore networking", without creating the directory. The caller sets the
 /// limit.
 pub(super) fn inspect() -> io::Result<Remains> {
+    let path = directory()?;
     let known = record::holds(Fact::OwnDirectory)?;
     let disk = Disk::new()?;
     let mut moved = Vec::new();
-    let remains =
-        privileged(|| store_windows::inspect(&disk, known, &directory_path(), &mut moved));
+    let remains = privileged(|| store_windows::inspect(&disk, known, &path, &mut moved));
     for path in moved {
         crate::log_warn!(
             "service",

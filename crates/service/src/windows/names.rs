@@ -643,10 +643,9 @@ fn run(program: &'static str, arguments: &'static [&'static str]) -> io::Result<
 }
 
 fn run_unbounded(program: &str, arguments: &[&str]) -> io::Result<()> {
-    let system = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let path = system.join("System32").join(program);
+    let path = super::system_folders::windows()?
+        .join("System32")
+        .join(program);
     let _kept = super::public_files::keep(&path)?;
     let status = std::process::Command::new(&path)
         .args(arguments)

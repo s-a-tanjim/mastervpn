@@ -45,11 +45,13 @@ pub(crate) const CONNECTION: &str = "mvpn";
 /// ours, so recovery finds them even without a record.
 pub(crate) const L2TP_SERVICE_NAME: &str = "MasterVPN L2TP";
 
-/// Plugins charon loads; `!` marks required ones. `resolve` and `osx-attr`
-/// are never loaded: DNS is the controller's.
+/// Plugins charon loads; `!` marks required ones. Each is one that
+/// `packaging/macos/build-strongswan.sh` builds; `openssl` has the ciphers,
+/// hashes and groups. `resolve` and `osx-attr` are never loaded: DNS is the
+/// controller's.
 const PLUGINS: &str = "random nonce openssl pem pkcs1 pkcs8 x509 revocation constraints \
-    pubkey md4 des sha1 sha2 hmac gcm aes curve25519 kdf kernel-libipsec! \
-    kernel-pfroute! socket-default! vici! updown! eap-identity eap-mschapv2";
+    pubkey md4 des kdf kernel-libipsec! kernel-pfroute! socket-default! vici! updown! \
+    eap-identity eap-mschapv2";
 
 /// What a request needs that this controller does not build. Refused, never
 /// ignored.
@@ -869,6 +871,40 @@ mod tests {
             assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
         }
         assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn charon_loads_only_plugins_that_its_build_has() {
+        // What strongSwan 6.2.0 builds without being asked to.
+        const DEFAULT: [&str; 14] = [
+            "random",
+            "nonce",
+            "openssl",
+            "pem",
+            "pkcs1",
+            "pkcs8",
+            "x509",
+            "revocation",
+            "constraints",
+            "pubkey",
+            "kdf",
+            "socket-default",
+            "vici",
+            "updown",
+        ];
+        let script = include_str!("../../../packaging/macos/build-strongswan.sh");
+        assert!(script.contains("STRONGSWAN_VERSION=6.2.0\n"));
+        let (_, flags) = script.split_once("STRONGSWAN_FLAGS=\"").unwrap();
+        let (flags, _) = flags.split_once('"').unwrap();
+        let has = |flag: String| flags.split_whitespace().any(|word| word == flag);
+        for plugin in PLUGINS.split_whitespace() {
+            let plugin = plugin.trim_end_matches('!');
+            assert!(
+                DEFAULT.contains(&plugin) || has(format!("--enable-{plugin}")),
+                "{plugin}"
+            );
+            assert!(!has(format!("--disable-{plugin}")), "{plugin}");
+        }
     }
 
     #[test]

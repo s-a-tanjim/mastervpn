@@ -330,9 +330,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 Err(error) => return Err(error.into()),
             };
-            println!("The connections' original settings were restored.");
-            for name in missing {
-                println!("Not restored: {name}");
+            if missing.is_empty() {
+                println!("The connections' original settings were restored.");
+            } else {
+                println!("The original settings were restored except for the connections below.");
+                for name in missing {
+                    println!("Not restored: {name}");
+                }
             }
         }
         // For package removal.

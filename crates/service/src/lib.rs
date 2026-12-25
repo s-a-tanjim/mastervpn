@@ -548,8 +548,15 @@ impl Controller {
     /// Logs why a request of `peer` was not carried out. Callers decide how
     /// often that happens, so each has only so many lines and then a count.
     fn log_refusal(&self, peer: Peer, reason: std::fmt::Arguments<'_>) {
-        let now = std::time::Instant::now();
-        if self.refusals().admit(peer.account(), peer.uid, now) {
+        self.log_refusal_of(Some(peer), reason);
+    }
+
+    /// Without a `peer`, for a connection whose caller is not yet identified:
+    /// all of those share their lines.
+    fn log_refusal_of(&self, peer: Option<Peer>, reason: std::fmt::Arguments<'_>) {
+        self.log_refusal_counts();
+        let caller = peer.map(|peer| (peer.account(), peer.uid));
+        if self.refusals().admit(caller, std::time::Instant::now()) {
             log_warn!("request", "{reason}");
         }
     }

@@ -9,8 +9,8 @@
 //! none of which may be a link. What is above Program Files is Windows' own.
 use super::{
     public_files::{held, open_now},
-    registry::Key,
     store::describe,
+    system_folders::program_files,
 };
 use crate::{hosts_windows::patiently, store_windows::installed_fault};
 use std::{
@@ -93,28 +93,17 @@ fn refused(path: &Path, fault: &str) -> io::Error {
     )
 }
 
-/// From the registry, where only administrators write, and not from the
-/// environment.
-fn program_files() -> io::Result<PathBuf> {
-    Key::open(r"SOFTWARE\Microsoft\Windows\CurrentVersion")?
-        .map(|key| key.text("", "ProgramFilesDir"))
-        .transpose()?
-        .flatten()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| io::Error::other("Windows does not say where Program Files is"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn windows_own_files_pass_and_a_users_do_not() {
-        let system = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let system = super::super::system_folders::windows()
+            .unwrap()
+            .join("System32");
         judge(&system, true).unwrap();
         judge(&system.join("kernel32.dll"), false).unwrap();
-        assert!(program_files().unwrap().is_dir());
 
         let denied = |result: io::Result<()>| {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);

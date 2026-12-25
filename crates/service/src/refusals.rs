@@ -29,21 +29,24 @@ pub(crate) struct Count {
     pub(crate) more: u32,
 }
 
-/// `None` is the window that further callers share.
+/// `None` is the window that further callers share, with those not yet
+/// identified.
 #[derive(Default)]
 pub(crate) struct Refusals(HashMap<Option<Account>, Window>);
 
 impl Refusals {
-    /// Whether another line about `account` may be logged; counts it if not.
-    /// [`due`](Self::due) ends windows, so ask it first.
-    pub(crate) fn admit(&mut self, account: Account, label: u32, now: Instant) -> bool {
-        let known = self.0.contains_key(&Some(account)) || self.0.len() < CALLERS;
+    /// Whether another line about `caller`, an account and how logs name it,
+    /// may be logged; counts it if not. [`due`](Self::due) ends windows, so ask
+    /// it first.
+    pub(crate) fn admit(&mut self, caller: Option<(Account, u32)>, now: Instant) -> bool {
+        let own = caller
+            .filter(|(account, _)| self.0.contains_key(&Some(*account)) || self.0.len() < CALLERS);
         let window = self
             .0
-            .entry(known.then_some(account))
+            .entry(own.map(|(account, _)| account))
             .or_insert_with(|| Window {
                 since: now,
-                caller: known.then_some(label),
+                caller: own.map(|(_, label)| label),
                 lines: 0,
                 more: 0,
             });
@@ -83,7 +86,7 @@ mod tests {
         let start = Instant::now();
         let mut admitted = |uid: u32, times: u32| {
             (0..times)
-                .filter(|_| refusals.admit(Account::Uid(uid), uid, start))
+                .filter(|_| refusals.admit(Some((Account::Uid(uid), uid)), start))
                 .count() as u32
         };
         assert_eq!(admitted(1000, 5000), LINES);
@@ -96,7 +99,7 @@ mod tests {
             [count(Some(1000), 5000 - LINES)]
         );
         assert_eq!(refusals.due(start + WINDOW), []);
-        assert!(refusals.admit(Account::Uid(1000), 1000, start + WINDOW));
+        assert!(refusals.admit(Some((Account::Uid(1000), 1000)), start + WINDOW));
     }
 
     #[test]
@@ -104,7 +107,7 @@ mod tests {
         let mut refusals = Refusals::default();
         let start = Instant::now();
         let admitted = (0..10_000u32)
-            .filter(|uid| refusals.admit(Account::Uid(*uid), *uid, start))
+            .filter(|uid| refusals.admit(Some((Account::Uid(*uid), *uid)), start))
             .count();
         assert_eq!(admitted, CALLERS + LINES as usize);
         assert_eq!(refusals.0.len(), CALLERS + 1);
@@ -112,5 +115,16 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].caller, None);
         assert!(refusals.0.is_empty());
+    }
+
+    #[test]
+    fn callers_not_yet_identified_take_no_line_of_one_who_is() {
+        let mut refusals = Refusals::default();
+        let start = Instant::now();
+        let admitted = (0..100).filter(|_| refusals.admit(None, start)).count();
+        assert_eq!(admitted, LINES as usize);
+        assert!(refusals.admit(Some((Account::Uid(1000), 1000)), start));
+        let more = 100 - LINES;
+        assert_eq!(refusals.due(start + WINDOW), [Count { caller: None, more }]);
     }
 }

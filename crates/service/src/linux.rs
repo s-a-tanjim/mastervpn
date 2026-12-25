@@ -105,11 +105,11 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     ).await {
                         Ok(Ok(request)) => request,
                         Ok(Err(error)) => {
-                            crate::log_warn!("request", "A request from UID {} was not answered: {error}", peer.uid);
+                            controller.log_refusal(peer, format_args!("A request from UID {} was not answered: {error}", peer.uid));
                             return;
                         }
                         Err(_) => {
-                            crate::log_warn!("request", "A request from UID {} did not arrive within 1 s.", peer.uid);
+                            controller.log_refusal(peer, format_args!("A request from UID {} did not arrive within 1 s.", peer.uid));
                             return;
                         }
                     };
@@ -118,10 +118,10 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     })).await;
                     match outcome {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => crate::log_warn!(
-                            "request", "A request from UID {} was not answered: {error}", peer.uid),
-                        Err(_) => crate::log_warn!(
-                            "request", "A request from UID {} timed out after 5 s.", peer.uid),
+                        Ok(Err(error)) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} was not answered: {error}", peer.uid)),
+                        Err(_) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} timed out after 5 s.", peer.uid)),
                     }
                 });
             }

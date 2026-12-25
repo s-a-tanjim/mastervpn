@@ -69,6 +69,25 @@ pub(crate) fn change(
     })
 }
 
+/// Tries `unpin` after every `pause` until no line of ours is left, for one that
+/// could not be removed at the start. Not while the engine that pins names is
+/// `engaged`: the line is then its own. `connect` keeps it from beginning
+/// meanwhile; an `unpin` that is given up keeps its pin out ([`change`]).
+pub(crate) async fn unpin_later(
+    pause: Duration,
+    connect: &tokio::sync::Mutex<()>,
+    engaged: impl Fn() -> bool,
+    unpin: fn() -> io::Result<()>,
+) {
+    loop {
+        tokio::time::sleep(pause).await;
+        let _connect = connect.lock().await;
+        if !engaged() && matches!(tokio::task::spawn_blocking(unpin).await, Ok(Ok(()))) {
+            return;
+        }
+    }
+}
+
 /// Tries again for a moment while another program holds the file, and calls
 /// that `WouldBlock` in the end.
 pub(crate) fn patiently<T>(
@@ -219,6 +238,47 @@ mod tests {
         assert_eq!(file.text(), PINNED);
         clean().unwrap();
         assert_eq!(file.text(), OWN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_stayed_is_removed_later_but_never_a_sessions_own() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        static HELD: AtomicBool = AtomicBool::new(true);
+        static TRIES: AtomicUsize = AtomicUsize::new(0);
+        fn try_unpin() -> io::Result<()> {
+            TRIES.fetch_add(1, SeqCst);
+            if HELD.load(SeqCst) {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        }
+        let connect = tokio::sync::Mutex::new(());
+        let engaged = AtomicBool::new(true);
+        let mut later = std::pin::pin!(unpin_later(
+            LONG,
+            &connect,
+            || engaged.load(SeqCst),
+            try_unpin
+        ));
+        let mut ends_within = async |pauses: u32| {
+            tokio::time::timeout(LONG * pauses + LONG / 2, &mut later)
+                .await
+                .is_ok()
+        };
+
+        assert!(!ends_within(3).await);
+        assert_eq!(TRIES.load(SeqCst), 0);
+        engaged.store(false, SeqCst);
+        // Nor while one may be beginning.
+        let beginning = connect.lock().await;
+        assert!(!ends_within(3).await);
+        assert_eq!(TRIES.load(SeqCst), 0);
+        drop(beginning);
+        assert!(!ends_within(3).await);
+        assert!(TRIES.load(SeqCst) > 1);
+        HELD.store(false, SeqCst);
+        assert!(ends_within(3).await);
     }
 
     #[test]

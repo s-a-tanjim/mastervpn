@@ -254,21 +254,32 @@ async fn serve_here(work: Work, first: NamedPipeServer, descriptor: &Descriptor)
 }
 
 async fn serve_connection(controller: Arc<Controller>, slot: Slot<String>, pipe: NamedPipeServer) {
-    match tokio::time::timeout(DEADLINE, handle(&controller, slot, pipe)).await {
-        Err(_) => {
-            crate::log_warn!("request", "A request exceeded its five second deadline.");
-        }
-        Ok(Err(error)) => {
-            crate::log_warn!("request", "A request ended without a reply: {error}");
-        }
+    // Whom the token names, once it was read.
+    let mut peer = None;
+    let handled = handle(&controller, slot, &mut peer, pipe);
+    let outcome = tokio::time::timeout(DEADLINE, handled).await;
+    let caller = peer.map_or("an unidentified caller".into(), |peer: Peer| {
+        format!("RID {}", peer.uid)
+    });
+    match outcome {
+        Err(_) => controller.log_refusal_of(
+            peer,
+            format_args!("A request from {caller} exceeded its five second deadline."),
+        ),
+        Ok(Err(error)) => controller.log_refusal_of(
+            peer,
+            format_args!("A request from {caller} ended without a reply: {error}"),
+        ),
         Ok(Ok(())) => {}
     }
 }
 
-/// `pipe` comes after `slot`, so it is closed first.
+/// `pipe` comes after `slot`, so it is closed first. `identified` becomes the
+/// caller as soon as the token names one.
 async fn handle(
     controller: &Controller,
     mut slot: Slot<String>,
+    identified: &mut Option<Peer>,
     mut pipe: NamedPipeServer,
 ) -> Result<(), frame::FrameError> {
     let mut header = [0; 4];
@@ -279,6 +290,12 @@ async fn handle(
     // Decide before reading the body. A client without an identifiable token
     // is dropped, like a Linux peer without credentials.
     let caller = identity::identify(&pipe)?;
+    let peer = Peer {
+        uid: caller.rid,
+        account: crate::Account::Sid(caller.sid),
+        pid: Some(caller.pid),
+    };
+    *identified = Some(peer);
     let user = caller.facts.user_sid.clone();
     // The token decides whose connection this is, if a program opened the pipe
     // while it impersonated somebody.
@@ -293,7 +310,7 @@ async fn handle(
     let console = if rank == Rank::Privileged {
         None // Not asked about LocalSystem.
     } else {
-        console().await
+        console(controller, peer).await
     };
     let decision = authorization::decide(&caller.facts, console.as_ref());
     if length > controller.request_limit()
@@ -304,20 +321,16 @@ async fn handle(
     let mut body = zeroize::Zeroizing::new(vec![0; length]);
     pipe.read_exact(&mut body).await?;
     let request: Request = frame::decode(&body)?;
-    let peer = Peer {
-        uid: caller.rid,
-        account: crate::Account::Sid(caller.sid),
-        pid: Some(caller.pid),
-    };
     let response = DECISION
         .scope(decision, controller.handle_peer(peer, request))
         .await;
     if let Err(error) = frame::write(&mut pipe, &response).await {
         // The envelope hides why: say whether the reply itself would not encode.
         if let Err(cause) = serde_json::to_vec(&response) {
-            crate::log_error!("request", "The reply could not be encoded: {cause}");
-        } else {
-            crate::log_warn!("request", "The reply could not be written: {error}");
+            controller.log_refusal(
+                peer,
+                format_args!("The reply could not be encoded: {cause}"),
+            );
         }
         return Err(error);
     }
@@ -333,12 +346,15 @@ async fn handle(
 }
 
 /// [`identity::console`] asks another process of Windows, which may be slow.
-async fn console() -> Option<ConsoleFacts> {
+async fn console(controller: &Controller, peer: Peer) -> Option<ConsoleFacts> {
     let lookup = tokio::task::spawn_blocking(identity::console);
     match tokio::time::timeout(CONSOLE_DEADLINE, lookup).await {
         Ok(found) => found.ok().flatten(),
         Err(_) => {
-            crate::log_warn!("request", "Windows did not name the console user in time.");
+            controller.log_refusal(
+                peer,
+                format_args!("Windows did not name the console user in time."),
+            );
             None
         }
     }

@@ -64,6 +64,7 @@ mod route_check;
 pub mod service;
 mod sign_in;
 pub mod store;
+mod system_folders;
 mod tunnel;
 mod uplink;
 mod wfp;
@@ -122,16 +123,16 @@ impl Computer for ThisComputer {
     }
 
     fn remove(&self, trace: Trace) -> io::Result<()> {
-        let directory = store::directory_path();
+        let directory = store::directory;
         match trace {
             Trace::Filters => remove_filters(),
             Trace::NameRules => name_rules::remove(),
             Trace::HostsPin => ras::unpin_hosts(),
             Trace::Lockdown => record::set(record::Fact::Lockdown, false),
-            Trace::LockdownSetting => crate::lockdown::clear(&directory),
-            Trace::Journal => store::Journal::in_directory(&directory).clear(),
+            Trace::LockdownSetting => crate::lockdown::clear(&directory()?),
+            Trace::Journal => store::Journal::in_directory(&directory()?).clear(),
             Trace::Phonebook => ras::delete_phonebook(&ras::phonebook()),
-            Trace::LearnedRoutes => names::remove_owned(&directory),
+            Trace::LearnedRoutes => names::remove_owned(&directory()?),
             Trace::SessionFlag => store::set_session_flag(false),
             Trace::Record => record::forget(),
         }

@@ -25,21 +25,21 @@
 use super::{
     SERVICE_NAME, installation,
     openvpn::{Libraries, WindowsOpenVpn},
-    pipe,
+    pipe, ras,
     remote::{self, WindowsRemote},
     store::{self, Journal, Record, Startup},
     tunnel::WindowsTunnel,
     wfp,
 };
 use crate::{
-    Availability, Controller, SHARED_OWNER, executor::Executor,
+    Availability, Controller, SHARED_OWNER, engaged, executor::Executor, hosts_windows,
     remote_access_windows::openconnect::Unfit,
 };
 use mastervpn_core::{
     connection::ConnectionManager,
     model::{Protocol, UnavailableProtocol, UnavailableReason},
 };
-use std::{error::Error, ffi::OsString, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, error::Error, ffi::OsString, io, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
@@ -80,9 +80,21 @@ enum Owner {
     Remote,
 }
 
-/// Applies the retained-filter policy at start. Returns the recovered
-/// session's manager and the engine that owned it.
-fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<dyn Error>> {
+/// Between attempts to remove a hosts line that stayed.
+const UNPIN_PAUSE: Duration = Duration::from_secs(60);
+
+/// What an earlier run left.
+enum Left {
+    Nothing,
+    /// No session, but perhaps its hosts line. The record is kept until that is
+    /// gone.
+    HostsLine(Option<Record>),
+    /// The session's manager and the engine that owned it.
+    Session(Owner, Box<ConnectionManager>),
+}
+
+/// Applies the retained-filter policy at start.
+fn recover(journal: &Journal) -> Result<Left, Box<dyn Error>> {
     // An IKEv2, L2TP, PPTP or SSTP connection lives in Windows' connection manager
     // and outlives this service, as the filters do.
     let dialled = remote::dialled();
@@ -90,17 +102,20 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
     let startup = Startup::decide(retained, journal.read());
     let record = match startup {
         Startup::Idle => {
-            if let Err(error) = remote::remove_leftovers() {
-                crate::log_warn!(
-                    "service",
-                    "Removing an earlier IKEv2, L2TP, PPTP or SSTP phonebook or hosts entry failed: {error}"
-                );
-            }
+            // The hosts line goes last, so any error may mean that it stays.
+            let removed = remote::remove_leftovers();
             // Direct routes learned before a crash, when no guard remains.
             super::names::remove_owned(&store::directory_path())?;
-            journal.clear()?;
             store::set_session_flag(false)?;
-            return Ok(None);
+            if let Err(error) = removed {
+                crate::log_warn!(
+                    "service",
+                    "Removing an earlier IKEv2, L2TP, PPTP or SSTP phonebook or hosts entry failed; the hosts entry is tried again: {error}"
+                );
+                return Ok(Left::HostsLine(journal.read().ok().flatten()));
+            }
+            journal.clear()?;
+            return Ok(Left::Nothing);
         }
         Startup::Recover(record) => record,
         Startup::Orphan => {
@@ -134,7 +149,24 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
         Protocol::WireGuard => Owner::WireGuard,
         _ => Owner::Remote,
     };
-    Ok(Some((owner, record.manager(SHARED_OWNER)?)))
+    Ok(Left::Session(
+        owner,
+        Box::new(record.manager(SHARED_OWNER)?),
+    ))
+}
+
+/// Forgets the session of `kept` once its hosts line is gone.
+fn forget_kept(journal: &Journal, kept: &Option<Record>) {
+    crate::log_info!("service", "No earlier session's hosts entry is left.");
+    // A session since then has written its own record.
+    if journal.read().ok().flatten() == *kept
+        && let Err(error) = journal.clear()
+    {
+        crate::log_warn!(
+            "service",
+            "An ended session's record could not be removed: {error}"
+        );
+    }
 }
 
 fn report(
@@ -313,7 +345,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 crate::log_warn!("service", "An earlier OpenConnect helper did not stop: {error}");
             }
             let journal = Journal::in_directory(&directory);
-            let recovered = recover(&journal)?;
+            let left = recover(&journal)?;
             // Otherwise the service offers no protocol and loads nothing, but
             // still ends an earlier session and keeps lockdown.
             let trusted = installation::check_service()
@@ -341,15 +373,20 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             // A retained session goes back to the engine that owned it; any
             // executor's Disconnect releases the same filters.
             let idle = ConnectionManager::default;
-            let (wireguard_manager, openvpn_manager, remote_manager) = match recovered {
-                Some((Owner::OpenVpn, manager)) if libraries.is_some() => {
-                    (idle(), manager, idle())
+            let mut kept = None;
+            let (wireguard_manager, openvpn_manager, remote_manager) = match left {
+                Left::Session(Owner::OpenVpn, manager) if libraries.is_some() => {
+                    (idle(), *manager, idle())
                 }
-                Some((owner, manager)) if owner == Owner::Remote || !trusted => {
-                    (idle(), idle(), manager)
+                Left::Session(owner, manager) if owner == Owner::Remote || !trusted => {
+                    (idle(), idle(), *manager)
                 }
-                Some((_, manager)) => (manager, idle(), idle()),
-                None => (idle(), idle(), idle()),
+                Left::Session(_, manager) => (*manager, idle(), idle()),
+                Left::Nothing => (idle(), idle(), idle()),
+                Left::HostsLine(record) => {
+                    kept = Some(record);
+                    (idle(), idle(), idle())
+                }
             };
             let (handle, executor) = Executor::with_manager(
                 SHARED_OWNER,
@@ -374,6 +411,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 remote_manager,
             )
             .map_err(|_| "The IKEv2, L2TP, PPTP and SSTP executor could not start.")?;
+            let pinning = remote_handle.snapshots.clone();
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
             controller.networks.wireguard = trusted.then_some(handle);
@@ -386,6 +424,16 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             controller.networks.remote_protocols =
                 crate::RemoteProtocols::Fixed(remote_protocols(trusted));
             controller.networks.unavailable = unavailable;
+            let connect = controller.networks.connect.clone();
+            let unpin_kept = async {
+                if let Some(kept) = kept {
+                    let engaged = || engaged(&pinning.borrow());
+                    hosts_windows::unpin_later(UNPIN_PAUSE, &connect, engaged, ras::unpin_hosts)
+                        .await;
+                    forget_kept(&journal, &kept);
+                }
+                std::future::pending::<Infallible>().await
+            };
             let listener = pipe::bind()?;
             report(
                 &status,
@@ -404,8 +452,14 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
                     None => false,
                 }
             };
+            let served = async {
+                tokio::select! {
+                    served = pipe::serve(Arc::new(controller), listener, stopped) => served,
+                    never = unpin_kept => match never {},
+                }
+            };
             let (served, stopped_with, openvpn_cleanup, remote_stopped) = tokio::join!(
-                pipe::serve(Arc::new(controller), listener, stopped),
+                served,
                 executor.run_with_network_changes(),
                 openvpn_stopped,
                 remote_executor.run_with_network_changes()
