@@ -13,6 +13,7 @@ import type {
   ProfileRecord,
   Protocol,
   RuntimeStatus,
+  SessionIdentity,
   TrustBlock,
 } from "./bindings/models";
 import type { ConnectInput } from "./bridge";
@@ -41,11 +42,19 @@ export const HOURLY_ATTEMPTS = 12;
 const HOUR_MILLIS = 3_600_000;
 
 /**
- * What a failure means for the next attempt. "stop": the sign-in or the
- * server's identity was refused, or the user has to take part. The same
- * sign-in would fail again and can lock the account.
+ * Sign-ins anyone on the network path could have refused, in a row, before
+ * they stop for good: each sent the saved password once.
  */
-const FAILURES: Record<FailureCode, "stop" | "retry"> = {
+export const MAX_UNPROVEN_REFUSALS = 3;
+
+/**
+ * What a failure means for the next attempt. "stop": the sign-in was refused,
+ * or the user has to take part. The same sign-in would fail again and can lock
+ * the account. "stopHere": nothing more on this network, but another one may
+ * lead to the real server.
+ */
+export type Reach = "stop" | "stopHere" | "retry";
+const FAILURES: Record<FailureCode, Reach> = {
   authenticationRejected: "stop",
   authenticationExpired: "stop",
   signInDisabled: "stop",
@@ -53,8 +62,8 @@ const FAILURES: Record<FailureCode, "stop" | "retry"> = {
   signInPageRefused: "stop",
   signInTimedOut: "stop",
   signInRejected: "stop",
-  certificateRejected: "stop",
-  proxyAuthenticationRejected: "stop",
+  certificateRejected: "stopHere",
+  proxyAuthenticationRejected: "stopHere",
   transport: "retry",
   endpointResolutionFailed: "retry",
   peerUnreachable: "retry",
@@ -76,12 +85,39 @@ const FAILURES: Record<FailureCode, "stop" | "retry"> = {
   controllerStopped: "retry",
 };
 
-/** A refused sign-in: nothing connects this revision of a profile by itself. */
-export type Rejection = { revision: number; failure: FailureCode };
+/** Anyone on the network path can refuse a sign-in in the server's name. */
+const UNPROVEN_REFUSAL: ReadonlySet<Protocol> = new Set([
+  "IKEv2",
+  "PPTP",
+  "L2TP",
+]);
+
+export const reach = (protocol: Protocol, failure: FailureCode): Reach =>
+  failure === "authenticationRejected" && UNPROVEN_REFUSAL.has(protocol)
+    ? "stopHere"
+    : FAILURES[failure];
+
+/** A refusal: nothing connects this revision of a profile by itself. */
+export type Rejection = {
+  revision: number;
+  failure: FailureCode;
+  /** Only until another network or the next start of the app. */
+  hereOnly?: true;
+};
+
+/** What a profile was refused since it last connected. */
+export type Refusals = {
+  revision: number;
+  /** The last refused session, which counts once. */
+  session: string;
+  /** Refused sign-ins, at the server or its proxy, that proved nothing. */
+  unproven: number;
+};
 
 /** Kept across restarts of the app, by profile. Holds no secret. */
 export type SignIns = {
   rejected: Record<string, Rejection>;
+  refusals: Record<string, Refusals>;
   /** When auto-connect asked for a session within the last hour. */
   attempts: Record<string, number[]>;
 };
@@ -89,6 +125,8 @@ export type SignIns = {
 /** What earlier wake-ups left. Kept until the app quits. */
 export type Memory = {
   signIns: SignIns;
+  /** By profile; a refusal waits until its profile's is known. */
+  protocols: Record<string, Protocol>;
   /** The user ended a session: wait for the next login or another network. */
   stopped: boolean;
   /** The session last seen, and whether auto-connect started it. */
@@ -117,11 +155,14 @@ export type Memory = {
   notifiedStuck: boolean;
 };
 
+const noSignIns = (): SignIns => ({ rejected: {}, refusals: {}, attempts: {} });
+
 export const freshMemory = (
   adopted: string | null = null,
-  signIns: SignIns = { rejected: {}, attempts: {} },
+  signIns: SignIns = noSignIns(),
 ): Memory => ({
   signIns,
+  protocols: {},
   stopped: false,
   session: null,
   adopted,
@@ -141,9 +182,12 @@ export const freshMemory = (
   notifiedStuck: false,
 });
 
-/** The stored sign-ins; anything damaged in them is left out. */
+/**
+ * The stored sign-ins; anything damaged in them is left out, and so is a stop
+ * on one network, which cannot be told from others after a restart.
+ */
 export function parseSignIns(text: string | null): SignIns {
-  const signIns: SignIns = { rejected: {}, attempts: {} };
+  const signIns = noSignIns();
   let stored: unknown;
   try {
     stored = JSON.parse(text ?? "null");
@@ -155,13 +199,23 @@ export function parseSignIns(text: string | null): SignIns {
     return value && typeof value === "object" ? Object.entries(value) : [];
   };
   for (const [id, value] of entries("rejected")) {
-    const { revision, failure } = (value ?? {}) as Partial<Rejection>;
+    const { revision, failure, hereOnly } = (value ?? {}) as Partial<Rejection>;
     if (
+      !hereOnly &&
       typeof revision === "number" &&
       typeof failure === "string" &&
       Object.hasOwn(FAILURES, failure)
     )
       signIns.rejected[id] = { revision, failure };
+  }
+  for (const [id, value] of entries("refusals")) {
+    const { revision, session, unproven } = (value ?? {}) as Partial<Refusals>;
+    if (
+      typeof revision === "number" &&
+      typeof session === "string" &&
+      typeof unproven === "number"
+    )
+      signIns.refusals[id] = { revision, session, unproven };
   }
   for (const [id, value] of entries("attempts"))
     if (Array.isArray(value))
@@ -175,17 +229,20 @@ export function parseSignIns(text: string | null): SignIns {
  * the clock was set back, counts from now on.
  */
 export function currentSignIns(
-  { rejected, attempts }: SignIns,
+  { rejected, refusals, attempts }: SignIns,
   profiles: Array<Pick<ProfileRecord, "id" | "revision">>,
   now: number,
 ): SignIns {
   const revisions = new Map(profiles.map(({ id, revision }) => [id, revision]));
-  return {
-    rejected: Object.fromEntries(
-      Object.entries(rejected).filter(
+  const unedited = <T extends { revision: number }>(all: Record<string, T>) =>
+    Object.fromEntries(
+      Object.entries(all).filter(
         ([id, { revision }]) => revisions.get(id) === revision,
       ),
-    ),
+    );
+  return {
+    rejected: unedited(rejected),
+    refusals: unedited(refusals),
     attempts: Object.fromEntries(
       Object.entries(attempts)
         .filter(([id]) => revisions.has(id))
@@ -205,23 +262,66 @@ export function attemptStarted(
   profileId: string,
   now: number,
 ): Memory {
-  const { rejected, attempts } = memory.signIns;
+  const { attempts } = memory.signIns;
   const times = [...(attempts[profileId] ?? []), now];
   return {
     ...memory,
-    signIns: { rejected, attempts: { ...attempts, [profileId]: times } },
+    signIns: {
+      ...memory.signIns,
+      attempts: { ...attempts, [profileId]: times },
+    },
   };
 }
 
-function withRejection(
+/** Takes in that `session` was refused, once however often it is seen. */
+function withRefusal(
   memory: Memory,
-  profileId: string,
-  rejection: Rejection | null,
+  { id, profileId, profileRevision: revision }: SessionIdentity,
+  failure: FailureCode,
 ): Memory {
-  const { [profileId]: _, ...rejected } = memory.signIns.rejected;
-  if (rejection) rejected[profileId] = rejection;
-  return { ...memory, signIns: { ...memory.signIns, rejected } };
+  const { rejected, refusals } = memory.signIns;
+  const protocol = memory.protocols[profileId];
+  const earlier = refusals[profileId];
+  if (!protocol || earlier?.session === id) return memory;
+  const stop = reach(protocol, failure);
+  let unproven = earlier?.revision === revision ? earlier.unproven : 0;
+  // A certificate is refused before any password is sent.
+  if (stop === "stopHere" && failure !== "certificateRejected") unproven++;
+  const known = rejected[profileId];
+  let rejection: Rejection = { revision, failure };
+  if (stop === "stopHere" && unproven < MAX_UNPROVEN_REFUSALS)
+    // A stop for good outlasts what a network does later.
+    rejection =
+      known?.revision === revision && !known.hereOnly
+        ? known
+        : { ...rejection, hereOnly: true };
+  return {
+    ...memory,
+    signIns: {
+      ...memory.signIns,
+      rejected: { ...rejected, [profileId]: rejection },
+      refusals: {
+        ...refusals,
+        [profileId]: { revision, session: id, unproven },
+      },
+    },
+  };
 }
+
+/** The profile connected, or has another login. */
+function withoutRefusals(memory: Memory, profileId: string): Memory {
+  const { [profileId]: _, ...rejected } = memory.signIns.rejected;
+  const { [profileId]: __, ...refusals } = memory.signIns.refusals;
+  return { ...memory, signIns: { ...memory.signIns, rejected, refusals } };
+}
+
+/** On another network, what the last one refused may work. */
+const lastingRejections = (signIns: SignIns): SignIns => ({
+  ...signIns,
+  rejected: Object.fromEntries(
+    Object.entries(signIns.rejected).filter(([, { hereOnly }]) => !hereOnly),
+  ),
+});
 
 /**
  * The session a Connect made, by the controller's answer to it. An answer can
@@ -251,7 +351,7 @@ export function connectedByHand(
   loginSaved: boolean,
 ): Memory {
   const next = { ...memory, byHand: id };
-  return loginSaved ? withRejection(next, profileId, null) : next;
+  return loginSaved ? withoutRefusals(next, profileId) : next;
 }
 
 /** Nothing connects by itself until the network changes or time passes. */
@@ -308,7 +408,7 @@ function refusal(connection: ConnectionSnapshot): FailureCode | null {
     [
       connection.failure,
       ...latestSession(connection.history).map(({ failure }) => failure),
-    ].find((failure) => failure && FAILURES[failure] === "stop") ?? null
+    ].find((failure) => failure && FAILURES[failure] !== "retry") ?? null
   );
 }
 
@@ -336,13 +436,10 @@ export function observeStatus(
   const { session } = connection;
   // Another user's session proves nothing about the login saved here.
   if (session && (next.session?.auto || next.byHand === session.id)) {
-    const { profileId, profileRevision: revision } = session;
     const failure = connection.phase === "failed" ? refusal(connection) : null;
-    const known = next.signIns.rejected[profileId];
-    if (failure && (known?.failure !== failure || known.revision !== revision))
-      next = withRejection(next, profileId, { revision, failure });
-    else if (connection.phase === "connected" && known)
-      next = withRejection(next, profileId, null);
+    if (failure) next = withRefusal(next, session, failure);
+    else if (connection.phase === "connected")
+      next = withoutRefusals(next, session.profileId);
   }
   if (
     next.session?.auto &&
@@ -371,6 +468,7 @@ export function observeNetwork(
   const again = renewalDue && now - memory.roundStart >= ROUND_MILLIS;
   return {
     ...memory,
+    signIns: moved ? lastingRejections(memory.signIns) : memory.signIns,
     generation: network.generation,
     online: true,
     stopped: memory.stopped && !moved,
@@ -408,7 +506,7 @@ export type Decision = {
     /** Traffic of a session that worked stays blocked until the user acts. */
     | "guarded"
     | "gaveUp"
-    /** The sign-in was refused: only the user goes on. */
+    /** Refused: the user goes on, or another network if it was refused here. */
     | "rejected"
     | "waiting"
     | "retry"
@@ -600,7 +698,7 @@ export function candidateTag(
     : null;
 }
 
-/** Why auto-connect stopped until the user connects, as a tag. */
+/** What auto-connect was refused, as a tag. */
 export function rejectionTag(failure: FailureCode): string {
   switch (failure) {
     case "certificateRejected":

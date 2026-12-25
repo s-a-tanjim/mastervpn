@@ -10,6 +10,8 @@ const stored = vi.hoisted(() => ({
   damaged: false,
   hidden: false,
   trusted: false,
+  generation: 1,
+  protocol: "OpenVPN",
 }));
 vi.mock("./bridge", () => ({
   isDesktop: () => true,
@@ -32,13 +34,16 @@ vi.mock("./bridge", () => ({
     windowHidden: () => Promise.resolve(stored.hidden),
     networkState: () =>
       Promise.resolve({
-        generation: 1,
+        generation: stored.generation,
         name: "Cafe",
         trustBlock: null,
         trusted: stored.trusted,
         trustedNetworks: [],
       }),
-    profiles: () => Promise.resolve([{ id: "office", revision: 1 }]),
+    profiles: () =>
+      Promise.resolve([
+        { id: "office", revision: 1, summary: { protocol: stored.protocol } },
+      ]),
     notifyAutoConnect: notify,
   },
 }));
@@ -51,6 +56,8 @@ afterEach(() => {
     damaged: false,
     hidden: false,
     trusted: false,
+    generation: 1,
+    protocol: "OpenVPN",
   });
 });
 
@@ -364,4 +371,23 @@ it("leaves the session to the user who pressed Connect meanwhile", async () => {
   show(gone);
   await runner.wake();
   expect(connect).toHaveBeenCalledTimes(1);
+});
+
+it("tries a refused IKEv2 sign-in again on another network, not on this one", async () => {
+  vi.useFakeTimers();
+  stored.protocol = "IKEv2";
+  const store = new Map<string, string>();
+  const { runner, connect, show } = connectingRunner(store);
+  await runner.wake();
+  show(rejectedNow);
+  await runner.wake();
+  expect(runner.getSnapshot().rejected).toBe("authenticationRejected");
+  show(gone);
+  vi.advanceTimersByTime(3_600_000);
+  await runner.wake();
+  expect(connect).toHaveBeenCalledTimes(1);
+  stored.generation = 2;
+  await runner.wake();
+  expect(connect).toHaveBeenCalledTimes(2);
+  expect(runner.getSnapshot().rejected).toBeNull();
 });

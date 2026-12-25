@@ -1,0 +1,1 @@
+{"type": "ikev2-eap", "remote": {"addr": "vpn.example.com", "revocation": {"crl": true, "ocsp": true, "strict": false}}}

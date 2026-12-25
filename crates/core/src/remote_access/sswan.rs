@@ -59,8 +59,8 @@ struct Remote {
     others: Others,
 }
 
-/// How the server certificate's revocation is checked. charon uses CRLs and
-/// OCSP when it can reach them, and goes on when it cannot.
+/// How the server certificate's revocation is checked. charon has no way to
+/// fetch a CRL or an OCSP answer here, so MasterVPN promises no such check.
 #[derive(Deserialize)]
 struct Revocation {
     #[serde(default)]
@@ -95,11 +95,11 @@ const IGNORED: &[(&str, &str)] = &[
     ("local.shared_secret", "Entered when you connect"),
     ("local.rsa-pss", "Certificate sign-in only"),
     ("remote.certreq", "The engine default is used"),
-    ("remote.revocation.crl", ALWAYS_CHECKED),
-    ("remote.revocation.ocsp", ALWAYS_CHECKED),
+    ("remote.revocation.crl", NOT_CHECKED),
+    ("remote.revocation.ocsp", NOT_CHECKED),
 ];
 const CHOOSE_TRAFFIC: &str = "You choose the traffic when you connect";
-const ALWAYS_CHECKED: &str = "Revocation is checked whenever it can be";
+const NOT_CHECKED: &str = "Revocation is not checked";
 
 /// The longest unknown name repeated to the user.
 const MAX_NAME: usize = 32;
@@ -181,13 +181,19 @@ pub(super) fn read(text: &str) -> Result<(Document, Vec<IgnoredOption>), ImportE
     }
     leave_out("remote.", &sswan.remote.others, &mut ignored)?;
     if let Some(mut revocation) = sswan.remote.revocation {
-        if revocation.strict == Some(true) {
-            return Err(error(
-                "This .sswan profile requires remote.revocation.strict, which MasterVPN cannot enforce.",
-            ));
+        for (key, value) in [
+            ("strict", revocation.strict),
+            ("crl", revocation.crl),
+            ("ocsp", revocation.ocsp),
+        ] {
+            if value == Some(true) {
+                return Err(error(format!(
+                    "This .sswan profile requires remote.revocation.{key}, but MasterVPN does not check revocation for IKEv2."
+                )));
+            }
         }
         for (key, value) in [("crl", revocation.crl), ("ocsp", revocation.ocsp)] {
-            if value == Some(false) {
+            if value.is_some() {
                 revocation.others.insert(key.into(), IgnoredAny);
             }
         }

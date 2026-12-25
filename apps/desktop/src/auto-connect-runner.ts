@@ -53,7 +53,7 @@ export type AutoConnectHost = {
 export type AutoConnectState = {
   settings: AutoConnectSettings | null;
   network: NetworkState | null;
-  /** The refusal that stopped the marked profile until the user connects. */
+  /** The refusal that stopped the marked profile, here or everywhere. */
   rejected: FailureCode | null;
 };
 
@@ -228,6 +228,14 @@ export class AutoConnectRunner {
     if (!settings) return;
     const profiles = await backend.profiles();
     const profile = profiles.find(({ id }) => id === settings.profileId);
+    this.memory = {
+      ...this.memory,
+      protocols: Object.fromEntries(
+        profiles.map(({ id, summary }) => [id, summary.protocol]),
+      ),
+    };
+    // A refusal seen before its profile's protocol was known counts now.
+    this.observe();
     this.memory = {
       ...this.memory,
       signIns: currentSignIns(this.memory.signIns, profiles, Date.now()),

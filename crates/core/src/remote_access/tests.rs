@@ -780,9 +780,8 @@ fn sswan_settings_are_left_out_by_name_or_refused() {
             "local.shared_secret"
         ]
     );
-    // What is checked anyway needs no word; turning a check off has no effect.
-    let checked = json!({ "crl": true, "ocsp": true, "strict": false });
-    assert!(ignored(remote(json!({ "revocation": checked }))).is_empty());
+    let not_strict = json!({ "revocation": { "strict": false } });
+    assert!(ignored(remote(not_strict)).is_empty());
     assert_eq!(
         ignored(remote(
             json!({ "certreq": false, "revocation": { "ocsp": false } })
@@ -793,6 +792,14 @@ fn sswan_settings_are_left_out_by_name_or_refused() {
         (
             remote(json!({ "revocation": { "strict": true } })),
             "remote.revocation.strict",
+        ),
+        (
+            remote(json!({ "revocation": { "crl": true } })),
+            "remote.revocation.crl",
+        ),
+        (
+            remote(json!({ "revocation": { "crl": false, "ocsp": true } })),
+            "remote.revocation.ocsp",
         ),
         (
             remote(json!({ "revocation": { "pin": "x" } })),

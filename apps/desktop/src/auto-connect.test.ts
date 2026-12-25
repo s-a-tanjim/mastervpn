@@ -27,9 +27,11 @@ import {
   HOURLY_ATTEMPTS,
   isStuck,
   madeSession,
+  MAX_UNPROVEN_REFUSALS,
   observeNetwork,
   observeStatus,
   parseSignIns,
+  reach,
   rejectionTag,
   RETRY_DELAYS,
   ROUND_MILLIS,
@@ -135,6 +137,7 @@ const session = (phase: ConnectionPhase, patch = {}, lockdown = false) =>
   );
 const memory = (patch: Partial<Memory> = {}): Memory => ({
   ...freshMemory(),
+  protocols: { office: "OpenVPN" },
   reachable: true,
   ...patch,
 });
@@ -916,8 +919,6 @@ describe("a refused sign-in", () => {
       "authenticationExpired",
       "signInRejected",
       "signInTimedOut",
-      "certificateRejected",
-      "proxyAuthenticationRejected",
     ] as const) {
       const { signIns } = after(memory(auto), failure);
       expect(signIns.rejected).toEqual({ office: { revision: 1, failure } });
@@ -956,6 +957,21 @@ describe("a refused sign-in", () => {
     const text = JSON.stringify(rejected.signIns);
     const restarted = { ...freshMemory(null, parseSignIns(text)) };
     expect(choose(restarted).reason).toBe("rejected");
+  });
+
+  it("holds when a network then refuses something else", () => {
+    const later = refused("certificateRejected");
+    later.connection!.session!.id = "s2";
+    const again = observeStatus({ ...rejected, byHand: "s2" }, later, NOW);
+    const moved = observeNetwork(
+      { ...again, generation: 1 },
+      network({ generation: 2 }),
+      NOW,
+    );
+    expect(moved.signIns.rejected.office).toEqual({
+      revision: 1,
+      failure: "authenticationRejected",
+    });
   });
 
   it("ends with a login or session of the user, or an edited profile", () => {
@@ -1031,7 +1047,7 @@ describe("a refused sign-in", () => {
   });
 
   it("reads damaged storage as far as it goes", () => {
-    const none = { rejected: {}, attempts: {} };
+    const none = { rejected: {}, refusals: {}, attempts: {} };
     for (const text of [
       null,
       "",
@@ -1050,11 +1066,227 @@ describe("a refused sign-in", () => {
         b: { revision: 1, failure: "toString" },
         c: { failure: "signInRejected" },
       },
+      refusals: {
+        office: { revision: 1, session: "s1", unproven: 2 },
+        a: null,
+        b: { revision: 1, session: "s1", unproven: "2" },
+        c: { revision: 1, unproven: 2 },
+      },
       attempts: { office: [1, "2", null], a: 5 },
     };
     expect(parseSignIns(JSON.stringify(mixed))).toEqual({
       rejected: { office: mixed.rejected.office },
+      refusals: { office: mixed.refusals.office },
       attempts: { office: [1] },
+    });
+  });
+});
+
+describe("a refusal anyone on the network path can send", () => {
+  /** An app that meets networks, one after the other, that refuse `failure`. */
+  function app(protocol: Protocol, failure: FailureCode) {
+    let now = NOW;
+    let generation = 1;
+    let sessions = 0;
+    let current = memory({ protocols: { office: protocol }, generation });
+    let shown = status();
+    const see = (next: RuntimeStatus) => {
+      shown = next;
+      current = observeStatus(current, shown, now);
+    };
+    const decision = () =>
+      decide({
+        settings,
+        problem: null,
+        network: network({ generation }),
+        status: shown,
+        memory: current,
+        busy: false,
+        now,
+      });
+    const start = (phase: ConnectionPhase, patch = {}) =>
+      see(
+        session(phase, {
+          session: {
+            id: `s${sessions}`,
+            profileId: "office",
+            profileRevision: 1,
+          },
+          ...patch,
+        }),
+      );
+    const self = {
+      reason: () => decision().reason,
+      rejected: () => current.signIns.rejected.office,
+      sessions: () => sessions,
+      /** Wakes up until auto-connect has nothing to do for `millis`. */
+      run(millis: number) {
+        for (const end = now + millis; now < end; now += 30_000) {
+          if (decision().action === "disconnect") {
+            current = { ...current, ending: current.session!.id };
+            see(status());
+          }
+          if (decision().action !== "connect") continue;
+          current = attemptStarted(current, "office", now);
+          sessions++;
+          start("preparing");
+          current = claimSession(current, `s${sessions}`);
+          // Seen again and again while it stays failed.
+          for (let seen = 0; seen < 3; seen++)
+            start("failed", { failure, history: never });
+        }
+        return self;
+      },
+      move() {
+        generation++;
+        current = observeNetwork(current, network({ generation }), now);
+        return self;
+      },
+      unknownNetwork() {
+        current = observeNetwork(current, null, now);
+        current = observeNetwork(
+          current,
+          network({ generation, name: null }),
+          now,
+        );
+        current = observeNetwork(current, network({ generation }), now);
+        return self;
+      },
+      restart() {
+        const signIns = parseSignIns(JSON.stringify(current.signIns));
+        current = memory({
+          signIns,
+          protocols: { office: protocol },
+          adopted: `s${sessions}`,
+        });
+        see(shown);
+        generation = 1;
+        current = observeNetwork(current, network({ generation }), now);
+        return self;
+      },
+      connectByHand() {
+        see(status());
+        sessions++;
+        current = connectedByHand(current, "office", `s${sessions}`, false);
+        start("connected");
+        current = { ...current, ending: `s${sessions}` };
+        see(status());
+        return self;
+      },
+    };
+    return self;
+  }
+  const HOUR = 3_600_000;
+
+  it("is told from one the proven server sent", () => {
+    for (const protocol of [
+      "OpenVPN",
+      "SSTP",
+      "AnyConnect",
+      "GlobalProtect",
+      "Fortinet",
+    ] as const) {
+      expect(reach(protocol, "proxyAuthenticationRejected")).toBe("stopHere");
+      expect(reach(protocol, "authenticationRejected")).toBe("stop");
+      expect(reach(protocol, "certificateRejected")).toBe("stopHere");
+    }
+    for (const protocol of ["IKEv2", "PPTP", "L2TP"] as const) {
+      expect(reach(protocol, "authenticationRejected")).toBe("stopHere");
+      expect(reach(protocol, "certificateRejected")).toBe("stopHere");
+      expect(reach(protocol, "peerUnreachable")).toBe("retry");
+    }
+  });
+
+  it.each([
+    ["IKEv2", "authenticationRejected"],
+    ["PPTP", "authenticationRejected"],
+    ["L2TP", "authenticationRejected"],
+    ["OpenVPN", "proxyAuthenticationRejected"],
+    ["IKEv2", "certificateRejected"],
+    ["SSTP", "certificateRejected"],
+    ["AnyConnect", "certificateRejected"],
+  ] as const)("stops %s after %s on that network only", (protocol, failure) => {
+    const user = app(protocol, failure).run(2 * HOUR);
+    expect(user.sessions()).toBe(1);
+    expect(user.reason()).toBe("rejected");
+    // A network that cannot be read is not another one.
+    expect(user.unknownNetwork().run(HOUR).sessions()).toBe(1);
+    expect(user.move().run(HOUR).sessions()).toBe(2);
+    expect(user.reason()).toBe("rejected");
+  });
+
+  it.each(["OpenVPN", "SSTP", "AnyConnect"] as const)(
+    "is none for %s, whose sign-in is sent once",
+    (protocol) => {
+      const user = app(protocol, "authenticationRejected").run(HOUR);
+      expect(user.move().run(HOUR).restart().run(HOUR).sessions()).toBe(1);
+    },
+  );
+
+  it.each([
+    ["IKEv2", "authenticationRejected"],
+    ["PPTP", "authenticationRejected"],
+    ["L2TP", "authenticationRejected"],
+    ["OpenVPN", "proxyAuthenticationRejected"],
+  ] as const)(
+    "lets %s send the password three times in all after %s, whatever the network and the app do",
+    (protocol, failure) => {
+      const flapping = app(protocol, failure);
+      for (let moves = 0; moves < 1000; moves++) flapping.run(30_000).move();
+      expect(flapping.sessions()).toBe(MAX_UNPROVEN_REFUSALS);
+      expect(flapping.reason()).toBe("rejected");
+      expect(flapping.rejected()).toEqual({
+        revision: 1,
+        failure,
+      });
+
+      const restarting = app(protocol, failure);
+      for (let starts = 0; starts < 50; starts++)
+        restarting.run(HOUR).restart();
+      expect(restarting.sessions()).toBe(MAX_UNPROVEN_REFUSALS);
+    },
+  );
+
+  it("counts one refused session once, also across a restart", () => {
+    const user = app("IKEv2", "authenticationRejected").run(30_000);
+    for (let starts = 0; starts < 5; starts++) user.restart();
+    expect(user.sessions()).toBe(1);
+    expect(user.reason()).not.toBe("rejected");
+  });
+
+  it("starts the count over once the profile connected", () => {
+    const user = app("IKEv2", "authenticationRejected");
+    user.run(HOUR).move().run(HOUR).connectByHand();
+    expect(user.rejected()).toBeUndefined();
+    const before = user.sessions();
+    for (let networks = 0; networks < 6; networks++) user.move().run(HOUR);
+    expect(user.sessions() - before).toBe(MAX_UNPROVEN_REFUSALS);
+  });
+
+  it("keeps the waits and the hourly limit for a refused certificate", () => {
+    const user = app("SSTP", "certificateRejected");
+    for (let moves = 0; moves < 120; moves++) user.run(30_000).move();
+    expect(user.sessions()).toBeGreaterThan(MAX_UNPROVEN_REFUSALS);
+    expect(user.sessions()).toBeLessThanOrEqual(HOURLY_ATTEMPTS);
+    expect(user.rejected()?.hereOnly ?? true).toBe(true);
+  });
+
+  it("waits for the protocol of its profile", () => {
+    const failed = session("failed", {
+      failure: "authenticationRejected",
+      history: never,
+    });
+    const early = observeStatus(
+      memory({ ...auto, protocols: {} }),
+      failed,
+      NOW,
+    );
+    expect(early.signIns.rejected).toEqual({});
+    const known = { ...early, protocols: { office: "IKEv2" as const } };
+    expect(observeStatus(known, failed, NOW).signIns.rejected.office).toEqual({
+      revision: 1,
+      failure: "authenticationRejected",
+      hereOnly: true,
     });
   });
 });
