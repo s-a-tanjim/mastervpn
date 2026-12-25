@@ -183,7 +183,7 @@ sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --p
 sudo scripts/linux/lab-headscale.py down
 ```
 
-On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. [`other-vpn-server.py`](../scripts/linux/other-vpn-server.py) runs the servers on the lab server VM and writes the one file from which [`other-vpn-lab.py`](../scripts/windows/other-vpn-lab.py) installs WireGuard and Tailscale in the Windows VM and makes the lab files; `down` of each undoes it. `--probes` tries a copy of a program named `tailscaled.exe`, a dialled RAS connection and ways to a kept VPN's DNS servers.
+On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. [`other-vpn-server.py`](../scripts/linux/other-vpn-server.py) runs the servers on the lab server VM and writes the one file from which [`other-vpn-lab.py`](../scripts/windows/other-vpn-lab.py) installs WireGuard and Tailscale in the Windows VM and makes the lab files; `down` of each undoes it. `--probes` tries a copy of a program named `tailscaled.exe`, a dialled RAS connection and ways to a kept VPN's DNS servers; it prints `HELD` or `FAIL` for each, or `KNOWN` for an [accepted risk](security.md#accepted-risks), which does not fail the run.
 
 The `suspend` case sleeps for a minute only after the kernel's suspend test (`/sys/power/pm_test`) showed that the clock's alarm wakes the VM; elsewhere it prints SKIP.
 

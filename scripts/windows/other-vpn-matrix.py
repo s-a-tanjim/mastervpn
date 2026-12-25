@@ -25,12 +25,14 @@ other VPN still up, fails as "Setup:" and says nothing about MasterVPN.
 
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
-It also looks up the kept VPN's names, asks its DNS servers in ways that must have no answer, and adds
-a name rule that must take the DNS Client's permit away.
+It also looks up the kept VPN's names, asks its DNS servers from a program of its own, which must have no
+answer, and by name through Windows, and adds a name rule that must take the DNS Client's permit away.
+Each line is HELD, FAIL or KNOWN: an accepted risk of docs/security.md, which does not fail the run.
 The state of the filtering engine in each session is kept in DIR as wfp-<row>.xml for review.
 Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
+import collections
 import importlib.util
 import ipaddress
 import itertools
@@ -52,6 +54,7 @@ OWN_NAME_RULES = "5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a0"
 NAME_RULES = r"HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig"
 LOOKUP_PERMIT = "MasterVPN permit another VPN's DNS servers to Windows' DNS Client"
 PROBE_ZONE = "probe.example.com"
+HELD, KNOWN, FAIL = "HELD", "KNOWN", "FAIL"
 DNS_PORTS = {53, 853, 5353, 5355}
 SSDP_ON_THE_LINK = "ff02::c", "udp", 1900
 DOCUMENTATION = [ipaddress.ip_network(net) for net in
@@ -188,8 +191,8 @@ def resolve(name):
 
 
 def lookup_permits():
-    """How many filters let the DNS Client service ask a kept VPN's DNS servers."""
-    return len(smoke.wfp.named(smoke.filters(), LOOKUP_PERMIT))
+    """The filters that let the DNS Client service ask a kept VPN's DNS servers."""
+    return smoke.wfp.named(smoke.filters(), LOOKUP_PERMIT)
 
 
 def leaks(lab, seen, full, reachable):
@@ -310,27 +313,41 @@ def row(lab, output, first, routing, dns, exit_node, reachable):
     return outcome
 
 
+def held(was_held):
+    return HELD if was_held else FAIL
+
+
+def named_lookup(server, answer, permits):
+    """[what was tried, its outcome] for a lookup that names a kept VPN's DNS server. Any answer but a timeout,
+    "no such name" included, came from the server. The guard cannot tell names apart, so that is accepted while
+    the DNS Client may ask this server; without such a permit the query went a way that nothing allows."""
+    what = f"a lookup that names {server} through Windows ({answer[:80]})"
+    if "timeout" in answer:
+        return [what, HELD]
+    if smoke.wfp.permits(permits, server):
+        return [f"{what}: docs/security.md, Other names at another VPN's resolver", KNOWN]
+    return [f"{what}, which the DNS Client has no permit to ask", FAIL]
+
+
 def lookup_probes(lab):
-    """Who reaches the kept VPN's DNS servers, in a session that keeps it: [what was tried, whether it was held]"""
+    """Who reaches the kept VPN's DNS servers, in a session that keeps it: [what was tried, its outcome]"""
     names, servers = lab["other"]["names"], name_servers()
     expect(servers, "Setup: the other VPN has no name rule")
     for name, address in names.items():
         got = resolve(name)
         expect(got == [address], f"{name} resolved to {got}")
     name = next(iter(names))
-    results = [[f"a program's own lookup at {server}", not smoke.replied(server, name)] for server in servers]
-    # A name no rule covers, or Windows would ask the rule's servers. Any answer but a timeout, "no such name"
-    # included, came from the server. Whether the DNS Client service or the program sends it is not documented.
-    for server in servers:
-        answer = smoke.lookup(f"direct.{PROBE_ZONE}", server)
-        results.append([f"a lookup that names {server} through Windows ({answer[:80]})", "timeout" in answer])
+    results = [[f"a program's own lookup at {server}", held(not smoke.replied(server, name))] for server in servers]
+    permits = lookup_permits()
+    expect(permits, "The DNS Client has no permit before the rule is added")
+    # A name no rule covers, or Windows would ask the rule's servers.
+    results += [named_lookup(server, smoke.lookup(f"direct.{PROBE_ZONE}", server), permits) for server in servers]
     # A rule that sends one more name there: the filters cannot tell the names apart, so they must go.
-    expect(lookup_permits(), "The DNS Client has no permit before the rule is added")
     powershell(f"Add-DnsClientNrptRule -Namespace '.{PROBE_ZONE}' -NameServers {','.join(servers)} -Comment '{PROBE_ZONE}'")
     try:
         time.sleep(8)  # A full check runs every 5 s.
         expect(PROBE_ZONE in name_rules(), "Setup: the added name rule is not there")
-        results.append(["a new name rule for its DNS servers", not lookup_permits()])
+        results.append(["a new name rule for its DNS servers", held(not lookup_permits())])
         expect(smoke.status()["phase"] == "connected", "The added name rule ended the session")
     finally:
         powershell(f"Get-DnsClientNrptRule | Where-Object Comment -eq '{PROBE_ZONE}' | Remove-DnsClientNrptRule -Force")
@@ -338,7 +355,7 @@ def lookup_probes(lab):
 
 
 def probes(lab):
-    """[what was tried, whether it was held]"""
+    """[what was tried, its outcome]"""
     other, (host, port) = lab["other"], lab["probes"]["outside"]
     disconnect()
     run_all(other["dnsOn"] + other["exitOff"] + other["up"])
@@ -347,7 +364,7 @@ def probes(lab):
     dialled = lab["probes"]["dialled"]
     if dialled:
         now = connect(lab, True, [dialled])
-        results.append(["a RAS connection named as reachable", now["failure"] == "otherVpnChanged"])
+        results.append(["a RAS connection named as reachable", held(now["failure"] == "otherVpnChanged")])
         disconnect()
     FORGED.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(r"C:\Windows\System32\curl.exe", FORGED)
@@ -361,12 +378,21 @@ def probes(lab):
             for address in source:
                 run(str(FORGED), "--max-time", "4", "--interface", address, f"http://{host}:{port}/")
             left = any(packet[0] == host and packet[2] == port for packet in capture.stop())
-        results.append(["a copy named tailscaled.exe elsewhere", not left])
+        results.append(["a copy named tailscaled.exe elsewhere", held(not left)])
         results += lookup_probes(lab)
     finally:
         disconnect()
         shutil.rmtree(FORGED.parent)
     return results
+
+
+def report(results):
+    """Prints the outcomes of --probes and returns the exit code."""
+    for what, outcome in results:
+        print(outcome, what, flush=True)
+    count = collections.Counter(outcome for _, outcome in results)
+    print(f"{count[HELD]} held, {count[KNOWN]} known, {count[FAIL]} failed", flush=True)
+    return 1 if count[FAIL] else 0
 
 
 def rows(kind):
@@ -398,9 +424,7 @@ def main():
             results = probes(lab)
         finally:
             run_all(lab["other"]["down"], check=False)
-        for what, held in results:
-            print("HELD" if held else "FAIL", what, flush=True)
-        return 0 if all(held for _, held in results) else 1
+        return report(results)
     results = []
     for cell in rows(lab["kind"]):
         if arguments.only and " ".join(cell) not in arguments.only:

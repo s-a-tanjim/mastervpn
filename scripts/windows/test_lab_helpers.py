@@ -780,6 +780,23 @@ class OtherVpnMatrix(unittest.TestCase):
             self.assertEqual(matrix.resolve("app.corp.test"), ["192.0.2.53"])
         self.assertIn(" -NoHostsFile ", asked.call_args.args[0])
 
+    def test_a_lookup_that_names_the_server_is_known_only_where_permitted(self, _):
+        server = "100.100.100.100"
+        permits = wfp.parse(wfp_state(wfp_filter(matrix.LOOKUP_PERMIT, action="FWP_ACTION_PERMIT", matches=f"<uint32>{server}</uint32>")))
+        for answer, asked, outcome in (("ERR direct.probe.example.com : DNS name does not exist", server, matrix.KNOWN),
+                                       ("192.0.2.53", server, matrix.KNOWN),
+                                       ("192.0.2.53", "192.0.2.54", matrix.FAIL),
+                                       ("ERR This operation returned because the timeout period expired", server, matrix.HELD)):
+            with self.subTest(answer=answer, asked=asked):
+                self.assertEqual(matrix.named_lookup(asked, answer, permits)[1], outcome)
+
+    def test_a_known_outcome_is_counted_and_fails_nothing(self, _):
+        for outcomes, code, summary in (((matrix.HELD, matrix.KNOWN), 0, "1 held, 1 known, 0 failed"),
+                                        ((matrix.HELD, matrix.KNOWN, matrix.FAIL), 1, "1 held, 1 known, 1 failed")):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(matrix.report([["a try", outcome] for outcome in outcomes]), code)
+            self.assertEqual(said.getvalue().splitlines(), [*(f"{outcome} a try" for outcome in outcomes), summary])
+
 
 @NOTHING_RUNS
 class OtherVpnLab(unittest.TestCase):
@@ -960,6 +977,21 @@ class OtherVpnLab(unittest.TestCase):
 
 @NOTHING_RUNS
 class OtherVpnServer(unittest.TestCase):
+    def test_the_client_is_on_the_lab_card_or_in_a_tunnel_of_the_labs_servers(self, _):
+        peer, sso = ((HERE.parent / "linux" / name).read_text() for name in ("remote-access-peer.sh", "anyconnect-sso-peer.py"))
+        tunnels = {*re.findall(r"^dev (\S+)$", peer, re.M), *re.findall(r"ip link add (\S+) type wireguard", peer),
+                   *(f"{prefix}*" for prefix in re.findall(r"^device = (\w+)\$number$", peer, re.M)),
+                   *re.findall(r'struct\.pack\("16sH22x", b"(\w+)"', sso)}
+        # pppd numbers its interfaces itself.
+        self.assertEqual(set(other_server.CLIENT_LINKS), {other_server.NIC, "ppp*"} | tunnels)
+
+    def test_ovpeer_reaches_the_client_alone(self, _):
+        chains = {name: [line.strip() for line in rules.strip().splitlines()]
+                  for name, rules in re.findall(r"chain (\w+) \{\n(.*?)\n \}", other_server.CONFINED, re.S)}
+        for chain, match in (("from_ovpeer", "oifname"), ("to_ovpeer", "iifname")):
+            self.assertEqual(chains[chain], [*(f'{match} "{link}" accept' for link in other_server.CLIENT_LINKS), "drop"])
+        self.assertEqual(chains["forward"][1:], ['iifname "ovs0" jump from_ovpeer', 'oifname "ovs0" jump to_ovpeer'])
+
     def test_only_released_files_are_taken(self, _):
         with tempfile.TemporaryDirectory() as directory:
             given, state = Path(directory, "given"), Path(directory, "state")

@@ -38,6 +38,7 @@
 # alone; the page of their browser sign-in, login.lab.test, is on 203.0.113.10. The package ocserv
 # starts a server of its own and brings dnsmasq, which take ports 443 and 53. Before `up`:
 #   systemctl disable --now ocserv.service ocserv.socket dnsmasq.service
+# CLIENT_LINKS in other-vpn-server.py names the interfaces of these servers' tunnels.
 #
 # Topology (client is the VM's main namespace):
 #   main --ra0/ra1-- rasrv (VPN servers, 172.31.1.2; "inside": 10.200.0.2 HTTP+DNS)

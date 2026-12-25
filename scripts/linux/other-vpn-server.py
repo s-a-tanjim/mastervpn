@@ -19,8 +19,9 @@ Topology (documentation ranges, so nothing counts as a local network):
   this VM: the client's default gateway; headscale and STUN on 198.51.100.2 (lo)
     --ovs0/ovs1-- ovpeer 198.51.100.6: the second tailnet node, with the subnet 192.0.2.0/25 (page and
                          DNS on 192.0.2.53) and an exit node; also the plain WireGuard server (192.0.2.129)
-What ovpeer sends beyond this VM and the client's network is dropped, and so is anything sent to it from
-elsewhere. RA_NIC (default enp0s8) is that network, as for remote-access-peer.sh.
+What ovpeer sends beyond this VM, the client's network and the tunnels of MasterVPN's own server is dropped,
+and so is anything sent to it from elsewhere: in a full tunnel the client's packets to ovpeer come out of
+those. RA_NIC (default enp0s8) is the client's network, as for remote-access-peer.sh.
 """
 import importlib.util
 import json
@@ -44,11 +45,26 @@ SERVER, UPLINK, PEER = "198.51.100.2", "198.51.100.5", "198.51.100.6"
 CLIENT_FILE = STATE / "windows-lab.json"
 PROGRAMS = ("peer", "headscale", "serve-host", "serve-ovpeer")
 FORWARDING = ("net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0")
+# Where the client's packets arrive: the lab card, also for IKEv2, which has no interface, and the server's end
+# of every other tunnel of remote-access-peer.sh. A name matches interfaces made later too, and * any ending.
+CLIENT_LINKS = (NIC, "wg0", "ovpn0", "ovpn1", "oc*", "sso0", "ppp*")
+
+
+def only_client_links(match):
+    return "\n".join([*(f'  {match} "{link}" accept' for link in CLIENT_LINKS), "  drop"])
+
+
 CONFINED = f"""table inet ov_lab {{
+ chain from_ovpeer {{
+{only_client_links("oifname")}
+ }}
+ chain to_ovpeer {{
+{only_client_links("iifname")}
+ }}
  chain forward {{
   type filter hook forward priority 0; policy accept;
-  iifname "ovs0" oifname != "{NIC}" drop
-  oifname "ovs0" iifname != "{NIC}" drop
+  iifname "ovs0" jump from_ovpeer
+  oifname "ovs0" jump to_ovpeer
  }}
 }}"""
 
