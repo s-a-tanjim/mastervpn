@@ -18,6 +18,8 @@ declare global {
         destinations: string[] | null;
         appRules: AppMode | null;
         apps?: string[];
+        username?: string;
+        password?: string;
       }>;
       profiles: ProfileRecord[];
       phase: ConnectionPhase;
@@ -42,19 +44,21 @@ async function phoneFixture(
     host = PHONE,
     phase = "disconnected",
     second,
+    protocol = "WireGuard",
   }: {
     host?: Host;
     phase?: ConnectionPhase;
     /** The name of a second profile. */
     second?: string;
+    protocol?: "WireGuard" | "SSTP";
   } = {},
 ) {
   await quitFixture(page, host);
   await page.addInitScript(
-    ({ phase, second, longMessage }) => {
+    ({ phase, second, protocol, longMessage }) => {
       Object.defineProperty(window, "isTauri", { value: true });
       const summary: ProfileRecord["summary"] = {
-        protocol: "WireGuard",
+        protocol,
         addresses: ["10.8.0.2/32", "fd00::2/128"],
         endpoints: [
           "vpn-gateway.frankfurt.example.com:51820",
@@ -217,7 +221,9 @@ async function phoneFixture(
                       ...summary,
                       protocol: content.startsWith("[")
                         ? "WireGuard"
-                        : "OpenVPN",
+                        : content.startsWith("{")
+                          ? "SSTP"
+                          : "OpenVPN",
                     },
                     serverChecks: [],
                     ignored: [
@@ -235,6 +241,16 @@ async function phoneFixture(
                   profile: structuredClone(state.profiles[0]),
                   requiresBootstrapDns: true,
                 };
+              case "remote_access_connection_options":
+                return {
+                  profile: structuredClone(state.profiles[0]),
+                  requiresBootstrapDns: true,
+                  requiresPassword: true,
+                  requiresCode: false,
+                  savedUsername: null,
+                  unavailable: null,
+                };
+              case "connect_remote_access_profile":
               case "connect_profile":
                 state.connections.push(
                   structuredClone(
@@ -250,7 +266,7 @@ async function phoneFixture(
         },
       });
     },
-    { phase, second, longMessage: LONG_MESSAGE },
+    { phase, second, protocol, longMessage: LONG_MESSAGE },
   );
   await page.goto("/");
 }
@@ -538,6 +554,70 @@ test("a photo of a QR code is imported as a pasted profile is, and deleted", asy
   ]);
   await review.getByRole("button", { name: "Close" }).tap();
   await expect.poll(discarded).toBeGreaterThan(before + 3);
+});
+
+test("a server is added with SSTP, the one such protocol a phone runs", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Connections");
+  await page.getByRole("button", { name: "Import profile" }).tap();
+  const add = page.getByRole("dialog", { name: "Add a connection" });
+  await expect(add).toContainText("WireGuard .conf");
+  await expect(add).not.toContainText("OpenVPN");
+  await add.getByRole("button", { name: "Add server" }).tap();
+  await expect(page.getByLabel("Type").locator("option")).toHaveText(["SSTP"]);
+  await page.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  await page.getByLabel("Port").fill("8443");
+  expect(await tooSmall(page)).toEqual([]);
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("server.png") });
+  await page.getByRole("button", { name: "Continue" }).tap();
+  await expectInViewport(page, "Review your connection");
+  const [sent] = await page.evaluate(() => window.__PHONE__.previews);
+  expect(JSON.parse(sent)).toMatchObject({
+    protocol: "SSTP",
+    server: "vpn.example.com",
+    sstp: { port: 8443 },
+  });
+});
+
+test("an SSTP profile connects with its credentials, for chosen apps alone", async ({
+  page,
+}) => {
+  await phoneFixture(page, { protocol: "SSTP" });
+  await visit(page, "Routing");
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add app" }).tap();
+  await map
+    .getByRole("group", { name: "Installed apps" })
+    .getByRole("button", { name: "Maps" })
+    .tap();
+  await map
+    .locator(".routing-fallback")
+    .getByRole("button", { name: /Everything else/ })
+    .tap();
+  await map.getByRole("radio", { name: "Direct" }).tap();
+  await map.getByRole("button", { name: "Save routing" }).tap();
+  await visit(page, "Overview");
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await expect(dialog.getByText("Apps on the VPN: 1")).toBeVisible();
+  await dialog.getByRole("textbox", { name: "Username" }).fill("alice");
+  await dialog.getByRole("textbox", { name: "Password" }).fill("secret");
+  expect(await tooSmall(page)).toEqual([]);
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("connect.png") });
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent).toMatchObject({
+    destinations: ["0.0.0.0/0"],
+    appRules: "tunnelOnly",
+    apps: ["org.example.maps"],
+    username: "alice",
+    password: "secret",
+  });
 });
 
 test("a destination's exit is chosen in the list and sent on connect", async ({

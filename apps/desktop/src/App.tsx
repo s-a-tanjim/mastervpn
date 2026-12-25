@@ -1204,6 +1204,7 @@ export function App() {
             status?.controllerAvailable &&
             status.supportedProtocols.includes("OpenVPN"),
           )}
+          supported={status?.supportedProtocols}
           unavailable={
             status?.controllerReachable
               ? status.unavailableProtocols

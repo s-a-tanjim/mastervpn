@@ -17,7 +17,7 @@ export type Host = Pick<
 /** A phone's controller runs in the app and builds none of the features. */
 export const PHONE: Host = {
   platform: "android",
-  supportedProtocols: ["WireGuard"],
+  supportedProtocols: ["WireGuard", "SSTP"],
   supportedFeatures: ["appRules"],
 };
 

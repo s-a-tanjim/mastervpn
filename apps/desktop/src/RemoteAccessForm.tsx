@@ -27,6 +27,7 @@ import {
 import type {
   OpenConnectSettings,
   OpenConnectSignIn,
+  Protocol,
   UnavailableProtocol,
 } from "./bindings/models";
 import { OpenConnectFields } from "./OpenConnectFields";
@@ -55,8 +56,33 @@ export type RemoteAccessDraft = {
   openconnect: OpenConnectSettings;
 };
 
-export const emptyDraft = (): RemoteAccessDraft => ({
-  protocol: "IKEv2",
+/** In the order they are offered. */
+const REMOTE_PROTOCOLS: Record<RemoteProtocol, string> = {
+  IKEv2: "IKEv2/IPsec",
+  L2TP: "L2TP/IPsec",
+  PPTP: "PPTP",
+  SSTP: "SSTP",
+  AnyConnect: "Cisco AnyConnect",
+  GlobalProtect: "GlobalProtect",
+  Fortinet: "Fortinet SSL VPN",
+};
+
+/**
+ * What a new server can speak. A desktop's controller can gain a protocol, so
+ * there all can be saved; a phone's never does, and only its own are offered.
+ */
+export const offeredProtocols = (
+  phone: boolean,
+  supported: Protocol[],
+): RemoteProtocol[] =>
+  (Object.keys(REMOTE_PROTOCOLS) as RemoteProtocol[]).filter(
+    (protocol) => !phone || supported.includes(protocol),
+  );
+
+export const emptyDraft = (
+  protocol: RemoteProtocol = "IKEv2",
+): RemoteAccessDraft => ({
+  protocol,
   server: "",
   port: "443",
   auth: "eapMschapv2",
@@ -206,6 +232,7 @@ export function RemoteAccessForm({
   error,
   onBack,
   onContinue,
+  protocols,
   unavailable,
   dtls,
 }: {
@@ -213,12 +240,14 @@ export function RemoteAccessForm({
   error: string;
   onBack: () => void;
   onContinue: (document: string, name: string) => void;
+  /** From `offeredProtocols`, at least one. */
+  protocols: RemoteProtocol[];
   /** Protocols the controller cannot run; such a profile can still be saved. */
   unavailable?: UnavailableProtocol[];
   /** Whether this system can use DTLS. */
   dtls: boolean;
 }) {
-  const [draft, setDraft] = useState(emptyDraft);
+  const [draft, setDraft] = useState(() => emptyDraft(protocols[0]));
   const [localError, setLocalError] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const set = (next: Partial<RemoteAccessDraft>) =>
@@ -271,19 +300,11 @@ export function RemoteAccessForm({
                 changeProtocol(event.target.value as RemoteProtocol)
               }
             >
-              <NativeSelectOption value="IKEv2">IKEv2/IPsec</NativeSelectOption>
-              <NativeSelectOption value="L2TP">L2TP/IPsec</NativeSelectOption>
-              <NativeSelectOption value="PPTP">PPTP</NativeSelectOption>
-              <NativeSelectOption value="SSTP">SSTP</NativeSelectOption>
-              <NativeSelectOption value="AnyConnect">
-                Cisco AnyConnect
-              </NativeSelectOption>
-              <NativeSelectOption value="GlobalProtect">
-                GlobalProtect
-              </NativeSelectOption>
-              <NativeSelectOption value="Fortinet">
-                Fortinet SSL VPN
-              </NativeSelectOption>
+              {protocols.map((protocol) => (
+                <NativeSelectOption key={protocol} value={protocol}>
+                  {REMOTE_PROTOCOLS[protocol]}
+                </NativeSelectOption>
+              ))}
             </NativeSelect>
           )}
         </FormField>
