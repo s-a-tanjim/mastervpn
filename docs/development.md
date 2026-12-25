@@ -90,7 +90,7 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Fuzz replay | `fuzz/corpus`, `fuzz/regressions` | `cargo test -p mastervpn-fuzz-targets --locked` (part of the workspace tests) |
 | Frontend unit | `apps/desktop/src/*.test.ts(x)` | `npm test` |
 | Browser | `tests/ui` | `npm run test:e2e` |
-| Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py` | `python3 <file>` |
+| Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py`, `scripts/android/test_*.py` | `python3 <file>` |
 | OpenConnect helper | [`helpers/openconnect/tests`](../helpers/openconnect/README.md) | `make -C helpers/openconnect check`; `check-library` needs the built library and Python's `cryptography` |
 | Android Kotlin | `crates/mobile-plugin/android/src/test` | [Android](android.md#build) |
 | iOS Swift | `native/ios/SharedTests` | `swift test --package-path native/ios`, on a Mac |
@@ -221,6 +221,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | `arm fast` (Fast Startup) |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | `pipe-rdp`, which needs Remote Desktop |
+| [`smoke.py`](../scripts/android/smoke.py) ([Android](android.md#smoke-test)) | All |
 
 **Independent servers.** On a Linux client VM, with `qemu-system-x86 freeradius openssh-client e2fsprogs wireguard-tools` installed and `freeradius` stopped:
 

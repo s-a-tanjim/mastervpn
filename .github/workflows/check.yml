@@ -238,7 +238,12 @@ jobs:
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" python3 scripts/linux/build_controller_package.py target/release/mastervpn-service target/packages/mastervpn-controller-dev.deb
       - name: Test browser preview and desktop UI contracts
         if: runner.os == 'Linux'
-        run: npm run test:e2e
+        # The Android smoke test's own tests need the browser, the built window and
+        # the example smoke_peer, which the steps above leave.
+        run: |
+          npm run test:e2e
+          python3 scripts/android/test_smoke.py
+          python3 scripts/android/test_webview.py
       - name: Audit production JavaScript dependencies
         run: npm audit --omit=dev --audit-level=high
       # Accepted advisories: .cargo/audit.toml. The Rust cache keeps the program.
