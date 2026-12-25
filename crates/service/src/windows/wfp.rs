@@ -59,7 +59,8 @@
 //!
 //! Lockdown ("Block traffic without VPN") is a second, standing guard with
 //! its own provider and sublayer ([`standing`]). It lets everything through
-//! while a session's guard is armed, which then decides alone.
+//! while a session's guard is armed, which then decides alone, and only as long
+//! as the service's process runs.
 //!
 //! The other VPNs ([`Others`]) are those found when the session connected. A
 //! program is its full path, which only administrators can write to: a copy

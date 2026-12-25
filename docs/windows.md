@@ -90,16 +90,17 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 
 | Weight | Action | Match | Persistent |
 | --- | --- | --- | --- |
-| 15 | permit | everything, while a session's guard is armed or a pause runs | no |
+| 15 | permit | everything, while a session's guard is armed or a pause runs | no, ends with the service's process |
 | 14 | permit | loopback | yes |
 | 13 | permit | UDP 53 to this computer's DNS servers, `mastervpn-service.exe` running as LocalSystem only | yes |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 133–137 | yes |
 | 10 | permit | attached private subnets, when local networks are allowed | yes |
 | 0 | block | everything, and in the IP forward layers everything this computer forwards | yes |
 
-- **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that. The pass at 15 is gone after a reboot.
-- **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.
-- **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all standing filters in one transaction if they or the setting changed, or a filter is missing.
+- **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that.
+- **The pass at 15** is added through a dynamic engine session that the service keeps open as long as the pass is to stand, and is taken away by closing it. Windows does the same when the service's process ends, so until the service runs again everything is blocked, what a split session sends directly too, and a pause is over. A pass left by an earlier build, which outlives its process, goes in the first transaction at the start.
+- **Sessions:** each engine arms its guard and reads it back, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A session found at the service's start gets no pass. A pass whose session guard is gone is dropped at the next check.
+- **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all persistent filters in one transaction if they or the setting changed, or a filter is missing.
 - **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping MasterVPN's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
 - **On or off** is the value `Lockdown` of the [service's record](#lifetime-and-recovery); `lockdown.json` only says whether local networks stay reachable. A file without the value turns nothing on. The value without the file (deleted, or moved aside as not the service's own) blocks everything, local networks too; Status then reports `settingLost`, until an administrator or the user at the screen turns lockdown off or on anew, or `windows-restore-networking` runs.
 - **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.

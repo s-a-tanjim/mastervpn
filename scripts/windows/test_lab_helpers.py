@@ -217,6 +217,16 @@ class Filters(unittest.TestCase):
             (permit, page), (permit, "3405803796"), ("FWP_ACTION_BLOCK", page), (permit, page + "1"), (permit, "1" + page), (permit, "203.0.113.2"))]
         self.assertEqual(wfp.permits(wfp.parse(wfp_state(*filters)), page), 2)
 
+    def test_lockdowns_pass_is_told_from_its_other_filters(self):
+        inbound = "FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4"
+        listed = [wfp_filter(wfp.LOCKDOWN_PASS, wfp.LOCKDOWN, action="FWP_ACTION_PERMIT"),
+                  wfp_filter(wfp.LOCKDOWN_PASS, layer=inbound, action="FWP_ACTION_PERMIT"),
+                  wfp_filter("MasterVPN permit loopback", wfp.LOCKDOWN, inbound, "FWP_ACTION_PERMIT")]
+        self.assertEqual(wfp.lockdown_passes(wfp.parse(wfp_state(*listed))), {"FWPM_LAYER_ALE_AUTH_CONNECT_V4"})
+        self.assertEqual(wfp.lockdown_passes(wfp.parse(wfp_state(*listed[1:]))), set())
+        source = (HERE.parents[1] / "crates/service/src/windows/wfp/standing.rs").read_text()
+        self.assertIn(f'"{wfp.LOCKDOWN_PASS}"', source)
+
     def test_the_list_is_the_whole_one(self):
         asked = []
 
