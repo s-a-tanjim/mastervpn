@@ -18,8 +18,8 @@ itself, so a ping is a real round trip through the helper. Addresses are in
 Cases: connect with everything selected, the helper's process and user, the
 guard's rules for that user, a blocked leak, a restart of the server, a clean
 disconnect; with one network selected, what that user reaches; SIGKILL of the
-daemon with a running and with a stopped helper; a wrong password; and
-compression that the server forces.
+daemon with a running and with a stopped helper, and with a process of that
+user that outlives it; a wrong password; and compression that the server forces.
 
 The guard passes all of lo0, so this server is in reach of every program here.
 That another user's program does not reach a real server's port shows only in
@@ -56,9 +56,9 @@ PROFILE_ID = str(uuid.uuid4())
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-openconnect-smoke-"))
 INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-openconnect-smoke-{uuid.uuid4().hex[:8]}"
 SERVICE = INSTALL / "mastervpn-service"
-# Ends with 0 if a TCP connection is made, or a UDP datagram goes out: what pf
-# drops on its way out fails in the program that sent it. Perl comes with macOS
-# where every user can run it, unlike the runner's Python.
+# Ends with 0 if a TCP connection is made, or the system takes a UDP datagram,
+# which it also does with one that pf then drops. Perl comes with macOS where
+# every user can run it, unlike the runner's Python.
 PROBE = """use strict; use Socket qw(:all);
 my ($kind, $address, $port) = @ARGV;
 my $family = $address =~ /:/ ? AF_INET6 : AF_INET;
@@ -70,6 +70,8 @@ connect($probe, $to) or exit 1;
 exit 0 if $kind eq 'tcp';
 defined(send($probe, 'probe', 0)) or exit 1;
 """
+# That datagram as pf counts it: the IPv4 header, the UDP header and the text.
+PROBE_DATAGRAM = 20 + 8 + len("probe")
 report = []
 daemon = daemon_pid = peer = None
 aliased = helper_installed = user_created = False
@@ -192,6 +194,19 @@ def user_rules_fault(rules, uid):
         return f"not blocks of all TCP and all UDP: {blocks}"
     others = [line for line in lines[:own[0]] if line.startswith("pass") and not line.startswith("pass quick on lo0 all")]
     return f"passes ahead of the helper's rules: {others}" if others else None
+
+
+def dropped_of_user(listing, uid):
+    """{protocol: (packets, bytes)} that the blocks of the helper's user have dropped, from `pfctl -vsr`."""
+    lines = [" ".join(line.split()) for line in listing.splitlines()]
+    dropped = {}
+    for rule, counters in zip(lines, lines[1:]):
+        block = re.match(rf"block drop out quick proto (tcp|udp) (?:all|from any to any) user (?:= )?(?:{uid}|{HELPER_USER})$", rule)
+        counted = re.search(r"Packets: (\d+) +Bytes: (\d+)", counters)
+        if block and counted:
+            dropped[block[1]] = int(counted[1]), int(counted[2])
+    require(dropped.keys() == {"tcp", "udp"}, f"No counters of the blocks for {HELPER_USER}:\n{listing}")
+    return dropped
 
 
 # The server.
@@ -386,12 +401,21 @@ def server_restart(uid):
 
 
 def sends(user, kind, address, port):
-    """Whether a program of `user`'s, or of ours, gets this out."""
+    """Whether a program of `user`'s, or of ours, connects, or hands its datagram to the system."""
     program = ["/usr/bin/perl", "-e", PROBE, kind, address, str(port)]
     return subprocess.run([*(["sudo", "-n", "-u", user] if user else []), *program], capture_output=True, cwd="/", timeout=30).returncode == 0
 
 
-def confinement(leak_before):
+def newly_dropped(uid, user, kind, address, port):
+    """Whether the attempt succeeded, and the packets and bytes that the block of the helper's user dropped of it."""
+    def now():
+        return dropped_of_user(sudo("pfctl", "-a", ANCHOR, "-vsr"), uid)[kind]
+    before = now()
+    succeeded = sends(user, kind, address, port)
+    return succeeded, tuple(after - earlier for after, earlier in zip(now(), before))
+
+
+def confinement(uid, leak_before):
     """With one network selected, all else is open to other users, and closed to the helper's."""
     with socket.create_server(("::1", 0), family=socket.AF_INET6) as listener:
         require(sends(HELPER_USER, "tcp", "::1", listener.getsockname()[1]),
@@ -400,14 +424,25 @@ def confinement(leak_before):
         note("confinement", f"SKIPPED: {INTERNET_PROBE} is not reachable from this runner")
         return
     for kind, port in (("tcp", 80), ("udp", 9)):
-        require(sends(None, kind, INTERNET_PROBE, port), f"confinement: an ordinary user gets no {kind} to {INTERNET_PROBE} either.")
-        require(not sends(HELPER_USER, kind, INTERNET_PROBE, port), f"confinement: {HELPER_USER} got {kind} out to {INTERNET_PROBE} port {port}.")
-    require(not sends(HELPER_USER, "udp", PEER_TUNNEL, 9), f"confinement: {HELPER_USER} got udp into the tunnel.")
-    note("confinement", f"as {HELPER_USER}: [::1] reached; TCP and UDP outside the selection and UDP into the tunnel dropped, though not for others")
+        succeeded, dropped = newly_dropped(uid, None, kind, INTERNET_PROBE, port)
+        require(succeeded and dropped == (0, 0), f"confinement: an ordinary user gets no {kind} to {INTERNET_PROBE} either: "
+                f"success {succeeded}, (packets, bytes) dropped {dropped}.")
+    connected_out, dropped = newly_dropped(uid, HELPER_USER, "tcp", INTERNET_PROBE, 80)
+    require(not connected_out and dropped[0] > 0, f"confinement: {HELPER_USER} and tcp to {INTERNET_PROBE} port 80: "
+            f"connected {connected_out}, (packets, bytes) dropped {dropped}.")
+    # Only the rule tells what became of a datagram. All of it, and nothing else, must be there.
+    for address in (INTERNET_PROBE, PEER_TUNNEL):
+        _, dropped = newly_dropped(uid, HELPER_USER, "udp", address, 9)
+        require(dropped == (1, PROBE_DATAGRAM), f"confinement: {HELPER_USER} sent one datagram of {PROBE_DATAGRAM} bytes to {address} port 9, "
+                f"and (packets, bytes) dropped are {dropped}.")
+    note("confinement", f"as {HELPER_USER}: [::1] reached; TCP and UDP outside the selection and UDP into the tunnel dropped by its rules, "
+         "which drop nothing of another user's")
 
 
 def after_kill(pid, uid, baseline_state, cycle, stopped):
-    """The daemon is killed. A helper that runs ends by itself; a stopped one, when the next daemon starts."""
+    """The daemon is killed. A helper that runs ends by itself. A stopped one cannot see its channel close, but
+    macOS hangs up a stopped process group whose parent has gone. So another process of the user stands in for a
+    helper that stays, which the next daemon must end."""
     connect(EVERYTHING)
     session = connected(cycle)["session"]["id"]
     helper = the_helper(uid, cycle)
@@ -416,7 +451,10 @@ def after_kill(pid, uid, baseline_state, cycle, stopped):
     stop_daemon(pid, "KILL")
     if stopped:
         time.sleep(3)
-        require(helper in helpers(uid), f"{cycle}: the stopped helper ended by itself, so the next daemon's part is not shown.")
+        helper_stayed = helper in helpers(uid)
+        subprocess.Popen(["sudo", "-n", "-u", HELPER_USER, "/bin/sleep", "300"], cwd="/",
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: any("sleep" in command for command in helpers(uid).values()), f"{cycle}: the stand-in to run", 5, 0.2)
     else:
         wait_for(lambda: not helpers(uid), f"{cycle}: the helper to end after its daemon", 5, 0.2)
     require("block drop out quick all" in anchor_rules(), f"{cycle}: the guard went with the daemon.")
@@ -426,7 +464,11 @@ def after_kill(pid, uid, baseline_state, cycle, stopped):
     require(state["cleanupRequired"] and state["phase"] == "failed" and state.get("failure") == "cleanupIncomplete"
             and state["session"]["id"] == session, f"{cycle}: after the restart: {state}")
     require("block drop out quick all" in anchor_rules(), f"{cycle}: the new daemon dropped the guard before Disconnect.")
-    note(cycle, f"helper {helper} gone {'once the next daemon answered' if stopped else 'without the next daemon'}; the guard held")
+    if stopped:
+        ended = f"helper {helper} {'stayed' if helper_stayed else 'ended by itself'}; once the next daemon answered, no process of {HELPER_USER} was left"
+    else:
+        ended = f"helper {helper} ended without the next daemon"
+    note(cycle, f"{ended}; the guard held")
     disconnect(session, baseline_state, cycle, uid)
     return pid
 
@@ -489,7 +531,7 @@ def main():
     connect([TUNNEL_NETWORK])
     session = connected("one network")["session"]["id"]
     require(pings(), "one network: no answer to three pings through the tunnel.")
-    confinement(leak_before)
+    confinement(uid, leak_before)
     disconnect(session, baseline_state, "one network", uid)
 
     pid = after_kill(pid, uid, baseline_state, "sigkill", stopped=False)

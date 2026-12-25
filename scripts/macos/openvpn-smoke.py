@@ -285,7 +285,23 @@ def start_daemon():
 
 def stop_daemon(pid, sig):
     sudo("kill", f"-{sig}", str(pid), check=False)
-    wait_for(lambda: daemon.poll() is not None, "the daemon to exit", 20)
+    try:
+        wait_for(lambda: daemon.poll() is not None, "the daemon to exit", 20)
+    except RuntimeError:
+        print_processes(pid)
+        raise
+
+
+def print_processes(pid):
+    """Which one is still there and in what state: the daemon, the sudo above it or a child of its;
+    and where the daemon's threads are."""
+    header, *rows = sh("ps", "-axo", "pid,ppid,stat,etime,command").splitlines()
+    shown = [row for row in rows if {str(pid), str(daemon.pid)} & set(row.split()[:2])]
+    print(f"--- daemon {pid} under sudo {daemon.pid} ---\n" + "\n".join([header, *shown]), flush=True)
+    if any(row.split()[0] == str(pid) for row in shown):
+        stacks = WORK / "daemon-stacks.txt"
+        sudo("sample", str(pid), "1", "-file", str(stacks), check=False, timeout=60)
+        print(sudo("cat", str(stacks), check=False)[:12000], flush=True)
 
 
 def install():
@@ -515,6 +531,8 @@ class SignIn:
             held = admitted()
         finally:
             sudo("kill", "-CONT", str(pid))
+            # sudo stops itself when its command stops, and would never report the daemon's end.
+            sudo("kill", "-CONT", str(daemon.pid))
         wait_for(lambda: not admitted(), "the table to empty once the daemon runs again", 10)
         note("sign-in: sigstop", f"held past the deadline: {held or 'nothing'}; emptied once the daemon ran again")
         self.failed("signInTimedOut", 30)

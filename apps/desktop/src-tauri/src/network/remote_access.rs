@@ -380,7 +380,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn a_one_time_code_is_sent_exactly_when_the_profile_needs_one() {
         let app = app();
         tauri::async_runtime::block_on(async {

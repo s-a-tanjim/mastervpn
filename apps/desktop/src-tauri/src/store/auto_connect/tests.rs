@@ -378,12 +378,7 @@ fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
     .unwrap();
     let code = store.save("Code", &code, true).unwrap();
     store.remember_login(&code.id, "user", "pass").unwrap();
-    let blocked = if cfg!(target_os = "linux") {
-        AutoConnectBlock::SignInNeeded
-    } else {
-        AutoConnectBlock::Unsupported
-    };
-    assert_eq!(block(&store, &code), Some(blocked));
+    assert_eq!(block(&store, &code), Some(AutoConnectBlock::SignInNeeded));
 
     // What the keychain returns is not what was saved.
     let cut = crate::store::secret_text::encode("[Interface]");
