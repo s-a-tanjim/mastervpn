@@ -115,7 +115,7 @@ impl Computer for ThisComputer {
     }
 
     fn hang_up(&self) -> io::Result<()> {
-        remote::hang_up()
+        remote::hang_up(&store::directory()?)
     }
 
     fn inspect_store(&self) -> io::Result<Remains> {
@@ -131,7 +131,7 @@ impl Computer for ThisComputer {
             Trace::Lockdown => record::set(record::Fact::Lockdown, false),
             Trace::LockdownSetting => crate::lockdown::clear(&directory()?),
             Trace::Journal => store::Journal::in_directory(&directory()?).clear(),
-            Trace::Phonebook => ras::delete_phonebook(&ras::phonebook()),
+            Trace::Phonebook => ras::delete_phonebook(&ras::phonebook(&directory()?)),
             Trace::LearnedRoutes => names::remove_owned(&directory()?),
             Trace::SessionFlag => store::set_session_flag(false),
             Trace::Record => record::forget(),

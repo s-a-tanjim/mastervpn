@@ -32,7 +32,9 @@
          which its template reads from HKCU, and which a command line or a
          dialog may set. These directories have private names (lower-case letters
          in them), which Windows Installer takes from neither, nor from the
-         process that shows the dialogs; ProgramFiles64Folder it sets itself.
+         process that shows the dialogs. ProgramFiles64Folder it sets itself, and
+         to a directory of the user's own in an install for one user, which the
+         launch conditions below refuse.
          The service checks the place too (crates/service/src/windows/installation.rs). -->
     <DirectoryRef Id="ProgramFiles64Folder">
       <Directory Id="MasterVPNProgramDir" Name="MasterVPN">
@@ -118,6 +120,26 @@
     </Property>
     <Condition Message="Disconnect MasterVPN before installing or updating it.">
       <![CDATA[Installed OR NOT MASTERVPN_SESSION]]>
+    </Condition>
+
+    <!-- Only for all users of this computer: for one user, Windows Installer
+         would put what runs as LocalSystem below that user's own profile. The
+         package says ALLUSERS=1, but a command line may say otherwise. Compared
+         as text, so only the one value for all users passes: Windows Installer
+         turns a 2 into 1 or nothing when it decides, and an undecided 2 is refused
+         too. The second condition asks for the result, Program Files as HKLM
+         names it, which is where the service looks for itself. Secure, because
+         the elevated sequence does not search again what the dialogs' found.
+         msiexec /x always passes. -->
+    <Property Id="MASTERVPN_PROGRAM_FILES" Secure="yes">
+      <RegistrySearch Id="MasterVPNProgramFilesSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion"
+                      Name="ProgramFilesDir" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="MasterVPN can only be installed for all users of this computer.">
+      <![CDATA[Installed OR ALLUSERS="1"]]>
+    </Condition>
+    <Condition Message="MasterVPN can only be installed for all users of this computer.">
+      <![CDATA[(Installed AND REMOVE="ALL") OR (MASTERVPN_PROGRAM_FILES AND ProgramFiles64Folder ~<< MASTERVPN_PROGRAM_FILES)]]>
     </Condition>
 
     <!-- Uninstall must never strand the machine behind retained filters. Runs

@@ -32,14 +32,18 @@ use super::{
     wfp,
 };
 use crate::{
-    Availability, Controller, SHARED_OWNER, engaged, executor::Executor, hosts_windows,
+    Availability, Controller, SHARED_OWNER, engaged,
+    executor::Executor,
+    hosts_windows::{self, KeptRecord},
     remote_access_windows::openconnect::Unfit,
 };
 use mastervpn_core::{
     connection::ConnectionManager,
     model::{Protocol, UnavailableProtocol, UnavailableReason},
 };
-use std::{convert::Infallible, error::Error, ffi::OsString, io, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible, error::Error, ffi::OsString, io, path::Path, sync::Arc, time::Duration,
+};
 use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
@@ -86,36 +90,28 @@ const UNPIN_PAUSE: Duration = Duration::from_secs(60);
 /// What an earlier run left.
 enum Left {
     Nothing,
-    /// No session, but perhaps its hosts line. The record is kept until that is
-    /// gone.
-    HostsLine(Option<Record>),
+    /// No session, but perhaps its hosts line.
+    HostsLine(KeptRecord),
     /// The session's manager and the engine that owned it.
     Session(Owner, Box<ConnectionManager>),
 }
 
 /// Applies the retained-filter policy at start.
-fn recover(journal: &Journal) -> Result<Left, Box<dyn Error>> {
+fn recover(directory: &Path, journal: &Journal) -> Result<Left, Box<dyn Error>> {
     // An IKEv2, L2TP, PPTP or SSTP connection lives in Windows' connection manager
     // and outlives this service, as the filters do.
-    let dialled = remote::dialled();
+    let dialled = remote::dialled(directory);
     let retained = wfp::retained()? || dialled;
     let startup = Startup::decide(retained, journal.read());
     let record = match startup {
         Startup::Idle => {
             // The hosts line goes last, so any error may mean that it stays.
-            let removed = remote::remove_leftovers();
+            let removed = remote::remove_leftovers(directory);
             // Direct routes learned before a crash, when no guard remains.
-            super::names::remove_owned(&store::directory_path())?;
+            super::names::remove_owned(directory)?;
             store::set_session_flag(false)?;
-            if let Err(error) = removed {
-                crate::log_warn!(
-                    "service",
-                    "Removing an earlier IKEv2, L2TP, PPTP or SSTP phonebook or hosts entry failed; the hosts entry is tried again: {error}"
-                );
-                return Ok(Left::HostsLine(journal.read().ok().flatten()));
-            }
-            journal.clear()?;
-            return Ok(Left::Nothing);
+            let kept = KeptRecord::unless_removed(journal, removed)?;
+            return Ok(kept.map_or(Left::Nothing, Left::HostsLine));
         }
         Startup::Recover(record) => record,
         Startup::Orphan => {
@@ -153,20 +149,6 @@ fn recover(journal: &Journal) -> Result<Left, Box<dyn Error>> {
         owner,
         Box::new(record.manager(SHARED_OWNER)?),
     ))
-}
-
-/// Forgets the session of `kept` once its hosts line is gone.
-fn forget_kept(journal: &Journal, kept: &Option<Record>) {
-    crate::log_info!("service", "No earlier session's hosts entry is left.");
-    // A session since then has written its own record.
-    if journal.read().ok().flatten() == *kept
-        && let Err(error) = journal.clear()
-    {
-        crate::log_warn!(
-            "service",
-            "An ended session's record could not be removed: {error}"
-        );
-    }
 }
 
 fn report(
@@ -345,7 +327,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 crate::log_warn!("service", "An earlier OpenConnect helper did not stop: {error}");
             }
             let journal = Journal::in_directory(&directory);
-            let left = recover(&journal)?;
+            let left = recover(&directory, &journal)?;
             // Otherwise the service offers no protocol and loads nothing, but
             // still ends an earlier session and keeps lockdown.
             let trusted = installation::check_service()
@@ -390,7 +372,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             };
             let (handle, executor) = Executor::with_manager(
                 SHARED_OWNER,
-                WindowsTunnel::new(Some(Journal::in_directory(&directory))),
+                WindowsTunnel::new(&directory),
                 wireguard_manager,
             )
             .map_err(|_| "The connection executor could not start.")?;
@@ -398,7 +380,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 Some(libraries) => Some(
                     Executor::with_manager(
                         SHARED_OWNER,
-                        WindowsOpenVpn::new(libraries, Some(Journal::in_directory(&directory))),
+                        WindowsOpenVpn::new(libraries, &directory),
                         openvpn_manager,
                     )
                     .map_err(|_| "The OpenVPN executor could not start.")?,
@@ -407,7 +389,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             };
             let (remote_handle, remote_executor) = Executor::with_manager(
                 SHARED_OWNER,
-                WindowsRemote::new(Some(Journal::in_directory(&directory))),
+                WindowsRemote::new(&directory),
                 remote_manager,
             )
             .map_err(|_| "The IKEv2, L2TP, PPTP and SSTP executor could not start.")?;
@@ -430,7 +412,7 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
                     let engaged = || engaged(&pinning.borrow());
                     hosts_windows::unpin_later(UNPIN_PAUSE, &connect, engaged, ras::unpin_hosts)
                         .await;
-                    forget_kept(&journal, &kept);
+                    kept.forget(&journal);
                 }
                 std::future::pending::<Infallible>().await
             };

@@ -84,13 +84,17 @@ fn open_rule(layer: Layer) -> Rule {
     }
 }
 
+/// Whose sockets may look server names up.
+struct Service {
+    /// The service's WFP application ID.
+    application: Vec<u8>,
+    /// The security descriptor only LocalSystem passes.
+    system: Vec<u8>,
+}
+
 /// The standing guard's filters, each with whether it survives a reboot.
-/// Without the service's `application` ID nobody's lookups pass.
-fn standing_rules(
-    policy: &StandingPolicy,
-    application: Option<&[u8]>,
-    system: &[u8],
-) -> Vec<(Rule, bool)> {
+/// Without the `service` nobody's lookups pass.
+fn standing_rules(policy: &StandingPolicy, service: Option<&Service>) -> Vec<(Rule, bool)> {
     let mut rules = Vec::new();
     if policy.open {
         let layers = LAYERS.into_iter().chain(FORWARD_LAYERS);
@@ -104,15 +108,15 @@ fn standing_rules(
             .filter(|address| address.is_ipv6() == layer.v6)
             .map(|address| Condition::RemoteNetwork(IpNet::from(*address)))
             .collect();
-        if let Some(application) = application
+        if let Some(service) = service
             && !resolvers.is_empty()
         {
             let mut conditions = resolvers;
             conditions.extend([
                 Condition::RemotePort(53),
                 Condition::Protocol(IPPROTO_UDP as u8),
-                Condition::Application(application.to_vec()),
-                Condition::User(system.to_vec()),
+                Condition::Application(service.application.clone()),
+                Condition::User(service.system.clone()),
             ]);
             kept.push(Rule {
                 name: "MasterVPN lockdown: permit the service's server-name lookups",
@@ -179,11 +183,8 @@ fn security_descriptor(sddl: &str) -> io::Result<Vec<u8>> {
 /// The standing guard, kept by the lockdown state.
 pub struct StandingGuard {
     engine: Engine,
-    /// The service's WFP application ID, once it could be read: only its
-    /// sockets, running as LocalSystem, may look server names up.
-    application: Option<Vec<u8>>,
-    /// The security descriptor only LocalSystem passes.
-    system: Vec<u8>,
+    /// Once it could be read.
+    service: Option<Service>,
     /// What the last install put in place, and its filters' IDs, sorted.
     installed: Option<(StandingPolicy, Vec<u64>)>,
 }
@@ -193,36 +194,37 @@ impl StandingGuard {
         Ok(Self {
             // Not dynamic: the filters must outlive this handle.
             engine: Engine::open(Persistence::UntilReboot)?,
-            application: None,
-            system: local_system()?,
+            service: None,
             installed: None,
         })
     }
 
-    /// [`put`](Self::put) of the whole `policy`. `application` reads the
-    /// service's WFP application ID, which can fail or take long. So the first
-    /// time the guard is there before, without the permit that needs the ID,
-    /// and stays so if there is none: nothing an earlier run left outlasts it.
+    /// [`put`](Self::put) of the whole `policy`, in the order of [`blocked_first`].
+    /// `application` reads the service's WFP application ID. What an earlier run
+    /// left stays only while the filtering engine itself refuses the change.
     pub fn install(
         &mut self,
         policy: &StandingPolicy,
         application: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
-        let mut replaced = false;
-        if self.application.is_none() {
-            replaced = self.put(&StandingPolicy {
-                resolvers: Vec::new(),
-                ..policy.clone()
-            })?;
-            self.application = Some(application()?);
-        }
-        Ok(self.put(policy)? || replaced)
+        let mut service = self.service.take();
+        let read = || {
+            Ok(Service {
+                application: application()?,
+                system: local_system()?,
+            })
+        };
+        let result = blocked_first(policy, &mut service, read, |policy, service| {
+            self.put(policy, service)
+        });
+        self.service = service;
+        result
     }
 
     /// Puts `policy` in place, replacing every standing filter in one
     /// transaction, unless exactly the filters of the last install for the
     /// same policy are there. Returns whether it replaced them.
-    fn put(&mut self, policy: &StandingPolicy) -> io::Result<bool> {
+    fn put(&mut self, policy: &StandingPolicy, service: Option<&Service>) -> io::Result<bool> {
         let mut present = self.engine.owned_by(&LOCKDOWN, |_| true)?;
         present.sort_unstable();
         if self
@@ -234,7 +236,7 @@ impl StandingGuard {
         }
         // Whatever fails below, the last install no longer describes the filters.
         self.installed = None;
-        let rules = standing_rules(policy, self.application.as_deref(), &self.system);
+        let rules = standing_rules(policy, service);
         let mut ids = self.engine.transaction(|engine| {
             engine.ensure_provider_and_sublayer(&LOCKDOWN)?;
             for id in engine.owned_by(&LOCKDOWN, |_| true)? {
@@ -255,6 +257,27 @@ impl StandingGuard {
         self.installed = None;
         remove_all(&self.engine, &LOCKDOWN)
     }
+}
+
+/// `put`s the whole `policy`. Naming the `service` with `read` can fail or take
+/// long, so the first time the guard is there before, without the permit that
+/// needs it, and stays so if that fails. Returns whether anything was replaced.
+fn blocked_first(
+    policy: &StandingPolicy,
+    service: &mut Option<Service>,
+    read: impl FnOnce() -> io::Result<Service>,
+    mut put: impl FnMut(&StandingPolicy, Option<&Service>) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut replaced = false;
+    if service.is_none() {
+        let without_lookups = StandingPolicy {
+            resolvers: Vec::new(),
+            ..policy.clone()
+        };
+        replaced = put(&without_lookups, None)?;
+        *service = Some(read()?);
+    }
+    Ok(put(policy, service.as_ref())? || replaced)
 }
 
 /// How many filters of the standing guard there are.
@@ -281,9 +304,48 @@ mod tests {
         }
     }
 
+    fn service() -> Service {
+        Service {
+            application: vec![1, 2],
+            system: vec![3, 4],
+        }
+    }
+
+    #[test]
+    fn traffic_is_blocked_before_the_service_is_named_and_if_it_cannot_be() {
+        use std::cell::RefCell;
+        let steps = RefCell::new(Vec::new());
+        let put = |policy: &StandingPolicy, service: Option<&Service>| {
+            let lookups = !policy.resolvers.is_empty();
+            steps.borrow_mut().push(("put", lookups, service.is_some()));
+            Ok(lookups)
+        };
+        let read = |named: bool| {
+            steps.borrow_mut().push(("read", false, false));
+            named
+                .then(service)
+                .ok_or_else(|| io::Error::other("no name"))
+        };
+        let mut known = None;
+        let blocked = [("put", false, false), ("read", false, false)];
+
+        blocked_first(&policy(false), &mut known, || read(false), put).unwrap_err();
+        assert_eq!(steps.take(), blocked);
+        assert!(known.is_none());
+        assert!(blocked_first(&policy(false), &mut known, || read(true), put).unwrap());
+        assert_eq!(steps.borrow()[..2], blocked);
+        assert_eq!(steps.take()[2..], [("put", true, true)]);
+        assert!(blocked_first(&policy(false), &mut known, || read(false), put).unwrap());
+        assert_eq!(steps.take(), [("put", true, true)]);
+
+        let refuse = |_: &StandingPolicy, _: Option<&Service>| Err(io::Error::other("refused"));
+        blocked_first(&policy(false), &mut None, || read(true), refuse).unwrap_err();
+        assert!(steps.take().is_empty());
+    }
+
     #[test]
     fn only_the_session_and_pause_permit_is_forgotten_at_a_reboot() {
-        let rules = standing_rules(&policy(true), Some(&[1]), &[2]);
+        let rules = standing_rules(&policy(true), Some(&service()));
         let open: Vec<_> = rules.iter().filter(|(rule, _)| rule.weight == 15).collect();
         assert_eq!(open.len(), LAYERS.len() + FORWARD_LAYERS.len());
         assert!(open.iter().all(|(rule, persistent)| !persistent
@@ -296,7 +358,7 @@ mod tests {
                 .all(|(_, persistent)| *persistent)
         );
         assert!(
-            standing_rules(&policy(false), Some(&[1]), &[2])
+            standing_rules(&policy(false), Some(&service()))
                 .iter()
                 .all(|(rule, _)| rule.weight != 15)
         );
@@ -304,7 +366,7 @@ mod tests {
 
     #[test]
     fn every_layer_ends_in_a_block_of_everything() {
-        let rules = standing_rules(&policy(false), Some(&[1]), &[2]);
+        let rules = standing_rules(&policy(false), Some(&service()));
         for layer in LAYERS.into_iter().chain(FORWARD_LAYERS) {
             let lowest = rules
                 .iter()
@@ -319,7 +381,7 @@ mod tests {
 
     #[test]
     fn lookups_pass_only_from_the_service_as_local_system_to_its_dns_servers() {
-        let rules = standing_rules(&policy(false), Some(&[1, 2]), &[3, 4]);
+        let rules = standing_rules(&policy(false), Some(&service()));
         let lookups: Vec<_> = rules.iter().filter(|(rule, _)| rule.weight == 13).collect();
         // The IPv4 server: both IPv4 layers.
         assert_eq!(lookups.len(), 2);
@@ -331,8 +393,8 @@ mod tests {
                     Condition::RemoteNetwork("192.0.2.53/32".parse().unwrap()),
                     Condition::RemotePort(53),
                     Condition::Protocol(IPPROTO_UDP as u8),
-                    Condition::Application(vec![1, 2]),
-                    Condition::User(vec![3, 4]),
+                    Condition::Application(service().application),
+                    Condition::User(service().system),
                 ]
             );
         }
@@ -341,7 +403,7 @@ mod tests {
             ..policy(false)
         };
         assert!(
-            standing_rules(&without, Some(&[1]), &[2])
+            standing_rules(&without, Some(&service()))
                 .iter()
                 .all(|(rule, _)| rule.weight != 13)
         );
@@ -349,13 +411,13 @@ mod tests {
 
     #[test]
     fn without_the_services_id_only_its_lookups_are_missing() {
-        let names = |application| -> Vec<_> {
-            standing_rules(&policy(false), application, &[2])
+        let names = |service: Option<&Service>| -> Vec<_> {
+            standing_rules(&policy(false), service)
                 .into_iter()
                 .map(|(rule, _)| (rule.name, rule.weight, rule.action))
                 .collect()
         };
-        let mut known = names(Some(&[1][..]));
+        let mut known = names(Some(&service()));
         known.retain(|(_, weight, _)| *weight != 13);
         assert_eq!(names(None), known);
     }
@@ -363,7 +425,7 @@ mod tests {
     #[test]
     fn forwarded_traffic_passes_only_while_the_standing_guard_is_open() {
         for open in [false, true] {
-            let rules = standing_rules(&policy(open), Some(&[1]), &[2]);
+            let rules = standing_rules(&policy(open), Some(&service()));
             for layer in FORWARD_LAYERS {
                 let permits = rules
                     .iter()
@@ -377,7 +439,7 @@ mod tests {
 
     #[test]
     fn local_networks_pass_only_when_allowed() {
-        let allowed = standing_rules(&policy(false), Some(&[1]), &[2]);
+        let allowed = standing_rules(&policy(false), Some(&service()));
         assert_eq!(
             allowed.iter().filter(|(rule, _)| rule.weight == 10).count(),
             2
@@ -387,7 +449,7 @@ mod tests {
             ..policy(false)
         };
         assert!(
-            standing_rules(&blocked, Some(&[1]), &[2])
+            standing_rules(&blocked, Some(&service()))
                 .iter()
                 .all(|(rule, _)| rule.weight != 10)
         );

@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 SERVICE = "MasterVPN"
 PRODUCT = "MasterVPN"
 REFUSAL = "Disconnect MasterVPN before installing or updating it."
+FOR_ALL_USERS = "MasterVPN can only be installed for all users of this computer."
 NEXT_VERSION = "0.2.99"
 LOGS = Path(r"C:\py\msi-logs")
 RECORD = r"SOFTWARE\MasterVPN Service"
@@ -121,10 +122,52 @@ def msiexec(action, target, label, *properties):
     log = LOGS / f"{label}.log"
     log.unlink(missing_ok=True)
     code, text = smoke.run_status("msiexec", action, str(target), "/qn", "/norestart", "/l*v", str(log), *properties, timeout=900)
-    data = log.read_bytes() if log.exists() else b""
-    body = data.decode("utf-16", errors="replace") if data[:2] == b"\xff\xfe" else data.decode("latin-1")
     print(f"    msiexec {action} {Path(str(target)).name}: exit {code}", flush=True)
-    return code, body + text
+    return code, log_text(log) + text
+
+
+def log_text(log):
+    data = log.read_bytes() if log.exists() else b""
+    return data.decode("utf-16", errors="replace") if data[:2] == b"\xff\xfe" else data.decode("latin-1")
+
+
+def installer_script(msi, action, log, result, properties):
+    """A batch file that runs Windows Installer and then writes its exit code to `result`. `properties` is as typed: only
+    NAME="" clears one."""
+    return (f'@echo off\r\nstart "" /wait msiexec {action} "{msi}" /qn /norestart /l*v "{log}" {properties}\r\n'
+            f'>"{result}" echo %errorlevel%\r\n')
+
+
+def msiexec_as(password, action, msi, label, properties=""):
+    """msiexec, by the lab's administrator with their rights in force and their profile loaded: LocalSystem, as which this
+    script runs, has no per-user installs of its own."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log, result, script = (LOGS / f"{label}{suffix}" for suffix in (".log", ".exit", ".cmd"))
+    for path in (log, result):
+        path.unlink(missing_ok=True)
+    script.write_bytes(installer_script(msi, action, log, result, properties).encode())
+    code, text = smoke.run_status("schtasks", "/create", "/f", "/tn", LAB_ADMINISTRATOR, "/ru", LAB_ADMINISTRATOR, "/rp", password,
+                                  "/rl", "HIGHEST", "/sc", "ONCE", "/st", "00:00", "/tr", str(script))
+    expect(code == 0, f"could not add the administrator's task: {text.strip()[:200]}")
+    try:
+        code, text = smoke.run_status("schtasks", "/run", "/tn", LAB_ADMINISTRATOR)
+        expect(code == 0, f"could not run the administrator's task: {text.strip()[:200]}")
+        deadline = time.time() + 600
+        while not (result.exists() and (said := result.read_text().strip())):
+            expect(time.time() < deadline, f"{label}: Windows Installer did not end")
+            time.sleep(1)
+    finally:
+        smoke.run("schtasks", "/delete", "/f", "/tn", LAB_ADMINISTRATOR)
+    print(f"    msiexec {action} {msi.name} {properties}: exit {said}", flush=True)
+    return int(said), log_text(log)
+
+
+def registered():
+    """The product codes of MasterVPN in Windows Installer's own records, of an install for one user too."""
+    text = smoke.powershell(r"""Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\*\Products\*\InstallProperties' """
+                            r"""-ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DisplayName -eq 'MasterVPN' | """
+                            r"""ForEach-Object { "$($_.PSParentPath)" }""")
+    return text.split()
 
 
 def install(msi, label, *properties):
@@ -378,9 +421,8 @@ def service_right(token, name, right):
 
 
 @contextlib.contextmanager
-def lab_administrator():
-    """The token of a new administrator of this computer, with the administrator's rights in force."""
-    import tokens
+def lab_administrator_account():
+    """A new administrator of this computer; yields the password. A profile that a program of theirs got goes with them."""
     password = f"Lab-{uuid.uuid4().hex[:6]}Aa1"
     smoke.run("net", "user", LAB_ADMINISTRATOR, "/delete")
     code, text = smoke.run_status("net", "user", LAB_ADMINISTRATOR, password, "/add")
@@ -388,10 +430,19 @@ def lab_administrator():
     try:
         text = smoke.powershell(f"Add-LocalGroupMember -SID S-1-5-32-544 -Member {LAB_ADMINISTRATOR}")
         expect(not text.strip(), f"could not make {LAB_ADMINISTRATOR} an administrator: {text.strip()[:200]}")
-        with tokens.owned(tokens.log_on(LAB_ADMINISTRATOR, password, tokens.NETWORK)) as token:
-            yield token
+        yield password
     finally:
+        smoke.powershell(f"Get-CimInstance Win32_UserProfile | Where-Object LocalPath -like '*\\{LAB_ADMINISTRATOR}*' | Remove-CimInstance")
         smoke.run("net", "user", LAB_ADMINISTRATOR, "/delete")
+
+
+@contextlib.contextmanager
+def lab_administrator():
+    """The token of a new administrator of this computer, with the administrator's rights in force."""
+    import tokens
+    with lab_administrator_account() as password, \
+            tokens.owned(tokens.log_on(LAB_ADMINISTRATOR, password, tokens.NETWORK)) as token:
+        yield token
 
 
 def check_openconnect():
@@ -543,6 +594,21 @@ def main():
                 return removed()
         return step
 
+    def refused_for_one_user(label, properties):
+        """An administrator asks for an install for themselves alone, which would put the service into their own directory."""
+        def step():
+            with lab_administrator_account() as password:
+                code, log = msiexec_as(password, "/i", new, label, properties)
+                if code in (0, 3010):
+                    place = (service() or {}).get("path")
+                    msiexec_as(password, "/x", new, f"{label}-undo")
+                    raise Failure(f"installed with {properties}, the service as {place}")
+                expect(FOR_ALL_USERS in log, f"refused for another reason ({code}): {tail(log)}")
+                expect(not registered(), f"registered: {registered()}")
+                expect(not files_in(PROGRAMS), f"installed: {files_in(PROGRAMS)}")
+                return removed()
+        return step
+
     def upgrade_from_elsewhere():
         """An earlier release in a user's directory: the upgrade ends in Program Files and empties that directory."""
         with steered_directory():
@@ -643,7 +709,10 @@ def main():
         check_place()
 
     steps = [("clean-start", clean_start), ("steered-by-registry", steered("registry")),
-             ("steered-by-command-line", steered("command-line")), ("upgrade-from-elsewhere", upgrade_from_elsewhere),
+             ("steered-by-command-line", steered("command-line")),
+             ("refused-per-user", refused_for_one_user("refused-per-user", "ALLUSERS=2 MSIINSTALLPERUSER=1")),
+             ("refused-without-all-users", refused_for_one_user("refused-without-all-users", 'ALLUSERS=""')),
+             ("upgrade-from-elsewhere", upgrade_from_elsewhere),
              ("install", fresh_install), ("upgrade", upgrade_idle), ("unsafe-directory", unsafe_directory),
              ("refused-while-connected", refused_while_connected), ("upgrade-after-disconnect", upgrade_after_disconnect),
              ("uninstall-connected-wireguard", uninstall_while_connected("wireguard")),

@@ -98,6 +98,7 @@ use crate::{
     sign_in_windows::{self, Pass},
 };
 use ipnet::IpNet;
+use mastervpn_core::connection::model::FailureCode;
 use std::{
     collections::BTreeSet,
     io, mem,
@@ -1743,6 +1744,24 @@ pub fn left() -> io::Result<usize> {
     Ok(engine.owned()?.len() + standing::count(&engine)?)
 }
 
+/// Whether an attempt may connect, the first or a retry, once what an earlier one
+/// left of its interface has `ended`. That can take long, so only then it asks
+/// whether the guard is whole: nothing connects outside it.
+pub fn begin_attempt(
+    ended: io::Result<()>,
+    guarded: impl FnOnce() -> bool,
+) -> Result<(), FailureCode> {
+    ended.map_err(|error| {
+        crate::log_error!("engine", "Removing the previous attempt failed: {error}");
+        FailureCode::CleanupIncomplete
+    })?;
+    if guarded() {
+        Ok(())
+    } else {
+        Err(FailureCode::ProtectionLost)
+    }
+}
+
 /// The guard as armed; without a guard object (a restarted service), that
 /// filters remain.
 pub fn intact(guard: Option<&Guard>) -> bool {
@@ -1784,6 +1803,19 @@ mod tests {
             local: Vec::new(),
             others: Others::default(),
         }
+    }
+
+    #[test]
+    fn an_attempt_begins_only_behind_a_whole_guard_and_after_the_last_one_ended() {
+        assert_eq!(begin_attempt(Ok(()), || true), Ok(()));
+        assert_eq!(
+            begin_attempt(Ok(()), || false),
+            Err(FailureCode::ProtectionLost)
+        );
+        assert_eq!(
+            begin_attempt(Err(io::Error::other("held")), || true),
+            Err(FailureCode::CleanupIncomplete)
+        );
     }
 
     #[test]

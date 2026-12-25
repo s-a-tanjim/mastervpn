@@ -83,7 +83,13 @@ use mastervpn_core::{
     },
     policy::PolicyError,
 };
-use std::{net::IpAddr, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
     Win32::{
@@ -215,14 +221,15 @@ pub struct WindowsOpenVpn {
     dns: Option<PublishedDns>,
     target: Option<TransportTarget>,
     libraries: Libraries,
-    journal: Option<Journal>,
+    journal: Journal,
     persistence: Persistence,
     /// Where learned direct routes are recorded.
-    directory: std::path::PathBuf,
+    directory: PathBuf,
 }
 
 impl WindowsOpenVpn {
-    pub fn new(libraries: Libraries, journal: Option<Journal>) -> Self {
+    /// `directory` is the service's data directory.
+    pub fn new(libraries: Libraries, directory: &Path) -> Self {
         Self {
             engine: None,
             pending: None,
@@ -235,10 +242,10 @@ impl WindowsOpenVpn {
             dns: None,
             target: None,
             libraries,
-            journal,
+            journal: Journal::in_directory(directory),
             // As for WireGuard: protection outlives a crash (see wfp.rs).
             persistence: Persistence::UntilReboot,
-            directory: super::store::directory_path(),
+            directory: directory.to_owned(),
         }
     }
 
@@ -270,16 +277,14 @@ impl WindowsOpenVpn {
             return Err(FailureCode::CleanupIncomplete);
         }
         self.target = Some(target);
-        if let Some(journal) = &self.journal {
-            let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            journal
-                .write(&record)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            // Before any filter exists: the installer refuses to replace the
-            // service while it is set.
-            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
-        }
+        let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal
+            .write(&record)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        // Before any filter exists: the installer refuses to replace the
+        // service while it is set.
+        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         // A fresh, unstarted handle for every attempt.
         self.engine = None;
         let response = config.take_response()?;
@@ -901,9 +906,7 @@ impl WindowsOpenVpn {
     }
 
     fn forget_session(&self) -> std::io::Result<()> {
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
+        self.journal.clear()?;
         super::store::set_session_flag(false)
     }
 }

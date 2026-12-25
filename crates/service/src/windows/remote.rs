@@ -73,7 +73,7 @@ use mastervpn_core::{
 use mastervpn_ipc::ControllerFeature;
 use std::{
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -157,7 +157,7 @@ fn socket_owner(protocol: RemoteProtocol) -> std::io::Result<SocketOwner> {
     }
     let application = if protocol == RemoteProtocol::Sstp {
         Some(wfp::application_id(
-            &ras::system_directory().join("svchost.exe"),
+            &ras::system_directory()?.join("svchost.exe"),
         )?)
     } else {
         None
@@ -210,7 +210,7 @@ pub struct WindowsRemote {
     /// The protocol being dialled: RAS error codes are read by it.
     protocol: Option<RemoteProtocol>,
     phonebook: PathBuf,
-    journal: Option<Journal>,
+    journal: Journal,
     persistence: Persistence,
     received: Total,
     sent: Total,
@@ -223,7 +223,8 @@ pub struct WindowsRemote {
 }
 
 impl WindowsRemote {
-    pub fn new(journal: Option<Journal>) -> Self {
+    /// `directory` is the service's data directory.
+    pub fn new(directory: &Path) -> Self {
         Self {
             dial: None,
             link: None,
@@ -236,14 +237,14 @@ impl WindowsRemote {
             server: None,
             target: None,
             protocol: None,
-            phonebook: ras::phonebook(),
-            journal,
+            phonebook: ras::phonebook(directory),
+            journal: Journal::in_directory(directory),
             // As for the other engines: protection outlives a crash.
             persistence: Persistence::UntilReboot,
             received: Total::default(),
             sent: Total::default(),
             domains: None,
-            directory: super::store::directory_path(),
+            directory: directory.to_owned(),
             pin_left: true,
         }
     }
@@ -327,22 +328,20 @@ impl WindowsRemote {
             )
         };
         self.server = Some(server);
-        if let Some(journal) = &self.journal {
-            let record = Record::for_protocol(session, profile, config.protocol().model())
-                .map_err(|_| FailureCode::CleanupIncomplete)?
-                .with_hosts_pin(
-                    target
-                        .as_ref()
-                        .and_then(|target| target.hosts_pin.as_ref())
-                        .map(|(_, name)| name.clone()),
-                );
-            journal
-                .write(&record)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            // Before any filter exists: the installer refuses to replace the
-            // service while it is set.
-            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
-        }
+        let record = Record::for_protocol(session, profile, config.protocol().model())
+            .map_err(|_| FailureCode::CleanupIncomplete)?
+            .with_hosts_pin(
+                target
+                    .as_ref()
+                    .and_then(|target| target.hosts_pin.as_ref())
+                    .map(|(_, name)| name.clone()),
+            );
+        self.journal
+            .write(&record)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        // Before any filter exists: the installer refuses to replace the
+        // service while it is set.
+        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         self.target = target;
         Ok(Event::Prepared)
     }
@@ -410,15 +409,8 @@ impl WindowsRemote {
         cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         // Every attempt dials from a fresh phonebook.
-        interface_end::end(self).await.map_err(|error| {
-            crate::log_error!("engine", "Removing the previous attempt failed: {error}");
-            FailureCode::CleanupIncomplete
-        })?;
-        // After the wait above, and on a retry too: nothing connects outside
-        // a guard that is whole.
-        if !self.guard.as_ref().is_some_and(Guard::verify) {
-            return Err(FailureCode::ProtectionLost);
-        }
+        let ended = interface_end::end(self).await;
+        wfp::begin_attempt(ended, || self.guard.as_ref().is_some_and(Guard::verify))?;
         if config.protocol().is_openconnect() {
             let server = self.server.ok_or(FailureCode::EngineFailed)?;
             self.connection = Some(Connection::start(config, server, cancel).await?);
@@ -893,9 +885,7 @@ impl WindowsRemote {
         self.domains = None;
         self.server = None;
         self.target = None;
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
+        self.journal.clear()?;
         super::store::set_session_flag(false)
     }
 }
@@ -906,7 +896,7 @@ impl interface_end::Engine for WindowsRemote {
             Some(guard) => guard.revoke_tunnel(),
             // Windows' own connection outlived an earlier run. The start took
             // its permit away; this tries again should that have failed.
-            None if dialled() => wfp::revoke_left(),
+            None if dialled(&self.directory) => wfp::revoke_left(),
             None => Ok(()),
         }
     }
@@ -1082,23 +1072,23 @@ async fn off_thread(
 
 /// Whether a connection from the service's phonebook is up, as after a
 /// crash: the service then recovers it as it does retained filters.
-pub fn dialled() -> bool {
-    ras::owned_connections(&ras::phonebook()).is_ok_and(|found| !found.is_empty())
+pub fn dialled(directory: &Path) -> bool {
+    ras::owned_connections(&ras::phonebook(directory)).is_ok_and(|found| !found.is_empty())
 }
 
 /// Hangs up the service's connections and removes the phonebook, its key
 /// and the hosts pin. For startup without a session; blocks for at most a few
 /// seconds.
-pub fn remove_leftovers() -> std::io::Result<()> {
-    hang_up()?;
-    ras::delete_phonebook(&ras::phonebook())?;
+pub fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
+    hang_up(directory)?;
+    ras::delete_phonebook(&ras::phonebook(directory))?;
     ras::unpin_hosts()
 }
 
 /// Hangs up the service's connections, found by the phonebook's path, without
 /// reading it.
-pub fn hang_up() -> std::io::Result<()> {
-    let handles = ras::owned_connections(&ras::phonebook()).unwrap_or_default();
+pub fn hang_up(directory: &Path) -> std::io::Result<()> {
+    let handles = ras::owned_connections(&ras::phonebook(directory)).unwrap_or_default();
     for handle in &handles {
         ras::hang_up(*handle);
     }

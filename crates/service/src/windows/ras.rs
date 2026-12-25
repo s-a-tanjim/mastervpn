@@ -151,12 +151,9 @@ fn read(field: &[u16]) -> String {
     String::from_utf16_lossy(&field[..end])
 }
 
-/// `%ProgramData%\MasterVPN\ras\session.pbk`, inside the service's protected
-/// directory.
-pub fn phonebook() -> PathBuf {
-    super::store::directory_path()
-        .join("ras")
-        .join("session.pbk")
+/// The phonebook in the service's protected data directory.
+pub fn phonebook(directory: &Path) -> PathBuf {
+    directory.join("ras").join("session.pbk")
 }
 
 /// The VPN devices RAS offers, as (type, name).
@@ -699,15 +696,13 @@ impl PublishedDns {
 }
 
 /// Windows' `System32`, as the system names it, never as the environment does.
-pub(super) fn system_directory() -> PathBuf {
-    super::system_folders::windows()
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
-        .join("System32")
+pub(super) fn system_directory() -> io::Result<PathBuf> {
+    Ok(super::system_folders::windows()?.join("System32"))
 }
 
 /// The hosts file in [`system_directory`].
-fn hosts_path() -> PathBuf {
-    system_directory().join(r"drivers\etc\hosts")
+pub(super) fn hosts_path() -> io::Result<PathBuf> {
+    Ok(system_directory()?.join(r"drivers\etc\hosts"))
 }
 
 /// The longest a change of the hosts file may take.
@@ -757,7 +752,7 @@ fn change_hosts(work: impl FnOnce(&Hosts) -> io::Result<()> + Send + 'static) ->
         super::store::interrupt,
         move |until| {
             work(&Hosts {
-                path: hosts_path(),
+                path: hosts_path()?,
                 until,
             })
         },
@@ -775,7 +770,7 @@ pub fn unpin_hosts() -> io::Result<()> {
     change_hosts(hosts_windows::unpin)
 }
 
-/// The hosts file for a lookup of the service's own.
-pub(super) fn read_hosts(limit: u64) -> io::Result<Vec<u8>> {
-    public_files::read(&hosts_path(), limit, Instant::now() + HOSTS_LIMIT)
+/// The hosts file at `path`, for a lookup of the service's own.
+pub(super) fn read_hosts(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    public_files::read(path, limit, Instant::now() + HOSTS_LIMIT)
 }

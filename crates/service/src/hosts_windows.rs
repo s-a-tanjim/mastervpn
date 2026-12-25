@@ -9,7 +9,11 @@
 //!
 //! Compiled on every platform so its tests run on Linux.
 #![cfg_attr(not(windows), allow(dead_code))]
-use crate::{bounded::within, remote_access_windows as plan};
+use crate::{
+    bounded::within,
+    remote_access_windows as plan,
+    session_journal::{Journal, Record},
+};
 use std::{
     io,
     net::IpAddr,
@@ -84,6 +88,45 @@ pub(crate) async fn unpin_later(
         let _connect = connect.lock().await;
         if !engaged() && matches!(tokio::task::spawn_blocking(unpin).await, Ok(Ok(()))) {
             return;
+        }
+    }
+}
+
+/// The record of an ended session whose hosts line may still be there, kept
+/// until that is gone. `None` inside if there is no readable one.
+#[derive(Debug)]
+pub(crate) struct KeptRecord(Option<Record>);
+
+impl KeptRecord {
+    /// After the cleanup at a start without a session, whose last step is the
+    /// hosts line, so any error of it may mean that the line stays. Otherwise
+    /// the record goes.
+    pub(crate) fn unless_removed(
+        journal: &Journal,
+        removed: io::Result<()>,
+    ) -> io::Result<Option<Self>> {
+        if let Err(error) = removed {
+            crate::log_warn!(
+                "service",
+                "Removing an earlier IKEv2, L2TP, PPTP or SSTP phonebook or hosts entry failed; the hosts entry is tried again: {error}"
+            );
+            return Ok(Some(Self(journal.read().ok().flatten())));
+        }
+        journal.clear()?;
+        Ok(None)
+    }
+
+    /// Once the line is gone. A session since then has written its own record,
+    /// which stays.
+    pub(crate) fn forget(self, journal: &Journal) {
+        crate::log_info!("service", "No earlier session's hosts entry is left.");
+        if journal.read().ok().flatten() == self.0
+            && let Err(error) = journal.clear()
+        {
+            crate::log_warn!(
+                "service",
+                "An ended session's record could not be removed: {error}"
+            );
         }
     }
 }
@@ -279,6 +322,36 @@ mod tests {
         assert!(TRIES.load(SeqCst) > 1);
         HELD.store(false, SeqCst);
         assert!(ends_within(3).await);
+    }
+
+    #[test]
+    fn a_record_is_kept_while_its_line_may_stay_and_a_later_sessions_always() {
+        let directory =
+            std::env::temp_dir().join(format!("mastervpn-hosts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let journal = Journal::in_directory(&directory);
+        let kept = |removed| KeptRecord::unless_removed(&journal, removed).unwrap();
+        let held = || Err(io::ErrorKind::WouldBlock.into());
+        let ended = Record::orphan().unwrap();
+
+        journal.write(&ended).unwrap();
+        let record = kept(held()).unwrap();
+        assert_eq!(journal.read().unwrap().as_ref(), Some(&ended));
+        record.forget(&journal);
+        assert_eq!(journal.read().unwrap(), None);
+
+        journal.write(&ended).unwrap();
+        let record = kept(held()).unwrap();
+        let later = Record::orphan().unwrap();
+        journal.write(&later).unwrap();
+        record.forget(&journal);
+        assert_eq!(journal.read().unwrap(), Some(later));
+
+        // The line is tried again without a record too.
+        assert!(kept(Ok(())).is_none());
+        assert_eq!(journal.read().unwrap(), None);
+        assert!(kept(held()).is_some());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

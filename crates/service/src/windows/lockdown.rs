@@ -377,8 +377,14 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     }
     // A name the hosts file gives is answered there alone, as the system
     // resolver would; a stale pin of our own is never an answer.
+    let hosts = super::ras::hosts_path().inspect_err(|error| {
+        crate::log_error!(
+            "lockdown",
+            "The hosts file was not found ({error}); the lookup ends."
+        );
+    })?;
     let mut addresses = crate::bootstrap::hosts_file_addresses(
-        || super::ras::read_hosts(crate::bootstrap::MAX_FILE_BYTES + 1),
+        move || super::ras::read_hosts(&hosts, crate::bootstrap::MAX_FILE_BYTES + 1),
         host,
         Some(crate::remote_access_windows::HOSTS_MARKER),
     )

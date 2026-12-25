@@ -53,7 +53,7 @@ use mastervpn_core::connection::{
 };
 use std::{
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -146,7 +146,7 @@ pub struct WindowsTunnel {
     guard: Option<Guard>,
     /// The DNS servers set on the tunnel's interface, until they are gone.
     dns: Option<PublishedDns>,
-    journal: Option<Journal>,
+    journal: Journal,
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
@@ -161,8 +161,8 @@ pub struct WindowsTunnel {
 }
 
 impl WindowsTunnel {
-    /// `journal` is absent only in tests that have no data directory.
-    pub fn new(journal: Option<Journal>) -> Self {
+    /// `directory` is the service's data directory.
+    pub fn new(directory: &Path) -> Self {
         Self {
             // Mirrors the Linux guard surviving a controller crash. See wfp.rs.
             persistence: Persistence::UntilReboot,
@@ -171,13 +171,13 @@ impl WindowsTunnel {
             routes: Vec::new(),
             guard: None,
             dns: None,
-            journal,
+            journal: Journal::in_directory(directory),
             handshake: None,
             liveness: Liveness::default(),
             latency: None,
             forwarder: None,
             priming: None,
-            directory: super::store::directory_path(),
+            directory: directory.to_owned(),
         }
     }
 
@@ -201,19 +201,18 @@ impl WindowsTunnel {
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
-        if let Some(journal) = &self.journal {
-            let record =
-                Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
-            journal
-                .write(&record)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            // Before any filter exists: the installer refuses to replace the
-            // service while it is set.
-            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
-        }
+        let record = Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal
+            .write(&record)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        // Before any filter exists: the installer refuses to replace the
+        // service while it is set.
+        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         if self.library.is_none() {
-            let library =
-                Library::load_beside_executable().map_err(|_| FailureCode::EngineFailed)?;
+            let library = Library::load_beside_executable().map_err(|error| {
+                crate::log_error!("engine", "WireGuardNT could not be loaded: {error}");
+                FailureCode::EngineFailed
+            })?;
             self.library = Some(library);
         }
         let _ = config;
@@ -260,13 +259,8 @@ impl WindowsTunnel {
         }
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
-        interface_end::end(self)
-            .await
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
-        // On a retry too, no adapter exists outside a guard that is whole.
-        if !self.guard.as_ref().is_some_and(Guard::verify) {
-            return Err(FailureCode::ProtectionLost);
-        }
+        let ended = interface_end::end(self).await;
+        wfp::begin_attempt(ended, || self.guard.as_ref().is_some_and(Guard::verify))?;
         self.liveness = Liveness::default();
         self.handshake = None;
         let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)
@@ -486,9 +480,7 @@ impl WindowsTunnel {
     /// No filters and no adapter remain: nothing is left to recover or to block
     /// an upgrade.
     fn forget_session(&self) -> std::io::Result<()> {
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
+        self.journal.clear()?;
         super::store::set_session_flag(false)
     }
 }

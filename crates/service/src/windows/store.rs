@@ -98,12 +98,6 @@ pub(super) fn directory() -> io::Result<PathBuf> {
     Ok(system_folders::program_data()?.join("MasterVPN"))
 }
 
-/// The same for a service that runs: [`ensure_directory`] found the directory,
-/// so the usual place stands in for an error that cannot come.
-pub fn directory_path() -> PathBuf {
-    directory().unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\MasterVPN"))
-}
-
 /// Runs `action` with the backup and restore privileges on this thread. Only
 /// an object that keeps the service out needs them, so without them the action
 /// still runs.

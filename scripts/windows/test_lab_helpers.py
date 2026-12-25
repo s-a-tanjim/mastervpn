@@ -356,6 +356,11 @@ class Installer(unittest.TestCase):
         self.assertRegex(installer.offer_fault(status(installer.OFFERED), True), r"with the .* lacks AnyConnect \(no reason given\), Fortinet")
         self.assertRegex(installer.offer_fault(status(everything), False), "without the .* lacks nothing, and offers besides AnyConnect, Fortinet")
 
+    def test_the_administrators_batch_file(self):
+        script = installer.installer_script("new.msi", "/i", "a.log", "a.exit", 'ALLUSERS=""')
+        self.assertEqual(script.split("\r\n"), ["@echo off", 'start "" /wait msiexec /i "new.msi" /qn /norestart /l*v "a.log" ALLUSERS=""',
+                                                '>"a.exit" echo %errorlevel%', ""])
+
     def test_which_rights_only_read(self):
         for rights in ("0x100020", "0x120020", "0x1200a9", "0x120089", "0xa0000000", "FR", "FX", "GR", "GX", "FRFX", "GXGR"):
             with self.subTest(rights=rights):
@@ -400,6 +405,10 @@ class Installer(unittest.TestCase):
                 directory = parents[directory]
         self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]MasterVPN\\"])
         self.assertEqual(sequences, {"InstallUISequence", "InstallExecuteSequence"})
+        conditions = [condition.text.strip() for condition in ElementTree.parse(root / "packaging/windows/service-fragment.wxs").iter(wix + "Condition")
+                      if condition.get("Message") == installer.FOR_ALL_USERS]
+        self.assertEqual(conditions, ['Installed OR ALLUSERS="1"', '(Installed AND REMOVE="ALL") OR (MASTERVPN_PROGRAM_FILES AND '
+                                      'ProgramFiles64Folder ~<< MASTERVPN_PROGRAM_FILES)'])
         checked = (root / "crates/service/src/windows/installation.rs").read_text()
         self.assertIn(r'const DIRECTORY: &str = r"MasterVPN\service";', checked)
         self.assertIn(f'"{installer.UNSAFE}', (root / "crates/service/src/windows/service.rs").read_text())
