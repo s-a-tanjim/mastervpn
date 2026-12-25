@@ -15,7 +15,7 @@ use ipnet::IpNet;
 use mastervpn_core::{
     app_rules::PackageRules,
     connection::model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState},
-    model::{DnsChoice, Protocol},
+    model::{DnsChoice, Protocol, UnavailableProtocol, UnavailableReason},
 };
 use mastervpn_ipc::{
     AppMode, Command, ControllerFeature, ControllerStatus, DomainSelection, ErrorCode,
@@ -310,7 +310,7 @@ pub(super) async fn receive(socket: &UnixDatagram) -> Vec<u8> {
 }
 
 pub(super) fn controller(host: &Arc<FakeHost>) -> Controller {
-    Controller::in_app_of(host.clone(), OWNER).unwrap()
+    Controller::in_app_with(host.clone(), OWNER, Err(UnavailableReason::NotInBuild)).unwrap()
 }
 
 pub(super) async fn ask(
@@ -1000,7 +1000,13 @@ async fn status_and_the_one_session_rule_are_the_desktops() {
         status.supported_protocols,
         [Protocol::WireGuard, Protocol::SSTP]
     );
-    assert!(status.unavailable_protocols.is_empty());
+    assert_eq!(
+        status.unavailable_protocols,
+        [UnavailableProtocol {
+            protocol: Protocol::OpenVPN,
+            reason: UnavailableReason::NotInBuild,
+        }]
+    );
     assert!(status.supported_features.is_empty());
     assert!(status.lockdown.is_none() && status.app_rules.is_none());
 
@@ -1176,7 +1182,10 @@ async fn no_socket_leads_to_an_apps_controller_and_no_call_to_a_services() {
         Err(ErrorCode::PermissionDenied)
     ));
     for owner in [0, u32::MAX] {
-        assert!(Controller::in_app_of(FakeHost::new(), owner).is_err());
+        assert!(
+            Controller::in_app_with(FakeHost::new(), owner, Err(UnavailableReason::NotInBuild))
+                .is_err()
+        );
     }
 }
 

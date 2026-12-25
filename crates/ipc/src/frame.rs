@@ -384,6 +384,7 @@ mod tests {
                     allow_lan: false,
                     other_vpns: Vec::new(),
                     app_rules: None,
+                    apps: Vec::new(),
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),

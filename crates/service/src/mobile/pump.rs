@@ -2,7 +2,7 @@
 //! from a socket, and filters them both ways. The engine never holds the TUN:
 //! Android gives another one with every change of settings, and iOS only lends
 //! its own.
-use super::tun::OpenTun;
+use super::{Tun, TunDescriptor, tun::OpenTun};
 use ipnet::IpNet;
 use socket2::{Domain, Socket, Type};
 use std::{
@@ -11,7 +11,7 @@ use std::{
     os::fd::OwnedFd,
     sync::Arc,
 };
-use tokio::{net::UnixDatagram, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 /// The longest IP packet.
 const LONGEST: usize = 65_535;
@@ -20,7 +20,7 @@ const LONGEST: usize = 65_535;
 const BUFFER: usize = 1024 * 1024;
 
 /// A pair of connected sockets that keep packets apart: the pump's end and the
-/// engine's. Packets have no header on it.
+/// engine's.
 pub(super) fn link() -> io::Result<(OwnedFd, OwnedFd)> {
     // socket2 also keeps a write to a closed end from raising SIGPIPE, which
     // would end the extension of iOS.
@@ -77,9 +77,18 @@ pub(super) struct Pump {
 }
 
 impl Pump {
-    /// `link` is the pump's end; the engine has the other.
-    pub(super) fn start(tun: Arc<OpenTun>, link: OwnedFd, filter: Filter) -> io::Result<Self> {
-        let link = Arc::new(UnixDatagram::from_std(link.into())?);
+    /// `link` is the pump's end; the engine has the other. `family_header` says
+    /// whether that engine has packets behind the address family of a `utun`.
+    pub(super) fn start(
+        tun: Arc<OpenTun>,
+        link: OwnedFd,
+        family_header: bool,
+        filter: Filter,
+    ) -> io::Result<Self> {
+        let link = Arc::new(OpenTun::new(Tun {
+            descriptor: TunDescriptor::Owned(link),
+            family_header,
+        })?);
         let filter = Arc::new(filter);
         Ok(Self {
             outbound: tokio::spawn(outbound(tun.clone(), link.clone(), filter.clone())),
@@ -103,7 +112,7 @@ impl Drop for Pump {
     }
 }
 
-async fn outbound(tun: Arc<OpenTun>, link: Arc<UnixDatagram>, filter: Arc<Filter>) {
+async fn outbound(tun: Arc<OpenTun>, link: Arc<OpenTun>, filter: Arc<Filter>) {
     let mut packet = vec![0; LONGEST];
     loop {
         match tun.read(&mut packet).await {
@@ -111,7 +120,7 @@ async fn outbound(tun: Arc<OpenTun>, link: Arc<UnixDatagram>, filter: Arc<Filter
                 if filter.leaves(&packet[..length]) {
                     // Where a full socket is an error (Apple's), the packet is
                     // dropped, as on any link.
-                    let _ = link.send(&packet[..length]).await;
+                    let _ = link.write(&packet[..length]).await;
                 }
             }
             Err(error) => return tun.end(&error),
@@ -119,10 +128,10 @@ async fn outbound(tun: Arc<OpenTun>, link: Arc<UnixDatagram>, filter: Arc<Filter
     }
 }
 
-async fn inbound(tun: Arc<OpenTun>, link: Arc<UnixDatagram>, filter: Arc<Filter>) {
+async fn inbound(tun: Arc<OpenTun>, link: Arc<OpenTun>, filter: Arc<Filter>) {
     let mut packet = vec![0; LONGEST];
     // The engine's end is closed when the engine stops; the platform sees why.
-    while let Ok(length @ 1..) = link.recv(&mut packet).await {
+    while let Ok(length) = link.read(&mut packet).await {
         if filter.enters(&packet[..length]) {
             // A TUN that takes no more drops it; one that is gone ends the
             // other direction.
@@ -139,6 +148,7 @@ mod tests {
         tests::{networks, packet, receive},
     };
     use std::time::Duration;
+    use tokio::net::UnixDatagram;
 
     struct Ends {
         apps: UnixDatagram,
@@ -147,7 +157,8 @@ mod tests {
         pump: Pump,
     }
 
-    fn start(family_header: bool) -> Ends {
+    /// Whether packets have a header on the TUN, and at the engine.
+    fn start(family_header: bool, engine_header: bool) -> Ends {
         let (apps, tun) = UnixDatagram::pair().unwrap();
         let tun = Tun {
             descriptor: TunDescriptor::Owned(tun.into_std().unwrap().into()),
@@ -162,7 +173,7 @@ mod tests {
         Ends {
             apps,
             engine: UnixDatagram::from_std(engine.into()).unwrap(),
-            pump: Pump::start(tun.clone(), link, filter).unwrap(),
+            pump: Pump::start(tun.clone(), link, engine_header, filter).unwrap(),
             tun,
         }
     }
@@ -184,8 +195,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_carried_networks_go_out_and_only_own_addresses_come_in() {
-        for family_header in [false, true] {
-            let ends = start(family_header);
+        for (family_header, engine_header) in
+            [(false, false), (true, false), (true, true), (false, true)]
+        {
+            let ends = start(family_header, engine_header);
             // In order: whatever wrongly passed would come first.
             for destination in ["198.51.100.7", "2001:db8:8::1", "10.1.2.3"] {
                 let source = if destination.contains(':') {
@@ -197,14 +210,15 @@ mod tests {
                 ends.apps.send(&framed(family_header, &sent)).await.unwrap();
             }
             let allowed = packet("10.9.0.2", "10.1.2.3", b"out");
-            assert_eq!(receive(&ends.engine).await, allowed);
+            let at_engine = |packet: &[u8]| framed(engine_header, packet);
+            assert_eq!(receive(&ends.engine).await, at_engine(&allowed));
             let ipv6 = packet("fd00::2", "2001:db8:7::1", b"out");
             ends.apps.send(&framed(family_header, &ipv6)).await.unwrap();
-            assert_eq!(receive(&ends.engine).await, ipv6);
+            assert_eq!(receive(&ends.engine).await, at_engine(&ipv6));
 
             for destination in ["10.9.0.3", "255.255.255.255", "10.9.0.2"] {
                 let sent = packet("10.1.2.3", destination, b"in");
-                ends.engine.send(&sent).await.unwrap();
+                ends.engine.send(&at_engine(&sent)).await.unwrap();
             }
             let mine = packet("10.1.2.3", "10.9.0.2", b"in");
             assert_eq!(receive(&ends.apps).await, framed(family_header, &mine));
@@ -213,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_is_no_packet_passes_neither_way() {
-        let ends = start(false);
+        let ends = start(false, false);
         for bad in [
             &b"\x45 too short"[..],
             b"\x60 too short for an address",
@@ -232,7 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_pump_lets_the_tun_go_and_leaves_it_open() {
-        let ends = start(false);
+        let ends = start(false, false);
         ends.pump.stop().await;
         assert_eq!(Arc::strong_count(&ends.tun), 1);
         ends.apps
@@ -263,7 +277,7 @@ mod tests {
             carried: Vec::new(),
             own: Vec::new(),
         };
-        let _pump = Pump::start(tun.clone(), link, filter).unwrap();
+        let _pump = Pump::start(tun.clone(), link, false, filter).unwrap();
         assert!(!tun.ended());
         drop(apps);
         tokio::time::timeout(Duration::from_secs(5), async {
