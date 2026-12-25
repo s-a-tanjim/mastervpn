@@ -78,6 +78,8 @@ XCODE_XCCONFIG_FILE="$PWD/../../native/ios/unsigned.xcconfig" npx tauri ios buil
 
 `xcodebuild` alone cannot build the app: its build script asks the Tauri command that started it for options. `swift test --package-path native/ios`, from the repository's root, tests the Swift that needs no iOS.
 
+Cargo commands build for iOS 15 too: `.cargo/config.toml` sets `IPHONEOS_DEPLOYMENT_TARGET`.
+
 `src-tauri/gen/apple` is generated and not committed. Settings are in `tauri.ios.conf.json`; the extension's target is `native/ios/extension.yml`.
 
 ## First run
