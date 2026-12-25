@@ -578,6 +578,13 @@ describe("controller snapshot presentation", () => {
   });
 });
 
+it("names Private DNS as what keeps names from being routed", () => {
+  const failed = { ...snapshot, failure: "privateDns" as const };
+  expect(connectionFailure(failed)).toBe(
+    "Private DNS is on. Turn it off to route names.",
+  );
+});
+
 describe("IKEv2 that the phone's system runs", () => {
   const session = { id: "one", profileId: "profile", profileRevision: 1 };
 
@@ -588,6 +595,13 @@ describe("IKEv2 that the phone's system runs", () => {
     const none = { kind: "notOnThisDevice" as const };
     expect(unavailableTag(none)).toBe("Not on this device");
     expect(unavailableRemedy(old) ?? unavailableRemedy(none)).toBeUndefined();
+  });
+
+  it("says what to change when others could vouch for the server", () => {
+    const failure = "serverAuthorityNeeded" as const;
+    expect(connectionFailure({ ...snapshot, failure }, true)).toBe(
+      "This device has added CA certificates. Add the server's CA to the profile.",
+    );
   });
 
   it("does not say which of the two proofs failed", () => {

@@ -54,7 +54,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (41). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (42). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -65,7 +65,7 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (41). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":41,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":42,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
 - Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`, `appRules`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)), and `appRules`: `direct`, `tunnelOnly` or nothing ([below](#app-rules)). `apps`, the packages of [Android](android.md#apps), is refused here.
