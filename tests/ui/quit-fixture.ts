@@ -182,7 +182,16 @@ export async function quitFixture(page: Page, host?: Host) {
             ].includes(command)
           )
             return null;
-          if (!["window_hidden", "note_other_vpns"].includes(command))
+          if (
+            ![
+              "window_hidden",
+              "note_other_vpns",
+              "auto_connect_settings",
+              "auto_connect_candidates",
+              "set_auto_connect",
+              "approve_auto_connect_lookup",
+            ].includes(command)
+          )
             throw "Not available on a phone.";
         }
         if (command === "close_to_tray") return state.closeToTray;

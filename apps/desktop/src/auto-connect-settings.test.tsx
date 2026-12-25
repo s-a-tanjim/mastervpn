@@ -4,6 +4,7 @@ import { trustBlockTag } from "./auto-connect";
 import type {
   AutoConnectSettings,
   LockdownStatus,
+  NetworkState,
   TrustBlock,
 } from "./bindings/models";
 import type { AutoConnectView } from "./views/AutoConnect";
@@ -21,6 +22,23 @@ const marked: AutoConnectSettings = {
   block: null,
 };
 const noop = () => {};
+const cafe: NetworkState = {
+  generation: 1,
+  name: "Cafe",
+  trustBlock: null,
+  trusted: false,
+  trustedNetworks: [{ id: 4, name: "Home" }],
+};
+const trusted = (
+  patch: Partial<NonNullable<AutoConnectView["trusted"]>> = {},
+) => ({
+  network: cafe,
+  lockdown: false,
+  onStayOff: noop,
+  onTrust: noop,
+  onForget: noop,
+  ...patch,
+});
 const view = (patch: Partial<AutoConnectView> = {}): AutoConnectView => ({
   settings: marked,
   candidates: [
@@ -29,22 +47,12 @@ const view = (patch: Partial<AutoConnectView> = {}): AutoConnectView => ({
   ],
   traffic: [{ value: "full", label: "All IPv4 and IPv6 traffic" }],
   problem: null,
-  network: {
-    generation: 1,
-    name: "Cafe",
-    trustBlock: null,
-    trusted: false,
-    trustedNetworks: [{ id: 4, name: "Home" }],
-  },
-  lockdown: false,
+  trusted: trusted(),
   pending: false,
   onProfile: noop,
   onTraffic: noop,
   onAllowLan: noop,
   onApproveLookup: noop,
-  onStayOffTrusted: noop,
-  onTrustNetwork: noop,
-  onForgetNetwork: noop,
   ...patch,
 });
 const render = (
@@ -108,6 +116,19 @@ describe("auto-connect settings", () => {
     expect(numeric).not.toMatch(/lookup/i);
   });
 
+  it("has the system's name for it on a phone, and no trusted networks", () => {
+    const phone = { label: "Always-on profile", trusted: undefined };
+    const html = render(view(phone));
+    expect(html).toContain("Always-on profile");
+    expect(html).not.toMatch(/Connect automatically|trusted networks|Paused/);
+    expect(render(view({ ...phone, paused: true }))).toContain("Paused");
+    // One tag: the problem outlasts the pause.
+    const problem = "Sign-in rejected";
+    const both = render(view({ ...phone, paused: true, problem }));
+    expect(both).toContain(problem);
+    expect(both).not.toContain("Paused");
+  });
+
   it("names a problem of the marked profile once", () => {
     const html = render(view({ problem: "Not on the routing map" }));
     expect(html.split("Not on the routing map")).toHaveLength(2);
@@ -120,13 +141,19 @@ describe("auto-connect settings", () => {
     expect(html).toContain('aria-label="Remove Home"');
     expect(html).toContain("Trust this network");
     expect(html.split("hardware address")).toHaveLength(2);
-    const network = view().network!;
     expect(
-      render(view({ settings, network: { ...network, trusted: true } })),
+      render(
+        view({
+          settings,
+          trusted: trusted({ network: { ...cafe, trusted: true } }),
+        }),
+      ),
     ).not.toContain("Trust this network");
     for (const [trustBlock, tag] of Object.entries(trustBlockTag)) {
-      const blocked = { ...network, trustBlock: trustBlock as TrustBlock };
-      const html = render(view({ settings, network: blocked }));
+      const blocked = { ...cafe, trustBlock: trustBlock as TrustBlock };
+      const html = render(
+        view({ settings, trusted: trusted({ network: blocked }) }),
+      );
       expect(html).toContain(tag);
       expect(html).toMatch(/disabled=""[^>]*>Trust this network/);
     }
@@ -134,19 +161,25 @@ describe("auto-connect settings", () => {
 
   it("does not offer trusted networks while lockdown is on", () => {
     const settings = { ...marked, stayOffTrusted: true };
-    const html = render(view({ settings, lockdown: true }), on);
+    const html = render(
+      view({ settings, trusted: trusted({ lockdown: true }) }),
+      on,
+    );
     expect(html).toContain("Stay off on trusted networks");
     expect(html).not.toMatch(/Trust this network|Remove Home/);
     expect(html.split("Always-on")).toHaveLength(3);
   });
 
   it("offers always-on beside lockdown until a profile is marked", () => {
-    expect(render(view({ settings: null, lockdown: true }), on)).toMatch(
-      /<button[^>]*>Make always-on/,
-    );
-    expect(render(view({ lockdown: true }), on)).not.toContain(
-      "Make always-on",
-    );
+    expect(
+      render(
+        view({ settings: null, trusted: trusted({ lockdown: true }) }),
+        on,
+      ),
+    ).toMatch(/<button[^>]*>Make always-on/);
+    expect(
+      render(view({ trusted: trusted({ lockdown: true }) }), on),
+    ).not.toContain("Make always-on");
     const off = render(view(), { ...on, enabled: false });
     expect(off).not.toMatch(/always-on/i);
   });

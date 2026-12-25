@@ -4,6 +4,7 @@ import type {
   AutoConnectInput,
   AutoConnectNotice,
   AutoConnectSettings,
+  FailureCode,
   NetworkState,
   ImportPreview,
   ImportStep,
@@ -39,6 +40,14 @@ export type ConnectInput =
   OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
 
 /** Android's "Always-on VPN"; "blocking" with "Block connections without VPN". */
+/** Why a phone's system does not connect the profile chosen for it. */
+export type SystemStart = {
+  /** The server refused the sign-in, and is not asked again. */
+  refused: FailureCode | null;
+  /** iOS: "Connect On Demand" is off. */
+  paused: boolean;
+};
+
 export type AlwaysOnVpn = "unknown" | "off" | "on" | "blocking";
 
 export const isDesktop = () => isTauri();
@@ -83,6 +92,17 @@ export const backend = {
   /** The system's page of VPNs, the only place to change it. */
   openVpnSettings: (): Promise<void> =>
     isDesktop() ? invoke("open_vpn_settings") : desktopOnly(),
+  /** Null where the system starts no VPN by itself. */
+  systemStart: (): Promise<SystemStart | null> =>
+    isDesktop() ? invoke("system_start") : Promise.resolve(null),
+  /** Null when the routing map no longer fits the profile. */
+  prepareSystemStart: (
+    profileId: string,
+    input: ConnectInput | null,
+  ): Promise<void> =>
+    isDesktop()
+      ? invoke("prepare_system_start", { profileId, input })
+      : desktopOnly(),
   /** Deletes what a phone's system kept of the images that the user chose. */
   discardPhotos: (): Promise<void> =>
     isDesktop() ? invoke("discard_photos") : Promise.resolve(),
