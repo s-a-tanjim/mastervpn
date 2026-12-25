@@ -14,7 +14,7 @@ use crate::{
     bytes::{Bytes, lent},
     controller::{self, PhoneController, StartError},
     lifetime::{Extension, Lifetime},
-    on_demand::NoRequest,
+    on_demand::{NoRequest, StoreError},
 };
 use mastervpn_core::connection::model::{ConnectionSnapshot, FailureCode};
 use mastervpn_service::mobile::{
@@ -51,11 +51,15 @@ unsafe impl Send for HostCalls {}
 unsafe impl Sync for HostCalls {}
 
 impl Extension for HostCalls {
-    /// A refusal that cannot be noted is met again by a later start by iOS, of
-    /// which an hour has only a few.
-    fn came_to(&self, connection: &ConnectionSnapshot) {
-        if let Err(error) = on_demand::observe(connection) {
-            eprintln!("{error}");
+    fn came_to(&self, connection: &ConnectionSnapshot) -> bool {
+        match on_demand::observe(connection) {
+            // In a build that shares no keychain iOS has nothing to connect
+            // with, now or later.
+            Ok(()) | Err(StoreError::NoGroup) => true,
+            Err(error) => {
+                eprintln!("{error}");
+                false
+            }
         }
     }
 
@@ -199,12 +203,12 @@ fn launch(
 
 /// Starts the controller unless it runs, and opens it for one session. Swift
 /// makes these calls one at a time.
-fn start(calls: HostCalls) -> Result<(), StartError> {
+fn start(calls: HostCalls, on_demand: bool) -> Result<(), StartError> {
     let (controller, lifetime) = match running() {
         Some(running) => running,
         None => launch(calls)?,
     };
-    if controller.block_on(lifetime.begin(controller.ask(), LEFTOVER)) {
+    if controller.block_on(lifetime.begin(controller.ask(), LEFTOVER, on_demand)) {
         Ok(())
     } else {
         Err(StartError::LeftoverSession)
@@ -215,11 +219,15 @@ fn start(calls: HostCalls) -> Result<(), StartError> {
 /// `host` points to a `MasterVpnHost` whose context lives as long as the
 /// process, and `failure` to a `MasterVpnBytes` that can be written.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mastervpn_start(host: *const HostCalls, failure: *mut Bytes) -> bool {
+unsafe extern "C" fn mastervpn_start(
+    host: *const HostCalls,
+    on_demand: bool,
+    failure: *mut Bytes,
+) -> bool {
     guarded(false, || {
         // SAFETY: the caller's promise.
         let calls = unsafe { *host };
-        let Err(error) = start(calls) else {
+        let Err(error) = start(calls, on_demand) else {
             return true;
         };
         // SAFETY: the caller's promise. What was there owns nothing.

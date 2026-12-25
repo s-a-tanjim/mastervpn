@@ -26,10 +26,14 @@ class MasterVpnService : VpnService() {
     /** What the notification says. Guarded by `lock`. */
     private var shown = Notice.CONNECTING
 
+    /** Android's number of the last start it delivered. Guarded by `lock`. */
+    private var lastStart = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Android ends an app that asked for this start and does not do it, and
         // soon a service in the background.
         enterForeground()
+        lock.withLock { lastStart = startId }
         when (StartedBy.of(intent?.action)) {
             StartedBy.APP ->
                 lock.withLock {
@@ -37,7 +41,7 @@ class MasterVpnService : VpnService() {
                         running = this
                         started.signalAll()
                     } else {
-                        leave()
+                        leave(startId)
                     }
                 }
             StartedBy.SYSTEM -> connectForSystem()
@@ -67,21 +71,19 @@ class MasterVpnService : VpnService() {
     }
 
     private fun finishSystemStart(start: Int, needsUser: Boolean) {
-        val afterwards =
-            lock.withLock {
-                val held = systemStart.isHeld(start)
-                Afterwards.of(held, hasSession = applied != null, needsUser).also {
-                    when {
-                        it != Afterwards.NOTHING -> forget()
-                        // The session goes on as one that the app started.
-                        held -> systemStart.letGo()
-                    }
-                }
+        lock.withLock {
+            val held = systemStart.isHeld(start)
+            val afterwards = Afterwards.of(held, hasSession = applied != null, needsUser)
+            when {
+                afterwards != Afterwards.NOTHING -> forget()
+                // The session goes on as one that the app started.
+                held -> systemStart.letGo()
             }
-        when (afterwards) {
-            Afterwards.NOTHING -> {}
-            Afterwards.LEAVE -> leave()
-            Afterwards.LEAVE_NOTICE -> leaveNotice()
+            when (afterwards) {
+                Afterwards.NOTHING -> {}
+                Afterwards.LEAVE -> leave(lastStart)
+                Afterwards.LEAVE_NOTICE -> leaveNotice(lastStart)
+            }
         }
     }
 
@@ -96,24 +98,39 @@ class MasterVpnService : VpnService() {
     }
 
     private fun ended() {
-        val current = lock.withLock { (running === this).also { if (it) forget() } }
-        if (!current) return
+        val start =
+            lock.withLock {
+                if (running !== this) return
+                forget()
+                lastStart
+            }
         NativeBridge.tellVpnRevoked()
-        leave()
+        leave(start)
     }
 
-    private fun leave() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
+    private fun leave(start: Int) =
+        endStart(start) { stopForeground(STOP_FOREGROUND_REMOVE) }
 
     /** Tapping the notification that stays opens the app. */
-    private fun leaveNotice() {
-        stopForeground(STOP_FOREGROUND_DETACH)
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION, notification(Notice.NOT_CONNECTED, ongoing = false))
-        stopSelf()
-    }
+    private fun leaveNotice(start: Int) =
+        endStart(start) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION, notification(Notice.NOT_CONNECTED, ongoing = false))
+        }
+
+    /**
+     * Stops the service unless a later start needs it: one that arrived has gone
+     * to the foreground on this same thread, and for one on its way Android
+     * keeps the service.
+     */
+    private fun endStart(start: Int, leaveForeground: () -> Unit) =
+        mainExecutor.execute {
+            if (lock.withLock { lastStart } == start) {
+                leaveForeground()
+                stopSelf(start)
+            }
+        }
 
     /** `null` when the user withdrew the permission. */
     private fun build(plan: TunnelPlan): Int? {
@@ -270,14 +287,18 @@ class MasterVpnService : VpnService() {
          * session.
          */
         fun release() {
-            val (service, settings) =
+            val settings =
                 lock.withLock {
-                    val service = running.takeUnless { systemStart.isHeld }
-                    (service to applied).also {
-                        if (systemStart.isHeld) applied = null else forget()
+                    applied.also {
+                        if (systemStart.isHeld) {
+                            applied = null
+                        } else {
+                            val service = running
+                            forget()
+                            service?.leave(service.lastStart)
+                        }
                     }
                 }
-            service?.leave()
             settings?.let { Networks.awaitGone(TunnelSettings.parse(it).addresses) }
         }
 

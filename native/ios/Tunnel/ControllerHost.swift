@@ -31,15 +31,19 @@ final class ControllerHost {
 
   // MARK: For the provider
 
-  /// Prepares the controller for a new session. `completion` is called when it
-  /// is known how the start went, but not if this throws.
-  func begin(_ provider: NEPacketTunnelProvider, _ completion: @escaping (Error?) -> Void) throws {
+  /// Prepares the controller for a new session, with `onDemand` one that iOS
+  /// asks for itself. `completion` is called when it is known how the start
+  /// went, but not if this throws.
+  func begin(
+    _ provider: NEPacketTunnelProvider, onDemand: Bool,
+    _ completion: @escaping (Error?) -> Void
+  ) throws {
     network.watch()
     var host = Self.calls
     var failure = MasterVpnBytes()
     // First: it ends a session that an earlier provider left, whose end must
     // not be taken for the new one's.
-    guard mastervpn_start(&host, &failure) else {
+    guard mastervpn_start(&host, onDemand, &failure) else {
       let message = Self.take(failure).map { String(decoding: $0, as: UTF8.self) }
       throw StartError.failed(message ?? "The controller could not start.")
     }

@@ -47,7 +47,10 @@ pub fn start(host: impl TunnelHost) -> Result<&'static PhoneController, StartErr
         .build()?;
     let controller = {
         let _inside = runtime.enter();
-        Controller::in_app(Arc::new(host)).map_err(StartError::Controller)?
+        let controller = Controller::in_app(Arc::new(host)).map_err(StartError::Controller)?;
+        #[cfg(target_os = "android")]
+        controller.on_session_change(crate::android::system_start::wake);
+        controller
     };
     Ok(CONTROLLER.get_or_init(|| PhoneController {
         runtime,

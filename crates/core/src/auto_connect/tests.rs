@@ -49,6 +49,8 @@ fn rejected(id: &str) -> ConnectionSnapshot {
 struct Scenarios {
     refusals: Vec<Refusals>,
     sessions: Vec<Session>,
+    made: Vec<Made>,
+    runs: Vec<Run>,
 }
 #[derive(Deserialize)]
 struct Refusals {
@@ -57,10 +59,67 @@ struct Refusals {
     stops: Reach,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Session {
     phases: Vec<(ConnectionPhase, u64)>,
+    #[serde(default)]
+    truncated: bool,
     protection: ProtectionState,
+    #[serde(default)]
+    cleanup_required: bool,
+    #[serde(default)]
+    lockdown: bool,
     guarded: bool,
+}
+/// What the controller answered to a Connect.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Made {
+    phases: Vec<(ConnectionPhase, u64)>,
+    #[serde(default)]
+    retry_count: u32,
+    made: bool,
+}
+#[derive(Deserialize)]
+struct Run {
+    name: String,
+    protocol: Protocol,
+    steps: Vec<Step>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Step {
+    /// A session of the current revision failed.
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        failure: FailureCode,
+        /// What it met before.
+        earlier: Option<FailureCode>,
+        connected_millis: Option<u64>,
+        /// Another revision than the current one.
+        revision: Option<u32>,
+    },
+    Connected,
+    /// The profile is edited.
+    Edit,
+    /// The device comes to another network.
+    Move,
+    /// The app or the phone's process starts again.
+    Restart,
+    /// As many automatic attempts are made at once.
+    Attempts(usize),
+    /// The time that passes, or by which the clock is set back.
+    Minutes(f64),
+    Expect(Outcome),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Outcome {
+    Ready,
+    /// It waits, or the attempts are used up.
+    Held,
+    Rejected,
+    RejectedHere,
 }
 
 #[test]
@@ -90,11 +149,120 @@ fn the_rules_agree_with_the_desktops_window() {
     for (index, scenario) in scenarios.sessions.into_iter().enumerate() {
         let mut connection = session("s", ConnectionPhase::Failed, None);
         connection.protection = scenario.protection;
+        connection.cleanup_required = scenario.cleanup_required;
         connection.history = history(&scenario.phases);
-        let guarded = is_guarded(&connection, false);
+        connection.history.truncated = scenario.truncated;
+        let guarded = is_guarded(&connection, scenario.lockdown);
         assert_eq!(guarded, scenario.guarded, "session {index}");
-        assert!(!is_guarded(&connection, true));
     }
+    for (index, scenario) in scenarios.made.into_iter().enumerate() {
+        let phase = scenario.phases.last().map(|(phase, _)| *phase);
+        let phase = phase.unwrap_or(ConnectionPhase::Preparing);
+        let mut connection = session("s", phase, None);
+        connection.retry_count = scenario.retry_count;
+        connection.history = history(&scenario.phases);
+        let made = made_session(&connection).is_some();
+        assert_eq!(made, scenario.made, "answer {index}");
+    }
+    for run in scenarios.runs {
+        follow(run);
+    }
+}
+
+/// Goes through the steps as a phone's runner does.
+fn follow(run: Run) {
+    let name = run.name;
+    let mut revision = 1;
+    let mut now = NOW;
+    let mut memory = SignIns::new("office".into(), revision, run.protocol.clone());
+    let mut round = Round::default();
+    for (index, step) in run.steps.into_iter().enumerate() {
+        let id = index.to_string();
+        match step {
+            Step::Failed {
+                failure,
+                earlier,
+                connected_millis,
+                revision: other,
+            } => {
+                let mut failed = session(&id, ConnectionPhase::Failed, Some(failure));
+                failed.session.as_mut().unwrap().profile_revision = other.unwrap_or(revision);
+                let before = match connected_millis {
+                    Some(_) => ConnectionPhase::Connected,
+                    None => ConnectionPhase::Authenticating,
+                };
+                failed.history = history(&[
+                    (before, 0),
+                    (ConnectionPhase::Failed, connected_millis.unwrap_or(1)),
+                ]);
+                failed.history.events[0].failure = earlier;
+                memory.observe(&failed);
+                memory.observe(&failed);
+                round.failed(Some(&failed), now);
+            }
+            Step::Connected => {
+                let mut connected = session(&id, ConnectionPhase::Connected, None);
+                connected.session.as_mut().unwrap().profile_revision = revision;
+                memory.observe(&connected);
+            }
+            Step::Edit => {
+                revision += 1;
+                memory = memory.of("office", revision, run.protocol.clone());
+            }
+            Step::Move => {
+                memory.moved();
+                round.moved();
+            }
+            Step::Restart => {
+                let stored = serde_json::to_string(&memory).unwrap();
+                memory = serde_json::from_str(&stored).unwrap();
+                memory.moved();
+                round = Round::default();
+            }
+            Step::Attempts(attempts) => (0..attempts).for_each(|_| memory.attempt(now)),
+            Step::Minutes(minutes) => {
+                now = now.saturating_add_signed((minutes * MINUTE as f64).round() as i64);
+            }
+            Step::Expect(expected) => {
+                let outcome = match memory.hold(now) {
+                    Some(Hold::Refused(_)) => Outcome::Rejected,
+                    Some(Hold::RefusedHere(_)) => Outcome::RejectedHere,
+                    None if round.wait(now) == Some(0) => Outcome::Ready,
+                    None | Some(Hold::Attempts) => Outcome::Held,
+                };
+                assert_eq!(outcome, expected, "{name}, step {index}");
+            }
+        }
+    }
+}
+
+/// Only a phone's extension uses it: a desktop's window keeps a [`Round`].
+#[test]
+fn without_a_round_the_waits_follow_from_the_attempts() {
+    let mut memory = sign_ins(Protocol::SSTP);
+    assert_eq!(memory.wait(NOW), None);
+    let mut now = NOW;
+    for delay in [RETRY_DELAYS.as_slice(), &[RETRY_DELAYS[2]; 4]].concat() {
+        memory.attempt(now);
+        assert_eq!(memory.wait(now), Some(delay));
+        assert_eq!(memory.wait(now + delay - 1), Some(1));
+        now += delay;
+        assert_eq!(memory.wait(now), None);
+    }
+
+    // After a session that worked the next attempt need not wait.
+    memory.attempt(now);
+    memory.observe(&session("1", ConnectionPhase::Connected, None));
+    assert_eq!(memory.wait(now), None);
+    let lost = Some(FailureCode::PeerUnreachable);
+    memory.observe(&session("1", ConnectionPhase::Failed, lost));
+    assert_eq!(memory.wait(now), Some(RETRY_DELAYS[2]));
+    // Nor when the clock was set back, or for what was stored without it.
+    assert_eq!(memory.wait(now - HOUR_MILLIS), None);
+    let mut stored = serde_json::to_value(&memory).unwrap();
+    stored.as_object_mut().unwrap().remove("connected");
+    let stored: SignIns = serde_json::from_value(stored).unwrap();
+    assert_eq!(stored, memory);
 }
 
 #[test]

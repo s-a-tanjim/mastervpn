@@ -23,11 +23,12 @@ use security_framework_sys::{
 };
 use std::{
     ptr,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
-pub use crate::on_demand::StoreError;
+pub use crate::on_demand::{Setting, StoreError, wait_at_most};
 
 unsafe extern "C" {
     /// Of the Security framework; missing in `security_framework_sys`.
@@ -50,23 +51,28 @@ pub fn store_sign_ins(sign_ins: &SignIns) -> Result<(), StoreError> {
     shared::save_sign_ins(&Keychain, sign_ins)
 }
 
-/// Leaves the extension a request, as the app would send it.
-pub fn store_request(request: &[u8]) -> Result<(), StoreError> {
-    Keychain.save(Item::Request, request)
+pub async fn heed(setting: &impl Setting) -> Result<(), StoreError> {
+    shared::heed(&Keychain, setting).await
 }
 
-pub fn has_request() -> Result<bool, StoreError> {
-    Ok(Keychain.load(Item::Request)?.is_some())
+pub async fn leave(setting: &impl Setting, request: &[u8]) -> Result<(), String> {
+    shared::leave(&Keychain, setting, request).await
 }
 
 pub fn delete_request() -> Result<(), StoreError> {
     Keychain.delete(Item::Request)
 }
 
-/// Leaves nothing.
 pub fn clear() -> Result<(), StoreError> {
-    delete_request()?;
-    Keychain.delete(Item::SignIns)
+    shared::clear(&Keychain)
+}
+
+pub async fn pause(setting: &impl Setting) -> Result<(), String> {
+    shared::pause(&Keychain, setting).await
+}
+
+pub async fn resume(setting: &impl Setting) -> Result<(), String> {
+    shared::resume(&Keychain, setting).await
 }
 
 pub(super) fn request() -> Result<Zeroizing<Vec<u8>>, NoRequest> {
@@ -112,6 +118,7 @@ fn place(item: Item) -> Result<Vec<Pair>, StoreError> {
     let account = match item {
         Item::Request => "request",
         Item::SignIns => "sign-ins",
+        Item::Paused => "paused",
     };
     let group = group()?;
     // SAFETY: all are constants of the Security framework.
@@ -155,15 +162,27 @@ impl Store for Keychain {
         // SAFETY: the caller owns what a successful call found.
         let found = unsafe { CFType::wrap_under_create_rule(found) };
         let data = found.downcast::<CFData>().ok_or(StoreError::Damaged)?;
+        // iOS's own copy, which is not ours to write to, stays unwiped.
         Ok(Some(Zeroizing::new(data.bytes().to_vec())))
+    }
+
+    fn has(&self, item: Item) -> Result<bool, StoreError> {
+        let query = CFDictionary::from_CFType_pairs(&place(item)?);
+        // SAFETY: it lives through the call, which may give no result.
+        match unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), ptr::null_mut()) } {
+            status if status == errSecItemNotFound => Ok(false),
+            status => done(status).map(|()| true),
+        }
     }
 
     fn save(&self, item: Item, value: &[u8]) -> Result<(), StoreError> {
         let mut place = place(item)?;
+        // Wiped when iOS lets go of it.
+        let data = CFData::from_arc(Arc::new(Zeroizing::new(value.to_vec())));
         // SAFETY: all are constants of the Security framework.
         let value = unsafe {
             [
-                pair(kSecValueData, &CFData::from_buffer(value)),
+                pair(kSecValueData, &data),
                 pair(
                     kSecAttrAccessible,
                     &CFString::wrap_under_get_rule(

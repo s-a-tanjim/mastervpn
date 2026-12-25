@@ -5,18 +5,22 @@
 use super::{ControllerClient, connect_with_input, remote_access};
 use crate::{SharedState, access, auto_connect, store::CredentialStore, store::ProfileStore};
 #[cfg(any(target_os = "android", test))]
-use mastervpn_core::connection::model::{ConnectionPhase, ConnectionSnapshot};
+use mastervpn_core::{
+    auto_connect::made_session,
+    connection::model::{ConnectionPhase, ConnectionSnapshot, SessionIdentity},
+};
 use mastervpn_core::{
     auto_connect::{Hold, SignIns},
     connection::model::FailureCode,
     import::ImportedProfile,
     model::{
-        AutoConnectBlock, AutoConnectSettings, ProfileRecord, Protocol, RemoteAccessConnectInput,
-        RuntimeStatus, WireGuardConnectInput,
+        AutoConnectBlock, AutoConnectInput, AutoConnectSettings, ProfileRecord, Protocol,
+        RemoteAccessConnectInput, RuntimeStatus, WireGuardConnectInput,
     },
 };
-#[cfg(any(target_os = "ios", test))]
 use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+#[cfg(any(target_os = "android", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "ios", test))]
 use std::sync::{Mutex, PoisonError};
 #[cfg(any(target_os = "android", test))]
@@ -29,6 +33,9 @@ pub(crate) enum NotConnected {
     User(String),
     #[cfg(any(target_os = "android", test))]
     Held(Hold),
+    /// The user's session came first.
+    #[cfg(any(target_os = "android", test))]
+    Taken,
     /// This attempt failed; a later one may not.
     Failed(String),
 }
@@ -127,7 +134,7 @@ pub(crate) fn prepare<V: CredentialStore>(
         return Err(user("The lookup of the server is not approved."));
     }
     let record = profiles.record(&profile_id).map_err(user)?;
-    let input = profiles.system_start_input().map_err(user)?;
+    let input = profiles.system_start_input(&profile_id).map_err(user)?;
     let mut input = input
         .and_then(|json| Input::parse(&record.summary.protocol, &json))
         .filter(|input| input.revision() == record.revision)
@@ -205,14 +212,32 @@ async fn with_profiles<T: Send + 'static>(
 
 type Profiles = ProfileStore<crate::store::SystemKeychain>;
 
-/// One automatic attempt with the chosen profile. The server is asked nothing
-/// that it, or anyone in its place, has refused for good.
+/// Notes whether anything but Status was asked.
+#[cfg(any(target_os = "android", test))]
+struct Noted<'a, C> {
+    client: &'a C,
+    asked: AtomicBool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<C: ControllerClient> ControllerClient for Noted<'_, C> {
+    async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        if !matches!(command, Command::Status {}) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+        self.client.request(command).await
+    }
+}
+
+/// One automatic attempt with the chosen profile, and the session it made. The
+/// server is asked nothing that it, or anyone in its place, has refused for
+/// good.
 #[cfg(any(target_os = "android", test))]
 pub(crate) async fn connect(
     state: &SharedState,
     client: &impl ControllerClient,
     now: u64,
-) -> Result<RuntimeStatus, NotConnected> {
+) -> Result<SessionIdentity, NotConnected> {
     let prepared = with_profiles(state, move |profiles| {
         let prepared = prepare(profiles)?;
         let mut sign_ins = sign_ins(profiles, &prepared.record).map_err(user)?;
@@ -225,19 +250,36 @@ pub(crate) async fn connect(
         Ok(prepared)
     })
     .await?;
-    send(state.clone(), prepared, client)
+    let noted = Noted {
+        client,
+        asked: AtomicBool::new(false),
+    };
+    let status = send(state.clone(), prepared, &noted)
         .await
-        .map_err(NotConnected::Failed)
+        .map_err(NotConnected::Failed)?;
+    // A session that is there already is an answer too. It is the user's.
+    status
+        .connection
+        .as_ref()
+        .and_then(made_session)
+        .filter(|_| noted.asked.into_inner())
+        .cloned()
+        .ok_or(NotConnected::Taken)
 }
 
 /// How earlier sign-ins with the chosen profile went. Unreadable ones are an
 /// error: they may hold a refusal.
 fn sign_ins(profiles: &Profiles, record: &ProfileRecord) -> Result<SignIns, String> {
+    Ok(current(memory::load(profiles)?, record))
+}
+
+/// What of the stored ones counts for the profile as it is now.
+fn current(stored: Option<SignIns>, record: &ProfileRecord) -> SignIns {
     let protocol = record.summary.protocol.clone();
-    Ok(match memory::load(profiles)? {
+    match stored {
         Some(sign_ins) => sign_ins.of(&record.id, record.revision, protocol),
         None => SignIns::new(record.id.clone(), record.revision, protocol),
-    })
+    }
 }
 
 /// Where the sign-ins are kept.
@@ -250,6 +292,10 @@ mod memory {
     }
     pub(super) fn save(profiles: &mut Profiles, sign_ins: &SignIns) -> Result<(), String> {
         profiles.set_sign_ins(sign_ins)
+    }
+    /// The first for a new choice.
+    pub(super) fn begin(profiles: &mut Profiles, sign_ins: &SignIns) -> Result<(), String> {
+        save(profiles, sign_ins)
     }
 }
 
@@ -265,10 +311,16 @@ mod memory {
     pub(super) fn save(_: &mut Profiles, sign_ins: &SignIns) -> Result<(), String> {
         on_demand::store_sign_ins(sign_ins).map_err(|error| error.to_string())
     }
+    /// The first for a new choice. Nothing of the last one stays, also not that
+    /// the user paused it.
+    pub(super) fn begin(profiles: &mut Profiles, sign_ins: &SignIns) -> Result<(), String> {
+        on_demand::clear().map_err(|error| error.to_string())?;
+        save(profiles, sign_ins)
+    }
 }
 
-/// Changes how the sign-ins with the chosen profile went, if there is one.
-#[cfg(any(target_os = "android", test))]
+/// Changes how the sign-ins with the chosen profile went, if there is one. What
+/// stays the same is not stored again: another process can have noted more.
 async fn change_sign_ins(
     state: &SharedState,
     change: impl FnOnce(&mut SignIns) + Send + 'static,
@@ -279,48 +331,70 @@ async fn change_sign_ins(
             return Ok(());
         };
         let record = profiles.record(&settings.profile_id)?;
-        let before = sign_ins(profiles, &record)?;
-        let mut after = before.clone();
-        change(&mut after);
-        if after == before {
+        let stored = memory::load(profiles)?;
+        let mut sign_ins = current(stored.clone(), &record);
+        change(&mut sign_ins);
+        if stored.as_ref() == Some(&sign_ins) {
             return Ok(());
         }
-        memory::save(profiles, &after)
-    })
-    .await
-}
-
-/// Stores how the sign-ins went for the choice made now, before the extension
-/// gets a request.
-#[cfg(target_os = "ios")]
-pub(crate) async fn keep_sign_ins(state: &SharedState) -> Result<(), String> {
-    access(state.clone(), |state| {
-        let profiles = &mut state.profiles;
-        let Some(settings) = profiles.auto_connect()? else {
-            return Ok(());
-        };
-        let record = profiles.record(&settings.profile_id)?;
-        let sign_ins = sign_ins(profiles, &record)?;
         memory::save(profiles, &sign_ins)
     })
     .await
 }
 
-/// The user chose a profile, or other traffic for it. What was refused before
-/// is forgotten.
-pub(crate) fn chosen(profiles: &mut Profiles, profile_id: Option<&str>) -> Result<(), String> {
-    profiles.reset_system_start(profile_id)?;
+/// Stores how the sign-ins went for the profile as it is now, before the
+/// extension gets a request.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) async fn keep_sign_ins(state: &SharedState) -> Result<(), String> {
+    change_sign_ins(state, |_| {}).await
+}
+
+/// Stores the user's choice of a profile, or of its traffic. One that the
+/// system could not act on is none.
+#[cfg(any(mobile, test))]
+pub(crate) fn choose(
+    profiles: &mut Profiles,
+    input: Option<&AutoConnectInput>,
+) -> Result<(), String> {
+    profiles.set_auto_connect(input)?;
+    let chosen = begin(profiles, input.map(|input| input.profile_id.as_str()));
+    if chosen.is_err() {
+        profiles.set_auto_connect(None)?;
+        profiles.choose_system_start(None)?;
+    }
+    chosen
+}
+
+/// As on a desktop, other traffic for the chosen profile forgives no refusal
+/// and renews no attempts. Another profile, or one chosen after none, starts
+/// over.
+fn begin(profiles: &mut Profiles, profile_id: Option<&str>) -> Result<(), String> {
+    let another = profiles.choose_system_start(profile_id)?;
     let Some(id) = profile_id else {
         return Ok(());
     };
     let record = profiles.record(id)?;
-    let sign_ins = SignIns::new(record.id, record.revision, record.summary.protocol);
-    memory::save(profiles, &sign_ins)
+    if another {
+        memory::begin(profiles, &current(None, &record))
+    } else {
+        sign_ins(profiles, &record).map(drop)
+    }
 }
 
 /// The user saved another sign-in for a profile: a refusal of the last one
-/// says nothing of it.
-pub(super) fn new_login(profiles: &mut Profiles, profile_id: &str) -> Result<(), String> {
+/// says nothing of it. Their own Connect goes on when that cannot be stored;
+/// the system's start then stays refused.
+pub(super) fn new_login(profiles: &mut Profiles, profile_id: &str) {
+    if let Err(reason) = forgive(profiles, profile_id) {
+        eprintln!("{reason}");
+    }
+}
+
+fn forgive(profiles: &mut Profiles, profile_id: &str) -> Result<(), String> {
+    let chosen = profiles.auto_connect()?;
+    if chosen.is_none_or(|chosen| chosen.profile_id != profile_id) {
+        return Ok(());
+    }
     match memory::load(profiles)? {
         Some(mut sign_ins) if sign_ins.is_for(profile_id) => {
             sign_ins.forgive();

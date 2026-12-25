@@ -45,20 +45,23 @@ typedef struct {
   // The session's settings are in force for the first time, so the start that
   // iOS waits for is complete. At most once for each mastervpn_start.
   void (*_Nonnull started)(void *_Nullable context);
-  // The session is over with nothing in force, and with it the extension's
-  // work: a start that is not complete fails, a tunnel that runs ends. `reason`
-  // is the `FailureCode` (crates/core/src/connection/model.rs) of a session
-  // that failed, and empty for one that was disconnected. At most once for each
-  // mastervpn_start, and the last call for it. mastervpn_answer gives nothing
-  // from then on. Must not wait for a thread that is in mastervpn_answer.
+  // The session is over and nothing of it has to stay in force; what still is
+  // goes with the extension, whose work ends: a start that is not complete
+  // fails, a tunnel that runs ends. `reason` is the `FailureCode`
+  // (crates/core/src/connection/model.rs) of a session that failed, and empty
+  // for one that was disconnected. At most once for each mastervpn_start, and
+  // the last call for it. mastervpn_answer gives nothing from then on. Must not wait for a thread that is in mastervpn_answer.
   void (*_Nonnull end)(void *_Nullable context,
                        const uint8_t *_Nonnull reason, size_t length);
 } MasterVpnHost;
 
 // Before each session: starts the controller if this process has none, with the
 // first `host` for good, and ends a session that an earlier start left. The
-// next request is the Connect. `false` leaves a message in `failure`.
-bool mastervpn_start(const MasterVpnHost *_Nonnull host,
+// next request is the Connect. `on_demand`: iOS started it by itself, and that
+// Connect is the one of mastervpn_stored_request; its session then ends too when
+// it failed and iOS can try again, though its settings are in force. `false`
+// leaves a message in `failure`.
+bool mastervpn_start(const MasterVpnHost *_Nonnull host, bool on_demand,
                      MasterVpnBytes *_Nonnull failure);
 
 // What a start by iOS connects with. One of them is set, and after a fault in
