@@ -163,11 +163,7 @@ impl Library {
     /// Load the signed `wireguard.dll` installed next to the service. Only the
     /// absolute path and System32 are searched; never `PATH` or the CWD.
     pub fn load_beside_executable() -> io::Result<Arc<Self>> {
-        let exe = std::env::current_exe()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| io::Error::other("service executable has no directory"))?;
-        Self::load(&dir.join("wireguard.dll"))
+        Self::load(&super::installation::verified("wireguard.dll")?)
     }
 
     pub fn load(path: &Path) -> io::Result<Arc<Self>> {
@@ -189,8 +185,7 @@ impl Library {
         if module.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // No Authenticode check: the DLL sits beside the service executable in
-        // a directory only Administrators can write (see `super::dll`).
+        // No Authenticode check (see `super::dll`).
         macro_rules! symbol {
             ($name:literal, $type:ty) => {{
                 // SAFETY: `module` is loaded; the name is NUL-terminated.

@@ -27,11 +27,32 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Fragment>
-    <!-- Tauri defines INSTALLDIR for the app; the service lives beside it so
-         that wireguard.dll is loaded from an administrator-only directory. -->
-    <DirectoryRef Id="INSTALLDIR">
-      <Directory Id="MasterVPNServiceDir" Name="service" />
+    <!-- What runs as LocalSystem is in Program Files, whoever installs, repairs
+         or upgrades. Tauri's INSTALLDIR would not do: it is a public property,
+         which its template reads from HKCU, and which a command line or a
+         dialog may set. These directories have private names (lower-case letters
+         in them), which Windows Installer takes from neither, nor from the
+         process that shows the dialogs; ProgramFiles64Folder it sets itself.
+         The service checks the place too (crates/service/src/windows/installation.rs). -->
+    <DirectoryRef Id="ProgramFiles64Folder">
+      <Directory Id="MasterVPNProgramDir" Name="MasterVPN">
+        <Directory Id="MasterVPNServiceDir" Name="service" />
+      </Directory>
     </DirectoryRef>
+
+    <!-- The app, which every user of this computer starts, goes to the same
+         place: whatever INSTALLDIR was is replaced before Windows Installer
+         resolves the directories, in the elevated sequence too. So the dialog
+         that asks for a directory is skipped. -->
+    <CustomAction Id="MasterVPNFixedInstallDir" Property="INSTALLDIR" Value="[ProgramFiles64Folder]MasterVPN\" />
+    <InstallUISequence>
+      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
+    </InstallUISequence>
+    <UI>
+      <!-- Of several NewDialog events the last counts; Tauri's has the order 2. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3">NOT Installed</Publish>
+    </UI>
 
     <ComponentGroup Id="MasterVPNServiceComponents" Directory="MasterVPNServiceDir">
       <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
@@ -108,6 +129,7 @@
                   ExeCommand="windows-restore-networking" Execute="deferred"
                   Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
       <Custom Action="MasterVPNRestoreNetworking" After="StopServices">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>

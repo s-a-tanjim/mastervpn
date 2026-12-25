@@ -14,7 +14,7 @@
 //! Threads: one reads the helper's messages; two carry packets once the guard
 //! permits the adapter. They end with their pipes, and are joined before the
 //! adapter goes.
-use super::{dll::beside_executable, net, pipe::Descriptor, uplink, wintun};
+use super::{installation, net, pipe::Descriptor, uplink, wintun};
 use crate::{
     openconnect_session::{
         self, Link, log_replaced_settings, requested_mtu, start_message, unexplained_end,
@@ -113,18 +113,21 @@ const LONGEST_PACKET: usize = 65_536;
 /// How long the helper's last message may come after its packets ended.
 const LAST_WORD: Duration = Duration::from_secs(1);
 
-/// The installed helper.
+/// The installed helper, once only administrators can have changed it or its
+/// library.
 pub fn program() -> io::Result<PathBuf> {
-    beside_executable(plan::PROGRAM)
+    installation::verified(plan::LIBRARY)?;
+    installation::verified(plan::PROGRAM)
 }
 
-/// Whether the helper's service is there and as the installer made it.
+/// Whether the helper's service and files are there and as the installer made
+/// them.
 pub fn check_installed() -> Result<(), Unfit> {
     let service = open_service(ServiceAccess::QUERY_CONFIG)
         .map_err(Unfit::Unread)?
         .ok_or(Unfit::Missing)?;
     let installed = installed(&service).map_err(Unfit::Unread)?;
-    let program = program().map_err(Unfit::Unread)?;
+    let program = program().map_err(Unfit::Untrusted)?;
     match installed.fault(|path| same_file(Path::new(path), &program)) {
         Some(fault) => Err(Unfit::Changed(fault)),
         None => Ok(()),

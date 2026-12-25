@@ -19,6 +19,7 @@
   "bundle": {
     "linux": { "deb": { "depends": [] } },
     "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
       "wix": {
         "fragmentPaths": ["../../../packaging/windows/service-fragment.wxs"],
         "componentGroupRefs": ["MasterVPNServiceComponents"]

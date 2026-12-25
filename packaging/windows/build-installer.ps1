@@ -132,6 +132,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
 Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
+# Tauri downloads this program, which the MSI runs where Windows has no WebView2, without a check.
+$webview = Join-Path $root 'target\release\wix\x64\MicrosoftEdgeWebview2Setup.exe'
+$signature = Get-AuthenticodeSignature $webview
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+    throw "$webview is not validly signed by Microsoft (status $($signature.Status))."
+}
 
 # 4. Name, sign and record the MSI.
 $version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version

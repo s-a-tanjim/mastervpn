@@ -45,6 +45,7 @@ pub(crate) mod changes;
 mod dll;
 pub(crate) mod event_log;
 mod identity;
+mod installation;
 pub(crate) mod lockdown;
 mod name_rules;
 mod names;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify the Windows MSI: install, upgrade, refusal while connected, uninstall while connected.
+"""Qualify the Windows MSI: its place, install, upgrade, refusal while connected, uninstall while connected.
 
 Run as LocalSystem in the disposable Windows VM of remote-access-smoke.py, with its lab server
 up and its lab files in place, and two MSIs of different versions:
@@ -33,6 +33,12 @@ REFUSAL = "Disconnect MasterVPN before installing or updating it."
 NEXT_VERSION = "0.2.99"
 LOGS = Path(r"C:\py\msi-logs")
 RECORD = r"SOFTWARE\MasterVPN Service"
+# Where every package has to install, whatever the user says.
+PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT)
+# Where the lab tries to send it: every user may write there.
+STEERED = LOGS.parent / "steered"
+EVERY_USER = "*S-1-5-32-545"
+UNSAFE = "No connection is possible"
 
 
 def load_smoke():
@@ -109,20 +115,20 @@ def started_event():
                             "Select-Object -First 1 -ExpandProperty Message").strip()
 
 
-def msiexec(action, target, label):
-    """Runs Windows Installer silently; returns its exit code and verbose log."""
+def msiexec(action, target, label, *properties):
+    """Runs Windows Installer silently, with NAME=value properties; returns its exit code and verbose log."""
     LOGS.mkdir(parents=True, exist_ok=True)
     log = LOGS / f"{label}.log"
     log.unlink(missing_ok=True)
-    code, text = smoke.run_status("msiexec", action, str(target), "/qn", "/norestart", "/l*v", str(log), timeout=900)
+    code, text = smoke.run_status("msiexec", action, str(target), "/qn", "/norestart", "/l*v", str(log), *properties, timeout=900)
     data = log.read_bytes() if log.exists() else b""
     body = data.decode("utf-16", errors="replace") if data[:2] == b"\xff\xfe" else data.decode("latin-1")
     print(f"    msiexec {action} {Path(str(target)).name}: exit {code}", flush=True)
     return code, body + text
 
 
-def install(msi, label):
-    code, log = msiexec("/i", msi, label)
+def install(msi, label, *properties):
+    code, log = msiexec("/i", msi, label, *properties)
     expect(code in (0, 3010), f"install of {msi.name} failed with {code}: {tail(log)}")
 
 
@@ -146,6 +152,73 @@ def service():
     return {"running": "RUNNING" in query, "auto": "AUTO_START" in config,
             "path": next((line.split(":", 1)[1].strip() for line in config.splitlines() if "BINARY_PATH_NAME" in line), ""),
             "restarts": failure.count("RESTART")}
+
+
+def service_directory():
+    return Path(service()["path"].split(".exe")[0].strip('" ')).parent
+
+
+def files_in(directory):
+    return sorted(str(path) for path in directory.rglob("*") if not path.is_dir())
+
+
+def check_place():
+    """Everything is in Program Files, where only administrators can change it, and nothing where the lab tried to send it."""
+    expect(service_directory() == PROGRAMS / "service", f"the service runs from {service_directory()}")
+    for path in (PROGRAMS, *sorted(PROGRAMS.rglob("*"))):
+        writers = other_writers(smoke.powershell(f"(Get-Acl -LiteralPath '{path}').Sddl"))
+        expect(not writers, f"{path} can be changed by {writers}")
+    expect(not files_in(STEERED), f"installed where a user said: {files_in(STEERED)}")
+
+
+def grant(path, rights):
+    code, text = smoke.run_status("icacls", str(path), "/grant", f"{EVERY_USER}:{rights}")
+    expect(code == 0, f"could not let users into {path}: {text.strip()[:200]}")
+
+
+@contextlib.contextmanager
+def steered_directory():
+    shutil.rmtree(STEERED, ignore_errors=True)
+    STEERED.mkdir(parents=True)
+    grant(STEERED, "(OI)(CI)M")
+    try:
+        yield
+    finally:
+        shutil.rmtree(STEERED, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def steered_by_registry(msi):
+    """The value from which Tauri's own template takes the directory, for the user who installs: this one."""
+    path = rf"Software\{msi_property(msi, 'Manufacturer')}\{PRODUCT}"
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path) as key:
+        winreg.SetValueEx(key, "InstallDir", 0, winreg.REG_SZ, f"{STEERED}\\")
+    try:
+        yield
+    finally:
+        # An uninstall may have removed the value, and the key with it.
+        with contextlib.suppress(FileNotFoundError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, "InstallDir")
+
+
+def restart_service():
+    smoke.run("sc", "stop", SERVICE)
+    deadline = time.time() + 60
+    while "STOPPED" not in smoke.run("sc", "query", SERVICE):
+        expect(time.time() < deadline, "the service does not stop")
+        time.sleep(0.5)
+    code, text = smoke.run_status("sc", "start", SERVICE)
+    expect(code == 0, f"the service does not start: {text.strip()[:200]}")
+    return answering()
+
+
+@contextlib.contextmanager
+def open_to_users(path):
+    grant(path, "M")
+    try:
+        yield
+    finally:
+        smoke.run("icacls", str(path), "/remove:g", EVERY_USER)
 
 
 def answering(timeout=60):
@@ -265,7 +338,7 @@ def profile_fault(state):
 
 
 def helper_directory():
-    return Path(service()["path"].split(".exe")[0].strip('" ')).parent / "openconnect"
+    return service_directory() / "openconnect"
 
 
 def first_run(text):
@@ -389,14 +462,14 @@ def openconnect_left():
 "$($p.Loaded)"
 (Get-Acl -LiteralPath $p.LocalPath).Sddl"""))
         left += [fault] if fault else []
-    files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT, "service", "openconnect")
+    files = PROGRAMS / "service" / "openconnect"
     return left + ([str(files)] if files.exists() else [])
 
 
-def msi_version(msi):
+def msi_property(msi, name):
     return smoke.powershell(f"""$i = New-Object -ComObject WindowsInstaller.Installer
 $d = $i.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $i, @('{msi}', 0))
-$v = $d.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $d, @("SELECT Value FROM Property WHERE Property='ProductVersion'"))
+$v = $d.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $d, @("SELECT Value FROM Property WHERE Property='{name}'"))
 $v.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $v, $null)
 $r = $v.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $v, $null)
 $r.GetType().InvokeMember('StringData', 'GetProperty', $null, $r, @(1))""").strip()
@@ -421,7 +494,7 @@ $s.GetType().InvokeMember('Persist', 'InvokeMethod', $null, $s, $null)
 $d.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $d, $null)
 'ok'"""
     result = smoke.powershell(script, 120)
-    expect(result.strip().endswith("ok") and msi_version(out) == NEXT_VERSION, f"could not make the next release: {result[:300]}")
+    expect(result.strip().endswith("ok") and msi_property(out, "ProductVersion") == NEXT_VERSION, f"could not make the next release: {result[:300]}")
 
 
 def connected_full(protocol):
@@ -440,7 +513,7 @@ def main():
     smoke.require_vm(__file__)
     old, new = args.old.resolve(), args.new.resolve()
     later = LOGS.parent / "mastervpn-next-windows-x64.msi"
-    old_version, new_version = msi_version(old), msi_version(new)
+    old_version, new_version = msi_property(old, "ProductVersion"), msi_property(new, "ProductVersion")
     expect(old_version != new_version, f"both packages are {old_version}")
     print(f"old {old_version}, new {new_version}, next {NEXT_VERSION}")
     smoke.prepare(args)
@@ -453,6 +526,59 @@ def main():
             print(f"    the installed service did not disconnect: {error}")
         uninstall("clean-start")
         return removed()
+
+    def steered(how):
+        """A user says where to install a fresh --new: in the registry or on the command line."""
+        def step():
+            with steered_directory():
+                if how == "registry":
+                    with steered_by_registry(new):
+                        install(new, "steered-registry")
+                else:
+                    install(new, "steered-command-line", f"INSTALLDIR={STEERED}\\")
+                installed_as(new_version)
+                answering()
+                check_place()
+                uninstall(f"steered-{how}")
+                return removed()
+        return step
+
+    def upgrade_from_elsewhere():
+        """An earlier release in a user's directory: the upgrade ends in Program Files and empties that directory."""
+        with steered_directory():
+            install(old, "elsewhere-old", f"INSTALLDIR={STEERED}\\")
+            installed_as(old_version)
+            answering()
+            honoured = STEERED in service_directory().parents
+            install(new, "elsewhere-upgrade")
+            installed_as(new_version)
+            answering()
+            check_place()
+            uninstall("elsewhere")
+            return removed() or (None if honoured else f"{old_version} ignores the directory too")
+
+    def unsafe_directory():
+        """The service offers nothing that it would have to load from files that users can change."""
+        everything = set(answering()["supportedProtocols"])
+        log = Path(os.environ.get("ProgramData", r"C:\ProgramData"), PRODUCT, "service.log")
+        cases = [(service_directory(), set())]
+        if HELPED <= everything:
+            cases.append((helper_directory() / "libopenconnect-5.dll", everything - HELPED))
+        for path, left in cases:
+            with open_to_users(path):
+                before = log.read_text(errors="replace").count(UNSAFE)
+                offered = set(restart_service()["supportedProtocols"])
+                expect(offered == left, f"with {path} open to users the service offers {sorted(offered)}")
+                logged = log.read_text(errors="replace").count(UNSAFE) - before
+                expect(logged == (0 if left else 1), f"with {path} open to users {logged} lines say {UNSAFE!r}")
+                if not left:
+                    try:
+                        smoke.connect("wireguard", ["10.200.0.0/24"])
+                    except RuntimeError as error:
+                        print(f"    Connect: {error}")
+                    else:
+                        raise Failure("the service accepted a Connect")
+        expect(set(restart_service()["supportedProtocols"]) == everything, "closed again, the service does not offer everything")
 
     def fresh_install():
         install(old, "install-old")
@@ -472,6 +598,7 @@ def main():
         expect(event.startswith("service: Starting version"), f"no start event in the Event Log: {event!r}")
         check_offer(status)
         check_openconnect()
+        check_place()
 
     def refused_while_connected():
         next_release(new, later)
@@ -493,6 +620,7 @@ def main():
         expect(status is not None, "the upgraded service does not answer")
         check_offer(status)
         check_openconnect()
+        check_place()
 
     def uninstall_while_connected(protocol):
         def step():
@@ -512,8 +640,11 @@ def main():
         expect(status is not None, "the service does not answer")
         check_offer(status)
         check_openconnect()
+        check_place()
 
-    steps = [("clean-start", clean_start), ("install", fresh_install), ("upgrade", upgrade_idle),
+    steps = [("clean-start", clean_start), ("steered-by-registry", steered("registry")),
+             ("steered-by-command-line", steered("command-line")), ("upgrade-from-elsewhere", upgrade_from_elsewhere),
+             ("install", fresh_install), ("upgrade", upgrade_idle), ("unsafe-directory", unsafe_directory),
              ("refused-while-connected", refused_while_connected), ("upgrade-after-disconnect", upgrade_after_disconnect),
              ("uninstall-connected-wireguard", uninstall_while_connected("wireguard")),
              ("uninstall-connected-ikev2", uninstall_while_connected("ikev2-eap")),

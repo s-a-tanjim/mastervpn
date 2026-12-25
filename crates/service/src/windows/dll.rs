@@ -3,15 +3,10 @@
 //! Only the absolute path next to `mastervpn-service.exe` and System32 are
 //! searched, never `PATH` or the working directory. The installer build
 //! verifies the upstream signatures. There is no Authenticode check at
-//! load time: the libraries sit beside the service executable in a directory
-//! only Administrators can write, so whoever can replace a library can
+//! load time: [`super::installation`] sees that only administrators can write
+//! the library and its directory, and whoever can replace a library can
 //! replace the executable too.
-use std::{
-    ffi::OsStr,
-    io,
-    path::{Path, PathBuf},
-    ptr,
-};
+use std::{ffi::OsStr, io, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, HMODULE},
     System::LibraryLoader::{
@@ -31,17 +26,9 @@ pub struct Module {
 unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
-pub fn beside_executable(name: &str) -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let directory = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("service executable has no directory"))?;
-    Ok(directory.join(name))
-}
-
 impl Module {
     pub fn load_beside_executable(name: &'static str) -> io::Result<Self> {
-        Self::load(&beside_executable(name)?, name)
+        Self::load(&super::installation::verified(name)?, name)
     }
 
     /// `path` must be absolute.

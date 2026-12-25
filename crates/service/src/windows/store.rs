@@ -229,17 +229,7 @@ impl Files for Disk {
 
     fn describe(&self, object: &Handle) -> io::Result<Description> {
         self.in_time()?;
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open; `information` is the struct the call fills.
-        if unsafe { GetFileInformationByHandle(object.0, &mut information) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Description {
-            directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-            reparse_point: information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-            links: information.nNumberOfLinks,
-            descriptor: descriptor(object)?,
-        })
+        describe(object)
     }
 
     /// Unlike `SetSecurityInfo`, the call passes nothing on to what a directory
@@ -341,6 +331,21 @@ impl Files for Disk {
     fn remove_empty(&self, directory: &Path) -> io::Result<()> {
         std::fs::remove_dir(directory)
     }
+}
+
+/// What an open object is. Its handle needs `READ_CONTROL`.
+pub(super) fn describe(object: &Handle) -> io::Result<Description> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open; `information` is the struct the call fills.
+    if unsafe { GetFileInformationByHandle(object.0, &mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Description {
+        directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        reparse_point: information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        links: information.nNumberOfLinks,
+        descriptor: descriptor(object)?,
+    })
 }
 
 /// The object's owner and DACL as a self-relative security descriptor.

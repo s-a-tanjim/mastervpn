@@ -18,6 +18,8 @@ pub const ACCOUNT_SID: &str = "S-1-5-80-1166542482-2928118301-2801507826-6953462
 const PRIVILEGE: &str = "SeChangeNotifyPrivilege";
 /// The helper, from the directory of `mastervpn-service.exe`.
 pub const PROGRAM: &str = r"openconnect\openconnect-helper.exe";
+/// The library the helper loads from beside it.
+pub const LIBRARY: &str = r"openconnect\libopenconnect-5.dll";
 
 /// How Windows has the helper's service, as its configuration says.
 pub struct Installed {
@@ -80,6 +82,8 @@ pub enum Unfit {
     Changed(&'static str),
     #[error("The OpenConnect helper's service could not be read: {0}")]
     Unread(io::Error),
+    #[error("The OpenConnect helper is not started: {0}. Install MasterVPN again.")]
+    Untrusted(io::Error),
 }
 
 /// Why a step of [`Helper`] ended early: the user or the service gave the

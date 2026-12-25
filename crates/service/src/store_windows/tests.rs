@@ -9,7 +9,8 @@ const USER: &[u8] = &[
 ];
 const FULL: u32 = 0x001F_01FF;
 const READ: u32 = 0x0012_00A9;
-const INHERIT_ONLY: u8 = 0x0B;
+/// Inherited by files and directories inside, and nothing on the object itself.
+const INHERITED_INSIDE: u8 = 0x0B;
 
 fn entry(kind: u8, flags: u8, rights: u32, who: &[u8]) -> Vec<u8> {
     let mut entry = vec![kind, flags];
@@ -102,7 +103,7 @@ fn only_a_plain_object_of_the_services_that_nobody_else_may_change_is_trusted() 
     for (more, expected) in [
         (entry(0, 0, READ, USER), Standing::Ours),
         (entry(1, 0, FULL, USER), Standing::Ours),
-        (entry(0, INHERIT_ONLY, FULL, USER), Standing::Loosened),
+        (entry(0, INHERITED_INSIDE, FULL, USER), Standing::Loosened),
         // Conditional and object entries.
         (entry(9, 0, READ, USER), Standing::Loosened),
         (entry(5, 0, READ, USER), Standing::Loosened),
@@ -942,4 +943,65 @@ fn restore_always_answers_whichever_call_fails() {
             inspected(&disk);
         }
     }
+}
+
+/// What a directory below Program Files inherits.
+fn program_files_list() -> Vec<Vec<u8>> {
+    const USERS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
+    vec![
+        entry(0, 0x13, FULL, TRUSTED_INSTALLER),
+        entry(0, 0x13, FULL, LOCAL_SYSTEM),
+        entry(0, 0x13, FULL, ADMINISTRATORS),
+        entry(0, 0x13, READ, USERS),
+        entry(0, 0x1B, 0x1000_0000, CREATOR_OWNER),
+    ]
+}
+
+#[test]
+fn an_installed_object_is_one_only_administrators_can_change() {
+    let list = program_files_list();
+    for owner in [LOCAL_SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER] {
+        assert_eq!(
+            installed_fault(&directory(descriptor(owner, Some(&list)))),
+            None
+        );
+    }
+    // A user can give a file they may read a second name.
+    let mut linked = file(descriptor(LOCAL_SYSTEM, Some(&list)));
+    linked.links = 2;
+    assert_eq!(installed_fault(&linked), None);
+}
+
+#[test]
+fn an_installed_object_that_others_can_change_is_refused() {
+    let with = |more: Vec<u8>| {
+        let mut list = program_files_list();
+        list.push(more);
+        directory(descriptor(LOCAL_SYSTEM, Some(&list)))
+    };
+    for more in [
+        entry(0, 0, FULL, USER),
+        // One right alone: to add a file, to delete one inside.
+        entry(0, 0, 0x2, USER),
+        entry(0, 0, 0x40, USER),
+        entry(0, INHERITED_INSIDE, FULL, USER),
+        entry(0, 0, FULL, CREATOR_OWNER),
+        // A conditional entry.
+        entry(9, 0, READ, USER),
+    ] {
+        assert!(installed_fault(&with(more.clone())).is_some(), "{more:?}");
+    }
+    let list = program_files_list();
+    for descriptor in [
+        descriptor(USER, Some(&list)),
+        descriptor(LOCAL_SYSTEM, None),
+        Vec::new(),
+    ] {
+        assert!(installed_fault(&directory(descriptor)).is_some());
+    }
+    let link = Description {
+        reparse_point: true,
+        ..directory(descriptor(LOCAL_SYSTEM, Some(&list)))
+    };
+    assert_eq!(installed_fault(&link), Some("is a link"));
 }

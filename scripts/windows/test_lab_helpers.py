@@ -19,6 +19,7 @@ import threading
 import types
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -377,6 +378,32 @@ class Installer(unittest.TestCase):
         with self.assertRaises(installer.Failure):
             installer.profile_fault("True\nGet-Acl : Cannot find path")
 
+    def test_the_package_lets_nobody_choose_its_place(self):
+        """Windows Installer takes public properties, whose names have no lower-case letter, from users: no directory of what
+        runs as SYSTEM has such a name, and Tauri's INSTALLDIR is set again before directories are resolved."""
+        wix = "{http://schemas.microsoft.com/wix/2006/wi}"
+        root = HERE.parents[1]
+        parents, components, fixed, sequences = {}, set(), [], set()
+        for name in ("service-fragment.wxs", "openconnect-fragment.wxs"):
+            tree = ElementTree.parse(root / "packaging/windows" / name)
+            for tag in ("DirectoryRef", "Directory"):
+                for outer in tree.iter(wix + tag):
+                    parents.update({inner.get("Id"): outer.get("Id") for inner in outer.findall(wix + "Directory")})
+            components |= {group.get("Directory") for group in tree.iter(wix + "ComponentGroup")}
+            fixed += [action for action in tree.iter(wix + "CustomAction") if action.get("Property") == "INSTALLDIR"]
+            sequences |= {sequence.tag.removeprefix(wix) for sequence in tree.iter() for action in sequence.findall(wix + "Custom")
+                          if action.get("Action") == "MasterVPNFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
+        self.assertEqual(components, {"MasterVPNServiceDir", "OpenConnectDir"})
+        for directory in components:
+            while directory != "ProgramFiles64Folder":
+                self.assertRegex(directory, "[a-z]")
+                directory = parents[directory]
+        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]MasterVPN\\"])
+        self.assertEqual(sequences, {"InstallUISequence", "InstallExecuteSequence"})
+        checked = (root / "crates/service/src/windows/installation.rs").read_text()
+        self.assertIn(r'const DIRECTORY: &str = r"MasterVPN\service";', checked)
+        self.assertIn(f'"{installer.UNSAFE}', (root / "crates/service/src/windows/service.rs").read_text())
+
     def test_the_service_agrees(self):
         service = (HERE.parents[1] / "crates/service/src/windows/service.rs").read_text()
         offered = set(re.findall(r"Protocol::(\w+)", re.search(r"available: vec!\[(.*?)\]", service, re.DOTALL)[1]))
@@ -641,6 +668,32 @@ class PipeFlood(unittest.TestCase):
         self.assertEqual(len(attacks.flood_faults([("x", "status", "no answer", 0.1), ("x", "status", "allowed", 1.5)], (8, 1))), 2)
         for outcome, said in ((None, "did not run"), ((16, 5), "held 16"), ((8, 0), "none of")):
             self.assertRegex(" ".join(attacks.flood_faults(fine, outcome)), said)
+
+    def test_the_package_lets_nobody_choose_its_place(self):
+        """Windows Installer takes public properties, whose names have no lower-case letter, from users: no directory of what
+        runs as SYSTEM has such a name, and Tauri's INSTALLDIR is set again before directories are resolved."""
+        wix = "{http://schemas.microsoft.com/wix/2006/wi}"
+        root = HERE.parents[1]
+        parents, components, fixed, sequences = {}, set(), [], set()
+        for name in ("service-fragment.wxs", "openconnect-fragment.wxs"):
+            tree = ElementTree.parse(root / "packaging/windows" / name)
+            for tag in ("DirectoryRef", "Directory"):
+                for outer in tree.iter(wix + tag):
+                    parents.update({inner.get("Id"): outer.get("Id") for inner in outer.findall(wix + "Directory")})
+            components |= {group.get("Directory") for group in tree.iter(wix + "ComponentGroup")}
+            fixed += [action for action in tree.iter(wix + "CustomAction") if action.get("Property") == "INSTALLDIR"]
+            sequences |= {sequence.tag.removeprefix(wix) for sequence in tree.iter() for action in sequence.findall(wix + "Custom")
+                          if action.get("Action") == "MasterVPNFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
+        self.assertEqual(components, {"MasterVPNServiceDir", "OpenConnectDir"})
+        for directory in components:
+            while directory != "ProgramFiles64Folder":
+                self.assertRegex(directory, "[a-z]")
+                directory = parents[directory]
+        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]MasterVPN\\"])
+        self.assertEqual(sequences, {"InstallUISequence", "InstallExecuteSequence"})
+        checked = (root / "crates/service/src/windows/installation.rs").read_text()
+        self.assertIn(r'const DIRECTORY: &str = r"MasterVPN\service";', checked)
+        self.assertIn(f'"{installer.UNSAFE}', (root / "crates/service/src/windows/service.rs").read_text())
 
     def test_the_service_agrees(self):
         source = HERE.parents[1] / "crates/service/src"

@@ -23,7 +23,7 @@
 //! the restarted service (or the installer's restore step) releases them.
 
 use super::{
-    SERVICE_NAME,
+    SERVICE_NAME, installation,
     openvpn::{Libraries, WindowsOpenVpn},
     pipe,
     remote::{self, WindowsRemote},
@@ -32,7 +32,8 @@ use super::{
     wfp,
 };
 use crate::{
-    Controller, SHARED_OWNER, executor::Executor, remote_access_windows::openconnect::Unfit,
+    Availability, Controller, SHARED_OWNER, executor::Executor,
+    remote_access_windows::openconnect::Unfit,
 };
 use mastervpn_core::{
     connection::ConnectionManager,
@@ -185,6 +186,57 @@ fn resumed(event: &PowerEventParam) -> bool {
     )
 }
 
+/// Protocols whose engine is installed but was not loaded.
+fn not_loaded(protocols: &[Protocol]) -> Vec<UnavailableProtocol> {
+    let unavailable = |protocol: &Protocol| UnavailableProtocol {
+        protocol: protocol.clone(),
+        reason: UnavailableReason::EngineNotLoaded,
+    };
+    protocols.iter().map(unavailable).collect()
+}
+
+/// `trusted`: the service runs from its own closed directory.
+fn remote_protocols(trusted: bool) -> Availability {
+    const HELPED: [Protocol; 3] = [
+        Protocol::AnyConnect,
+        Protocol::GlobalProtect,
+        Protocol::Fortinet,
+    ];
+    // RAS is part of Windows: its protocols need no file of ours.
+    let mut remote = Availability {
+        available: vec![
+            Protocol::IKEv2,
+            Protocol::L2TP,
+            Protocol::PPTP,
+            Protocol::SSTP,
+        ],
+        unavailable: Vec::new(),
+    };
+    if !trusted {
+        remote.unavailable = not_loaded(&remote.available);
+        remote.unavailable.extend(not_loaded(&HELPED));
+        remote.available.clear();
+        return remote;
+    }
+    match super::openconnect::check_installed() {
+        Ok(()) => remote.available.extend(HELPED),
+        Err(unfit) => {
+            crate::log_warn!("service", "{unfit}");
+            let reason = match unfit {
+                Unfit::Missing => UnavailableReason::NotInBuild,
+                _ => UnavailableReason::EngineNotLoaded,
+            };
+            remote
+                .unavailable
+                .extend(HELPED.map(|protocol| UnavailableProtocol {
+                    protocol,
+                    reason: reason.clone(),
+                }));
+        }
+    }
+    remote
+}
+
 fn run_service() -> Result<(), Box<dyn Error>> {
     super::event_log::start();
     // Both are logged once the log file is open.
@@ -262,20 +314,29 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             }
             let journal = Journal::in_directory(&directory);
             let recovered = recover(&journal)?;
+            // Otherwise the service offers no protocol and loads nothing, but
+            // still ends an earlier session and keeps lockdown.
+            let trusted = installation::check_service()
+                .inspect_err(|error| {
+                    crate::log_error!(
+                        "service",
+                        "No connection is possible: {error}. Install MasterVPN again."
+                    );
+                })
+                .is_ok();
             // OpenVPN is offered only when its engine and Wintun load; the
             // service and WireGuard run without them.
-            let mut unavailable = Vec::new();
-            let libraries = match Libraries::load() {
-                Ok(libraries) => Some(libraries),
-                Err(error) => {
-                    crate::log_warn!("service", "OpenVPN is unavailable: {error}");
-                    // The installer always carries both libraries.
-                    unavailable.push(mastervpn_core::model::UnavailableProtocol {
-                        protocol: Protocol::OpenVPN,
-                        reason: mastervpn_core::model::UnavailableReason::EngineNotLoaded,
-                    });
-                    None
+            let (libraries, unavailable) = if trusted {
+                match Libraries::load() {
+                    Ok(libraries) => (Some(libraries), Vec::new()),
+                    Err(error) => {
+                        crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                        // The installer always carries both libraries.
+                        (None, not_loaded(&[Protocol::OpenVPN]))
+                    }
                 }
+            } else {
+                (None, not_loaded(&[Protocol::WireGuard, Protocol::OpenVPN]))
             };
             // A retained session goes back to the engine that owned it; any
             // executor's Disconnect releases the same filters.
@@ -284,7 +345,9 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 Some((Owner::OpenVpn, manager)) if libraries.is_some() => {
                     (idle(), manager, idle())
                 }
-                Some((Owner::Remote, manager)) => (idle(), idle(), manager),
+                Some((owner, manager)) if owner == Owner::Remote || !trusted => {
+                    (idle(), idle(), manager)
+                }
                 Some((_, manager)) => (manager, idle(), idle()),
                 None => (idle(), idle(), idle()),
             };
@@ -305,7 +368,6 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 ),
                 None => None,
             };
-            // RAS is part of Windows: its protocols are always offered.
             let (remote_handle, remote_executor) = Executor::with_manager(
                 SHARED_OWNER,
                 WindowsRemote::new(Some(Journal::in_directory(&directory))),
@@ -314,42 +376,15 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             .map_err(|_| "The IKEv2, L2TP, PPTP and SSTP executor could not start.")?;
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
-            controller.networks.wireguard = Some(handle);
+            controller.networks.wireguard = trusted.then_some(handle);
 controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             let openvpn_executor = openvpn.map(|(handle, executor)| {
                 controller.networks.openvpn = Some(handle);
                 executor
             });
             controller.networks.remote = Some(remote_handle);
-            let mut remote = crate::Availability {
-                available: vec![
-                    Protocol::IKEv2,
-                    Protocol::L2TP,
-                    Protocol::PPTP,
-                    Protocol::SSTP,
-                ],
-                unavailable: Vec::new(),
-            };
-            let helped = [
-                Protocol::AnyConnect,
-                Protocol::GlobalProtect,
-                Protocol::Fortinet,
-            ];
-            match super::openconnect::check_installed() {
-                Ok(()) => remote.available.extend(helped),
-                Err(unfit) => {
-                    crate::log_warn!("service", "{unfit}");
-                    let reason = match unfit {
-                        Unfit::Missing => UnavailableReason::NotInBuild,
-                        _ => UnavailableReason::EngineNotLoaded,
-                    };
-                    remote.unavailable.extend(helped.map(|protocol| UnavailableProtocol {
-                        protocol,
-                        reason: reason.clone(),
-                    }));
-                }
-            }
-            controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(remote);
+            controller.networks.remote_protocols =
+                crate::RemoteProtocols::Fixed(remote_protocols(trusted));
             controller.networks.unavailable = unavailable;
             let listener = pipe::bind()?;
             report(
@@ -424,5 +459,12 @@ mod tests {
         ] {
             assert!(!resumed(&event));
         }
+    }
+
+    #[test]
+    fn outside_its_directory_the_service_offers_no_protocol() {
+        let offered = remote_protocols(false);
+        assert!(offered.available.is_empty());
+        assert_eq!(offered.unavailable.len(), 7);
     }
 }

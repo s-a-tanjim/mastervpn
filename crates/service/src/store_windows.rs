@@ -29,10 +29,19 @@ const ATTEMPTS: usize = 3;
 
 const LOCAL_SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 const ADMINISTRATORS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+/// `NT SERVICE\TrustedInstaller`, which owns what Windows itself installs.
+const TRUSTED_INSTALLER: &[u8] = &[
+    1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xB5, 0x89, 0xFB, 0x38, 0x19, 0x84, 0xC2, 0xCB, 0x5C,
+    0x6C, 0x23, 0x6D, 0x57, 0x00, 0x77, 0x6E, 0xC0, 0x02, 0x64, 0x87,
+];
+/// In an entry that only what is made inside inherits: whoever makes it.
+const CREATOR_OWNER: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
 
 /// `SE_DACL_PRESENT`.
 const DACL_PRESENT: u16 = 0x0004;
 const ACCESS_ALLOWED: u8 = 0;
+/// `INHERIT_ONLY_ACE`: the entry gives nothing on the object itself.
+const INHERIT_ONLY: u8 = 0x08;
 /// `ACCESS_DENIED_ACE_TYPE` and its object, callback and callback-object forms.
 const DENIED: [u8; 4] = [1, 6, 10, 12];
 /// Every right to change a file or directory, what is in it or who may:
@@ -80,7 +89,7 @@ fn standing(object: &Description) -> Standing {
         Some(owner) if object.plain() && trusted(owner) => {}
         _ => return Standing::Foreign,
     }
-    if only_trusted_may_change(&object.descriptor) == Some(true) {
+    if changed_only_by(&object.descriptor, |_, who| trusted(who)) == Some(true) {
         Standing::Ours
     } else {
         Standing::Loosened
@@ -114,10 +123,31 @@ fn owner(descriptor: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Whether the DACL lets nobody but LocalSystem and Administrators change the
-/// object; `None` if it cannot be read. Deny entries take nothing away here,
-/// and an entry that only what is made inside would inherit counts too.
-fn only_trusted_may_change(descriptor: &[u8]) -> Option<bool> {
+/// Why the service may not run or load an installed file, or one in an
+/// installed directory; `None` if only administrators, LocalSystem and Windows'
+/// own installer can change it. A second name of a file changes nothing about
+/// that: any user can give it one.
+pub(crate) fn installed_fault(object: &Description) -> Option<&'static str> {
+    let installer = |who: &[u8]| trusted(who) || who == TRUSTED_INSTALLER;
+    // Only `installer` can make anything inside, and so be its creator.
+    let may = |flags: u8, who: &[u8]| {
+        installer(who) || (who == CREATOR_OWNER && flags & INHERIT_ONLY != 0)
+    };
+    if object.reparse_point {
+        Some("is a link")
+    } else if !owner(&object.descriptor).is_some_and(installer) {
+        Some("belongs to somebody other than an administrator")
+    } else if changed_only_by(&object.descriptor, may) != Some(true) {
+        Some("can be changed by others than administrators")
+    } else {
+        None
+    }
+}
+
+/// Whether the DACL lets only those change the object that `may` accepts, by an
+/// entry's flags and SID; `None` if it cannot be read. Deny entries take nothing
+/// away here.
+fn changed_only_by(descriptor: &[u8], may: impl Fn(u8, &[u8]) -> bool) -> Option<bool> {
     let dacl = u32_at(descriptor, 16)? as usize;
     if u16_at(descriptor, 2)? & DACL_PRESENT == 0 || dacl == 0 {
         // No DACL lets everybody do everything.
@@ -130,7 +160,7 @@ fn only_trusted_may_change(descriptor: &[u8]) -> Option<bool> {
         let entry = list.get(at..at + size)?;
         match *entry.first()? {
             ACCESS_ALLOWED => {
-                if u32_at(entry, 4)? & CHANGES != 0 && !trusted(sid(entry.get(8..)?)?) {
+                if u32_at(entry, 4)? & CHANGES != 0 && !may(entry[1], sid(entry.get(8..)?)?) {
                     return Some(false);
                 }
             }
