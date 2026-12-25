@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 private const val BROWSER = "org.example.browser"
+private const val OWN = "org.example.vpn"
 private const val MAPS = "org.example.maps"
 
 class AppsTest {
@@ -15,9 +16,10 @@ class AppsTest {
         val allowed = mutableListOf<String>()
         val disallowed = mutableListOf<String>()
 
-        fun set(mode: AppMode) =
+        fun set(mode: AppMode, apps: List<String> = listOf(BROWSER, MAPS)): Int =
             setApart(
-                AppRules(mode, listOf(BROWSER, MAPS)),
+                AppRules(mode, apps),
+                OWN,
                 allow = { add(allowed, it) },
                 disallow = { add(disallowed, it) },
             )
@@ -38,10 +40,26 @@ class AppsTest {
 
     @Test
     fun anAppThatIsNotInstalledIsLeftOut() {
-        val direct = Lists(setOf(MAPS)).apply { set(AppMode.DIRECT) }
+        val direct = Lists(setOf(MAPS))
+        assertEquals(1, direct.set(AppMode.DIRECT))
         assertEquals(listOf(MAPS), direct.disallowed)
-        val alone = Lists(setOf(MAPS)).apply { set(AppMode.TUNNEL_ONLY) }
+        val alone = Lists(setOf(MAPS))
+        assertEquals(1, alone.set(AppMode.TUNNEL_ONLY))
         assertEquals(listOf(MAPS), alone.allowed)
+    }
+
+    /** It is installed, and yet none of the apps that the user could mean. */
+    @Test
+    fun thisAppIsOnNeitherList() {
+        val installed = setOf(OWN, MAPS)
+        for (mode in AppMode.entries) {
+            val lists = Lists(installed)
+            assertEquals(1, lists.set(mode, listOf(OWN, MAPS)))
+            assertEquals(listOf(MAPS), lists.allowed + lists.disallowed)
+        }
+        assertThrows(AppsMissing::class.java) {
+            Lists(installed).set(AppMode.TUNNEL_ONLY, listOf(OWN, BROWSER))
+        }
     }
 
     @Test

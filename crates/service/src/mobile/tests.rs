@@ -33,6 +33,7 @@ use tokio::net::UnixDatagram;
 
 pub(super) const OWNER: u32 = 1000;
 pub(super) const PROFILE: &str = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+const OWN_PACKAGE: &str = "org.example.vpn";
 const OTHER_PROFILE: &str = "0b1a5a0e-3f0c-4c6e-9f0b-6f9d8c1f2a11";
 const CLIENT_KEY: [u8; 32] = [1; 32];
 const SERVER_KEY: [u8; 32] = [2; 32];
@@ -63,6 +64,8 @@ pub(super) struct System {
     pub(super) sent_before_protect: bool,
     pub(super) released: u32,
     pub(super) underlying: Underlying,
+    /// Chosen apps that the system does not find.
+    pub(super) apps_left_out: usize,
     /// A call for the networks fails.
     pub(super) tells_no_networks: bool,
     /// The local port of each socket tied to a network, and that one.
@@ -109,6 +112,7 @@ impl FakeHost {
                 online: true,
                 ..Default::default()
             },
+            apps_left_out: 0,
             tells_no_networks: false,
             bound: Vec::new(),
             refuses_after: None,
@@ -140,6 +144,12 @@ impl TunnelHost for FakeHost {
     }
     fn sets_apps_apart(&self) -> bool {
         self.system().sets_apps_apart
+    }
+    fn own_package(&self) -> Option<String> {
+        Some(OWN_PACKAGE.into())
+    }
+    fn apps_left_out(&self) -> usize {
+        self.system().apps_left_out
     }
     fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
         settings.carries_ipv6() || (settings.blocks_ipv6() && !self.system().blocks_ipv6_itself)
@@ -1013,6 +1023,32 @@ async fn without_any_of_the_apps_that_alone_use_the_vpn_nothing_is_established()
 }
 
 #[tokio::test]
+async fn how_many_chosen_apps_were_left_out_is_logged() {
+    let host = android();
+    host.system().apps_left_out = 3;
+    let controller = controller(&host);
+    let source = profile(BOTH_FAMILIES, 51820);
+    let command = connect_apart(source, AppMode::Direct, &[BROWSER], false);
+    ask(&controller, command).await.unwrap();
+    wait_for(&controller, |snapshot| {
+        snapshot.protection == ProtectionState::Blocking
+    })
+    .await;
+    let mut lines = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = crate::logging::read(after);
+        after = Some(batch.next.parse().unwrap());
+        lines.extend(batch.records.into_iter().map(|record| record.message));
+        if !batch.more {
+            break;
+        }
+    }
+    assert!(lines.iter().any(|line| line.starts_with("3 of the chosen")));
+    assert!(!lines.iter().any(|line| line.contains(BROWSER)));
+}
+
+#[tokio::test]
 async fn app_rules_that_cannot_hold_are_refused() {
     let source = || profile(BOTH_FAMILIES, 51820);
     let apart = |mode, apps: &[&str]| connect_apart(source(), mode, apps, false);
@@ -1032,6 +1068,9 @@ async fn app_rules_that_cannot_hold_are_refused() {
         (&android, apart(AppMode::Direct, &[])),
         (&android, apart(AppMode::TunnelOnly, &[])),
         (&android, apart(AppMode::TunnelOnly, &["not a package"])),
+        // MasterVPN alone would leave the VPN to nobody.
+        (&android, apart(AppMode::TunnelOnly, &[OWN_PACKAGE])),
+        (&android, apart(AppMode::Direct, &[BROWSER, OWN_PACKAGE])),
         (&android, without_mode),
         (&android, with_destinations),
     ] {

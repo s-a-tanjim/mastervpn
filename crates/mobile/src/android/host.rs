@@ -33,6 +33,21 @@ impl TunnelHost for AndroidHost {
         true
     }
 
+    fn own_package(&self) -> Option<String> {
+        bridge::text_of("ownPackage").ok().flatten()
+    }
+
+    fn apps_left_out(&self) -> usize {
+        let count = bridge::call(|env, class| {
+            env.call_static_method(class, "appsLeftOut", "()I", &[])?
+                .i()
+        });
+        count
+            .ok()
+            .and_then(|count| count.try_into().ok())
+            .unwrap_or(0)
+    }
+
     /// As `planTunnel` in `TunnelPlan.kt` decides.
     fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
         settings.carries_ipv6()

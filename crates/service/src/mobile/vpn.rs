@@ -192,9 +192,17 @@ impl Vpn {
         settings: TunnelSettings,
     ) -> Result<(), FailureCode> {
         let wanted = settings.clone();
-        let tun = ask(&self.host, move |host| host.establish(&wanted))
-            .await?
-            .map_err(refused)?;
+        let (tun, left_out) = ask(&self.host, move |host| {
+            (host.establish(&wanted), host.apps_left_out())
+        })
+        .await?;
+        let tun = tun.map_err(refused)?;
+        if left_out > 0 {
+            crate::log_warn!(
+                "tunnel",
+                "{left_out} of the chosen apps are not installed, or the system does not show them: the rule does not reach them."
+            );
+        }
         // Only now, so there is no moment without one. It goes before the new
         // one is opened: iOS can lend the same descriptor again.
         self.armed = None;
