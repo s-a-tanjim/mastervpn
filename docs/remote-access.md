@@ -1,14 +1,14 @@
 # IKEv2, L2TP, PPTP, SSTP and OpenConnect
 
-One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it. Phones run SSTP alone, with the same client, and have never reached a server: [Android](android.md#sstp), [iOS](ios.md#trust).
+One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it. Phones have never reached a server.
 
-| | Linux | Windows | macOS |
-|---|---|---|---|
-| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon |
-| L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
-| PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
-| SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun |
-| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun |
+| | Linux | Windows | macOS | Android | iOS |
+|---|---|---|---|---|---|
+| IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon | [Android's client](android.md#ikev2), from Android 13 | – |
+| L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration | – | – |
+| PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun | – | – |
+| SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun | [`crates/sstp`](android.md#sstp) | [`crates/sstp`](ios.md#trust) |
+| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun | – | – |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
