@@ -28,7 +28,7 @@ Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRu
 
 ## Traffic guard (WFP)
 
-Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bcde-f706308642cd`, in the four ALE authorization layers and, for the rule on the tunnel's address, the two inbound IP packet layers. The highest-weight match decides:
+Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bcde-f706308642cd`, in the four ALE authorization layers, for the rule on the tunnel's address the two inbound IP packet layers, and for what this computer forwards the two IP forward layers. The highest-weight match decides:
 
 | Weight | Action | Match |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 9 | permit | outbound UDP and TCP of `tailscaled.exe` as LocalSystem, while Tailscale is reachable |
 | 1 | block | protected destinations (split mode) |
 | 0 | block | everything (full tunnel) |
+| 0 | block | everything in the IP forward layers, split mode too: a device that uses this computer as its gateway has no network while the guard stands. Whether Mobile hotspot, Hyper-V and WSL2 traffic passes these layers is not verified |
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
 
@@ -85,7 +86,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 
 ## Lockdown
 
-"Block traffic without VPN" is a second guard (`wfp/standing.rs`, state in `lockdown.rs`): provider `54120230-cad2-4d45-a52d-44b84dc7217c`, sublayer `2f227dbe-286c-4447-a6a1-8a44ade88e8e`, in the same four layers. A block in either sublayer wins, so while a session's guard is armed the standing guard lets everything through and the session's guard decides alone.
+"Block traffic without VPN" is a second guard (`wfp/standing.rs`, state in `lockdown.rs`): provider `54120230-cad2-4d45-a52d-44b84dc7217c`, sublayer `2f227dbe-286c-4447-a6a1-8a44ade88e8e`, in the same four ALE and two IP forward layers. A block in either sublayer wins, so while a session's guard is armed the standing guard lets everything through and the session's guard decides alone.
 
 | Weight | Action | Match | Persistent |
 | --- | --- | --- | --- |
@@ -94,7 +95,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 | 13 | permit | UDP 53 to this computer's DNS servers, `mastervpn-service.exe` running as LocalSystem only | yes |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 133–137 | yes |
 | 10 | permit | attached private subnets, when local networks are allowed | yes |
-| 0 | block | everything | yes |
+| 0 | block | everything, and in the IP forward layers everything this computer forwards | yes |
 
 - **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that. The pass at 15 is gone after a reboot.
 - **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.

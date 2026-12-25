@@ -106,13 +106,14 @@ impl State {
 
     fn guard(&mut self) -> io::Result<&mut StandingGuard> {
         if self.guard.is_none() {
-            self.guard = Some(StandingGuard::open(names::application_id()?)?);
+            self.guard = Some(StandingGuard::open()?);
         }
         Ok(self.guard.as_mut().expect("just opened"))
     }
 
     /// Puts the guard the setting asks for in place, or takes it away.
-    /// Returns whether the filters had to be added or replaced.
+    /// Returns whether the filters had to be added or replaced. An error may
+    /// leave a guard that blocks more than it should, server names' lookups too.
     fn apply(&mut self) -> io::Result<bool> {
         let result = match self.settings {
             None => self.guard().and_then(StandingGuard::remove).map(|()| false),
@@ -128,7 +129,8 @@ impl State {
                     resolvers: server_addresses(),
                     open: self.session || self.paused(),
                 };
-                self.guard().and_then(|guard| guard.install(&policy))
+                self.guard()
+                    .and_then(|guard| guard.install(&policy, names::application_id))
             }
         };
         self.enforced = result.is_ok();
@@ -171,6 +173,7 @@ pub(super) fn start(directory: PathBuf) {
                         "blocked"
                     }
                 );
+                log_forwarding();
             }
         }
     }
@@ -288,6 +291,9 @@ pub(crate) fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
         }
     );
     apply_change(&mut state);
+    if enabled && state.enforced {
+        log_forwarding();
+    }
     Ok(())
 }
 
@@ -313,6 +319,15 @@ pub(crate) fn pause(seconds: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Says why devices that use this computer as their gateway lose the network,
+/// once for each guard.
+fn log_forwarding() {
+    crate::log_info!(
+        "guard",
+        "Traffic this computer forwards for other devices is blocked."
+    );
+}
+
 /// Arms a session's guard, then lets it decide alone. If the standing guard
 /// cannot step aside, traffic stays blocked and the error says so; the
 /// caller keeps the armed guard either way, for its cleanup.
@@ -322,6 +337,7 @@ pub(super) fn arm_session(
     armed: &mut Option<Guard>,
 ) -> Result<(), GuardError> {
     *armed = Some(Guard::arm(policy, persistence)?);
+    log_forwarding();
     let mut state = state();
     state.session = true;
     if state.settings.is_some() {

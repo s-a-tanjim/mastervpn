@@ -1829,5 +1829,40 @@ class BrowserSignIn(unittest.TestCase):
         self.assertTrue(path.startswith("/api/sso/") and host == "localhost:29786", asked)
 
 
+forward = load("forward-smoke")
+
+
+class Forwarding(unittest.TestCase):
+    def test_only_an_unconditional_block_of_that_guard_counts(self):
+        def block(layer, provider=wfp.GUARD, conditions="", **fields):
+            whole = wfp_filter(layer=layer, provider=provider, **fields)
+            return re.sub(r"<filterCondition .*</filterCondition>", f"<filterCondition>{conditions}</filterCondition>", whole)
+        v4, v6 = sorted(wfp.FORWARD_LAYERS)
+        listed = [block(v4), block(v6, provider=wfp.LOCKDOWN), block(v6, action="FWP_ACTION_PERMIT"),
+                  block(v6, conditions="<item><fieldKey>X</fieldKey></item>"), block("FWPM_LAYER_ALE_AUTH_CONNECT_V6")]
+        found = wfp.parse(wfp_state(*listed))
+        self.assertEqual(wfp.forward_blocks(found, wfp.GUARD), {v4})
+        self.assertEqual(wfp.forward_blocks(found, wfp.LOCKDOWN), {v6})
+        self.assertEqual(wfp.forward_blocks(wfp.parse(wfp_state(*listed, block(v6))), wfp.GUARD), wfp.FORWARD_LAYERS)
+
+    def test_silence_proves_nothing_unless_packets_pass_without_a_guard(self):
+        nothing = dict.fromkeys(forward.PACKETS, [])
+        blocks = [wfp.Filter("block", wfp.GUARD, layer, "FWP_ACTION_BLOCK", False, 7, "") for layer in wfp.FORWARD_LAYERS]
+        with mock.patch.object(forward.smoke, "filters", lambda: blocks), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(forward, "forwarded", lambda: nothing):
+                forward.held("blocked", wfp.GUARD)
+                with self.assertRaisesRegex(forward.Failure, "proves nothing"):
+                    forward.passes("open")
+                with self.assertRaisesRegex(forward.Failure, "alone"):
+                    forward.held("blocked", wfp.LOCKDOWN)
+            with mock.patch.object(forward, "forwarded", lambda: {**nothing, "internet": ["enp0s8"]}):
+                forward.passes("open")
+                with self.assertRaisesRegex(forward.Failure, "forwarded"):
+                    forward.held("blocked", wfp.GUARD)
+
+    def test_the_server_runs_what_it_is_sent(self):
+        compile(forward.SENDER, "sender", "exec")
+
+
 if __name__ == "__main__":
     unittest.main()

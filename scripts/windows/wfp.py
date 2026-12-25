@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ElementTree
 
 GUARD = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
 LOCKDOWN = "54120230-cad2-4d45-a52d-44b84dc7217c"
+# Where Windows judges what it forwards for others.
+FORWARD_LAYERS = {"FWPM_LAYER_IPFORWARD_V4", "FWPM_LAYER_IPFORWARD_V6"}
 # What an XML document may not hold, and netsh might copy from a filter of anybody's.
 NOT_XML = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
@@ -59,6 +61,12 @@ def counts(filters):
 
 def named(filters, name):
     return [one for one in filters if one.name == name]
+
+
+def forward_blocks(filters, provider):
+    """The forwarding layers where `provider` blocks whatever it is."""
+    return {one.layer for one in filters if one.provider == provider and one.layer in FORWARD_LAYERS
+            and one.action == "FWP_ACTION_BLOCK" and not one.conditions.strip()}
 
 
 def permits(filters, address):

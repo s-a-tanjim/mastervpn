@@ -403,17 +403,49 @@ pub struct AdapterView {
     pub addresses: Vec<IpAddr>,
 }
 
-/// The connection's interface: a PPP interface that is up, named after the
-/// entry, holding every address RAS projected. More than one match is
-/// refused rather than guessed.
-pub fn pick_adapter(adapters: &[AdapterView], projected: &[IpAddr]) -> Option<usize> {
+/// A connection RAS lists, whoever dialled it.
+#[derive(Clone, Copy, Debug)]
+pub struct Dialled<'a> {
+    pub handle: usize,
+    /// The path of the phonebook it was dialled from.
+    pub phonebook: &'a str,
+    /// The GUID of its entry there.
+    pub guid: &'a str,
+}
+
+/// The GUID of the entry behind our own dial: the connection with the `handle`
+/// RAS gave us, from our own `phonebook`, where only SYSTEM and administrators
+/// write. An entry's name is any user's to choose, and so is its GUID: another
+/// connection with ours is refused rather than told apart.
+pub fn own_entry<'a>(
+    connections: &[Dialled<'a>],
+    handle: usize,
+    phonebook: &str,
+) -> Option<&'a str> {
+    let ours = connections.iter().find(|one| {
+        one.handle == handle && one.phonebook.to_lowercase() == phonebook.to_lowercase()
+    })?;
+    let namesakes = connections
+        .iter()
+        .filter(|one| one.guid.eq_ignore_ascii_case(ours.guid));
+    (namesakes.count() == 1).then_some(ours.guid)
+}
+
+/// The connection's interface among `adapters`, each with its GUID: the PPP
+/// interface with the `entry`'s GUID, up and holding every address RAS
+/// projected. More than one match is refused rather than guessed.
+pub fn pick_adapter(
+    adapters: &[(&str, &AdapterView)],
+    entry: &str,
+    projected: &[IpAddr],
+) -> Option<usize> {
     if projected.is_empty() {
         return None;
     }
-    let mut found = adapters.iter().enumerate().filter(|(_, adapter)| {
-        adapter.ppp
+    let mut found = adapters.iter().enumerate().filter(|(_, (guid, adapter))| {
+        guid.eq_ignore_ascii_case(entry)
+            && adapter.ppp
             && adapter.up
-            && adapter.name == ENTRY
             && projected
                 .iter()
                 .all(|address| adapter.addresses.contains(address))
@@ -953,25 +985,65 @@ mod tests {
             addresses: vec![address("10.77.0.2")],
         };
         let projected = [address("10.77.0.2")];
-        let other = AdapterView {
-            name: "Office".to_owned(),
+        const OURS: &str = "{0D1C2B3A-0000-4000-8000-00000000000A}";
+        const THEIRS: &str = "{0D1C2B3A-0000-4000-8000-00000000000B}";
+        let pick = |adapters: &[(&str, &AdapterView)]| pick_adapter(adapters, OURS, &projected);
+        // Another user's, alike in name and address, neither hides ours nor
+        // is taken for it.
+        assert_eq!(pick(&[(THEIRS, &ours), (OURS, &ours)]), Some(1));
+        assert_eq!(pick(&[(THEIRS, &ours)]), None);
+        // Windows may name ours otherwise.
+        let renamed = AdapterView {
+            name: "MasterVPN 2".to_owned(),
             ..ours.clone()
         };
-        assert_eq!(
-            pick_adapter(&[other.clone(), ours.clone()], &projected),
-            Some(1)
-        );
-        assert_eq!(
-            pick_adapter(&[ours.clone(), ours.clone()], &projected),
-            None
-        );
-        assert_eq!(pick_adapter(std::slice::from_ref(&ours), &[]), None);
+        assert_eq!(pick(&[(&OURS.to_lowercase(), &renamed)]), Some(0));
+        assert_eq!(pick(&[(OURS, &ours), (OURS, &ours)]), None);
+        assert_eq!(pick_adapter(&[(OURS, &ours)], OURS, &[]), None);
         let down = AdapterView {
             up: false,
             ..ours.clone()
         };
-        assert_eq!(pick_adapter(&[down], &projected), None);
-        assert_eq!(pick_adapter(&[ours], &[address("10.77.0.3")]), None);
+        assert_eq!(pick(&[(OURS, &down)]), None);
+        assert_eq!(
+            pick_adapter(&[(OURS, &ours)], OURS, &[address("10.77.0.3")]),
+            None
+        );
+    }
+
+    #[test]
+    fn our_connection_is_told_by_its_handle_and_phonebook() {
+        let phonebook = r"C:\ProgramData\MasterVPN\ras\session.pbk";
+        let ours = Dialled {
+            handle: 7,
+            phonebook,
+            guid: "{A}",
+        };
+        let theirs = Dialled {
+            handle: 8,
+            phonebook: r"C:\Users\alice\rasphone.pbk",
+            guid: "{B}",
+        };
+        let own = |connections: &[Dialled<'static>]| own_entry(connections, 7, phonebook);
+        assert_eq!(own(&[theirs, ours]), Some("{A}"));
+        assert_eq!(own(&[theirs]), None);
+        // The right handle on another phonebook, or the reverse, is not ours.
+        assert_eq!(
+            own(&[Dialled {
+                handle: 7,
+                ..theirs
+            }]),
+            None
+        );
+        assert_eq!(own(&[Dialled { handle: 8, ..ours }]), None);
+        // Nor can the interface be told from one with a copied GUID.
+        let copied = Dialled {
+            guid: "{a}",
+            ..theirs
+        };
+        assert_eq!(own(&[ours, copied]), None);
+        let shouted = phonebook.to_uppercase();
+        assert_eq!(own_entry(&[ours], 7, &shouted), Some("{A}"));
     }
 
     #[test]

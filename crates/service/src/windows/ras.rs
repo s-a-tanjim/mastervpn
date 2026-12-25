@@ -5,7 +5,8 @@
 //! session.pbk`, with one entry, [`plan::ENTRY`]. It is written afresh for
 //! every attempt and deleted at cleanup, with the entry's pre-shared key.
 //! Connections are found again after a restart by that phonebook's path
-//! (`RasEnumConnectionsW`), never by entry name alone.
+//! (`RasEnumConnectionsW`), never by entry name alone. The interface of the
+//! one that was dialled is told by its handle and that path ([`Dial::entry_guid`]).
 use super::public_files;
 use crate::{
     hosts_windows::{self, HostsFile, patiently},
@@ -383,6 +384,34 @@ impl Dial {
         ((value >> 32) as u32 == self.number && value as u32 != 0).then_some(value as u32)
     }
 
+    /// The GUID of the entry this connection was dialled from, which Windows
+    /// gives its interface too. RAS may list a connection a moment after it is up.
+    pub fn entry_guid(&self, phonebook: &Path) -> io::Result<String> {
+        const WAIT: Duration = Duration::from_millis(500);
+        let asked = Instant::now();
+        loop {
+            let listed = ras_connections::read()?;
+            let dialled: Vec<_> = listed
+                .iter()
+                .map(|one| plan::Dialled {
+                    handle: one.handle as usize,
+                    phonebook: &one.phonebook,
+                    guid: &one.connection.entry,
+                })
+                .collect();
+            let phonebook = phonebook.to_string_lossy();
+            if let Some(guid) = plan::own_entry(&dialled, self.handle as usize, &phonebook) {
+                return Ok(guid.to_owned());
+            }
+            if asked.elapsed() >= WAIT {
+                return Err(io::Error::other(
+                    "RAS does not list it, or lists another with its GUID",
+                ));
+            }
+            std::thread::sleep(SETTLE_STEP);
+        }
+    }
+
     /// The addresses RAS negotiated for this computer.
     pub fn addresses(&self) -> io::Result<Vec<IpAddr>> {
         let mut size = 4096u32;
@@ -669,15 +698,14 @@ impl PublishedDns {
     }
 }
 
-/// `%SystemRoot%\System32`.
+/// Windows' `System32`, as the system names it, never as the environment does.
 pub(super) fn system_directory() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    super::system_folders::windows()
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
         .join("System32")
 }
 
-/// `%SystemRoot%\System32\drivers\etc\hosts`.
+/// The hosts file in [`system_directory`].
 fn hosts_path() -> PathBuf {
     system_directory().join(r"drivers\etc\hosts")
 }

@@ -409,14 +409,16 @@ impl WindowsRemote {
         config: &RemoteAccessConfiguration,
         cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        if !self.guard_intact() {
-            return Err(FailureCode::ProtectionLost);
-        }
         // Every attempt dials from a fresh phonebook.
         interface_end::end(self).await.map_err(|error| {
             crate::log_error!("engine", "Removing the previous attempt failed: {error}");
             FailureCode::CleanupIncomplete
         })?;
+        // After the wait above, and on a retry too: nothing connects outside
+        // a guard that is whole.
+        if !self.guard.as_ref().is_some_and(Guard::verify) {
+            return Err(FailureCode::ProtectionLost);
+        }
         if config.protocol().is_openconnect() {
             let server = self.server.ok_or(FailureCode::EngineFailed)?;
             self.connection = Some(Connection::start(config, server, cancel).await?);
@@ -521,11 +523,15 @@ impl WindowsRemote {
         };
         let adapters =
             ras::adapters().map_err(|_| refused("The network interfaces could not be read."))?;
+        let guid = dial.entry_guid(&self.phonebook).map_err(|error| {
+            crate::log_error!("engine", "Identifying the connection failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        })?;
         let views: Vec<_> = adapters
             .iter()
-            .map(|adapter| adapter.view.clone())
+            .map(|adapter| (adapter.guid.as_str(), &adapter.view))
             .collect();
-        let adapter = plan::pick_adapter(&views, &projected)
+        let adapter = plan::pick_adapter(&views, &guid, &projected)
             .map(|index| &adapters[index])
             .ok_or_else(|| refused("The connection's network interface was not found."))?;
         let luid = adapter.luid();

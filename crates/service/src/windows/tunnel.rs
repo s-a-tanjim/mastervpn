@@ -263,6 +263,10 @@ impl WindowsTunnel {
         interface_end::end(self)
             .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
+        // On a retry too, no adapter exists outside a guard that is whole.
+        if !self.guard.as_ref().is_some_and(Guard::verify) {
+            return Err(FailureCode::ProtectionLost);
+        }
         self.liveness = Liveness::default();
         self.handshake = None;
         let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)

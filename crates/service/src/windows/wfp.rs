@@ -17,6 +17,11 @@
 //! network reaches the tunnel's address, whatever the interfaces' weak-host
 //! setting (CVE-2019-14899). That rule has not run on Windows yet.
 //!
+//! What this computer forwards for others has no local socket, so the ALE
+//! layers never see it. `IPFORWARD_V4/V6` do: nothing is forwarded while the
+//! guard stands, into the tunnel or past it, in split mode too. Whether the
+//! NAT of Hyper-V's and WSL's virtual switches passes there is not documented.
+//!
 //! # Filter layout (weights inside our sublayer; highest match decides)
 //!
 //! | Weight | Action | Match | Layers |
@@ -47,6 +52,7 @@
 //! | 9 | permit | UDP or TCP of `tailscaled.exe` as LocalSystem, while Tailscale is kept reachable | connect v4/v6 |
 //! | 1 | block | remote address in the protected set (split mode) | connect + recv |
 //! | 0 | block | everything (full tunnel) | all four |
+//! | 0 | block | everything | IP forward v4/v6 |
 //!
 //! A block in any sublayer beats a permit in ours, so this only ever narrows
 //! what Windows Firewall or other products allow. It does not override them.
@@ -122,13 +128,14 @@ use windows_sys::{
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
                 FWPM_LAYER_INBOUND_IPPACKET_V4, FWPM_LAYER_INBOUND_IPPACKET_V6,
-                FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC,
-                FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
-                FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-                FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0,
-                FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
-                FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
-                FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+                FWPM_LAYER_IPFORWARD_V4, FWPM_LAYER_IPFORWARD_V6, FWPM_PROVIDER_FLAG_PERSISTENT,
+                FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0,
+                FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+                FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteById0,
+                FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+                FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0,
+                FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0,
+                FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
         },
         Networking::WinSock::{IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP},
@@ -218,6 +225,29 @@ const PACKET_LAYERS: [Layer; 2] = [
         connect: false,
     },
 ];
+
+/// Where a packet that is not this computer's own is judged, on its way from
+/// one interface to another. Ports, programs and loopback are unknown here.
+const FORWARD_LAYERS: [Layer; 2] = [
+    Layer {
+        key: FWPM_LAYER_IPFORWARD_V4,
+        v6: false,
+        connect: false,
+    },
+    Layer {
+        key: FWPM_LAYER_IPFORWARD_V6,
+        v6: true,
+        connect: false,
+    },
+];
+
+/// Every layer that may hold a filter of ours.
+fn every_layer() -> impl Iterator<Item = Layer> {
+    LAYERS
+        .into_iter()
+        .chain(PACKET_LAYERS)
+        .chain(FORWARD_LAYERS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Persistence {
@@ -400,6 +430,9 @@ const WINDOW_MARK: u8 = b'W';
 /// The permit for what Tailscale's service sends outside the tunnel.
 const TAILSCALE_PACKETS: &str = "MasterVPN permit Tailscale's own packets";
 
+/// The block of what this computer forwards for others.
+const FORWARDED: &str = "MasterVPN block forwarded traffic";
+
 impl Engine {
     fn open(persistence: Persistence) -> io::Result<Self> {
         // SAFETY: an all-zero session is valid; only flags are set.
@@ -581,7 +614,7 @@ impl Engine {
         keep: impl Fn(&FWPM_FILTER0) -> bool,
     ) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
-        for layer in LAYERS.into_iter().chain(PACKET_LAYERS) {
+        for layer in every_layer() {
             let mut provider_key = owner.provider;
             // SAFETY: an all-zero template is valid.
             let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { mem::zeroed() };
@@ -851,6 +884,17 @@ fn link_rules(layer: Layer) -> Vec<Rule> {
     rules
 }
 
+/// Blocks everything in `layer` that no other rule permits.
+fn block_all(layer: Layer, name: &'static str) -> Rule {
+    Rule {
+        name,
+        layer,
+        weight: 0,
+        action: FWP_ACTION_BLOCK,
+        conditions: Vec::new(),
+    }
+}
+
 /// Conditions for the `networks` of the layer's family.
 fn remote_networks(layer: Layer, networks: &[IpNet]) -> Vec<Condition> {
     networks
@@ -970,13 +1014,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
         rules.extend(local_rule(layer, &policy.local, 9));
         rules.extend(other_vpn_rules(layer, &policy.others, &policy.servers()));
         match &policy.scope {
-            Scope::Full => rules.push(Rule {
-                name: "MasterVPN block outside the tunnel",
-                layer,
-                weight: 0,
-                action: FWP_ACTION_BLOCK,
-                conditions: Vec::new(),
-            }),
+            Scope::Full => rules.push(block_all(layer, "MasterVPN block outside the tunnel")),
             Scope::Protected(protected) => {
                 let conditions = remote_networks(layer, protected);
                 if !conditions.is_empty() {
@@ -991,6 +1029,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
             }
         }
     }
+    rules.extend(FORWARD_LAYERS.map(|layer| block_all(layer, FORWARDED)));
     rules
 }
 
@@ -1722,6 +1761,11 @@ pub fn retained() -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    pub(super) fn same(one: &Layer, other: &Layer) -> bool {
+        let fields = |key: GUID| (key.data1, key.data2, key.data3, key.data4);
+        fields(one.key) == fields(other.key)
+    }
+
     /// Stands for the security descriptor only Windows' DNS Client passes.
     const DNS_CLIENT_ONLY: [u8; 1] = [9];
 
@@ -1739,6 +1783,39 @@ mod tests {
             endpoints,
             local: Vec::new(),
             others: Others::default(),
+        }
+    }
+
+    #[test]
+    fn nothing_is_forwarded_whatever_else_is_permitted() {
+        let split = Scope::Protected(vec!["198.51.100.0/24".parse().unwrap()]);
+        for scope in [Scope::Full, split] {
+            let policy = Policy {
+                scope,
+                local: vec!["192.0.2.0/24".parse().unwrap()],
+                others: others(Some(vec![7]), true),
+                ..policy(vec![Endpoint::wireguard(
+                    "192.0.2.10:51820".parse().unwrap(),
+                )])
+            };
+            let sets = crate::names::state::GuardSets {
+                direct: vec!["203.0.113.7".parse().unwrap()],
+                ..Default::default()
+            };
+            let mut rules = base_rules(&policy, &DNS_CLIENT_ONLY);
+            rules.extend(tunnel_rules(3, &[]));
+            rules.extend(name_rules(&sets, &[1]));
+            for forward in FORWARD_LAYERS {
+                let found: Vec<&Rule> = rules
+                    .iter()
+                    .filter(|rule| same(&rule.layer, &forward))
+                    .collect();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].action, FWP_ACTION_BLOCK);
+                assert!(found[0].conditions.is_empty());
+                // Released and recovered with the rest.
+                assert!(every_layer().any(|layer| same(&layer, &forward)));
+            }
         }
     }
 
