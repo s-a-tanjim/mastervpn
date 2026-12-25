@@ -19,6 +19,13 @@ struct TestPipe {
     }
 };
 
+// The build's one way to lend Core a descriptor.
+#ifdef MVP_OVPN_PHONE
+static constexpr auto approve_tun = mvp_ovpn_tun_approve_packets;
+#else
+static constexpr auto approve_tun = mvp_ovpn_tun_approve;
+#endif
+
 class GatedClient : public mvp_ovpn {
     void test_before_handoff() override {
         entered.set_value();
@@ -96,14 +103,14 @@ static void check_descriptor_handoff() {
         configure_test_tun(client, test_tun_source(2));
         std::thread engine([&] { received = client.tun_builder_establish(); });
         auto offer = review(&client);
-        CHECK(mvp_ovpn_tun_approve(nullptr, offer.generation, pipe.reader()) == MVP_INVALID_ARGUMENT);
-        CHECK(mvp_ovpn_tun_approve(&client, 0, pipe.reader()) == MVP_INVALID_ARGUMENT);
-        CHECK(mvp_ovpn_tun_approve(&client, offer.generation, -1) == MVP_INVALID_ARGUMENT);
-        CHECK(mvp_ovpn_tun_approve(&client, offer.generation, std::numeric_limits<int>::max()) == MVP_INVALID_ARGUMENT);
-        CHECK(mvp_ovpn_tun_approve(&client, offer.generation, pipe.reader()) == MVP_UNSUPPORTED);
+        CHECK(approve_tun(nullptr, offer.generation, pipe.reader()) == MVP_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, 0, pipe.reader()) == MVP_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, -1) == MVP_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, std::numeric_limits<int>::max()) == MVP_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, pipe.reader()) == MVP_UNSUPPORTED);
         openvpn::ScopedFD wrong_device(::open("/dev/null", O_RDWR | O_CLOEXEC));
         CHECK(wrong_device.defined());
-        CHECK(mvp_ovpn_tun_approve(&client, offer.generation, wrong_device()) == MVP_UNSUPPORTED);
+        CHECK(approve_tun(&client, offer.generation, wrong_device()) == MVP_UNSUPPORTED);
         CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation, wrong_device()) == MVP_UNSUPPORTED);
         CHECK(::fcntl(wrong_device(), F_GETFD) >= 0);
         CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation + 1, pipe.reader()) == MVP_INVALID_STATE);

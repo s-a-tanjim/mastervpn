@@ -1,6 +1,6 @@
-//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 16.
+//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 17.
 //! Check the native ABI version before reading. Counts and flags require validation.
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
 /// `mvp_ovpn_create`: tell the server this client can sign in at a web page.
 pub const CREATE_WEB_SIGN_IN: u32 = 1;
 /// Buffer size for `mvp_ovpn_failure_reason` (adapter.h MVP_FAILURE_REASON_SIZE).

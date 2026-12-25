@@ -33,21 +33,29 @@ public:
 };
 
 #include "test_tun_fd.hpp"
+#ifndef MVP_OVPN_PHONE
 #include "test_tun_format.hpp"
 static void check_linux_sockets();
 #include "test_tun_linux.hpp"
+#endif
 #include "test_push_policy.hpp"
 #include "test_auth.hpp"
 #include "test_remote.hpp"
 #include "test_proxy_pin.hpp"
 #include "test_socket_gate.hpp"
+#ifdef MVP_OVPN_PHONE
+#include "test_phone.hpp"
+#else
 #include "test_socket_linux.hpp"
+#endif
 #include "test_connection.hpp"
 #include "test_failure.hpp"
 #include "test_refused_sign_in.hpp"
 
 int main(int argc, char **argv) {
+#ifndef MVP_OVPN_PHONE
     if (argc == 2 && std::strcmp(argv[1], "--linux-lab") == 0) return tun_lab::run();
+#endif
     CHECK(argc == 2);
     initialize();
     check_connection_observation();
@@ -58,8 +66,13 @@ int main(int argc, char **argv) {
     check_auth_exchange(argv[1]);
     check_control_policy(argv[1]);
     check_refused_sign_in(argv[1]);
+#ifdef MVP_OVPN_PHONE
+    check_phone_sockets();
+    check_phone_packets();
+#else
     tun_lab::check_packets();
     check_linux_tun_format();
+#endif
     check_descriptor_handoff();
     mvp_ovpn client;
     configure_test_tun(client);
