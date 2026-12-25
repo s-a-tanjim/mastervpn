@@ -6,8 +6,9 @@
 #   build-openvpn.sh <android-arm64|android-x64|ios|ios-sim>
 #
 # The Android targets need NDK_HOME, or without it ANDROID_NDK_HOME, with the NDK
-# pinned below; the iOS targets a Mac with Xcode. UNVERIFIED for iOS: that part
-# has never run.
+# pinned below; the iOS targets a Mac with Xcode. GitHub's runners build ios-sim
+# and link the app and its extension with it. UNVERIFIED: ios, for a device, has
+# never been built.
 #
 # Everything is under target/openvpn-mobile: vcpkg, its binary cache (or
 # VCPKG_DEFAULT_BINARY_CACHE, which must exist), Core's source and one directory
