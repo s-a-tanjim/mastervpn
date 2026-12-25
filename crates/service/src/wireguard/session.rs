@@ -342,6 +342,7 @@ impl Platform for LinuxPlatform {
                                 tunnel_established: true, routes_verified: true, dns_verified: true,
                                 ipv6_verified: true, protection: ProtectionState::Enforcing,
                                 statistics: Some(statistics),
+                                interface_luid: None,
                             }));
                         }
                         if tokio::time::Instant::now() >= deadline {

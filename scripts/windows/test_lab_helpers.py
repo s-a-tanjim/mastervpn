@@ -383,6 +383,23 @@ class Installer(unittest.TestCase):
         with self.assertRaises(installer.Failure):
             installer.profile_fault("True\nGet-Acl : Cannot find path")
 
+    def test_only_the_old_releases_shortcut_may_stay_elsewhere(self):
+        link, name = installer.SHELL_LINK + bytes(56), installer.OLD_SHORTCUT
+        with tempfile.TemporaryDirectory() as made:
+            directory = Path(made)
+            self.assertEqual(installer.strays_in(directory, [name]), [])
+            (directory / name).write_bytes(link)
+            self.assertEqual(installer.strays_in(directory, [name]), [])
+            self.assertEqual(installer.strays_in(directory), [str(directory / name)])
+            # No other file passes, even a link; nor does a program under the shortcut's name.
+            (directory / "service").mkdir()
+            (directory / "service" / name).write_bytes(link)
+            (directory / "other.lnk").write_bytes(link)
+            self.assertEqual(installer.strays_in(directory, [name]),
+                             sorted(str(directory / other) for other in ("other.lnk", f"service/{name}")))
+            (directory / name).write_bytes(b"MZ")
+            self.assertIn(str(directory / name), installer.strays_in(directory, [name]))
+
     def test_the_package_lets_nobody_choose_its_place(self):
         """Windows Installer takes public properties, whose names have no lower-case letter, from users: no directory of what
         runs as SYSTEM has such a name, and Tauri's INSTALLDIR is set again before directories are resolved."""

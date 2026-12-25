@@ -783,6 +783,7 @@ impl MacRemote {
             ipv6_verified: true,
             protection: ProtectionState::Enforcing,
             statistics: self.sample().await,
+            interface_luid: None,
         }))
     }
 

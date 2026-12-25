@@ -309,6 +309,12 @@ pub struct ConnectionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub web_sign_in: Option<WebSignInStatus>,
+    /// The LUID of the interface the session is connected over, in decimal, so
+    /// that the desktop tells it from one a user dialled. Only while connected,
+    /// and only on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interface_luid: Option<String>,
 }
 
 /// A web sign-in the server waits for. Its address stays with the controller
@@ -342,6 +348,7 @@ impl Default for ConnectionSnapshot {
             history: ConnectionHistory::default(),
             routing: None,
             web_sign_in: None,
+            interface_luid: None,
         }
     }
 }

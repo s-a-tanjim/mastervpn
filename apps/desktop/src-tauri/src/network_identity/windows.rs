@@ -3,12 +3,9 @@
 //! UNVERIFIED on Windows.
 use super::{HardwareAddress, Link, Medium, Route, internet_links, wlan_profile};
 use crate::host_network::{forward_table, ip, is_vpn};
-use mastervpn_core::other_vpn::windows::{Device, Origin, PPP};
-use mastervpn_ipc::{
-    network_devices,
-    ras_connections::{self, Listed},
-};
-use std::{cell::OnceCell, collections::HashMap, net::Ipv4Addr, path::PathBuf, ptr};
+use mastervpn_core::other_vpn::windows::{Device, Origin};
+use mastervpn_ipc::network_devices;
+use std::{cell::OnceCell, collections::HashMap, net::Ipv4Addr, ptr};
 use windows::Win32::{
     Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
     System::Com::{
@@ -51,10 +48,14 @@ pub(super) struct Adapter {
     kind: u32,
 }
 
-/// Links that are up and belong to no recognised VPN. A tunnel or RAS link of
-/// other software stays in, as one that cannot be trusted.
-pub(super) fn links() -> Option<Vec<Link>> {
-    let system = System::default();
+/// Links that are up and belong to no recognised VPN, nor to the controller's
+/// session, whose interface has the LUID `own`. A tunnel of other software and
+/// every other RAS link stay in, as ones that cannot be trusted.
+pub(super) fn links(own: Option<u64>) -> Option<Vec<Link>> {
+    let system = System {
+        own,
+        devices: OnceCell::new(),
+    };
     let mut adapters: HashMap<u64, Option<(String, Adapter)>> = HashMap::new();
     let mut routes = Vec::new();
     for row in forward_table(AF_UNSPEC)? {
@@ -105,12 +106,13 @@ pub(super) fn links() -> Option<Vec<Link>> {
     )
 }
 
-/// What tells who made an adapter, read once and only when one needs it.
-/// Unread, nobody is known to have made any.
-#[derive(Default)]
+/// What tells who made an adapter.
 struct System {
+    /// The LUID of the interface of the controller's session.
+    own: Option<u64>,
+    /// Read once and only when an adapter needs it. Unread, nobody is known to
+    /// have made any.
     devices: OnceCell<Vec<Device>>,
-    connections: OnceCell<Vec<Listed>>,
 }
 
 impl System {
@@ -118,40 +120,17 @@ impl System {
     /// A name proves that only with a device an administrator installed: any
     /// user can dial a connection under any name.
     fn recognises(&self, row: &MIB_IF_ROW2, name: &str, description: &str) -> bool {
-        let id = row.InterfaceGuid;
-        let guid = uuid::Uuid::from_fields(id.data1, id.data2, id.data3, &id.data4);
-        let guid = format!("{{{guid}}}");
-        if row.Type == PPP {
-            return self.dialled_by_controller(&guid);
-        }
         // SAFETY: reading the integer view of a plain-data union.
         let luid = unsafe { row.InterfaceLuid.Value };
-        is_vpn(name, description) && {
-            let devices = self
-                .devices
-                .get_or_init(|| network_devices::read().unwrap_or_default());
-            Origin::of(row.Type, &guid, luid, devices, &[]).installed()
-        }
-    }
-
-    /// Whether the connection was dialled from the controller's phonebook
-    /// (crates/service/src/windows/ras.rs), which users cannot open. A
-    /// phonebook of theirs can name the same GUID, so every connection with it
-    /// has to be the controller's.
-    fn dialled_by_controller(&self, guid: &str) -> bool {
-        let Some(data) = std::env::var_os("ProgramData") else {
-            return false;
-        };
-        let phonebook = PathBuf::from(data).join(r"MasterVPN\ras\session.pbk");
-        let phonebook = phonebook.to_string_lossy().to_lowercase();
-        let connections = self
-            .connections
-            .get_or_init(|| ras_connections::read().unwrap_or_default());
-        let mut own = connections
-            .iter()
-            .filter(|listed| listed.connection.on(guid))
-            .peekable();
-        own.peek().is_some() && own.all(|listed| listed.phonebook.to_lowercase() == phonebook)
+        self.own == Some(luid)
+            || is_vpn(name, description) && {
+                let id = row.InterfaceGuid;
+                let guid = uuid::Uuid::from_fields(id.data1, id.data2, id.data3, &id.data4);
+                let devices = self
+                    .devices
+                    .get_or_init(|| network_devices::read().unwrap_or_default());
+                Origin::of(row.Type, &format!("{{{guid}}}"), luid, devices, &[]).installed()
+            }
     }
 }
 

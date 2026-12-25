@@ -38,6 +38,9 @@ RECORD = r"SOFTWARE\MasterVPN Service"
 PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT)
 # Where the lab tries to send it: every user may write there.
 STEERED = LOGS.parent / "steered"
+# An upgrade leaves this one of a release that a user's directory held; the file format's first 20 bytes.
+OLD_SHORTCUT = "Uninstall MasterVPN.lnk"
+SHELL_LINK = bytes.fromhex("4c0000000114020000000000c000000000000046")
 EVERY_USER = "*S-1-5-32-545"
 UNSAFE = "No connection is possible"
 
@@ -205,13 +208,20 @@ def files_in(directory):
     return sorted(str(path) for path in directory.rglob("*") if not path.is_dir())
 
 
-def check_place():
-    """Everything is in Program Files, where only administrators can change it, and nothing where the lab tried to send it."""
+def strays_in(directory, left=()):
+    """The files in `directory` but for those of `left`, each of which must be a shell link."""
+    allowed = {str(directory / name) for name in left}
+    return [path for path in files_in(directory) if path not in allowed or not Path(path).read_bytes().startswith(SHELL_LINK)]
+
+
+def check_place(left=()):
+    """Everything is in Program Files, where only administrators can change it, and nothing but `left` where the lab tried to send it."""
     expect(service_directory() == PROGRAMS / "service", f"the service runs from {service_directory()}")
     for path in (PROGRAMS, *sorted(PROGRAMS.rglob("*"))):
         writers = other_writers(smoke.powershell(f"(Get-Acl -LiteralPath '{path}').Sddl"))
         expect(not writers, f"{path} can be changed by {writers}")
-    expect(not files_in(STEERED), f"installed where a user said: {files_in(STEERED)}")
+    strays = strays_in(STEERED, left)
+    expect(not strays, f"installed where a user said: {strays}")
 
 
 def grant(path, rights):
@@ -610,7 +620,7 @@ def main():
         return step
 
     def upgrade_from_elsewhere():
-        """An earlier release in a user's directory: the upgrade ends in Program Files and empties that directory."""
+        """An earlier release in a user's directory: the upgrade ends in Program Files and leaves only its uninstall shortcut there."""
         with steered_directory():
             install(old, "elsewhere-old", f"INSTALLDIR={STEERED}\\")
             installed_as(old_version)
@@ -619,7 +629,7 @@ def main():
             install(new, "elsewhere-upgrade")
             installed_as(new_version)
             answering()
-            check_place()
+            check_place([OLD_SHORTCUT] if honoured else [])
             uninstall("elsewhere")
             return removed() or (None if honoured else f"{old_version} ignores the directory too")
 

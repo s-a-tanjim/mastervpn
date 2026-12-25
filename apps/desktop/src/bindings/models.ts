@@ -1277,6 +1277,12 @@ export type ConnectionSnapshot = {
    * Present while the server waits for the user's web sign-in.
    */
   webSignIn?: WebSignInStatus;
+  /**
+   * The LUID of the interface the session is connected over, in decimal, so
+   * that the desktop tells it from one a user dialled. Only while connected,
+   * and only on Windows.
+   */
+  interfaceLuid?: string;
 };
 
 export type RuntimeStatus = {

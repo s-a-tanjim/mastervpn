@@ -276,6 +276,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                                 dns_verified: true, ipv6_verified: true,
                                 protection: ProtectionState::Enforcing,
                                 statistics,
+                                interface_luid: None,
                             }));
                         }
                         if self.sign_in.as_ref().is_some_and(|sign_in| sign_in.waiting()) {

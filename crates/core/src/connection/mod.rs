@@ -149,6 +149,8 @@ pub struct Verification {
     pub ipv6_verified: bool,
     pub protection: ProtectionState,
     pub statistics: Option<CounterSample>,
+    /// The LUID of the tunnel's interface, where the system has them (Windows).
+    pub interface_luid: Option<u64>,
 }
 
 impl Verification {
@@ -296,6 +298,7 @@ impl ConnectionManager {
             snapshot: ConnectionSnapshot {
                 routing: None,
                 web_sign_in: None,
+                interface_luid: None,
                 session: Some(SessionIdentity {
                     id: id.to_string(),
                     profile_id: profile.id(),
@@ -510,6 +513,8 @@ impl ConnectionManager {
                 self.snapshot.phase = ConnectionPhase::Connected;
                 self.snapshot.protection = verification.protection;
                 self.snapshot.failure = None;
+                self.snapshot.interface_luid =
+                    verification.interface_luid.map(|luid| luid.to_string());
                 let meter = &mut self.session.as_mut().unwrap().meter;
                 meter.start(now);
                 if let Some(sample) = verification.statistics {
@@ -716,6 +721,10 @@ impl ConnectionManager {
     }
 
     fn changed(&mut self) {
+        if self.snapshot.phase != ConnectionPhase::Connected {
+            // From here on Windows may give the LUID to another interface.
+            self.snapshot.interface_luid = None;
+        }
         self.sequence += 1;
         self.snapshot.sequence = self.sequence.to_string();
         self.snapshot.history = self.history.record(&self.snapshot);

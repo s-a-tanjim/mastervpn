@@ -217,6 +217,7 @@ fn verification_for_test() -> mastervpn_core::connection::Verification {
         ipv6_verified: true,
         protection: ProtectionState::Enforcing,
         statistics: None,
+        interface_luid: None,
     }
 }
 

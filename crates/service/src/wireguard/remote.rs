@@ -1131,6 +1131,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                                 ipv6_verified: true,
                                 protection: ProtectionState::Enforcing,
                                 statistics,
+                                interface_luid: None,
                             }));
                         }
                         if tokio::time::Instant::now() >= deadline {

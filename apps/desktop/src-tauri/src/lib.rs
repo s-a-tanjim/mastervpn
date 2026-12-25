@@ -710,6 +710,7 @@ mod tests {
         };
         let reported = ConnectionSnapshot {
             web_sign_in: None,
+            interface_luid: None,
             routing: Some(mastervpn_core::connection::model::SessionRouting {
                 other_vpns: Vec::new(),
                 dns: None,

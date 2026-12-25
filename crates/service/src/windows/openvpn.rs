@@ -727,6 +727,10 @@ impl WindowsOpenVpn {
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
                     statistics: observation.statistics(),
+                    interface_luid: self
+                        .tunnel
+                        .as_ref()
+                        .map(|tunnel| net::luid_value(tunnel.adapter.luid())),
                 }));
             }
             if config.sign_in().is_some_and(|sign_in| sign_in.waiting()) {

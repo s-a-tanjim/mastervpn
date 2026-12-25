@@ -418,6 +418,7 @@ impl MacTunnel {
             ipv6_verified: true,
             protection: ProtectionState::Enforcing,
             statistics: Some(sample),
+            interface_luid: None,
         })
     }
 
