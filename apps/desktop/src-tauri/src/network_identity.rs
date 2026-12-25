@@ -22,6 +22,10 @@ mod macos;
 mod platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "network_identity/own_session.rs"]
+mod own_session;
 #[cfg(windows)]
 #[path = "network_identity/windows.rs"]
 mod platform;
@@ -169,6 +173,15 @@ impl Identity {
         self.uplinks.iter().map(Uplink::trust_key).collect()
     }
 
+    /// The network whose change is a move. A link of unknown kind may be that
+    /// of the controller's session while it comes up or goes away: untrusted,
+    /// but no other network.
+    fn preferred(&self, own_left_out: bool) -> Option<&Uplink> {
+        self.uplinks
+            .iter()
+            .find(|uplink| own_left_out || uplink.medium != Medium::Unknown)
+    }
+
     fn name(&self) -> String {
         let mut names: Vec<&str> = Vec::new();
         for uplink in &self.uplinks {
@@ -230,10 +243,32 @@ struct Link {
     adapter: platform::Adapter,
 }
 
-/// `None` without a link to the Internet, or when the routes cannot be read.
-fn read() -> Option<Identity> {
-    let uplinks: Vec<_> = platform::links()?.iter().map(uplink).collect();
-    (!uplinks.is_empty()).then_some(Identity { uplinks })
+/// The links to the Internet, `None` when the routes cannot be read, and
+/// whether none can be the controller's own.
+#[cfg(not(windows))]
+fn links() -> (Option<Vec<Link>>, bool) {
+    (platform::links(), true)
+}
+
+#[cfg(windows)]
+fn links() -> (Option<Vec<Link>>, bool) {
+    use own_session::{OwnSession, links_beside};
+    let session = || {
+        let status = tauri::async_runtime::block_on(mastervpn_ipc::client::status());
+        status.map_or(OwnSession::Absent, |status| {
+            OwnSession::of(&status.connection)
+        })
+    };
+    links_beside(session, platform::links)
+}
+
+/// `None` without a link to the Internet, or when the routes cannot be read;
+/// and whether none of the links can be the controller's own.
+fn read() -> (Option<Identity>, bool) {
+    let (links, own_left_out) = links();
+    let uplinks: Vec<_> = links.unwrap_or_default().iter().map(uplink).collect();
+    let identity = (!uplinks.is_empty()).then_some(Identity { uplinks });
+    (identity, own_left_out)
 }
 
 fn uplink(link: &Link) -> Uplink {
@@ -321,14 +356,16 @@ fn same(a: &Uplink, b: &Uplink) -> bool {
 }
 
 impl Tracker {
-    /// The current network and its generation. Blocks for up to a second per link.
+    /// The current network and its generation. Blocks for up to a second per
+    /// link, and on Windows for the controller's Status.
     pub(crate) fn read(&self) -> (Option<Identity>, u32) {
-        let identity = read();
+        let (identity, own_left_out) = read();
         let generation = self
             .0
             .lock()
             .map(|mut tracked| {
-                tracked.observe(identity.as_ref().map(|identity| &identity.uplinks[0]))
+                let preferred = |identity: &Identity| identity.preferred(own_left_out).cloned();
+                tracked.observe(identity.as_ref().and_then(preferred).as_ref())
             })
             .unwrap_or_default();
         (identity, generation)
@@ -551,6 +588,22 @@ mod tests {
         // Nor is losing the network a move.
         assert_eq!(tracked.observe(None), 5);
         assert_eq!(Tracked::default().observe(None), 0);
+    }
+
+    #[test]
+    fn a_session_coming_up_or_going_away_is_no_move() {
+        let home = uplink(Medium::SecuredWifi, Some("nm:a"), ROUTER);
+        let dialled = uplink(Medium::Unknown, Some("nm:b"), None);
+        let both = Identity {
+            uplinks: vec![dialled.clone(), home.clone()],
+        };
+        assert_eq!(both.trust_keys(), Err(TrustBlock::UnknownLink));
+        assert_eq!(both.preferred(false), Some(&home));
+        assert_eq!(both.preferred(true), Some(&dialled));
+        let alone = Identity {
+            uplinks: vec![dialled],
+        };
+        assert_eq!(alone.preferred(false), None);
     }
 
     #[test]

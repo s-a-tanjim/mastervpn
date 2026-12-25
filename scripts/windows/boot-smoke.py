@@ -159,9 +159,11 @@ def failed_session(protocol):
     smoke.connected(protocol, smoke.everything_but_lan(), allow_lan=True)
     page = smoke.fetch(smoke.INTERNET)
     expect(page.startswith(smoke.TUNNEL_PREFIX[protocol]), f"not through the tunnel: {page!r}")
+    expect(smoke.wfp.lockdown_passes(smoke.filters()), "lockdown does not leave the session to its guard")
     kill_service()
     found = own_filters()
     expect(sum(found[GUARD]) and found[LOCKDOWN][0], f"filters right after the kill: {found}")
+    expect(not smoke.wfp.lockdown_passes(smoke.filters()), "lockdown's pass outlived the service")
     for _ in range(5):
         page = smoke.fetch(smoke.INTERNET, 2)
         expect(page.startswith(("ERR", smoke.TUNNEL_PREFIX[protocol])), f"traffic left after the kill: {page!r}")

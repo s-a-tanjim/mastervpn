@@ -700,6 +700,7 @@ impl MacOpenVpn {
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
                     statistics: observation.statistics(),
+                    interface_luid: None,
                 }));
             }
             if config.sign_in().is_some_and(|sign_in| sign_in.waiting()) {

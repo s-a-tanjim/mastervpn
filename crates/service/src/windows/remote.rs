@@ -525,7 +525,12 @@ impl WindowsRemote {
             .collect();
         let adapter = plan::pick_adapter(&views, &guid, &projected)
             .map(|index| &adapters[index])
-            .ok_or_else(|| refused("The connection's network interface was not found."))?;
+            .inspect_err(|_| {
+                crate::log_error!(
+                    "engine",
+                    "The connection's network interface was not found."
+                );
+            })?;
         let luid = adapter.luid();
         if let Some(mtu) = config.profile.mtu() {
             for (carried, family) in [
@@ -797,6 +802,7 @@ impl WindowsRemote {
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
                     statistics: self.sample().ok(),
+                    interface_luid: self.link.as_ref().map(|link| net::luid_value(link.luid)),
                 }));
             }
             if let Some(page) = self.connection.as_ref().and_then(Connection::page) {

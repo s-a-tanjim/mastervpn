@@ -61,6 +61,12 @@ pub fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
     socket
 }
 
+/// An interface's LUID as one number.
+pub fn luid_value(luid: NET_LUID_LH) -> u64 {
+    // SAFETY: reading the integer view of a plain-data union.
+    unsafe { luid.Value }
+}
+
 fn from_sockaddr(socket: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: the family tag selects the active union member.
     unsafe {

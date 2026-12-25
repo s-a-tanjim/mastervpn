@@ -370,6 +370,10 @@ impl WindowsTunnel {
                         ipv6_verified: true,
                         protection: ProtectionState::Enforcing,
                         statistics: Some(statistics),
+                        interface_luid: self
+                            .adapter
+                            .as_ref()
+                            .map(|adapter| net::luid_value(adapter.luid())),
                     });
                 }
                 Ok(None) => {}

@@ -433,14 +433,16 @@ pub fn own_entry<'a>(
 
 /// The connection's interface among `adapters`, each with its GUID: the PPP
 /// interface with the `entry`'s GUID, up and holding every address RAS
-/// projected. More than one match is refused rather than guessed.
+/// projected. Without one the connection did not come up, whatever RAS says,
+/// as for a second PPTP tunnel to one server. More than one match is refused
+/// rather than guessed.
 pub fn pick_adapter(
     adapters: &[(&str, &AdapterView)],
     entry: &str,
     projected: &[IpAddr],
-) -> Option<usize> {
+) -> Result<usize, FailureCode> {
     if projected.is_empty() {
-        return None;
+        return Err(FailureCode::EngineFailed);
     }
     let mut found = adapters.iter().enumerate().filter(|(_, (guid, adapter))| {
         guid.eq_ignore_ascii_case(entry)
@@ -451,8 +453,9 @@ pub fn pick_adapter(
                 .all(|address| adapter.addresses.contains(address))
     });
     match (found.next(), found.next()) {
-        (Some((index, _)), None) => Some(index),
-        _ => None,
+        (Some((index, _)), None) => Ok(index),
+        (None, _) => Err(FailureCode::EngineFailed),
+        _ => Err(FailureCode::PolicyVerificationFailed),
     }
 }
 
@@ -988,27 +991,31 @@ mod tests {
         let projected = [address("10.77.0.2")];
         const OURS: &str = "{0D1C2B3A-0000-4000-8000-00000000000A}";
         const THEIRS: &str = "{0D1C2B3A-0000-4000-8000-00000000000B}";
+        const ABSENT: Result<usize, FailureCode> = Err(FailureCode::EngineFailed);
         let pick = |adapters: &[(&str, &AdapterView)]| pick_adapter(adapters, OURS, &projected);
         // Another user's, alike in name and address, neither hides ours nor
         // is taken for it.
-        assert_eq!(pick(&[(THEIRS, &ours), (OURS, &ours)]), Some(1));
-        assert_eq!(pick(&[(THEIRS, &ours)]), None);
+        assert_eq!(pick(&[(THEIRS, &ours), (OURS, &ours)]), Ok(1));
+        assert_eq!(pick(&[(THEIRS, &ours)]), ABSENT);
         // Windows may name ours otherwise.
         let renamed = AdapterView {
             name: "MasterVPN 2".to_owned(),
             ..ours.clone()
         };
-        assert_eq!(pick(&[(&OURS.to_lowercase(), &renamed)]), Some(0));
-        assert_eq!(pick(&[(OURS, &ours), (OURS, &ours)]), None);
-        assert_eq!(pick_adapter(&[(OURS, &ours)], OURS, &[]), None);
+        assert_eq!(pick(&[(&OURS.to_lowercase(), &renamed)]), Ok(0));
+        assert_eq!(
+            pick(&[(OURS, &ours), (OURS, &ours)]),
+            Err(FailureCode::PolicyVerificationFailed)
+        );
+        assert_eq!(pick_adapter(&[(OURS, &ours)], OURS, &[]), ABSENT);
         let down = AdapterView {
             up: false,
             ..ours.clone()
         };
-        assert_eq!(pick(&[(OURS, &down)]), None);
+        assert_eq!(pick(&[(OURS, &down)]), ABSENT);
         assert_eq!(
             pick_adapter(&[(OURS, &ours)], OURS, &[address("10.77.0.3")]),
-            None
+            ABSENT
         );
     }
 

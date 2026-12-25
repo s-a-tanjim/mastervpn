@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ElementTree
 
 GUARD = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
 LOCKDOWN = "54120230-cad2-4d45-a52d-44b84dc7217c"
+LOCKDOWN_PASS = "MasterVPN lockdown: a session's guard or a pause decides"
 # Where Windows judges what it forwards for others.
 FORWARD_LAYERS = {"FWPM_LAYER_IPFORWARD_V4", "FWPM_LAYER_IPFORWARD_V6"}
 # What an XML document may not hold, and netsh might copy from a filter of anybody's.
@@ -67,6 +68,12 @@ def forward_blocks(filters, provider):
     """The forwarding layers where `provider` blocks whatever it is."""
     return {one.layer for one in filters if one.provider == provider and one.layer in FORWARD_LAYERS
             and one.action == "FWP_ACTION_BLOCK" and not one.conditions.strip()}
+
+
+def lockdown_passes(filters):
+    """The layers where lockdown lets everything through, for a session's guard or a pause to decide.
+    Its service's process holds these filters: with no service there is none."""
+    return {one.layer for one in named(filters, LOCKDOWN_PASS) if one.provider == LOCKDOWN and one.action == "FWP_ACTION_PERMIT"}
 
 
 def permits(filters, address):

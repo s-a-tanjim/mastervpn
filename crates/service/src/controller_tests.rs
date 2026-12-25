@@ -34,6 +34,7 @@ impl<C> Platform for Fake<C> {
                 ipv6_verified: true,
                 protection: ProtectionState::Enforcing,
                 statistics: None,
+                interface_luid: None,
             }),
             Action::CancelAndReconcile { release_protection } => Event::Reconciled {
                 resources_removed: true,
@@ -914,6 +915,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             needs_approval: false,
             open: false,
         }),
+        interface_luid: Some(number()),
     };
     let all = [
         Protocol::WireGuard,

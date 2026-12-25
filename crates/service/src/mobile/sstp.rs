@@ -230,6 +230,7 @@ impl PhoneSstp {
             ipv6_verified: true,
             protection: ProtectionState::Enforcing,
             statistics: Some(sample(&running.client)),
+            interface_luid: None,
         }))
     }
 

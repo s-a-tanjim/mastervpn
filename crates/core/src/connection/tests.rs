@@ -143,6 +143,7 @@ fn verified(protection: ProtectionState) -> Verification {
         ipv6_verified: true,
         protection,
         statistics: None,
+        interface_luid: None,
     }
 }
 
@@ -215,6 +216,40 @@ fn statistics_require_verified_policy_and_ignore_completions_from_cancelled_atte
     assert_eq!(network.manager.snapshot(), stopping);
     network.complete(cleanup);
     assert!(network.manager.snapshot().statistics.is_none());
+}
+
+#[test]
+fn the_interface_is_named_only_while_connected() {
+    let mut network = FakeNetwork::new();
+    let mut effect = network.begin(ProtectionMode::WhileActive);
+    let named = |network: &FakeNetwork| network.manager.snapshot().interface_luid;
+    for luid in [7, 8] {
+        while effect.action != Action::VerifyPolicy {
+            effect = network.complete(effect).unwrap();
+            assert_eq!(named(&network), None);
+        }
+        let mut evidence = verified(ProtectionState::Enforcing);
+        evidence.interface_luid = Some(luid);
+        let attempt = effect.attempt;
+        network
+            .manager
+            .report(attempt, Event::Verified(evidence), network.now);
+        assert_eq!(named(&network), Some(luid.to_string()));
+        network
+            .manager
+            .report(attempt, Event::Observed(counters(1, 1)), network.now);
+        assert_eq!(named(&network), Some(luid.to_string()));
+        // Gone before the interface is, however the connection ends.
+        effect = if luid == 7 {
+            network
+                .manager
+                .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+                .unwrap()
+        } else {
+            network.disconnect()
+        };
+        assert_eq!(named(&network), None);
+    }
 }
 
 #[test]

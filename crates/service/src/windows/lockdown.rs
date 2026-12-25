@@ -5,9 +5,11 @@
 //!
 //! Order is what keeps traffic blocked: the standing guard lets everything
 //! through only after a session's own guard is armed ([`arm_session`]), and
-//! blocks again before that guard is released ([`release_session`]). The
-//! standing guard's persistent filters survive a reboot on their own, so
-//! Windows needs no boot step.
+//! blocks again before that guard is released ([`release_session`]). What lets
+//! everything through ends with the service's process, so a session or a pause
+//! that this process did not begin opens nothing. The standing guard's
+//! persistent filters survive a reboot on their own, so Windows needs no boot
+//! step.
 use super::{
     names,
     record::{self, Fact},
@@ -127,10 +129,10 @@ impl State {
                         Vec::new()
                     },
                     resolvers: server_addresses(),
-                    open: self.session || self.paused(),
                 };
+                let open = self.session || self.paused();
                 self.guard()
-                    .and_then(|guard| guard.install(&policy, names::application_id))
+                    .and_then(|guard| guard.install(&policy, open, names::application_id))
             }
         };
         self.enforced = result.is_ok();
@@ -328,15 +330,18 @@ fn log_forwarding() {
     );
 }
 
-/// Arms a session's guard, then lets it decide alone. If the standing guard
-/// cannot step aside, traffic stays blocked and the error says so; the
-/// caller keeps the armed guard either way, for its cleanup.
+/// Arms a session's guard and, once it reads back whole, lets it decide alone.
+/// If the standing guard cannot step aside, traffic stays blocked and the error
+/// says so; the caller keeps the armed guard either way, for its cleanup.
 pub(super) fn arm_session(
     policy: &Policy,
     persistence: Persistence,
     armed: &mut Option<Guard>,
 ) -> Result<(), GuardError> {
-    *armed = Some(Guard::arm(policy, persistence)?);
+    let guard = armed.insert(Guard::arm(policy, persistence)?);
+    if !guard.verify() {
+        return Err(io::Error::other("the armed guard is not whole").into());
+    }
     log_forwarding();
     let mut state = state();
     state.session = true;
@@ -347,19 +352,17 @@ pub(super) fn arm_session(
 }
 
 /// Releases a session's protection: the standing guard blocks again first.
-/// On error the session's guard stays. `guard` is `None` for a restarted
-/// service, which has only the filters left.
+/// On error the session's guard stays, and the standing guard lets nothing
+/// through for it any more. `guard` is `None` for a restarted service, which has
+/// only the filters left.
 pub(super) fn release_session(guard: Option<Guard>) -> io::Result<()> {
     {
         let mut state = state();
+        state.session = false;
         // Whenever lockdown is on, even for a session this process never
-        // armed: a crashed run may have left its pass in place.
-        let was_open = std::mem::take(&mut state.session);
-        if state.settings.is_some()
-            && let Err(error) = state.apply()
-        {
-            state.session = was_open;
-            return Err(error);
+        // armed: an older service may have left its pass in place.
+        if state.settings.is_some() {
+            state.apply()?;
         }
     }
     match guard {

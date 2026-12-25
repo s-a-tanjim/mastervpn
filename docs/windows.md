@@ -17,7 +17,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
 | Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
-Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRules`. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
+Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRules`. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address, and leave out the session's own interface, which Status names by its LUID (`interfaceLuid`) while connected; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
 
 ## Authorization
 
@@ -90,16 +90,17 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet 
 
 | Weight | Action | Match | Persistent |
 | --- | --- | --- | --- |
-| 15 | permit | everything, while a session's guard is armed or a pause runs | no |
+| 15 | permit | everything, while a session's guard is armed or a pause runs | no, ends with the service's process |
 | 14 | permit | loopback | yes |
 | 13 | permit | UDP 53 to this computer's DNS servers, `mastervpn-service.exe` running as LocalSystem only | yes |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 133–137 | yes |
 | 10 | permit | attached private subnets, when local networks are allowed | yes |
 | 0 | block | everything, and in the IP forward layers everything this computer forwards | yes |
 
-- **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that. The pass at 15 is gone after a reboot.
-- **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.
-- **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all standing filters in one transaction if they or the setting changed, or a filter is missing.
+- **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that.
+- **The pass at 15** is added through a dynamic engine session that the service keeps open as long as the pass is to stand, and is taken away by closing it. Windows does the same when the service's process ends, so until the service runs again everything is blocked, what a split session sends directly too, and a pause is over. A pass left by an earlier build, which outlives its process, goes in the first transaction at the start.
+- **Sessions:** each engine arms its guard and reads it back, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A session found at the service's start gets no pass. A pass whose session guard is gone is dropped at the next check.
+- **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all persistent filters in one transaction if they or the setting changed, or a filter is missing.
 - **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping MasterVPN's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
 - **On or off** is the value `Lockdown` of the [service's record](#lifetime-and-recovery); `lockdown.json` only says whether local networks stay reachable. A file without the value turns nothing on. The value without the file (deleted, or moved aside as not the service's own) blocks everything, local networks too; Status then reports `settingLost`, until an administrator or the user at the screen turns lockdown off or on anew, or `windows-restore-networking` runs.
 - **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.
@@ -172,7 +173,7 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 ## Packaging
 
 - `packaging/windows/service-fragment.wxs` adds the service (auto start, restart on failure, depends on BFE and NSI), the three DLLs, the Event Log source, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI. Component GUIDs are fixed; never change them.
-- Everything is installed in `C:\Program Files\MasterVPN`, the service in `service\` there. Tauri's template takes `INSTALLDIR` from HKCU, the command line or a dialog, so the fragment gives the service directories of its own, sets `INSTALLDIR` again and skips the dialog. Launch conditions refuse an install for one user (`ALLUSERS=""`, or `ALLUSERS=2 MSIINSTALLPERUSER=1`), which Windows Installer would put below that user's profile. A transform can take all of this out. An upgrade moves an install that is elsewhere.
+- Everything is installed in `C:\Program Files\MasterVPN`, the service in `service\` there. Tauri's template takes `INSTALLDIR` from HKCU, the command line or a dialog, so the fragment gives the service directories of its own, sets `INSTALLDIR` again and skips the dialog. Launch conditions refuse an install for one user (`ALLUSERS=""`, or `ALLUSERS=2 MSIINSTALLPERUSER=1`), which Windows Installer would put below that user's profile. A transform can take all of this out. An upgrade moves an install that is elsewhere but leaves its `Uninstall MasterVPN.lnk`, which no longer works.
 - The service checks its place and the access lists there (`installation.rs`) when it starts and before it loads a library or starts the helper. If its own directory fails, it logs `No connection is possible`, and every protocol is unavailable (`engineNotLoaded`) until it starts again from a sound install. A service in a build directory therefore offers none.
 - The MSI carries Microsoft's WebView2 bootstrapper, whose signature `build-installer.ps1` checks, and runs it where Windows has no WebView2.
 - `packaging/windows/openconnect-fragment.wxs` adds the OpenConnect helper as a service of its own when it was built. The installer runs it once without waiting for it, so that Windows' first check of its files, which may need the network, does not fall into the first Connect. Not yet run.
