@@ -86,12 +86,14 @@ fn resolvers(own: &[String]) -> io::Result<Vec<Resolver>> {
         let Some(entry) = dynamic_store::get(&key)? else {
             continue;
         };
-        let addresses = dynamic_store::get(&format!("State:/Network/Service/{service}/IPv4"))?;
-        let interface = text(&entry, "InterfaceName").or_else(|| {
-            addresses
-                .as_ref()
-                .and_then(|entry| text(entry, "InterfaceName"))
-        });
+        let mut interface = text(&entry, "InterfaceName");
+        for family in ["IPv4", "IPv6"] {
+            if interface.is_none() {
+                let key = format!("State:/Network/Service/{service}/{family}");
+                interface =
+                    dynamic_store::get(&key)?.and_then(|state| text(&state, "InterfaceName"));
+            }
+        }
         if interface.as_ref().is_some_and(|name| own.contains(name)) {
             continue;
         }

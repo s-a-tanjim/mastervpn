@@ -713,6 +713,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tunnel_is_never_this_macs_own_network() {
+        for tunnel in ["utun4096", "ipsec4096", "ppp4096"] {
+            assert!(carried_by_tunnel(tunnel), "{tunnel}");
+        }
+        for physical in ["en0", "bridge0", "lo0"] {
+            assert!(!carried_by_tunnel(physical), "{physical}");
+        }
+    }
+
+    #[test]
     fn a_default_route_becomes_two_halves_and_others_stay_whole() {
         let halves = kernel_routes("0.0.0.0/0".parse().unwrap());
         assert_eq!(

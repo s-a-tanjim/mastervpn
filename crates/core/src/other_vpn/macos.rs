@@ -179,15 +179,22 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    /// Whether it is `vpn`'s: it names its tunnel, or its servers are inside
-    /// its networks.
+    /// Whether it is `vpn`'s: it names its tunnel or, naming no interface, has
+    /// a server inside its networks. One on another interface never is: whoever
+    /// runs that VPN chooses the servers and domains it hands out.
     pub fn belongs_to(&self, vpn: &Detected) -> bool {
-        self.interface.as_deref() == Some(&vpn.interface)
-            || self.servers.iter().any(|server| {
-                vpn.destinations
-                    .iter()
-                    .any(|network| network.contains(server))
-            })
+        match &self.interface {
+            Some(interface) => *interface == vpn.interface,
+            None => self.asks_inside(vpn),
+        }
+    }
+
+    fn asks_inside(&self, vpn: &Detected) -> bool {
+        self.servers.iter().any(|server| {
+            vpn.destinations
+                .iter()
+                .any(|network| network.contains(server))
+        })
     }
 
     pub fn answers_all(&self) -> bool {
@@ -277,14 +284,20 @@ pub fn resolver_file(name: &str, text: &str) -> Option<Resolver> {
     (!resolver.servers.is_empty()).then_some(resolver)
 }
 
-/// A VPN whose DNS answers every name refuses a connection.
+/// A VPN whose DNS answers every name refuses a connection, whichever interface
+/// the entry that says so names.
 pub fn conflict(found: &[Detected], resolvers: &[Resolver]) -> Option<Conflict> {
     if takes_all(found).is_some() {
         return Some(Conflict::OtherInternet);
     }
     resolvers
         .iter()
-        .any(|resolver| resolver.answers_all() && found.iter().any(|vpn| resolver.belongs_to(vpn)))
+        .filter(|resolver| resolver.answers_all())
+        .any(|resolver| {
+            found
+                .iter()
+                .any(|vpn| resolver.belongs_to(vpn) || resolver.asks_inside(vpn))
+        })
         .then_some(Conflict::OtherDns)
 }
 
@@ -567,6 +580,30 @@ ff00::/8                fe80::1%utun0     UmC      utun0
             ] {
                 assert_eq!(conflict(&found, &[other]), Some(Conflict::OtherDns));
             }
+        }
+    }
+
+    #[test]
+    fn an_entry_on_another_interface_claims_nothing_for_a_vpn() {
+        let found = detect(
+            &[link(4, "utun4"), link(5, "ipsec0")],
+            &[to(4, "198.51.100.0/24"), to(5, "203.0.113.0/24")],
+        );
+        let (ipsec, utun) = (&found[0], &found[1]);
+        // `utun6` is a tunnel without routes, so no VPN of `found`.
+        for interface in ["ipsec0", "utun6", "en0"] {
+            let entry = |domain: &str| Resolver {
+                interface: Some(interface.into()),
+                servers: vec!["198.51.100.66".parse().unwrap()],
+                domains: vec![domain.into()],
+            };
+            let claiming = [entry("bank.example.com")];
+            assert_eq!(names(utun, &claiming), Default::default(), "{interface}");
+            let own = interface == "ipsec0";
+            assert_eq!(claiming[0].belongs_to(ipsec), own, "{interface}");
+            assert_eq!(conflict(&found, &claiming), None);
+            // Every name still refuses, whoever says so.
+            assert_eq!(conflict(&found, &[entry("")]), Some(Conflict::OtherDns));
         }
     }
 }

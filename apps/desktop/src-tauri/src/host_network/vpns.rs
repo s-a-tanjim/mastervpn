@@ -213,6 +213,12 @@ mod tests {
         assert_eq!(seen.vpns[0].destinations.len(), 2);
         assert_eq!(seen.conflict, None);
         assert_eq!(seen.claims[0].as_ref().unwrap().0, "utun4");
+        let elsewhere = macos::Resolver {
+            interface: Some("utun5".into()),
+            ..resolver("corp.example.com")
+        };
+        let seen = macos(&routes, &[elsewhere]);
+        assert_eq!(seen.claims[0].as_ref().unwrap().0, "utun5");
         let seen = macos(&routes, &[resolver("")]);
         assert_eq!(seen.conflict, Some(FailureCode::OtherDns));
         let all = [("utun6".to_owned(), net("0.0.0.0/0"))];

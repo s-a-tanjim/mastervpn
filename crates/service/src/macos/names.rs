@@ -129,7 +129,7 @@ impl MacHost {
         // an address that has one elsewhere is not learned.
         let mut direct = Vec::new();
         for address in &additions.direct {
-            let via = net::default_route(address.is_ipv6())
+            let via = net::physical_default(address.is_ipv6())
                 .await?
                 .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
             let known = self.installed().contains(address);
@@ -390,7 +390,8 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
 }
 
 /// This computer's own DNS servers and search domains: the primary
-/// service's DNS entry, from IPv4's primary service, else IPv6's.
+/// service's DNS entry, from IPv4's primary service, else IPv6's. A tunnel's
+/// is never this computer's own.
 pub(super) fn ordinary() -> io::Result<(Vec<DirectServer>, Vec<String>)> {
     for family in ["IPv4", "IPv6"] {
         let Some(global) = dynamic_store::get(&format!("State:/Network/Global/{family}"))? else {
@@ -401,6 +402,9 @@ pub(super) fn ordinary() -> io::Result<(Vec<DirectServer>, Vec<String>)> {
         else {
             continue;
         };
+        if net::carried_by_tunnel(interface) {
+            continue;
+        }
         let Ok(index) = net::interface_index(interface) else {
             continue;
         };
@@ -457,7 +461,7 @@ pub(super) async fn refresh_direct(state: &DomainState) -> io::Result<()> {
         if resolvers.is_empty() {
             continue;
         }
-        if let Some(route) = net::default_route(ipv6).await? {
+        if let Some(route) = net::physical_default(ipv6).await? {
             let index = net::interface_index(&route.interface)?.get();
             added.extend(resolvers.into_iter().map(|address| (address, index)));
         }
