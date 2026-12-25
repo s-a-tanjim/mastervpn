@@ -540,7 +540,9 @@ impl MacTunnel {
                 priming.abort();
             }
             // The forwarder goes first: its upstream sockets use the utun.
-            drop(running.forwarder);
+            if let Some(forwarder) = running.forwarder {
+                forwarder.stop().await;
+            }
             running.device.stop().await;
         }
     }

@@ -183,11 +183,13 @@ impl WindowsTunnel {
 
     /// Stops the forwarder (its upstream sockets use the adapter) and the
     /// lookups at connect.
-    fn stop_names(&mut self) {
+    async fn stop_names(&mut self) {
         if let Some(priming) = self.priming.take() {
             priming.abort();
         }
-        self.forwarder = None;
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
+        }
     }
 
     fn prepare(
@@ -495,7 +497,7 @@ impl interface_end::Engine for WindowsTunnel {
     }
 
     async fn remove_interface(&mut self) -> std::io::Result<()> {
-        self.stop_names();
+        self.stop_names().await;
         self.latency = None;
         // Closing the adapter removes its addresses, routes and DNS settings.
         self.adapter = None;

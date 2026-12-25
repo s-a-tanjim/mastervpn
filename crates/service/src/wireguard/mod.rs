@@ -295,7 +295,8 @@ trait Backend {
     ) -> Result<(), EngineError> {
         Ok(())
     }
-    fn stop_forwarder(&mut self) {}
+    /// Returns once its address is free again.
+    async fn stop_forwarder(&mut self) {}
     /// After the link's DNS points at the forwarder: refresh cached answers.
     fn prime_domains(&mut self) {}
     /// Measures latency through the tunnel at `index` until stopped.
@@ -628,7 +629,7 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::DnsUncertain);
         }
         // No more answers are placed once cleanup starts.
-        self.backend.stop_forwarder();
+        self.backend.stop_forwarder().await;
         self.backend.stop_latency();
         if !self.creation_attempted {
             return Ok(());

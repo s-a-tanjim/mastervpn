@@ -854,8 +854,10 @@ impl MacOpenVpn {
         // A kept challenge goes with any cleanup.
         self.pending = None;
         // The forwarder stops first: it relays through the utun.
-        if let Some(tunnel) = self.tunnel.as_mut() {
-            tunnel.forwarder = None;
+        if let Some(tunnel) = self.tunnel.as_mut()
+            && let Some(forwarder) = tunnel.forwarder.take()
+        {
+            forwarder.stop().await;
         }
         // Join the engine before its utun closes.
         self.engine = None;

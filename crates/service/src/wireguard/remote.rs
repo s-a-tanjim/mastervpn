@@ -699,7 +699,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.stop().await;
         self.end_sign_in();
-        self.backend.stop_forwarder();
+        self.backend.stop_forwarder().await;
         self.backend.stop_latency();
         self.journal.verify_scope()?;
         self.backend
@@ -759,7 +759,7 @@ async fn cleanup<B: LinkBackend>(
     release: bool,
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
-    backend.stop_forwarder();
+    backend.stop_forwarder().await;
     backend.stop_latency();
     let Some(record) = journal.record().cloned() else {
         return Ok(());

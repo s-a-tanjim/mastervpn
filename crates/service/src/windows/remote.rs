@@ -168,10 +168,8 @@ fn socket_owner(protocol: RemoteProtocol) -> std::io::Result<SocketOwner> {
     })
 }
 
-/// The connected interface and what was routed over it. Field order is drop order: the forwarder, which
-/// relays through the link, stops first.
+/// The connected interface and what was routed over it.
 struct Link {
-    forwarder: Option<Forwarder<WinHost>>,
     /// Ruled names looked up once the link is permitted.
     priming: Option<JoinHandle<()>>,
     luid: NET_LUID_LH,
@@ -190,6 +188,8 @@ impl Drop for Link {
 
 pub struct WindowsRemote {
     dial: Option<ras::Dial>,
+    /// Relays through the link.
+    forwarder: Option<Forwarder<WinHost>>,
     // Before the connection whose adapter it uses.
     link: Option<Link>,
     /// The attempt of a protocol the OpenConnect helper connects.
@@ -227,6 +227,7 @@ impl WindowsRemote {
     pub fn new(directory: &Path) -> Self {
         Self {
             dial: None,
+            forwarder: None,
             link: None,
             connection: None,
             held: Held::default(),
@@ -608,7 +609,6 @@ impl WindowsRemote {
             FailureCode::PolicyVerificationFailed
         };
         let routes = net::add_routes(luid, &routes).map_err(failed)?;
-        let mut forwarder = None;
         if let Some(state) = &self.domains {
             let logged = |error: std::io::Error| {
                 crate::log_error!("engine", "The DNS forwarder could not start: {error}");
@@ -633,7 +633,7 @@ impl WindowsRemote {
                 &self.directory,
             )
             .map_err(logged)?;
-            forwarder = Some(
+            self.forwarder = Some(
                 names::start_forwarder(state, &servers, host)
                     .await
                     .map_err(logged)?,
@@ -654,7 +654,6 @@ impl WindowsRemote {
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
             latency: Probe::start(index, &servers),
-            forwarder,
             priming,
             luid,
             routes,
@@ -668,8 +667,7 @@ impl WindowsRemote {
         let Some(state) = &self.domains else {
             return Ok(());
         };
-        let forwarder = self.link.as_ref().and_then(|link| link.forwarder.as_ref());
-        names::check(state, forwarder).await
+        names::check(state, self.forwarder.as_ref()).await
     }
 
     fn check_others(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
@@ -911,6 +909,9 @@ impl interface_end::Engine for WindowsRemote {
     /// connection and any other from the private phonebook, waits until RAS has released them, then deletes the
     /// phonebook, its pre-shared key and the hosts pin.
     async fn remove_interface(&mut self) -> std::io::Result<()> {
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
+        }
         self.link = None;
         // Kept after an error, so that cleanup tries again.
         if let Some(connection) = &mut self.connection {

@@ -675,7 +675,7 @@ impl Backend for LinuxBackend {
         policy: &GuardPolicy,
         index: u32,
     ) -> Result<(), EngineError> {
-        self.stop_forwarder();
+        self.stop_forwarder().await;
         let (Some(state), Some(listen), Some(dns)) = (
             self.domains.clone(),
             policy.domains().map(|domains| domains.listen()),
@@ -708,10 +708,12 @@ impl Backend for LinuxBackend {
         );
         Ok(())
     }
-    fn stop_forwarder(&mut self) {
-        self.forwarder = None;
+    async fn stop_forwarder(&mut self) {
         if let Some(task) = self.priming.take() {
             task.abort();
+        }
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
         }
     }
     fn start_latency(&mut self, policy: &GuardPolicy, index: u32) {

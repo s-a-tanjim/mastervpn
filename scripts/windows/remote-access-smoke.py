@@ -40,6 +40,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -761,6 +762,43 @@ def case_names_direct(case):
     expect(page.startswith(TUNNEL_PREFIX[case]), f"before the lookup the internet page shows {page!r}, expected {TUNNEL_PREFIX[case]}*")
     resolve_ruled()
     expect(fetch(INTERNET) == DIRECT_EXIT, "after the lookup the internet page did not leave direct")
+    names_done()
+
+
+@contextlib.contextmanager
+def lookups_under_way(name):
+    """Asks the forwarder for `name` ten times a second and never waits for an answer."""
+    done = threading.Event()
+
+    def ask():
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            while not done.wait(0.1):
+                with contextlib.suppress(OSError):
+                    sock.sendto(query(name), (FORWARDER, 53))
+
+    asking = threading.Thread(target=ask)
+    asking.start()
+    try:
+        yield
+    finally:
+        done.set()
+        asking.join()
+
+
+def case_names_reconnect(case):
+    """The server goes silent while lookups wait for its answer: every reconnect starts the forwarder
+    again on the address those lookups were asked at."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, ["10.200.0.0/24"], domains={"tunnel": [RULED_PATTERN], "direct": [], "fixed": []},
+              dns={"split": False, "blockAppDns": False, "servers": []})
+    with lookups_under_way(RULED):
+        # Longer than the service takes to give a silent server up.
+        outage(90)
+        wait({"reconnecting", "preparing", "authenticating", "failed"}, 90)
+        current = wait({"connected", "failed"}, 240)
+    expect(current["phase"] == "connected", f"after the outage: {current['phase']} {current['failure']}")
+    check_dns(FORWARDER)
+    resolve_ruled()
     names_done()
 
 
@@ -1541,6 +1579,7 @@ CASES = {
     "challenge": case_challenge,
     "names-tunnel": case_names_tunnel,
     "names-direct": case_names_direct,
+    "names-reconnect": case_names_reconnect,
     "split-dns": case_split_dns,
     "split-dns-full": case_split_dns_full,
     "block-app-dns": case_block_app_dns,
@@ -1569,6 +1608,7 @@ APPLIES = {
     "permit": {"sstp", "anyconnect"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
     "far-server-v6": {"wireguard", "openvpn"},
+    "names-reconnect": {"wireguard"},
     **dict.fromkeys(sign_in_cases.CASES, {sign_in_cases.PROTOCOL}),
     **dict.fromkeys(anyconnect_cases.CASES, {"anyconnect"}),
 }

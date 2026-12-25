@@ -165,11 +165,9 @@ fn policy(
     }
 }
 
-/// The adapter lent to the engine. Field order is drop order: the forwarder
-/// (which relays through the adapter) stops first, and the session ends
+/// The adapter lent to the engine. Field order is drop order: the session ends
 /// before the adapter closes.
 struct Tunnel {
-    forwarder: Option<Forwarder<WinHost>>,
     /// Ruled names looked up once the engine has the adapter.
     priming: Option<JoinHandle<()>>,
     session: wintun::Session,
@@ -209,6 +207,8 @@ pub struct WindowsOpenVpn {
     /// A challenge was asked in this session: failures end it, never retry
     /// with the original credentials.
     authentication_seen: bool,
+    /// Relays through the tunnel's adapter.
+    forwarder: Option<Forwarder<WinHost>>,
     tunnel: Option<Tunnel>,
     /// The web sign-in of this attempt.
     held: Held,
@@ -234,6 +234,7 @@ impl WindowsOpenVpn {
             engine: None,
             pending: None,
             authentication_seen: false,
+            forwarder: None,
             tunnel: None,
             held: Held::default(),
             window: None,
@@ -592,7 +593,6 @@ impl WindowsOpenVpn {
             config.domains.as_deref(),
         );
         let routes = net::add_routes(luid, &yielded.destinations(&routes)).map_err(failed)?;
-        let mut forwarder = None;
         let mut published = plan.dns().servers().to_vec();
         if let Some(state) = &config.domains {
             let logged = |error: std::io::Error| {
@@ -615,7 +615,7 @@ impl WindowsOpenVpn {
                 &self.directory,
             )
             .map_err(logged)?;
-            forwarder = Some(
+            self.forwarder = Some(
                 names::start_forwarder(state, plan.dns().servers(), host)
                     .await
                     .map_err(logged)?,
@@ -641,7 +641,6 @@ impl WindowsOpenVpn {
             .permit_tunnel(luid, &addresses, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         Ok(Tunnel {
-            forwarder,
             priming: None,
             session,
             adapter,
@@ -679,11 +678,7 @@ impl WindowsOpenVpn {
             config.domains.as_deref(),
         )?;
         if let Some(state) = &config.domains {
-            let forwarder = self
-                .tunnel
-                .as_ref()
-                .and_then(|tunnel| tunnel.forwarder.as_ref());
-            names::check(state, forwarder).await?;
+            names::check(state, self.forwarder.as_ref()).await?;
         }
         let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
         let present = net::routes_on(tunnel.adapter.luid())
@@ -921,6 +916,9 @@ impl interface_end::Engine for WindowsOpenVpn {
     }
 
     async fn remove_interface(&mut self) -> std::io::Result<()> {
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
+        }
         // Join the engine before its session ends and its adapter closes.
         self.engine = None;
         self.tunnel = None;

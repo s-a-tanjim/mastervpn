@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::Mutex, task::JoinSet};
 
 /// Addresses one window lets through, and one answer adds.
 const MAX_ADDRESSES: usize = 512;
@@ -43,15 +43,7 @@ pub(crate) struct Names<H> {
 
 /// Serves [`Names`] until dropped.
 pub(crate) struct Resolver {
-    tasks: [JoinHandle<()>; 2],
-}
-
-impl Drop for Resolver {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
+    _tasks: JoinSet<()>,
 }
 
 impl Resolver {
@@ -60,7 +52,7 @@ impl Resolver {
     pub async fn start<H: Host>(names: Names<H>, listen: IpAddr, index: u32) -> io::Result<Self> {
         let listener = Listener::bind(listen, index).await?;
         Ok(Self {
-            tasks: listener.serve(Arc::new(Window {
+            _tasks: listener.serve(Arc::new(Window {
                 names,
                 preferred: AtomicUsize::new(0),
                 admitted: Mutex::default(),

@@ -36,6 +36,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
+    panic::AssertUnwindSafe,
     sync::{
         Arc, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -45,8 +46,8 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
-    sync::{Notify, Semaphore, watch},
-    task::JoinHandle,
+    sync::{Notify, watch},
+    task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
 
@@ -144,16 +145,14 @@ struct Shared<H> {
 }
 
 /// Owns the listener, installer and expiry tasks; dropping it stops serving.
+/// Its address is free for the next forwarder only after [`Self::stop`].
 pub(crate) struct Forwarder<H> {
-    tasks: Vec<JoinHandle<()>>,
+    tasks: JoinSet<()>,
     shared: Arc<Shared<H>>,
 }
 
 impl<H> Drop for Forwarder<H> {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
         // Answers waiting for a batch nobody will install now fail.
         self.shared.installs.abandon();
     }
@@ -165,6 +164,11 @@ impl<H> Forwarder<H> {
     pub(crate) fn host(&self) -> &H {
         &self.shared.context.host
     }
+
+    /// Ends the lookups under way too, and returns once the sockets are closed.
+    pub async fn stop(mut self) {
+        self.tasks.shutdown().await;
+    }
 }
 
 impl<H: Host> Forwarder<H> {
@@ -175,6 +179,10 @@ impl<H: Host> Forwarder<H> {
         let listener = Listener::bind(context.listen, context.index)
             .await
             .map_err(|_| StartError::Unavailable)?;
+        Ok(Self::serving(listener, context))
+    }
+
+    fn serving(listener: Listener, context: Context<H>) -> Self {
         context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
@@ -185,27 +193,25 @@ impl<H: Host> Forwarder<H> {
         });
         let installer = shared.clone();
         let sweeper = shared.clone();
-        let mut tasks = Vec::from(listener.serve(shared.clone()));
-        tasks.extend([
-            tokio::spawn(async move {
-                installer.installs.run(&installer.context.host).await;
-            }),
-            tokio::spawn(async move {
-                let mut ticker =
-                    tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    sweep(
-                        &sweeper.context.state,
-                        &sweeper.installs,
-                        Instant::now().into_std(),
-                    )
-                    .await;
-                }
-            }),
-        ]);
-        Ok(Self { tasks, shared })
+        let mut tasks = listener.serve(shared.clone());
+        tasks.spawn(async move {
+            installer.installs.run(&installer.context.host).await;
+        });
+        tasks.spawn(async move {
+            let mut ticker =
+                tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                sweep(
+                    &sweeper.context.state,
+                    &sweeper.installs,
+                    Instant::now().into_std(),
+                )
+                .await;
+            }
+        });
+        Self { tasks, shared }
     }
 }
 
@@ -233,7 +239,11 @@ pub(super) struct Listener {
 
 impl Listener {
     pub async fn bind(listen: IpAddr, index: u32) -> io::Result<Self> {
-        let address = SocketAddr::new(listen, PORT);
+        Self::bind_to(SocketAddr::new(listen, PORT), index)
+    }
+
+    fn bind_to(address: SocketAddr, index: u32) -> io::Result<Self> {
+        let listen = address.ip();
         let udp = UdpSocket::from_std(bound(address, Type::DGRAM)?.into())?;
         #[cfg(unix)]
         enable_packet_info(&udp, listen)?;
@@ -248,8 +258,9 @@ impl Listener {
         })
     }
 
-    /// The tasks that serve it; aborting them stops new queries.
-    pub fn serve(self, answers: Arc<impl Answers>) -> [JoinHandle<()>; 2] {
+    /// The tasks that serve it. They own the sockets and every query under
+    /// way, so all of it ends with them.
+    pub fn serve(self, answers: Arc<impl Answers>) -> JoinSet<()> {
         let Self {
             udp,
             tcp,
@@ -257,10 +268,10 @@ impl Listener {
             loopback,
             index,
         } = self;
-        [
-            tokio::spawn(serve_udp(udp, answers.clone(), listen, [loopback, index])),
-            tokio::spawn(serve_tcp(tcp, answers)),
-        ]
+        let mut tasks = JoinSet::new();
+        tasks.spawn(serve_udp(udp, answers.clone(), listen, [loopback, index]));
+        tasks.spawn(serve_tcp(tcp, answers));
+        tasks
     }
 }
 
@@ -306,17 +317,27 @@ fn take_exclusively(socket: &Socket) -> io::Result<()> {
     }
 }
 
+/// Runs one query or connection inside the task that serves its socket. A panic
+/// ends only this one.
+async fn contained(work: impl Future<Output = ()>) {
+    let _ = AssertUnwindSafe(work).catch_unwind().await;
+}
+
 async fn serve_udp<A: Answers>(
     socket: UdpSocket,
     answers: Arc<A>,
     listen: IpAddr,
     interfaces: [u32; 2],
 ) {
-    let socket = Arc::new(socket);
-    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let mut queries = FuturesUnordered::new();
     let mut buffer = vec![0u8; MAX_UDP];
     loop {
-        let Ok((length, source, arrived)) = receive(&socket, &mut buffer, listen).await else {
+        let received = tokio::select! {
+            biased;
+            Some(()) = queries.next() => continue,
+            received = receive(&socket, &mut buffer, listen) => received,
+        };
+        let Ok((length, source, arrived)) = received else {
             continue;
         };
         // Only this computer: the resolver's queries come from loopback, and
@@ -329,24 +350,28 @@ async fn serve_udp<A: Answers>(
             continue;
         }
         // Over capacity: drop, and let the resolver retry.
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        if queries.len() >= MAX_IN_FLIGHT {
             continue;
-        };
+        }
         let message = buffer[..length].to_vec();
-        let (socket, answers) = (socket.clone(), answers.clone());
-        tokio::spawn(async move {
+        let (socket, answers) = (&socket, &answers);
+        queries.push(contained(async move {
             if let Some(reply) = answers.answer(&message, false).await {
                 let _ = socket.send_to(&reply, source).await;
             }
-            drop(permit);
-        });
+        }));
     }
 }
 
 async fn serve_tcp<A: Answers>(listener: TcpListener, answers: Arc<A>) {
-    let permits = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let mut connections = FuturesUnordered::new();
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
+        let accepted = tokio::select! {
+            biased;
+            Some(()) = connections.next() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, peer)) = accepted else {
             continue;
         };
         // A connection still closing would keep the next listener from the
@@ -359,14 +384,13 @@ async fn serve_tcp<A: Answers>(listener: TcpListener, answers: Arc<A>) {
         if !peer.ip().is_loopback() {
             continue;
         }
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        if connections.len() >= MAX_TCP_CONNECTIONS {
             continue;
-        };
-        let answers = answers.clone();
-        tokio::spawn(async move {
-            let _ = serve_stream(stream, &*answers).await;
-            drop(permit);
-        });
+        }
+        let answers = &answers;
+        connections.push(contained(async move {
+            let _ = serve_stream(stream, &**answers).await;
+        }));
     }
 }
 
@@ -1550,6 +1574,7 @@ mod tests {
     use mastervpn_core::domain::{Carriable, DomainRules, MAX_ALIASES};
     use mastervpn_core::policy::RoutePlan;
     use std::sync::atomic::AtomicBool;
+    use tokio::{sync::Semaphore, task::JoinHandle};
 
     /// One of many distinct addresses.
     fn numbered(index: u32) -> IpAddr {
@@ -1934,6 +1959,124 @@ mod tests {
             sharing.set_reuse_address(true).unwrap();
             assert!(sharing.bind(&address.into()).is_err());
         }
+    }
+
+    const LOCALHOST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// A listener on a free port, and its address.
+    fn free_listener() -> (Listener, SocketAddr) {
+        loop {
+            let any = bound(SocketAddr::new(LOCALHOST, 0), Type::DGRAM).unwrap();
+            let address = any.local_addr().unwrap().as_socket().unwrap();
+            drop(any);
+            if let Ok(listener) = Listener::bind_to(address, 9) {
+                return (listener, address);
+            }
+        }
+    }
+
+    /// Counts the lookups under way; none is ever answered.
+    #[derive(Default)]
+    struct Unanswered(watch::Sender<usize>);
+
+    impl Apply for Unanswered {
+        async fn apply(&self, _: &Work) -> bool {
+            true
+        }
+    }
+
+    impl Host for Unanswered {
+        fn prepare_upstream(&self, _: RawSock, _: &Upstream) -> io::Result<()> {
+            unreachable!("no real sockets")
+        }
+
+        async fn exchange(&self, _: Upstream, _: &[u8], _: bool) -> io::Result<Vec<u8>> {
+            struct UnderWay<'a>(&'a watch::Sender<usize>);
+            impl Drop for UnderWay<'_> {
+                fn drop(&mut self) {
+                    self.0.send_modify(|count| *count -= 1);
+                }
+            }
+            self.0.send_modify(|count| *count += 1);
+            let _under_way = UnderWay(&self.0);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_forwarder_leaves_no_lookup_and_a_free_address() {
+        let (listener, address) = free_listener();
+        let host = Unanswered::default();
+        let mut under_way = host.0.subscribe();
+        let forwarder = Forwarder::serving(
+            listener,
+            Context {
+                state: state(&["example.com"], &[], &[], &["10.200.0.0/24"], false),
+                upstream: vec![ip(VPN_DNS)],
+                listen: LOCALHOST,
+                index: 9,
+                host,
+            },
+        );
+        let (query, _) = exchange("example.com", &[]);
+        let asker = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+        asker.send_to(&query, address).await.unwrap();
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let length = u16::try_from(query.len()).unwrap();
+        stream.write_all(&length.to_be_bytes()).await.unwrap();
+        stream.write_all(&query).await.unwrap();
+        under_way.wait_for(|count| *count == 2).await.unwrap();
+
+        forwarder.stop().await;
+
+        assert_eq!(*under_way.borrow(), 0);
+        Listener::bind_to(address, 9).unwrap();
+    }
+
+    /// Answers with the query itself, once the gate is open.
+    struct Echo {
+        asked: AtomicUsize,
+        gate: watch::Sender<bool>,
+    }
+
+    impl Answers for Echo {
+        async fn answer(&self, message: &[u8], _: bool) -> Option<Vec<u8>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(message, b"panic");
+            self.gate.subscribe().wait_for(|open| *open).await.ok()?;
+            Some(message.to_vec())
+        }
+    }
+
+    /// The paused clock moves only when every task waits, so a sleep ends
+    /// after all that was sent has been taken.
+    #[tokio::test(start_paused = true)]
+    async fn queries_over_capacity_are_dropped_and_finished_ones_make_room() {
+        let (listener, address) = free_listener();
+        let answers = Arc::new(Echo {
+            asked: AtomicUsize::new(0),
+            gate: watch::Sender::new(false),
+        });
+        let _tasks = listener.serve(answers.clone());
+        let asker = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+        // One that panics takes no place and ends nothing else.
+        asker.send_to(b"panic", address).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..MAX_IN_FLIGHT + 5 {
+            asker.send_to(b"early", address).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(answers.asked.load(Ordering::Relaxed), 1 + MAX_IN_FLIGHT);
+
+        answers.gate.send_replace(true);
+        let mut reply = [0u8; 16];
+        for _ in 0..MAX_IN_FLIGHT {
+            let length = asker.recv(&mut reply).await.unwrap();
+            assert_eq!(&reply[..length], b"early");
+        }
+        asker.send_to(b"later", address).await.unwrap();
+        let length = asker.recv(&mut reply).await.unwrap();
+        assert_eq!(&reply[..length], b"later");
     }
 
     /// A deadline no test reaches.

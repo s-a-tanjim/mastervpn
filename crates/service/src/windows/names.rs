@@ -479,7 +479,10 @@ pub(super) async fn start_forwarder(
     })
     .await
     .map_err(|error| io::Error::other(format!("the DNS forwarder did not start: {error:?}")))?;
-    super::name_rules::claim(&state.other_vpn_domains())?;
+    if let Err(error) = super::name_rules::claim(&state.other_vpn_domains()) {
+        forwarder.stop().await;
+        return Err(error);
+    }
     Ok(forwarder)
 }
 
@@ -678,8 +681,8 @@ pub(super) async fn reread_rules() -> io::Result<()> {
     .map_err(io::Error::other)?
 }
 
-/// Waits until [`LISTEN`]'s DNS port is free: an answer under way holds the
-/// socket of a listener that ended.
+/// Waits until [`LISTEN`]'s DNS port is free: a dropped listener's sockets
+/// close only when its tasks have ended.
 pub(super) async fn listener_gone() -> io::Result<()> {
     let limit = tokio::time::Instant::now() + LISTENER_LIMIT;
     loop {

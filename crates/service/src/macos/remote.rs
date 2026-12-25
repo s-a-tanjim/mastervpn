@@ -446,7 +446,7 @@ impl MacRemote {
         self.stop_engine()
             .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
-        self.link = None;
+        self.close_link().await;
         // Someone else may have changed it since it was armed.
         if !self.guard_intact().await {
             crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
@@ -952,6 +952,15 @@ impl MacRemote {
         Ok(())
     }
 
+    /// The forwarder goes first: it relays through the link.
+    async fn close_link(&mut self) {
+        if let Some(mut link) = self.link.take()
+            && let Some(forwarder) = link.forwarder.take()
+        {
+            forwarder.stop().await;
+        }
+    }
+
     async fn stop_engine(&mut self) -> std::io::Result<()> {
         match self.engine.take() {
             Some(Engine::Ikev2(mut charon)) => charon.stop().await,
@@ -969,7 +978,7 @@ impl MacRemote {
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel().await?;
         }
-        self.link = None;
+        self.close_link().await;
         let mut steps = Steps::default();
         steps.note("engine", self.stop_engine().await);
         if release_protection {

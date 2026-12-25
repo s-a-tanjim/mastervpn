@@ -312,7 +312,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.freshness.expire();
         self.stop();
-        self.backend.stop_forwarder();
+        self.backend.stop_forwarder().await;
         self.backend.stop_latency();
         self.journal.verify_scope()?;
         self.backend
@@ -694,7 +694,7 @@ async fn cleanup<B: TunBackend>(
     release: bool,
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
-    backend.stop_forwarder();
+    backend.stop_forwarder().await;
     backend.stop_latency();
     let Some(record) = journal.record().cloned() else {
         return if tunnel.is_none() {
