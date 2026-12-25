@@ -1,0 +1,43 @@
+{
+  "refusals": [
+    { "protocol": "SSTP", "failures": ["authenticationRejected"], "stops": "stop" },
+    { "protocol": "SSTP", "failures": ["certificateRejected"], "stops": "stopHere" },
+    {
+      "protocol": "SSTP",
+      "failures": ["certificateRejected", "certificateRejected", "certificateRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "SSTP",
+      "failures": ["authenticationRejected", "certificateRejected"],
+      "stops": "stop"
+    },
+    { "protocol": "SSTP", "failures": ["peerUnreachable"], "stops": "retry" },
+    { "protocol": "WireGuard", "failures": ["endpointResolutionFailed"], "stops": "retry" },
+    {
+      "protocol": "IKEv2",
+      "failures": ["authenticationRejected", "authenticationRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "IKEv2",
+      "failures": ["authenticationRejected", "authenticationRejected", "authenticationRejected"],
+      "stops": "stop"
+    },
+    {
+      "protocol": "OpenVPN",
+      "failures": ["proxyAuthenticationRejected", "certificateRejected"],
+      "stops": "stopHere"
+    }
+  ],
+  "sessions": [
+    { "phases": [["preparing", 0], ["failed", 1000]], "protection": "blocking", "guarded": false },
+    { "phases": [["connected", 0], ["failed", 1000]], "protection": "blocking", "guarded": true },
+    { "phases": [["connected", 0], ["failed", 1000]], "protection": "off", "guarded": false },
+    {
+      "phases": [["connected", 0], ["disconnected", 1000], ["preparing", 1100], ["failed", 1200]],
+      "protection": "blocking",
+      "guarded": false
+    }
+  ]
+}

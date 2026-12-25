@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NO_DNS_ROUTES } from "./routing-plan";
+import { NO_DNS_ROUTES, type ConnectRouting } from "./routing-plan";
 import type {
   AutoConnectSettings,
   ConnectionPhase,
@@ -10,6 +10,14 @@ import type {
   Protocol,
   RuntimeStatus,
 } from "./bindings/models";
+import {
+  HOURLY_ATTEMPTS,
+  MAX_UNPROVEN_REFUSALS,
+  RETRY_DELAYS,
+  ROUND_MILLIS,
+  STABLE_MILLIS,
+} from "./bindings/models";
+import scenarios from "../../../crates/core/src/auto_connect/scenarios.json";
 import {
   attemptFailed,
   attemptStarted,
@@ -24,18 +32,13 @@ import {
   failureNotice,
   firstChoice,
   freshMemory,
-  HOURLY_ATTEMPTS,
   isStuck,
   madeSession,
-  MAX_UNPROVEN_REFUSALS,
   observeNetwork,
   observeStatus,
   parseSignIns,
   reach,
   rejectionTag,
-  RETRY_DELAYS,
-  ROUND_MILLIS,
-  STABLE_MILLIS,
   STUCK_MILLIS,
   stuckNotice,
   trafficOptions,
@@ -744,6 +747,12 @@ const mapped = {
 };
 
 describe("choices", () => {
+  const dns = {
+    split: true,
+    blockAppDns: false,
+    servers: ["192.0.2.53"],
+    ...NO_DNS_ROUTES,
+  };
   const values = new Map<string, string>();
   beforeEach(() =>
     vi.stubGlobal("localStorage", {
@@ -829,12 +838,6 @@ describe("choices", () => {
   });
 
   it("sends what the Connect dialogs send, with the approval as stored", () => {
-    const dns = {
-      split: true,
-      blockAppDns: false,
-      servers: ["10.20.0.53"],
-      ...NO_DNS_ROUTES,
-    };
     const input = (
       protocol: Protocol,
       patch: Partial<AutoConnectSettings>,
@@ -889,6 +892,25 @@ describe("choices", () => {
       rememberCredentials: false,
     });
     expect("remote" in remote || "response" in remote).toBe(false);
+  });
+
+  it("takes a map of apps alone where the system goes by their packages", () => {
+    const apps = ["org.example.maps"];
+    const none = { destinations: null, domains: null };
+    const alone = { ...none, appRules: "tunnelOnly" as const, apps };
+    const map = { ...settings, traffic: "map" as const };
+    const problem = (routing: ConnectRouting) =>
+      autoConnectProblem(map, profile("WireGuard"), routing, status(), null);
+    expect(problem(alone)).toBeNull();
+    // A desktop starts its apps itself.
+    expect(problem({ ...none, appRules: "tunnelOnly" })).toBe(
+      "Not on the routing map",
+    );
+    const sent = (protocol: Protocol) =>
+      autoConnectInput(map, profile(protocol), false, alone, dns, []);
+    expect(sent("SSTP")).toMatchObject({ destinations: ["0.0.0.0/0"], apps });
+    // Its own destinations.
+    expect(sent("WireGuard")).toMatchObject({ destinations: null, apps });
   });
 });
 
@@ -1289,4 +1311,56 @@ describe("a refusal anyone on the network path can send", () => {
       hereOnly: true,
     });
   });
+});
+
+describe("the rules a phone follows without a window", () => {
+  it.each(scenarios.refusals)(
+    "agree on $protocol after $failures",
+    ({ protocol, failures, stops }) => {
+      let current = memory({
+        protocols: { office: protocol as Protocol },
+      });
+      failures.forEach((failure, index) => {
+        const id = `s${index}`;
+        const failed = status({
+          session: { id, profileId: "office", profileRevision: 1 },
+          phase: "failed",
+          failure: failure as FailureCode,
+        });
+        current = { ...current, byHand: id };
+        current = observeStatus(
+          observeStatus(current, failed, NOW),
+          failed,
+          NOW,
+        );
+      });
+      const rejection = current.signIns.rejected.office;
+      const reached = !rejection
+        ? "retry"
+        : rejection.hereOnly
+          ? "stopHere"
+          : "stop";
+      expect(reached).toBe(stops);
+    },
+  );
+
+  it.each(scenarios.sessions)(
+    "agree on what stays after $phases with $protection",
+    ({ phases, protection, guarded }) => {
+      const failed = session("failed", {
+        protection,
+        history: history(...(phases as Array<[ConnectionPhase, number]>)),
+      });
+      const decision = decide({
+        settings,
+        problem: null,
+        network: network(),
+        status: failed,
+        memory: memory({ session: { id: "s1", auto: true } }),
+        busy: false,
+        now: NOW,
+      });
+      expect(decision.reason === "guarded").toBe(guarded);
+    },
+  );
 });
