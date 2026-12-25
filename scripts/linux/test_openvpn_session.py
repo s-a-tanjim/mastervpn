@@ -49,8 +49,8 @@ class Harness(unittest.TestCase):
         session.certificates(cls.directory)
         cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
         cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 15:
-            raise RuntimeError('Fixture check requires native ABI 15.')
+        if cls.native.mvp_ovpn_abi_version() != 16:
+            raise RuntimeError('Fixture check requires native ABI 16.')
         cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
         cls.native.mvp_ovpn_create.restype = ctypes.c_int
         cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]

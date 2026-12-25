@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the Linux lab and the Windows
- * service. Check ABI version 15 before using the interface. All buffers are borrowed
+ * service. Check ABI version 16 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/transport_pin_proxy/start/destroy; cancel and snapshot

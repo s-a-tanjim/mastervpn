@@ -15,7 +15,9 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
       message(FATAL_ERROR "core_overlays.hpp does not check the OpenVPN overlay ${name}")
     endif()
   endforeach()
-  set(core_overlay "${CMAKE_CURRENT_BINARY_DIR}/core-overlay")
+  # A directory per recipe: a reused build tree writes new copies whatever the
+  # files' times say.
+  set(core_overlay "${CMAKE_CURRENT_BINARY_DIR}/core-overlay/${overlay_recipe}")
   list(TRANSFORM overlay_headers APPEND ".hpp")
   list(TRANSFORM overlay_headers PREPEND "${core_overlay}/openvpn/" OUTPUT_VARIABLE overlay_copies)
   list(TRANSFORM overlay_headers PREPEND "${OPENVPN3_SOURCE_DIR}/openvpn/" OUTPUT_VARIABLE overlay_sources)
@@ -25,7 +27,12 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     DEPENDS "${CMAKE_CURRENT_LIST_FILE}" ${overlay_sources}
     COMMENT "Patching OpenVPN Core headers"
     VERBATIM)
-  add_custom_target(core_overlay_headers DEPENDS ${overlay_copies})
+  # Runs in every build: a recipe newer than the configuration stops it, also
+  # one whose file time is older.
+  add_custom_target(core_overlay_headers
+    COMMAND "${CMAKE_COMMAND}" "-Dconfigured_recipe=${overlay_recipe}" -P "${CMAKE_CURRENT_LIST_FILE}"
+    DEPENDS ${overlay_copies}
+    VERBATIM)
   function(use_core_overlay target)
     add_dependencies(${target} core_overlay_headers)
     target_include_directories(${target} BEFORE PRIVATE "${core_overlay}")
@@ -35,13 +42,23 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
   return()
 endif()
 cmake_minimum_required(VERSION 3.24)
+if(DEFINED configured_recipe)
+  if(NOT configured_recipe STREQUAL overlay_recipe)
+    message(FATAL_ERROR "The OpenVPN overlays changed since this build was configured; run cmake again")
+  endif()
+  return()
+endif()
 
-# Every patch goes through this: a text that a new Core no longer has must stop
-# the build, not leave the header as it was.
+# Every patch goes through this: a text that a new Core has no longer, or more
+# than once, must stop the build, not leave the header as it was.
 function(patch_header variable anchor replacement)
   string(FIND "${${variable}}" "${anchor}" anchor_at)
   if(anchor_at EQUAL -1)
     message(FATAL_ERROR "OpenVPN patch anchor not found for ${variable}: ${anchor}")
+  endif()
+  string(FIND "${${variable}}" "${anchor}" last_anchor_at REVERSE)
+  if(NOT last_anchor_at EQUAL anchor_at)
+    message(FATAL_ERROR "OpenVPN patch anchor found more than once for ${variable}: ${anchor}")
   endif()
   string(REPLACE "${anchor}" "${replacement}" patched "${${variable}}")
   set(${variable} "${patched}" PARENT_SCOPE)
@@ -115,12 +132,25 @@ set(auth_hook [=[
         auto result = get_password();
         if (!response.empty() || dynamic_challenge)
             mastervpn_response_used = true;
+        if (!session_id_defined() && !result.empty())
+            mastervpn_password_unanswered = true;
         return result;
+    }
+
+    // MasterVPN: a password went to the server, which has not let the client in since.
+    bool password_unanswered() const
+    {
+        return mastervpn_password_unanswered;
+    }
+
+    void password_accepted()
+    {
+        mastervpn_password_unanswered = false;
     }
 
 ]=])
 patch_header(creds_header_text "    std::string get_password() const" "${auth_hook}    std::string get_password() const")
-patch_header(creds_header_text "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool mastervpn_response_used = false;")
+patch_header(creds_header_text "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool mastervpn_response_used = false;\n    bool mastervpn_password_unanswered = false;")
 write_overlay(client/clicreds OPENVPN_CLIENT_CLICREDS_H "${creds_header_text}")
 
 # Upstream utf8_length() clamps a sequence to the whole string, not the bytes left,
