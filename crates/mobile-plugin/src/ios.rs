@@ -78,3 +78,24 @@ pub async fn open_url(url: &str) -> Result<(), PluginInvokeError> {
     }
     run("openUrl", Address { url }).await
 }
+
+/// Whether iOS connects by itself when an app needs the network ("Connect On
+/// Demand"). `false` too when the user removed the VPN's configuration.
+pub async fn is_on_demand() -> bool {
+    #[derive(Deserialize)]
+    struct OnDemand {
+        enabled: bool,
+    }
+    run("isOnDemand", ())
+        .await
+        .is_ok_and(|on_demand: OnDemand| on_demand.enabled)
+}
+
+/// Turning it on asks the user for a VPN if they have not allowed one yet.
+pub async fn set_on_demand(enabled: bool) -> Result<(), PluginInvokeError> {
+    #[derive(Serialize)]
+    struct OnDemand {
+        enabled: bool,
+    }
+    run("setOnDemand", OnDemand { enabled }).await
+}

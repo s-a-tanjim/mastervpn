@@ -26,10 +26,13 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
+# Its keychain attributes, which security-framework cannot set.
+core-foundation = "0.10"
 libc = "0.2"
 mastervpn-core = { path = "../core" }
 # The system's check of a server's certificate: iOS does not tell its roots.
 security-framework = "3"
+security-framework-sys = "2"
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -38,5 +41,7 @@ zeroize.workspace = true
 [dev-dependencies]
 mastervpn-core = { path = "../core" }
 mastervpn-ipc = { path = "../ipc" }
+serde_json.workspace = true
+thiserror = "2"
 tokio = { workspace = true, features = ["test-util"] }
 zeroize.workspace = true

@@ -2,8 +2,7 @@ import Foundation
 import NetworkExtension
 
 /// What the controller asks of iOS: Swift's side of `MasterVpnHost` in
-/// `crates/mobile/include/mastervpn_mobile.h`. UNVERIFIED: never compiled or
-/// run.
+/// `crates/mobile/include/mastervpn_mobile.h`. UNVERIFIED on a device.
 ///
 /// There is one for the life of the process, as there is one controller; iOS
 /// can use a process for one session after another, each with a provider of its
@@ -91,6 +90,13 @@ final class ControllerHost {
     request.withUnsafeBytes { bytes in
       take(mastervpn_answer(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
     }
+  }
+
+  /// What the app left for a start by iOS. Contacts nothing.
+  static func storedRequest() throws -> Data {
+    let stored = mastervpn_stored_request()
+    return try requestToConnect(
+      take(stored.request), refused: take(stored.refused), failure: take(stored.failure))
   }
 
   // MARK: For the controller

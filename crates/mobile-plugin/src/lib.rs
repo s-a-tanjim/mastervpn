@@ -18,7 +18,7 @@ use tauri::{
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
-pub use ios::{Answer, Exchange, exchange, open_url};
+pub use ios::{Answer, Exchange, exchange, is_on_demand, open_url, set_on_demand};
 
 static PLUGIN: OnceLock<PluginHandle<Wry>> = OnceLock::new();
 

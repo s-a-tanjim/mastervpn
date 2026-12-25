@@ -1,7 +1,7 @@
 #!/bin/sh
 # Adds the tunnel extension to the Xcode project that `npx tauri ios init`
 # generated. Run it after each init; a second run only generates the project
-# again. Needs XcodeGen, which init installs. UNVERIFIED: never run.
+# again. Needs XcodeGen, which init installs.
 #
 # APPLE_DEVELOPMENT_TEAM signs the extension, as it does the app.
 set -eu

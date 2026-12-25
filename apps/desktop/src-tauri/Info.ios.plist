@@ -6,5 +6,9 @@
 	     ends the app when it opens. -->
 	<key>NSCameraUsageDescription</key>
 	<string>To photograph the QR code of a VPN profile.</string>
+	<!-- The keychain group of the app and its tunnel extension. The code reads its
+	     team from here; an unsigned build has none and shares nothing. -->
+	<key>MasterVPNSharedKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)app.mastervpn.mobile.shared</string>
 </dict>
 </plist>

@@ -2,7 +2,7 @@ import UIKit
 
 /// Covers the app's windows while it is not active: iOS takes the picture for
 /// the app switcher then, and a window can show a profile. Screenshots cannot
-/// be kept out. UNVERIFIED: never compiled or run.
+/// be kept out. UNVERIFIED on a device.
 final class WindowCover: NSObject {
   private var covers: [UIView] = []
 

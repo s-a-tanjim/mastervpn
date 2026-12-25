@@ -23,3 +23,5 @@ mod envelope;
 mod header_tests;
 #[cfg(any(target_os = "ios", test))]
 mod lifetime;
+#[cfg(any(target_os = "ios", test))]
+mod on_demand;

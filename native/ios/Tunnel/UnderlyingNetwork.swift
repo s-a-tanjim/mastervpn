@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// The network under the tunnel, watched for as long as the process runs.
-/// UNVERIFIED: never compiled or run.
+/// UNVERIFIED on a device.
 final class UnderlyingNetwork {
   private static let firstAnswerSeconds = 1
 
