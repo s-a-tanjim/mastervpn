@@ -121,6 +121,9 @@ internal data class Ikev2Plan(
     /** What the server is asked an address and a DNS server for. */
     val families: Set<Family> = selectors.map { it.family }.toSet()
 
+    /** Whether the server's certificate counts by any authority Android has. */
+    val takesAnyAuthority: Boolean = username != null && authority == null
+
     companion object {
         fun parse(text: String): Ikev2Plan {
             val json = JSONObject(text)

@@ -1,11 +1,14 @@
 package app.mastervpn.vpn
 
 import java.io.File
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 private const val SESSION = """{"id":"one"}"""
@@ -20,6 +23,7 @@ private class FakeClient(val record: FakeRecord) : SystemClient {
     var startFails = false
     var state: Int? = null
     var network: VpnNetwork? = null
+    var unknownNetwork = false
 
     override fun provision(plan: Ikev2Plan, secret: ByteArray): Boolean {
         // Known before Android has it.
@@ -35,6 +39,8 @@ private class FakeClient(val record: FakeRecord) : SystemClient {
         return KEY
     }
 
+    override fun hasNetwork() = network != null || unknownNetwork
+
     override fun state() = state?.let { ClientState(it, KEY, alwaysOn) }
 
     override fun stop() {
@@ -42,6 +48,7 @@ private class FakeClient(val record: FakeRecord) : SystemClient {
         if (stops) {
             state = null
             network = null
+            unknownNetwork = false
         }
     }
 
@@ -49,11 +56,12 @@ private class FakeClient(val record: FakeRecord) : SystemClient {
         calls += "delete"
     }
 
-    override fun network() = network
+    override fun network() = if (unknownNetwork) error("a route of type 9") else network
 }
 
 private class FakeRecord : SessionRecord {
     override var session: String? = null
+    override var alwaysOn = false
 }
 
 class Ikev2SessionTest {
@@ -63,7 +71,10 @@ class Ikev2SessionTest {
     private val plan =
         Ikev2Plan.parse(File(FIXTURES, "ikev2-settings-password.json").readText())
 
-    private fun start() = session.start(SESSION, plan, "secret".toByteArray())
+    private var hasAddedAuthorities = false
+
+    private fun start(plan: Ikev2Plan = this.plan) =
+        session.start(SESSION, plan, "secret".toByteArray()) { hasAddedAuthorities }
 
     private fun assertNothingLeft() {
         assertEquals(listOf("stop", "delete"), client.calls.takeLast(2))
@@ -90,6 +101,15 @@ class Ikev2SessionTest {
         client.state = null
         client.network = VpnNetwork(emptyList(), emptyList(), emptyList())
         assertThrows(IllegalStateException::class.java) { session.stop() }
+        client.network = null
+        client.unknownNetwork = true
+        assertThrows(IllegalStateException::class.java) { session.state() }
+        assertThrows(IllegalStateException::class.java) { session.stop() }
+        // One that failed is still the one Android has.
+        client.unknownNetwork = false
+        client.state = 3
+        assertThrows(IllegalStateException::class.java) { session.stop() }
+        assertFalse("delete" in client.calls)
         client.stops = true
         session.stop()
         assertNothingLeft()
@@ -105,6 +125,60 @@ class Ikev2SessionTest {
         client.alwaysOn = true
         assertEquals(Ikev2Session.ALWAYS_ON, start())
         assertNothingLeft()
+    }
+
+    @Test
+    fun anAlwaysOnVpnThatWasSeenRefusesBeforeAndroidIsToldAnything() {
+        client.alwaysOn = true
+        assertEquals(Ikev2Session.ALWAYS_ON, start())
+        assertTrue(record.alwaysOn)
+        client.calls.clear()
+        assertEquals(Ikev2Session.ALWAYS_ON, start())
+        assertTrue(client.calls.isEmpty())
+        assertNull(record.session)
+        // Only another start can tell whether the user has turned it off.
+        client.alwaysOn = false
+        assertEquals(Ikev2Session.STARTED, start())
+        client.alwaysOn = true
+        session.state()
+        assertTrue(record.alwaysOn)
+    }
+
+    @Test
+    fun withoutAnAuthorityInTheProfileOnlyAndroidsOwnMayVouch() {
+        hasAddedAuthorities = true
+        val open = plan.copy(authority = null)
+        assertEquals(Ikev2Session.ADDED_AUTHORITIES, start(open))
+        assertTrue(client.calls.isEmpty())
+        assertNull(record.session)
+        val withKey = File(FIXTURES, "ikev2-settings-key.json").readText()
+        assertEquals(Ikev2Session.STARTED, start(Ikev2Plan.parse(withKey)))
+        assertEquals(Ikev2Session.STARTED, start(plan.copy(authority = authority())))
+        hasAddedAuthorities = false
+        assertEquals(Ikev2Session.STARTED, start(open))
+    }
+
+    private fun authority() =
+        File("../../../tests/fixtures/sstp/ca.crt").inputStream().use {
+            CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
+        }
+
+    @Test
+    fun withoutAControllerOnlyASessionThatIsOverIsStopped() {
+        start()
+        client.state = 2
+        session.stopIfOver()
+        assertFalse("stop" in client.calls)
+        client.state = 3
+        client.network = VpnNetwork(emptyList(), emptyList(), emptyList())
+        session.stopIfOver()
+        assertFalse("stop" in client.calls)
+        client.network = null
+        session.stopIfOver()
+        assertNothingLeft()
+        client.calls.clear()
+        session.stopIfOver()
+        assertTrue(client.calls.isEmpty())
     }
 
     @Test

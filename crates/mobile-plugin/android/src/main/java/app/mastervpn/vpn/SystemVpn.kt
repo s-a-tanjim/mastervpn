@@ -27,13 +27,18 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 /** Made with its first use, which only a new enough Android makes. */
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 private object Client {
-    val session = Ikev2Session(AndroidClient(ProcessStart.context), Preferences(ProcessStart.context))
+    val session = Ikev2Session(AndroidClient(ProcessStart.context), SystemVpn.record)
 }
 
-/** IKEv2 by Android's own client, which MasterVPN uses from Android 13 on. */
+/**
+ * IKEv2 by Android's own client, which MasterVPN uses from Android 14 on: 13
+ * leaves the app without any VPN once a session ends beside an always-on VPN.
+ */
 internal object SystemVpn {
+    val record: SessionRecord by lazy { Preferences(ProcessStart.context) }
+
     // The numbers of `ikev2Support` in Rust.
     private const val SUPPORTED = 0
     private const val OLD_ANDROID = 1
@@ -41,7 +46,7 @@ internal object SystemVpn {
 
     fun support(): Int =
         when {
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> OLD_ANDROID
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> OLD_ANDROID
             ProcessStart.context.packageManager.hasSystemFeature(
                 PackageManager.FEATURE_IPSEC_TUNNELS,
             ) -> SUPPORTED
@@ -49,13 +54,15 @@ internal object SystemVpn {
         }
 
     /** No failure's own words are passed on or logged: they can hold what was given. */
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun start(record: String, settings: String, secret: ByteArray): Int {
         if (MasterVpnService.isAlwaysOn()) return Ikev2Session.ALWAYS_ON
         return try {
             // Keeps the process, and so the state that is shown, while it runs.
             MasterVpnService.hold(ProcessStart.context)
-            Client.session.start(record, Ikev2Plan.parse(settings), secret)
+            Client.session.start(record, Ikev2Plan.parse(settings), secret) {
+                hasAddedAuthorities(authorities())
+            }
         } catch (_: SecurityException) {
             Ikev2Session.NOT_PERMITTED
         } catch (error: Exception) {
@@ -64,17 +71,20 @@ internal object SystemVpn {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun state(): String = Client.session.state()
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun stop() = Client.session.stop()
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun leftBehind(): String? = Client.session.onRecord
 
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    fun stopIfOver() = Client.session.stopIfOver()
+
     /** An event that Android sends to [VpnEventService]. */
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun hear(intent: Intent) {
         val code =
             if (intent.hasExtra(VpnEvent.EXTRA_ERROR_CODE)) {
@@ -103,12 +113,19 @@ private class Preferences(context: Context) : SessionRecord {
             check(preferences.edit().putString(SESSION, value).commit()) { "not written" }
         }
 
+    override var alwaysOn: Boolean
+        get() = preferences.getBoolean(ALWAYS_ON, false)
+        set(value) {
+            if (value != alwaysOn) preferences.edit().putBoolean(ALWAYS_ON, value).apply()
+        }
+
     private companion object {
         const val SESSION = "session"
+        const val ALWAYS_ON = "alwaysOn"
     }
 }
 
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 private class AndroidClient(context: Context) : SystemClient {
     private val manager = context.getSystemService(VpnManager::class.java)
 
@@ -125,6 +142,8 @@ private class AndroidClient(context: Context) : SystemClient {
     override fun stop() = manager.stopProvisionedVpnProfile()
 
     override fun delete() = manager.deleteProvisionedVpnProfile()
+
+    override fun hasNetwork(): Boolean = Networks.hasOwnVpn()
 
     override fun network(): VpnNetwork? = Networks.ownVpn()
 

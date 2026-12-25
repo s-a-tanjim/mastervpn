@@ -51,6 +51,7 @@ class MasterVpnService : VpnService() {
 
     /** Connects what the user chose for "Always-on VPN", unless a session runs. */
     private fun connectForSystem() {
+        SystemVpn.record.alwaysOn = true
         val start =
             lock.withLock {
                 if (running != null) return
@@ -328,8 +329,13 @@ class MasterVpnService : VpnService() {
             lock.withLock { systemStart.isHeld } || alwaysOn()?.enabled == true
 
         /** Android's own setting, which only a running VPN can read. */
-        fun alwaysOn(): AlwaysOn? =
-            lock.withLock { running }?.let { AlwaysOn(it.isAlwaysOn, it.isLockdownEnabled) }
+        fun alwaysOn(): AlwaysOn? {
+            val (service, hasVpn) = lock.withLock { (running ?: return null) to (applied != null) }
+            val told = AlwaysOn(service.isAlwaysOn, service.isLockdownEnabled)
+            // Without a VPN Android says "off" whatever is set.
+            if (told.enabled || hasVpn) SystemVpn.record.alwaysOn = told.enabled
+            return told
+        }
     }
 }
 

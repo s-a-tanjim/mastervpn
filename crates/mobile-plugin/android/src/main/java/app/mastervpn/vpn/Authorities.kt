@@ -3,8 +3,20 @@ package app.mastervpn.vpn
 import java.security.KeyStore
 import java.util.Base64
 
-/** How `AndroidCAStore` names Android's own authorities; the user's begin with `user:`. */
+/** How `AndroidCAStore` names Android's own authorities. */
 private const val SYSTEM = "system:"
+
+/** Those that the user or an administrator added. */
+private const val ADDED = "user:"
+
+/**
+ * Whether [store] has an authority that Android itself did not bring. Android's
+ * IKEv2 client takes the word of any for a server whose profile names none.
+ */
+internal fun hasAddedAuthorities(store: KeyStore): Boolean =
+    store.aliases().asSequence().any { it.startsWith(ADDED) }
+
+internal fun authorities(): KeyStore = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
 
 /**
  * The certificate authorities in [store] that Android trusts for every app, as

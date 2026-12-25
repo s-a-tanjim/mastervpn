@@ -247,27 +247,47 @@ impl PhoneIkev2 {
 
 /// The session that an earlier process of the app left with the system: shown
 /// as failed, its tunnel untouched, until the user disconnects it. One that
-/// the system no longer runs is only tidied up.
+/// the system no longer runs, or that is not known by name, is only tidied up;
+/// if that fails, what is left is shown the same way, so that nothing connects
+/// beside it.
 pub(super) fn recover(
     client: &dyn SystemIkev2,
     owner: u32,
 ) -> Option<(SystemSession, ConnectionManager)> {
-    let session = client.left_behind()?;
-    let gone = client.state().is_ok_and(|state| is_gone(&state));
-    if !gone
-        && let Ok(profile) = ProfileRef::new(&session.profile_id, session.profile_revision)
-        && let Ok(manager) = ConnectionManager::recover_unprotected(owner, session.id, profile)
-    {
+    let known = match client.left_behind() {
+        Ok(None) => return None,
+        Ok(Some(session)) => shown(&session, owner).map(|manager| (session, manager)),
+        Err(error) => {
+            crate::log_error!(
+                "tunnel",
+                "The record of an earlier IKEv2 session is not readable: {error}."
+            );
+            None
+        }
+    };
+    if known.is_some() && !client.state().is_ok_and(|state| is_gone(&state)) {
         crate::log_warn!("tunnel", "The system still runs an earlier IKEv2 session.");
-        return Some((session, manager));
+        return known;
     }
-    if let Err(error) = client.stop() {
-        crate::log_error!(
-            "tunnel",
-            "An earlier IKEv2 profile was not deleted: {error}."
-        );
-    }
-    None
+    let error = client.stop().err()?;
+    crate::log_error!(
+        "tunnel",
+        "An earlier IKEv2 profile was not deleted: {error}."
+    );
+    known.or_else(|| {
+        let unnamed = SystemSession {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::new_v4().to_string(),
+            profile_revision: 1,
+        };
+        let manager = shown(&unnamed, owner)?;
+        Some((unnamed, manager))
+    })
+}
+
+fn shown(session: &SystemSession, owner: u32) -> Option<ConnectionManager> {
+    let profile = ProfileRef::new(&session.profile_id, session.profile_revision).ok()?;
+    ConnectionManager::recover_unprotected(owner, session.id, profile).ok()
 }
 
 fn is_gone(state: &SystemVpn) -> bool {
@@ -296,7 +316,9 @@ fn refused(error: HostFailure) -> FailureCode {
     crate::log_error!("tunnel", "The IKEv2 session could not be started: {error}.");
     match error {
         HostFailure::AlwaysOn => FailureCode::AlwaysOnVpn,
-        HostFailure::NotPermitted => FailureCode::ProtectionLost,
+        HostFailure::AddedAuthorities => FailureCode::ServerAuthorityNeeded,
+        // Nothing was protected that could be lost.
+        HostFailure::NotPermitted => FailureCode::UnsupportedConfiguration,
         HostFailure::AppsMissing | HostFailure::System(_) => FailureCode::EngineFailed,
     }
 }
@@ -346,8 +368,8 @@ fn standing(now: &SystemVpn, begun: bool, routes: &RoutePlan) -> Standing {
         }
         SystemVpnState::Connected => match &now.network {
             None => Standing::Unsettled(FailureCode::EngineFailed, "it has no network"),
-            // Android 13 goes on saying "connected" when it lost the server,
-            // and makes every route of the session unreachable.
+            // Android can go on saying "connected" when it lost the server, and
+            // makes every route of the session unreachable.
             Some(network) if holds_back(network, routes) => Standing::Trying(cause),
             Some(network) => match check(network, routes) {
                 Ok(()) => Standing::Carried,

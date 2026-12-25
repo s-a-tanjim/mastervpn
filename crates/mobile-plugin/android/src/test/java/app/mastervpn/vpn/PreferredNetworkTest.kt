@@ -1,10 +1,12 @@
 package app.mastervpn.vpn
 
+import android.net.RouteInfo
 import app.mastervpn.vpn.KnownNetwork.Kind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,6 +65,15 @@ class PreferredNetworkTest {
         assertTrue(offline.privateDns)
         assertFalse(offline.online)
         assertNotEquals(offline, Underlying.of(null, privateDns = false))
+    }
+
+    @Test
+    fun onlyKnownKindsOfRoutesPass() {
+        assertTrue(isCarried(RouteInfo.RTN_UNICAST))
+        assertFalse(isCarried(RouteInfo.RTN_UNREACHABLE))
+        for (type in listOf(0, RouteInfo.RTN_THROW)) {
+            assertThrows(IllegalStateException::class.java) { isCarried(type) }
+        }
     }
 
     @Test

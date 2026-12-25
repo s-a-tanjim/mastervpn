@@ -7,6 +7,8 @@ import java.security.cert.CertificateFactory
 import java.util.Base64
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AuthoritiesTest {
@@ -35,6 +37,14 @@ class AuthoritiesTest {
         // Rust takes any length of line.
         assertEquals(3, lines.size)
         assertArrayEquals(certificate("ca.crt").encoded, Base64.getDecoder().decode(lines[1]))
+    }
+
+    @Test
+    fun anAddedAuthorityIsNoticed() {
+        val own = "system:1a2b3c4d.0" to "ca.crt"
+        assertFalse(hasAddedAuthorities(store()))
+        assertFalse(hasAddedAuthorities(store(own)))
+        assertTrue(hasAddedAuthorities(store(own, "user:5e6f7a8b.0" to "other-ca.crt")))
     }
 
     @Test

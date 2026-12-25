@@ -38,8 +38,9 @@ pub trait SystemIkev2: Send + Sync {
     fn stop(&self) -> Result<(), HostFailure>;
 
     /// The session on record that nobody stopped, which an earlier process of
-    /// the app started.
-    fn left_behind(&self) -> Option<SystemSession>;
+    /// the app started. An error when the record cannot be read: there may be
+    /// one.
+    fn left_behind(&self) -> Result<Option<SystemSession>, HostFailure>;
 }
 
 /// Whose session it is. The app keeps this, so it holds no secret.
