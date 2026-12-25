@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the controller's static library for the tunnel extension. Xcode runs
-# it (extension.yml) and sets the variables. UNVERIFIED: never run.
+# it (extension.yml) and sets the variables.
 set -eu
 
 case "$PLATFORM_NAME" in

@@ -1,6 +1,6 @@
 // The controller in the tunnel extension of iOS: the C interface of
 // libmastervpn_mobile.a. Rust's side is crates/mobile/src/ios.rs; a change here
-// is a change there. UNVERIFIED: never compiled by Apple's tools.
+// is a change there. UNVERIFIED on a device.
 //
 // Text is JSON or a message, in UTF-8 and with an explicit length. No function
 // may be called on a queue that a MasterVpnHost function waits for.
@@ -60,6 +60,22 @@ typedef struct {
 // next request is the Connect. `false` leaves a message in `failure`.
 bool mastervpn_start(const MasterVpnHost *_Nonnull host,
                      MasterVpnBytes *_Nonnull failure);
+
+// What a start by iOS connects with. One of them is set, and after a fault in
+// Rust none.
+typedef struct {
+  // The `Request` that the app left for "Connect On Demand".
+  MasterVpnBytes request;
+  // The `FailureCode` of a sign-in that the server refused. It is not asked
+  // again until the user acts.
+  MasterVpnBytes refused;
+  // Why there is no request, in words.
+  MasterVpnBytes failure;
+} MasterVpnStoredRequest;
+
+// Reads it from the keychain that the app and the extension share, and counts
+// an attempt. Contacts nothing. Needs no mastervpn_start.
+MasterVpnStoredRequest mastervpn_stored_request(void);
 
 // The `Response` to one `Request` (crates/ipc/src/lib.rs), both JSON. Nothing
 // before mastervpn_start, after `end` or mastervpn_disconnect, and for what is

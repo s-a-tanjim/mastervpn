@@ -2753,12 +2753,14 @@ dependencies = [
 name = "mastervpn-mobile"
 version = "0.2.1"
 dependencies = [
+ "core-foundation 0.10.1",
  "jni",
  "libc",
  "mastervpn-core",
  "mastervpn-ipc",
  "mastervpn-service",
  "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

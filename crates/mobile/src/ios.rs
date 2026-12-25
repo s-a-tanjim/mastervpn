@@ -1,11 +1,12 @@
 //! The C interface of the static library in the tunnel extension of iOS.
 //! `include/mastervpn_mobile.h` declares it for Swift and says what each
 //! function promises; the two change together (`header_tests`). The Swift side
-//! is `native/ios/Tunnel/ControllerHost.swift`. UNVERIFIED: never linked or
-//! run.
+//! is `native/ios/Tunnel/ControllerHost.swift`. UNVERIFIED on a
+//! device.
 //!
 //! No panic unwinds into Swift. The settings and network lists that cross as
 //! JSON hold no key; a request can, and Rust wipes its own copies.
+pub mod on_demand;
 mod trust;
 mod utun;
 
@@ -13,8 +14,9 @@ use crate::{
     bytes::{Bytes, lent},
     controller::{self, PhoneController, StartError},
     lifetime::{Extension, Lifetime},
+    on_demand::NoRequest,
 };
-use mastervpn_core::connection::model::FailureCode;
+use mastervpn_core::connection::model::{ConnectionSnapshot, FailureCode};
 use mastervpn_service::mobile::{
     HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
@@ -49,16 +51,37 @@ unsafe impl Send for HostCalls {}
 unsafe impl Sync for HostCalls {}
 
 impl Extension for HostCalls {
+    /// A refusal that cannot be noted is met again by a later start by iOS, of
+    /// which an hour has only a few.
+    fn came_to(&self, connection: &ConnectionSnapshot) {
+        if let Err(error) = on_demand::observe(connection) {
+            eprintln!("{error}");
+        }
+    }
+
     fn started(&self) {
         (self.started)(self.context);
     }
 
     fn end(&self, reason: Option<FailureCode>) {
-        // A code is a name in JSON.
-        let reason = reason.and_then(|code| serde_json::to_value(code).ok());
-        let name = reason.as_ref().and_then(|name| name.as_str()).unwrap_or("");
+        let name = reason.map(name).unwrap_or_default();
         (self.end)(self.context, name.as_ptr(), name.len());
     }
+}
+
+/// As the app knows the code: its name in JSON.
+fn name(code: FailureCode) -> String {
+    let name = serde_json::to_value(code).ok();
+    name.and_then(|name| name.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `MasterVpnStoredRequest`: one of them is set.
+#[repr(C)]
+pub struct StoredRequest {
+    request: Bytes,
+    refused: Bytes,
+    failure: Bytes,
 }
 
 /// `NEPacketTunnelProvider` as the controller's [`TunnelHost`].
@@ -202,6 +225,29 @@ unsafe extern "C" fn mastervpn_start(host: *const HostCalls, failure: *mut Bytes
         // SAFETY: the caller's promise. What was there owns nothing.
         unsafe { failure.write(Bytes::copy(error.to_string().as_bytes())) };
         false
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mastervpn_stored_request() -> StoredRequest {
+    let nothing = || StoredRequest {
+        request: Bytes::NONE,
+        refused: Bytes::NONE,
+        failure: Bytes::NONE,
+    };
+    guarded(nothing(), || match on_demand::request() {
+        Ok(request) => StoredRequest {
+            request: Bytes::copy(&request),
+            ..nothing()
+        },
+        Err(NoRequest::Refused(code)) => StoredRequest {
+            refused: Bytes::copy(name(code).as_bytes()),
+            ..nothing()
+        },
+        Err(NoRequest::Failed(words)) => StoredRequest {
+            failure: Bytes::copy(words.as_bytes()),
+            ..nothing()
+        },
     })
 }
 

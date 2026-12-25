@@ -1,8 +1,8 @@
 import Foundation
 import NetworkExtension
 
-/// The tunnel extension, whose process the controller runs in. UNVERIFIED:
-/// never compiled or run.
+/// The tunnel extension, whose process the controller runs in. UNVERIFIED on a
+/// device.
 ///
 /// Only the app that contains the extension can send it messages or start it
 /// with a request; iOS sees to that.
@@ -19,20 +19,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   override func startTunnel(
     options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
   ) {
-    // The profiles are in the app's keychain, so a start by the system's
-    // settings has nothing to connect to.
-    guard let request = options?["request"] as? NSData else {
-      completionHandler(StartError.failed("Open MasterVPN and connect a profile there."))
-      return
-    }
+    let asked = options?["request"] as? NSData
     host.requests.async {
+      let request: Data
+      do {
+        // The profiles are in the app's keychain. A start by iOS, on demand or
+        // from its settings, has what the app left for it.
+        request = try asked.map { $0 as Data } ?? ControllerHost.storedRequest()
+      } catch {
+        NSLog("MasterVPN did not connect: %@", error.localizedDescription)
+        completionHandler(error)
+        return
+      }
       do {
         try self.host.begin(self, completionHandler)
       } catch {
         completionHandler(error)
         return
       }
-      switch ControllerHost.answer(request as Data).flatMap(StartReply.init(json:)) {
+      switch ControllerHost.answer(request).flatMap(StartReply.init(json:)) {
       case .some(.accepted): self.host.accept()
       case .some(.refused(let code)): self.host.finish(StartError.refused(code))
       case .none:

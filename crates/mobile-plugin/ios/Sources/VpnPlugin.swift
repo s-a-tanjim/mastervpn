@@ -3,7 +3,7 @@ import Tauri
 import UIKit
 
 /// What needs the app. Only Rust calls it (`crates/mobile-plugin/src`).
-/// UNVERIFIED: never compiled or run.
+/// UNVERIFIED on a device.
 final class VpnPlugin: Plugin {
   private struct Allowed: Encodable { let allowed: Bool }
   /// iOS has no setting to tell of.
@@ -14,6 +14,7 @@ final class VpnPlugin: Plugin {
     let stops: Bool
   }
   private struct Address: Decodable { let url: String }
+  private struct OnDemand: Codable { let enabled: Bool }
 
   private let tunnel = TunnelSession()
   private let windowCover = WindowCover()
@@ -36,6 +37,17 @@ final class VpnPlugin: Plugin {
       tunnel.start(with: request, status: Data(status.utf8), answered)
     } else {
       tunnel.send(request, stops: exchange.stops, answered)
+    }
+  }
+
+  @objc public func isOnDemand(_ invoke: Invoke) {
+    tunnel.isOnDemand { invoke.resolve(OnDemand(enabled: $0)) }
+  }
+
+  @objc public func setOnDemand(_ invoke: Invoke) throws {
+    let enabled = try invoke.parseArgs(OnDemand.self).enabled
+    tunnel.setOnDemand(enabled) { changed in
+      if changed { invoke.resolve() } else { invoke.reject("iOS did not save it.") }
     }
   }
 

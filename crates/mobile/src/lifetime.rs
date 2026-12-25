@@ -11,7 +11,10 @@ use mastervpn_core::connection::model::{
     ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState,
 };
 use mastervpn_ipc::{Command, ErrorCode, Reply, Request, Response};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex as StdMutex, PoisonError},
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, Notify},
     time::Instant,
@@ -19,6 +22,8 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const POLL: Duration = Duration::from_millis(50);
+/// How often a session whose settings are in force is looked at.
+const IN_FORCE: Duration = Duration::from_secs(30);
 /// How long the app can still ask why a start failed. It asks several times a
 /// second while it waits for the start; iOS shows "connecting" until then.
 const UNREAD: Duration = Duration::from_secs(10);
@@ -27,9 +32,11 @@ const UNREAD: Duration = Duration::from_secs(10);
 pub(crate) trait Answer: Future<Output = Result<Reply, ErrorCode>> + Send {}
 impl<F: Future<Output = Result<Reply, ErrorCode>> + Send> Answer for F {}
 
-/// What the extension does for iOS, at most once each for a start. It must not
-/// wait for an answer to a message.
+/// What the extension does for iOS. It must not wait for an answer to a
+/// message. `started` and `end` are called at most once each for a start.
 pub(crate) trait Extension {
+    /// The session connected or failed, or is another one that did.
+    fn came_to(&self, connection: &ConnectionSnapshot);
     /// The session's settings are in force: the start is complete.
     fn started(&self);
     /// The session is over and nothing of it is in force. After a failure,
@@ -59,11 +66,6 @@ fn standing(connection: &ConnectionSnapshot) -> Standing {
         (_, ProtectionState::Blocking | ProtectionState::Enforcing) => Standing::InForce,
         _ => Standing::Changing,
     }
-}
-
-async fn connection<A: Answer>(ask: &impl Fn(Command) -> A) -> Option<ConnectionSnapshot> {
-    let status = ask(Command::Status {}).await.ok()?.into_status()?;
-    Some(status.connection)
 }
 
 /// The session of one start.
@@ -103,16 +105,46 @@ pub(crate) struct Lifetime<E> {
     /// accepted between a decision and the end it leads to.
     stage: Mutex<Stage>,
     changed: Arc<Notify>,
+    /// The session last seen, and what it came to.
+    seen: StdMutex<Option<(String, ConnectionPhase)>>,
 }
 
 impl<E: Extension> Lifetime<E> {
     /// `changed` is notified whenever the controller released the system's
-    /// settings. Until they are first in force the status is polled.
+    /// settings. The status is polled too: often until they are first in force.
     pub(crate) fn new(extension: E, changed: Arc<Notify>) -> Self {
         Self {
             extension,
             stage: Mutex::new(Stage::Closed),
             changed,
+            seen: StdMutex::default(),
+        }
+    }
+
+    async fn connection<A: Answer>(
+        &self,
+        ask: &impl Fn(Command) -> A,
+    ) -> Option<ConnectionSnapshot> {
+        let status = ask(Command::Status {}).await.ok()?.into_status()?;
+        self.see(&status.connection);
+        Some(status.connection)
+    }
+
+    fn see(&self, connection: &ConnectionSnapshot) {
+        let Some(session) = &connection.session else {
+            return;
+        };
+        let now = Some((session.id.clone(), connection.phase));
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if *seen == now {
+            return;
+        }
+        *seen = now;
+        if matches!(
+            connection.phase,
+            ConnectionPhase::Connected | ConnectionPhase::Failed
+        ) {
+            self.extension.came_to(connection);
         }
     }
 
@@ -125,7 +157,9 @@ impl<E: Extension> Lifetime<E> {
     ) -> bool {
         let mut stage = self.stage.lock().await;
         *stage = Stage::Closed;
-        let ended = tokio::time::timeout(limit, disconnect(ask)).await.is_ok();
+        let ended = tokio::time::timeout(limit, self.disconnect(ask))
+            .await
+            .is_ok();
         if ended {
             *stage = Stage::Open;
         }
@@ -141,7 +175,7 @@ impl<E: Extension> Lifetime<E> {
     ) -> bool {
         let stopped = async {
             *self.stage.lock().await = Stage::Closed;
-            disconnect(ask).await;
+            self.disconnect(ask).await;
         };
         tokio::time::timeout(limit, stopped).await.is_ok()
     }
@@ -168,6 +202,7 @@ impl<E: Extension> Lifetime<E> {
     }
 
     fn told(&self, stage: &mut Stage, connection: &ConnectionSnapshot) {
+        self.see(connection);
         match stage {
             Stage::Open if connection.session.is_some() => {
                 *stage = Stage::Running(Session::default());
@@ -185,21 +220,19 @@ impl<E: Extension> Lifetime<E> {
     pub(crate) async fn watch<A: Answer>(&self, ask: impl Fn(Command) -> A) {
         loop {
             self.changed.notified().await;
-            while self.look(&ask).await {
-                tokio::time::sleep(POLL).await;
+            while let Some(pause) = self.look(&ask).await {
+                let _ = tokio::time::timeout(pause, self.changed.notified()).await;
             }
         }
     }
 
-    /// Whether to look again without being told of a change.
-    async fn look<A: Answer>(&self, ask: &impl Fn(Command) -> A) -> bool {
+    /// When to look again without being told of a change.
+    async fn look<A: Answer>(&self, ask: &impl Fn(Command) -> A) -> Option<Duration> {
         let mut stage = self.stage.lock().await;
         let Stage::Running(session) = &mut *stage else {
-            return false;
+            return None;
         };
-        let Some(connection) = connection(ask).await else {
-            return false;
-        };
+        let connection = self.connection(ask).await?;
         let reason = match standing(&connection) {
             Standing::InForce => {
                 session.over = None;
@@ -207,40 +240,40 @@ impl<E: Extension> Lifetime<E> {
                     session.started = true;
                     self.extension.started();
                 }
-                return false;
+                return Some(IN_FORCE);
             }
             Standing::Changing => {
                 session.over = None;
-                return true;
+                return Some(POLL);
             }
             // The user asked for this session and can end it.
-            Standing::Stuck(_) if session.started => return false,
+            Standing::Stuck(_) if session.started => return Some(IN_FORCE),
             Standing::Stuck(reason) | Standing::Over(reason) => reason,
         };
         let over = session.over.get_or_insert_with(Over::now);
         let awaits_app = !session.started && reason.is_some() && !over.read;
         if awaits_app && over.since.elapsed() < UNREAD {
-            return true;
+            return Some(POLL);
         }
         *stage = Stage::Closed;
         self.extension.end(reason);
-        false
+        None
     }
-}
 
-/// Disconnects the session, whatever it is doing, and returns once there is
-/// none. The caller sets the limit.
-async fn disconnect<A: Answer>(ask: impl Fn(Command) -> A) {
-    while let Some(connection) = connection(&ask).await {
-        let Some(session) = connection.session else {
-            return;
-        };
-        if connection.phase != ConnectionPhase::Disconnecting {
-            let session_id = session.id;
-            // Refused when it just ended.
-            let _ = ask(Command::Disconnect { session_id }).await;
+    /// Disconnects the session, whatever it is doing, and returns once there is
+    /// none. The caller sets the limit.
+    async fn disconnect<A: Answer>(&self, ask: impl Fn(Command) -> A) {
+        while let Some(connection) = self.connection(&ask).await {
+            let Some(session) = connection.session else {
+                return;
+            };
+            if connection.phase != ConnectionPhase::Disconnecting {
+                let session_id = session.id;
+                // Refused when it just ended.
+                let _ = ask(Command::Disconnect { session_id }).await;
+            }
+            tokio::time::sleep(POLL).await;
         }
-        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -251,7 +284,7 @@ mod tests {
     use ProtectionState::*;
     use mastervpn_core::connection::model::SessionIdentity;
     use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, frame};
-    use std::sync::{Mutex as StdMutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     fn status(connection: ConnectionSnapshot) -> Reply {
         Reply::Status(Box::new(ControllerStatus {
@@ -339,14 +372,20 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeExtension(StdMutex<Vec<Told>>);
+    struct FakeExtension {
+        told: StdMutex<Vec<Told>>,
+        came_to: StdMutex<Vec<ConnectionPhase>>,
+    }
 
     impl Extension for FakeExtension {
+        fn came_to(&self, connection: &ConnectionSnapshot) {
+            self.came_to.lock().unwrap().push(connection.phase);
+        }
         fn started(&self) {
-            self.0.lock().unwrap().push(Told::Started);
+            self.told.lock().unwrap().push(Told::Started);
         }
         fn end(&self, reason: Option<FailureCode>) {
-            self.0.lock().unwrap().push(Told::End(reason));
+            self.told.lock().unwrap().push(Told::End(reason));
         }
     }
 
@@ -440,7 +479,7 @@ mod tests {
         /// What the extension was told by the end of `time`.
         async fn told_within(&self, time: Duration) -> Vec<Told> {
             tokio::time::sleep(time).await;
-            std::mem::take(&mut self.lifetime.extension.0.lock().unwrap())
+            std::mem::take(&mut self.lifetime.extension.told.lock().unwrap())
         }
 
         /// The controller released the settings.
@@ -588,6 +627,26 @@ mod tests {
         phone.controller.is(Failed, Degraded);
         assert!(!phone.begin().await);
         assert!(!phone.reads().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_session_comes_to_is_told_once_without_the_app() {
+        let phone = Phone::connecting().await;
+        let came_to = || std::mem::take(&mut *phone.lifetime.extension.came_to.lock().unwrap());
+        // A sign-in is refused with the traffic blocked: the extension runs on.
+        phone.controller.is(Authenticating, Blocking);
+        phone.told_within(IN_FORCE).await;
+        assert_eq!(came_to(), []);
+        phone.controller.is(Failed, Blocking);
+        phone.told_within(IN_FORCE * 10).await;
+        assert_eq!(came_to(), [Failed]);
+        phone.controller.is(Connected, Enforcing);
+        phone.told_within(IN_FORCE * 2).await;
+        // Seen at the latest when iOS stops the VPN.
+        phone.controller.is(Failed, Blocking);
+        let ask = |command| phone.controller.ask(command);
+        assert!(phone.lifetime.stop(ask, SOON).await);
+        assert_eq!(came_to(), [Connected, Failed]);
     }
 
     #[tokio::test(start_paused = true)]

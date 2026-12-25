@@ -2,7 +2,7 @@ import Foundation
 import NetworkExtension
 
 /// The app's one VPN configuration and the tunnel extension behind it.
-/// UNVERIFIED: never compiled or run.
+/// UNVERIFIED on a device.
 final class TunnelSession {
   /// `Answer` of `crates/mobile-plugin/src/ios.rs`. Neither: nothing runs.
   struct Answer: Encodable {
@@ -57,7 +57,8 @@ final class TunnelSession {
   /// Creates or renews the configuration and says whether the user lets it be
   /// used. It holds no secret and nothing of a profile: iOS stores it outside
   /// the app and shows it in Settings.
-  func configure(_ completion: @escaping (Bool) -> Void) {
+  /// Whether iOS connects by itself stays as it is, unless `onDemand` is given.
+  func configure(onDemand: Bool? = nil, _ completion: @escaping (Bool) -> Void) {
     load { manager in
       let manager = manager ?? NETunnelProviderManager()
       let tunnel = NETunnelProviderProtocol()
@@ -72,16 +73,51 @@ final class TunnelSession {
       manager.localizedDescription = "MasterVPN"
       // Another VPN app may have turned it off by turning on its own.
       manager.isEnabled = true
-      manager.saveToPreferences { error in
-        self.queue.async {
-          self.manager = nil
-          if error != nil {
-            completion(false)
-            return
-          }
-          // iOS starts only a configuration that was read after it was saved.
-          self.load { completion($0?.isEnabled == true) }
+      if let onDemand = onDemand {
+        // On any network.
+        manager.onDemandRules = [NEOnDemandRuleConnect()]
+        manager.isOnDemandEnabled = onDemand
+      }
+      self.save(manager) { completion($0?.isEnabled == true) }
+    }
+  }
+
+  /// `false` too without a configuration.
+  func isOnDemand(_ completion: @escaping (Bool) -> Void) {
+    load { completion($0?.isEnabled == true && $0?.isOnDemandEnabled == true) }
+  }
+
+  /// Turning it off neither makes a configuration nor takes the VPN from
+  /// another app.
+  func setOnDemand(_ enabled: Bool, _ completion: @escaping (Bool) -> Void) {
+    if enabled {
+      configure(onDemand: true, completion)
+      return
+    }
+    load { manager in
+      guard let manager = manager, manager.isOnDemandEnabled else {
+        completion(true)
+        return
+      }
+      manager.isOnDemandEnabled = false
+      self.save(manager) { completion($0?.isOnDemandEnabled == false) }
+    }
+  }
+
+  /// `nil` if iOS or the user refused.
+  private func save(
+    _ manager: NETunnelProviderManager,
+    _ completion: @escaping (NETunnelProviderManager?) -> Void
+  ) {
+    manager.saveToPreferences { error in
+      self.queue.async {
+        self.manager = nil
+        if error != nil {
+          completion(nil)
+          return
         }
+        // iOS starts only a configuration that was read after it was saved.
+        self.load(completion)
       }
     }
   }
