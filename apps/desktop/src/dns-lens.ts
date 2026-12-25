@@ -15,6 +15,7 @@ import {
   needsDnsRoutes,
   ruleHolds,
   sentLookups,
+  splitsDns,
   type CompiledRouting,
   type ExitId,
   type MapResolver,
@@ -139,6 +140,7 @@ export function dnsLens({
   automatic,
   dns,
   features,
+  phone,
   session,
 }: {
   map: RoutingMap;
@@ -151,9 +153,14 @@ export function dnsLens({
   automatic: Automatic[];
   dns: DnsSettings;
   features: readonly ControllerFeature[];
+  phone: boolean;
   session?: SessionDns;
 }): DnsLens {
-  const split = features.includes("splitDns");
+  const split = splitsDns(
+    features,
+    phone,
+    compiled ?? { looked: new Map(), fallbackResolver: map.fallbackResolver },
+  );
   const routes =
     features.includes("dnsRoutes") ||
     (compiled !== null && !needsDnsRoutes(sentLookups(compiled, split)));

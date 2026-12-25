@@ -79,9 +79,24 @@ const project = (
     ),
     dns: DEFAULT_DNS,
     features: ALL_FEATURES,
+    phone: false,
     ...rest,
   }).rows;
 };
+
+describe("the lens of a phone", () => {
+  const phone = (value: RoutingMap) => project(value, { phone: true });
+
+  it("shows the VPN's DNS until something is wired to the network's", () => {
+    expect(phone(map)[FALLBACK].resolver).toBe(TUNNEL);
+    expect(phone(map).media.resolver).toBe(TUNNEL);
+    expect(project()[FALLBACK].resolver).toBe(NETWORK_DNS);
+    const wired = phone({ ...map, fallbackResolver: NETWORK_DNS });
+    expect(wired[FALLBACK].resolver).toBe(NETWORK_DNS);
+    expect(wired.media.resolver).toBe(NETWORK_DNS);
+    expect(wired.work.resolver).toBe(TUNNEL);
+  });
+});
 
 describe("who answers each destination's names", () => {
   it("follows the traffic exit, without a tag", () => {
