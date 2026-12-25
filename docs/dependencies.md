@@ -84,7 +84,7 @@ Direct dependencies declared for `cfg(any(target_os = "android", target_os = "io
 | `junit:junit` | 4.13.2 | EPL-1.0 | Kotlin tests only |
 | `org.json:json` | 20240303 | Public domain | Kotlin tests only, for the class that Android has built in |
 
-The Gradle project that Tauri generates adds its own AndroidX, Material, Jackson and Kotlin libraries, which no inventory lists. There is no Google Play service and no analytics.
+The Gradle project that Tauri generates adds its own AndroidX, Material, Jackson and Kotlin libraries, which no inventory lists. All that Gradle downloads, build plugins included, is in [`verification-metadata.xml`](../scripts/android/verification-metadata.xml) with its version and SHA-256. There is no Google Play service and no analytics.
 
 ## iOS app dependencies
 
