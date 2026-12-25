@@ -15,6 +15,7 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 | Profiles and sign-ins | The app's keychain (`store/keychain.rs`, shared with macOS). The extension cannot read them |
 | Logs | The controller's, in the extension's memory; they end with it |
 | Backups | The app's directory, with the profiles' names, servers and networks, is left out (`phone/backups.rs`); for the keychain see [Known gaps](#known-gaps) |
+| App switcher | Shows a blank window: it is covered while the app is not active (`WindowCover.swift`) |
 
 ## Process
 
@@ -89,6 +90,7 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 11. iOS delivers the app's messages while the start is pending (`connecting`); without that the app sees no answer to Connect.
 12. A pending start that fails with an error ends the extension, and the app gets that error's code.
 13. The app's directory is excluded from backups.
+14. The app switcher shows the cover, also when the app is left by its gesture.
 
 ## Known gaps
 
@@ -99,7 +101,7 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 - If iOS ends the extension, for its memory use for example, nothing blocks.
 - iOS 15 does not tell the app why a start was refused or a session ended: a failure after the start just shows as disconnected.
 - Items in the keychain may outlive the app when it is deleted.
-- Screenshots and the app switcher can show a profile while it is pasted.
+- Screenshots and recordings can show a profile while it is pasted. iOS lets no app prevent a screenshot.
 - The scan for the `utun` is not a public interface; WireGuard's app does the same.
 - iOS opens only the app's own page in Settings, not its list of VPNs.
 

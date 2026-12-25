@@ -9,6 +9,7 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -59,13 +60,18 @@ class ProcessStart : ContentProvider() {
 
 /**
  * Tells Rust of a new activity, which needs a window when the last one is gone,
- * and when none is visible. Each activity can lose its renderer.
+ * and when none is visible. Each activity can show a profile and lose its
+ * renderer.
  */
 private object ActivityWatch : Application.ActivityLifecycleCallbacks {
     val count = AtomicInteger()
 
     /** A new activity can start before the last one has stopped. Main thread only. */
     private var visible = 0
+
+    /** Before the activity's own `onCreate`, so before anything is drawn. */
+    override fun onActivityPreCreated(activity: Activity, savedInstanceState: Bundle?) =
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         count.incrementAndGet()

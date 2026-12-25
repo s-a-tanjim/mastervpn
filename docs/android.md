@@ -15,6 +15,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
 | Backups | Off, also from device to device |
+| Screenshots, recordings, recent apps | Show nothing of the window (`FLAG_SECURE`, `ProcessStart.kt`) |
 | Notification | "Connecting" or "Connected", never a profile, server or address |
 | Logs | The controller's, in memory. Its records, which carry no secret, and what else the app prints also go to logcat |
 
@@ -61,7 +62,6 @@ scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
-- Screenshots and the list of recent apps can show a profile while it is pasted (no `FLAG_SECURE`).
 - The build pins Gradle by its checksum, but not the plugins and libraries Gradle downloads: there is no dependency verification.
 
 ## Not built
