@@ -5,36 +5,23 @@ use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditS
 use std::time::Duration;
 use thiserror::Error;
 
+mod words;
+
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error(
-        "The VPN controller is not running. Start the MasterVPN service, or reinstall the app."
-    )]
+    #[error("{}", words::NOT_RUNNING)]
     NotRunning,
-    #[cfg_attr(
-        any(target_os = "android", target_os = "ios"),
-        error(
-            "MasterVPN is not allowed to set up a VPN on this device. Connect again to allow it."
-        )
-    )]
-    #[cfg_attr(
-        not(any(target_os = "android", target_os = "ios")),
-        error(
-            "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
-        )
-    )]
+    #[error("{}", words::PERMISSION_DENIED)]
     PermissionDenied,
     #[error("The controller did not respond in time.")]
     Timeout,
-    #[error("The controller is not the installed MasterVPN service. The connection was rejected.")]
+    #[error("{}", words::UNTRUSTED_CONTROLLER)]
     UntrustedController,
-    #[error("Desktop and controller protocol versions differ. Install matching versions.")]
+    #[error("{}", words::INCOMPATIBLE_VERSION)]
     IncompatibleVersion,
-    #[error(
-        "The controller connection was rejected or interrupted. Check that the app and controller versions match and that your account may use MasterVPN."
-    )]
+    #[error("{}", words::INVALID_RESPONSE)]
     InvalidResponse,
-    #[error("The native controller for this operating system is not implemented yet.")]
+    #[error("{}", words::UNSUPPORTED_PLATFORM)]
     UnsupportedPlatform,
     #[error("Networking commands are unavailable in this controller.")]
     NetworkingUnavailable,
@@ -52,7 +39,7 @@ pub enum ClientError {
     InvalidAuthenticationResponse,
     #[error("Approve the sign-in page's site first.")]
     SignInNotApproved,
-    #[error("Restore the saved session before connecting.")]
+    #[error("{}", words::RECOVERY_REQUIRED)]
     RecoveryRequired,
     #[error("Too many connection requests. Wait briefly before retrying.")]
     RateLimited,
