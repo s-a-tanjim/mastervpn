@@ -768,6 +768,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             index: 7,
             luid: 0,
             guid: String::new(),
+            untrusted: false,
             generation: None,
             interface: interface(n),
             program: OtherVpnProgram::Tailscale,

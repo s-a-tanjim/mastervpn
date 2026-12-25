@@ -3,6 +3,8 @@ pub mod crash;
 pub mod frame;
 #[cfg(windows)]
 pub mod network_devices;
+#[cfg(windows)]
+pub mod ras_connections;
 
 pub use mastervpn_core::app_rules::{AppMode, AppRulesStatus};
 use mastervpn_core::connection::model::ConnectionSnapshot;

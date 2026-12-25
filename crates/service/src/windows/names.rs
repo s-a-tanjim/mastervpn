@@ -16,7 +16,7 @@
 //!   which the name sets permit to the service only.
 use super::{
     net::{self, HostRoute},
-    ras,
+    ras, uplink,
     wfp::{NameSets, Persistence},
 };
 use crate::names::{
@@ -84,9 +84,6 @@ pub(super) struct WinHost {
     luid: u64,
     ipv4: bool,
     ipv6: bool,
-    /// LUID values that are not this computer's physical network: the
-    /// tunnel and MasterVPN's other adapters.
-    exclude: Vec<u64>,
     directory: PathBuf,
     sets: Mutex<(NameSets, Sets)>,
     /// Direct host routes this session made; one of another program's that
@@ -116,14 +113,11 @@ impl WinHost {
         }
         // SAFETY: reading the integer view of the LUID union.
         let luid = unsafe { luid.Value };
-        let mut exclude = vec![luid];
-        exclude.extend(own_adapters());
         Ok(Self {
             index,
             luid,
             ipv4,
             ipv6,
-            exclude,
             directory: directory.to_path_buf(),
             sets: Mutex::new((NameSets::open(persistence, application)?, Sets::default())),
             routes: Mutex::default(),
@@ -213,7 +207,7 @@ impl WinHost {
             if !direct.iter().any(|address| address.is_ipv6() == ipv6) {
                 continue;
             }
-            let (interface, next_hop) = net::physical_default(ipv6, &self.exclude)?
+            let (interface, next_hop) = uplink::default_route(ipv6, Some(self.luid))?
                 .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
             planned.extend(
                 direct
@@ -268,8 +262,8 @@ impl WinHost {
         }
         let moved = moved_routes(
             &routes,
-            net::physical_default(false, &self.exclude)?,
-            net::physical_default(true, &self.exclude)?,
+            uplink::default_route(false, Some(self.luid))?,
+            uplink::default_route(true, Some(self.luid))?,
         );
         if moved.is_empty() {
             return Ok(());
@@ -530,11 +524,12 @@ pub(super) async fn check(
 }
 
 /// This computer's own DNS servers and search domains: those of the
-/// interface that holds the physical default route, IPv4's first.
-pub(super) fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
+/// interface that holds the physical default route, IPv4's first. `session` is
+/// the LUID value of the session's own interface.
+pub(super) fn ordinary(session: Option<u64>) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
     let adapters = ras::adapters()?;
     for ipv6 in [false, true] {
-        let Some((luid, _)) = net::physical_default(ipv6, exclude)? else {
+        let Some((luid, _)) = uplink::default_route(ipv6, session)? else {
             continue;
         };
         let Some(adapter) = adapters.iter().find(|adapter| adapter.view.luid == luid) else {
@@ -549,10 +544,11 @@ pub(super) fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<St
 /// default route first: what lockdown lets the service ask for a server's
 /// name while no tunnel exists.
 pub(super) fn host_servers() -> io::Result<Vec<DirectServer>> {
-    let own = own_adapters();
-    let (mut servers, _) = ordinary(&own)?;
-    for adapter in ras::adapters()? {
-        if own.contains(&adapter.view.luid) {
+    let (mut servers, _) = ordinary(None)?;
+    let adapters = ras::adapters()?;
+    let interfaces = uplink::interfaces(None)?;
+    for adapter in adapters {
+        if !interfaces.contains(&adapter.view.luid) {
             continue;
         }
         for server in servers_of(&adapter).0 {
@@ -602,7 +598,7 @@ fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
         return Ok(());
     }
     let (servers, names) = if state.lookup().split {
-        ordinary(&host.exclude)?
+        ordinary(Some(host.luid))?
     } else {
         Default::default()
     };
@@ -617,7 +613,7 @@ fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
         if resolvers.peek().is_none() {
             continue;
         }
-        if let Some((luid, _)) = net::physical_default(ipv6, &host.exclude)? {
+        if let Some((luid, _)) = uplink::default_route(ipv6, Some(host.luid))? {
             let index = net::index_of(NET_LUID_LH { Value: luid })?;
             added.extend(resolvers.map(|address| (address, index)));
         }

@@ -40,6 +40,10 @@ pub(crate) struct OtherVpn {
     /// elsewhere.
     #[serde(skip)]
     pub guid: String,
+    /// Whether it may be any user's tunnel, on Windows: then the VPN server is
+    /// not reached through it either.
+    #[serde(skip)]
+    pub untrusted: bool,
     /// What macOS counted when it made the interface: a later one can get both
     /// its name and its index. `None` before macOS 14, and elsewhere.
     #[serde(skip)]
@@ -175,6 +179,7 @@ pub(crate) fn pin(
                 index: vpn.index,
                 luid: 0,
                 guid: String::new(),
+                untrusted: false,
                 generation: None,
                 interface: vpn.interface,
                 program: vpn.program,
@@ -609,6 +614,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            untrusted: false,
             generation: None,
             interface: interface.into(),
             program: OtherVpnProgram::Unknown,

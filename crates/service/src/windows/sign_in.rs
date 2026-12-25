@@ -53,7 +53,7 @@ impl Gate<'_> {
 impl held_sign_in::Gate for Gate<'_> {
     async fn check(&mut self) -> Result<(), FailureCode> {
         self.guarded()?;
-        other_vpns::pin_found(self.others, self.guard.as_deref_mut())?;
+        other_vpns::pin_found(self.others, None, self.guard.as_deref_mut())?;
         let Some(window) = self.window else {
             return Ok(());
         };
@@ -160,7 +160,7 @@ impl Machine for Computer {
     }
 
     fn servers(&mut self) -> io::Result<Vec<(IpAddr, u32)>> {
-        let (servers, _) = names::ordinary(&names::own_adapters())?;
+        let (servers, _) = names::ordinary(None)?;
         Ok(servers
             .into_iter()
             .map(|server| (server.address, server.index))

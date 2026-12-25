@@ -49,6 +49,7 @@ use super::{
     ras::PublishedDns,
     sign_in::{self, Window},
     store::{Journal, Record},
+    uplink,
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
@@ -261,7 +262,8 @@ impl WindowsOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
-        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
+        let link = self.tunnel.as_ref().map(|tunnel| tunnel.adapter.luid());
+        other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -458,11 +460,10 @@ impl WindowsOpenVpn {
         if offer.state != 1 {
             return Ok(());
         }
-        let (index, luid) = net::best_interface(
-            target.address().ip(),
-            &[ADAPTER_GUID, super::tunnel::ADAPTER_GUID],
-        )
-        .map_err(|_| FailureCode::Transport)?;
+        let (index, luid) = uplink::interface_to(target.address().ip()).map_err(|error| {
+            crate::log_warn!("engine", "The VPN server cannot be reached: {error}");
+            FailureCode::Transport
+        })?;
         let index = NonZeroU32::new(index).ok_or(FailureCode::Transport)?;
         let review = InterfaceReview::compile(&offer, &target, index).map_err(|error| {
             crate::log_error!("engine", "The transport proposal was refused: {error:?}");

@@ -27,6 +27,7 @@
 //! | 15 | permit | for AnyConnect, GlobalProtect and Fortinet the server's one TCP port, `openconnect-helper.exe` under its own account only | connect of its family |
 //! | 14 | block | everything else of that account, not loopback, the tunnel included | all four |
 //! | 14 | block | local address = one of the tunnel's, interface index other than the tunnel's, not loopback | inbound IP packet v4/v6 |
+//! | 14 | block | the server's address on the LUID of a VPN that may be any user's | all four |
 //! | 13 | permit | local interface = tunnel LUID | all four |
 //! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program; for SSTP its one TCP port, `svchost.exe` only | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
@@ -308,6 +309,16 @@ pub struct Policy {
     pub others: Others,
 }
 
+impl Policy {
+    /// The addresses of the session's servers.
+    fn servers(&self) -> Vec<IpNet> {
+        self.endpoints
+            .iter()
+            .map(|endpoint| IpNet::from(endpoint.address.ip()))
+            .collect()
+    }
+}
+
 /// The other VPNs a session found, and whose sockets their permits match.
 #[derive(Clone, Debug, Default)]
 pub struct Others {
@@ -338,9 +349,20 @@ impl Others {
 #[derive(Clone, Debug)]
 pub struct OtherTunnel {
     pub luid: u64,
+    /// Whether it may be any user's ([`BlockedTunnel::untrusted`]).
+    pub untrusted: bool,
     pub tailscale: bool,
     /// `None`: nothing leaves through it.
     pub open: Option<Reachable>,
+}
+
+/// Another VPN's tunnel that nothing leaves through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedTunnel {
+    pub luid: u64,
+    /// Whether it may be any user's, whose routes Windows follows: the session's
+    /// own packets to its server are blocked on it too.
+    pub untrusted: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -946,7 +968,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
         }
         rules.extend(link_rules(layer));
         rules.extend(local_rule(layer, &policy.local, 9));
-        rules.extend(other_vpn_rules(layer, &policy.others));
+        rules.extend(other_vpn_rules(layer, &policy.others, &policy.servers()));
         match &policy.scope {
             Scope::Full => rules.push(Rule {
                 name: "MasterVPN block outside the tunnel",
@@ -1006,22 +1028,43 @@ impl Rule {
     }
 }
 
-fn block_other_vpn(layer: Layer, luid: u64) -> Rule {
-    Rule {
+/// Blocks a tunnel, below what is permitted of a kept one. The permit for our
+/// `servers` goes before that and names no interface, so on a tunnel that may
+/// be any user's they are blocked above it. That rule names the servers: a
+/// LUID is given out again, and may become that of our own next link.
+fn blocked_tunnel(layer: Layer, tunnel: BlockedTunnel, servers: &[IpNet]) -> Vec<Rule> {
+    let interface = Condition::LocalInterface(tunnel.luid);
+    let mut rules = vec![Rule {
         name: "MasterVPN block another VPN",
         layer,
         weight: 10,
         action: FWP_ACTION_BLOCK,
-        conditions: vec![Condition::LocalInterface(luid)],
+        conditions: vec![interface.clone()],
+    }];
+    let mut conditions = remote_networks(layer, servers);
+    if tunnel.untrusted && !conditions.is_empty() {
+        conditions.push(interface);
+        rules.push(Rule {
+            name: "MasterVPN block the VPN server through another VPN",
+            layer,
+            weight: 14,
+            action: FWP_ACTION_BLOCK,
+            conditions,
+        });
     }
+    rules
 }
 
 /// The other VPNs' filters: each tunnel is blocked but for the networks and
 /// DNS servers pinned for a reachable one.
-fn other_vpn_rules(layer: Layer, others: &Others) -> Vec<Rule> {
+fn other_vpn_rules(layer: Layer, others: &Others, servers: &[IpNet]) -> Vec<Rule> {
     let mut rules = Vec::new();
     for tunnel in &others.tunnels {
-        rules.push(block_other_vpn(layer, tunnel.luid));
+        let blocked = BlockedTunnel {
+            luid: tunnel.luid,
+            untrusted: tunnel.untrusted,
+        };
+        rules.extend(blocked_tunnel(layer, blocked, servers));
         let Some(open) = &tunnel.open else {
             continue;
         };
@@ -1168,6 +1211,8 @@ pub struct Guard {
     dns_client: Vec<u8>,
     /// LUIDs of tunnels that appeared after the guard was armed.
     late: Vec<u64>,
+    /// The session's servers.
+    servers: Vec<IpNet>,
 }
 
 impl Guard {
@@ -1202,6 +1247,7 @@ impl Guard {
             lookup_permits: BTreeSet::new(),
             dns_client,
             late: Vec::new(),
+            servers: policy.servers(),
         })
     }
 
@@ -1239,10 +1285,10 @@ impl Guard {
     }
 
     /// Blocks other VPNs' tunnels that were not there at connect.
-    pub fn block_new(&mut self, luids: &[u64]) -> io::Result<()> {
-        let new: Vec<u64> = luids
+    pub fn block_new(&mut self, tunnels: &[BlockedTunnel]) -> io::Result<()> {
+        let new: Vec<BlockedTunnel> = tunnels
             .iter()
-            .filter(|luid| !self.late.contains(luid))
+            .filter(|tunnel| !self.late.contains(&tunnel.luid))
             .copied()
             .collect();
         if new.is_empty() {
@@ -1250,12 +1296,13 @@ impl Guard {
         }
         let added = self.engine.transaction(|engine| {
             new.iter()
-                .flat_map(|luid| LAYERS.map(|layer| block_other_vpn(layer, *luid)))
+                .flat_map(|tunnel| LAYERS.map(|layer| (layer, *tunnel)))
+                .flat_map(|(layer, tunnel)| blocked_tunnel(layer, tunnel, &self.servers))
                 .map(|rule| engine.add(&rule, OTHER_VPN_MARK))
                 .collect::<io::Result<Vec<_>>>()
         })?;
         self.base.extend(added);
-        self.late.extend(new);
+        self.late.extend(new.iter().map(|tunnel| tunnel.luid));
         Ok(())
     }
 
@@ -1982,6 +2029,7 @@ mod tests {
             tunnels: vec![
                 OtherTunnel {
                     luid: 5,
+                    untrusted: false,
                     tailscale: true,
                     open: open.then(|| Reachable {
                         networks: vec!["198.51.100.0/24".parse().unwrap()],
@@ -1990,6 +2038,7 @@ mod tests {
                 },
                 OtherTunnel {
                     luid: 6,
+                    untrusted: false,
                     tailscale: false,
                     open: None,
                 },
@@ -2003,7 +2052,7 @@ mod tests {
     fn other_rules(others: &Others) -> Vec<Rule> {
         LAYERS
             .into_iter()
-            .flat_map(|layer| other_vpn_rules(layer, others))
+            .flat_map(|layer| other_vpn_rules(layer, others, &[]))
             .collect()
     }
 
@@ -2058,6 +2107,50 @@ mod tests {
         // Nothing opens a blocked one.
         let blocked = other_rules(&others(None, false));
         assert!(blocked.iter().all(|rule| rule.action == FWP_ACTION_BLOCK));
+    }
+
+    #[test]
+    fn a_tunnel_that_may_be_any_users_does_not_reach_the_vpn_server() {
+        let server = Endpoint::wireguard("192.0.2.10:51820".parse().unwrap());
+        let mut policy = policy(vec![server]);
+        policy.others = others(None, true);
+        policy.others.tunnels[1].untrusted = true;
+        let rules = base_rules(&policy, &DNS_CLIENT_ONLY);
+        let address = Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap());
+        let on = |luid| {
+            let interface = Condition::LocalInterface(luid);
+            rules.iter().filter(move |rule| {
+                rule.action == FWP_ACTION_BLOCK && rule.conditions.contains(&interface)
+            })
+        };
+        let blocks: Vec<_> = on(6).filter(|rule| rule.weight != 10).collect();
+        // Out and in, in the server's family, above every permit for it.
+        assert_eq!(blocks.len(), 2);
+        for block in &blocks {
+            assert!(!block.layer.v6);
+            let conditions = [address.clone(), Condition::LocalInterface(6)];
+            assert_eq!(block.conditions, conditions);
+            for permit in rules.iter().filter(|rule| {
+                rule.action == FWP_ACTION_PERMIT && rule.conditions.contains(&address)
+            }) {
+                assert!(block.weight > permit.weight);
+            }
+        }
+        // An administrator's VPN may carry the session's own packets.
+        assert!(on(5).all(|rule| rule.weight == 10));
+        // One that came later is blocked alike.
+        let late = BlockedTunnel {
+            luid: 7,
+            untrusted: true,
+        };
+        for layer in LAYERS {
+            let weights: Vec<u8> = blocked_tunnel(layer, late, &policy.servers())
+                .iter()
+                .map(|rule| rule.weight)
+                .collect();
+            let expected: &[u8] = if layer.v6 { &[10] } else { &[10, 14] };
+            assert_eq!(weights, expected);
+        }
     }
 
     #[test]

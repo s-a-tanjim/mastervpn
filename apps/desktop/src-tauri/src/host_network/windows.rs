@@ -8,7 +8,7 @@ use mastervpn_core::{
         windows::{self as other_vpn, NameRules, Origin, StoredRule},
     },
 };
-use mastervpn_ipc::network_devices;
+use mastervpn_ipc::{network_devices, ras_connections};
 use std::{collections::HashMap, net::IpAddr, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR},
@@ -75,6 +75,16 @@ pub(super) fn read() -> Option<HostNetwork> {
 fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
     // Without the devices no VPN is listed: the controller would keep none.
     let devices = network_devices::read().unwrap_or_default();
+    // Without the connections a dialled line counts as a VPN, as there.
+    let connections: Vec<_> = if adapters
+        .values()
+        .any(|adapter| adapter.up && adapter.about.kind == other_vpn::PPP)
+    {
+        let listed = ras_connections::read().unwrap_or_default();
+        listed.into_iter().map(|listed| listed.connection).collect()
+    } else {
+        Vec::new()
+    };
     adapters
         .iter()
         .filter(|(_, adapter)| {
@@ -83,7 +93,13 @@ fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
                     != Some(HostOwner::MasterVpn)
         })
         .map(|(luid, adapter)| other_vpn::Adapter {
-            origin: Origin::of(adapter.about.kind, &adapter.about.guid, *luid, &devices),
+            origin: Origin::of(
+                adapter.about.kind,
+                &adapter.about.guid,
+                *luid,
+                &devices,
+                &connections,
+            ),
             ..adapter.about.clone()
         })
         .collect()

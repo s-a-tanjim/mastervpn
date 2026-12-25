@@ -252,6 +252,7 @@ pub(super) async fn check(
                 index: vpn.index,
                 luid: 0,
                 guid: String::new(),
+                untrusted: false,
                 generation: None,
                 interface: vpn.interface,
                 program: vpn.program,

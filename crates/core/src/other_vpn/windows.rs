@@ -5,12 +5,14 @@
 //!
 //! Only a tunnel whose device an administrator installed can be kept
 //! reachable. A connection dialled through Windows' own VPN client (RAS) needs
-//! no such rights, and one without a known device may be anyone's: both are
-//! found, but never reachable.
+//! no such rights, and a tunnel without a known device may be anyone's: both
+//! are found, but never reachable and never this computer's uplink. RAS also
+//! dials lines to the Internet (PPPoE, a modem, ISDN); those may be the uplink.
 use super::{
     Conflict, Detected, Link, LinkRoute, MAIN_TABLE, MAX_INTERFACE, OtherVpnProgram,
     TAILSCALE_TABLE, detect_named,
 };
+use crate::policy::RoutePlan;
 use ipnet::IpNet;
 use std::net::IpAddr;
 
@@ -19,14 +21,17 @@ const TAILSCALE_ADAPTER: &str = "{37217669-42da-4657-a55b-0d995d328250}";
 /// Where Tailscale's own resolver answers.
 const TAILSCALE_RESOLVER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 100, 100));
 
-/// `IF_TYPE_PPP`: a connection of Windows' own VPN client, or PPPoE.
-const PPP: u32 = 23;
+/// `IF_TYPE_PPP`: a connection of Windows' own VPN client, or a [`LINES`] one.
+pub const PPP: u32 = 23;
 /// `IF_TYPE_PROP_VIRTUAL`: what Wintun and WireGuardNT adapters report.
 const VIRTUAL: u32 = 53;
 /// `IF_TYPE_ETHERNET_CSMACD`.
 const ETHERNET: u32 = 6;
 /// The devices of RAS itself, its WAN miniports.
 const RAS_DEVICES: &str = r"SWD\MSRRAS\";
+/// The device types (`RASDT_*`) of a line to the Internet. Everything else,
+/// `vpn` first of all, is a tunnel.
+const LINES: [&str; 3] = ["PPPoE", "modem", "isdn"];
 /// Tunnel drivers whose adapters report themselves as Ethernet: TAP-Windows
 /// and OpenVPN's data channel offload.
 const TUNNEL_DRIVERS: [&str; 3] = ["tap0901", r"root\tap0901", "ovpn-dco"];
@@ -57,13 +62,36 @@ pub fn luid(kind: u32, index: u32) -> Option<u64> {
         .then(|| (u64::from(kind) << 48) | (u64::from(index) << 24))
 }
 
+/// A connection RAS lists as up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RasConnection {
+    /// The GUID of its phonebook entry in braces, which its interface gets.
+    pub entry: String,
+    /// The type of the device it was dialled on (`szDeviceType`).
+    pub device: String,
+}
+
+impl RasConnection {
+    pub fn on(&self, guid: &str) -> bool {
+        self.entry.eq_ignore_ascii_case(guid)
+    }
+
+    fn line(&self) -> bool {
+        LINES
+            .iter()
+            .any(|line| self.device.eq_ignore_ascii_case(line))
+    }
+}
+
 /// Who made an adapter.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Origin {
     /// An administrator: the one device that is this adapter's has a driver.
     Installed { driver: String },
-    /// RAS, for any user.
+    /// RAS, for any user: a VPN, or a connection whose kind is not known.
     Dialled,
+    /// RAS, on a line to the Internet.
+    Line,
     /// Not known, so possibly any user.
     #[default]
     Unidentified,
@@ -74,11 +102,38 @@ impl Origin {
         matches!(self, Self::Installed { .. })
     }
 
+    /// Whether an adapter of this `IfType` can be this computer's own network:
+    /// its uplink, its DNS servers and its local network. A tunnel that may be
+    /// any user's cannot.
+    pub fn may_be_uplink(&self, kind: u32) -> bool {
+        match self {
+            Self::Installed { .. } | Self::Line => true,
+            Self::Dialled => false,
+            Self::Unidentified => kind != VIRTUAL,
+        }
+    }
+
     /// The origin of the adapter with this `IfType`, GUID and LUID. The GUID
     /// alone proves nothing: a user's phonebook names that of a RAS connection.
-    pub fn of(kind: u32, guid: &str, luid: u64, devices: &[Device]) -> Self {
+    /// So such an adapter is a line only if every one of the `connections`
+    /// with its GUID is, and there is one.
+    pub fn of(
+        kind: u32,
+        guid: &str,
+        luid: u64,
+        devices: &[Device],
+        connections: &[RasConnection],
+    ) -> Self {
         if kind == PPP {
-            return Self::Dialled;
+            let mut own = connections
+                .iter()
+                .filter(|connection| connection.on(guid))
+                .peekable();
+            return if own.peek().is_some() && own.all(RasConnection::line) {
+                Self::Line
+            } else {
+                Self::Dialled
+            };
         }
         let mut own = devices.iter().filter(|device| {
             device.luid == Some(luid)
@@ -106,6 +161,23 @@ impl Origin {
     }
 }
 
+/// Whether an adapter is MasterVPN's: the `session`'s, by its LUID, or one of
+/// the LUIDs `own` that our adapters' GUIDs lead to. Those count only with a
+/// device, as a dialled connection can name any GUID.
+pub fn ours(luid: u64, origin: &Origin, session: Option<u64>, own: &[u64]) -> bool {
+    Some(luid) == session || (origin.installed() && own.contains(&luid))
+}
+
+/// The best of the default `routes`, best first, that leaves by this
+/// computer's own network: the LUID and next hop of the first one on an
+/// interface among `uplinks`.
+pub fn uplink(routes: &[(u64, IpAddr)], uplinks: &[u64]) -> Option<(u64, IpAddr)> {
+    routes
+        .iter()
+        .find(|(luid, _)| uplinks.contains(luid))
+        .copied()
+}
+
 /// An adapter that is up and not MasterVPN's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Adapter {
@@ -127,7 +199,7 @@ impl Adapter {
     fn tunnel(&self) -> bool {
         self.kind == VIRTUAL
             || match &self.origin {
-                Origin::Dialled => true,
+                Origin::Dialled | Origin::Line => true,
                 Origin::Installed { driver } => TUNNEL_DRIVERS
                     .iter()
                     .any(|known| driver.eq_ignore_ascii_case(known)),
@@ -334,11 +406,18 @@ impl Found {
     pub fn keepable(&self) -> bool {
         self.origin.installed()
     }
+
+    /// Whether it may be any user's tunnel: MasterVPN's own packets never
+    /// leave through it either.
+    pub fn untrusted(&self) -> bool {
+        matches!(self.origin, Origin::Dialled | Origin::Unidentified)
+    }
 }
 
 /// The other VPNs among `adapters`, by their `routes` (an adapter's index and
 /// a destination), with the DNS servers and names of each that an
-/// administrator made. Those of any other are a user's choice.
+/// administrator made. Those of any other are a user's choice. One that
+/// carries the Internet is left out only if it may be this computer's uplink.
 pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &NameRules) -> Vec<Found> {
     let links: Vec<Link> = adapters
         .iter()
@@ -363,7 +442,13 @@ pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &NameRules) ->
             })
         })
         .collect();
-    detect_named(valid_alias, &links, &routes, true)
+    let may_be_uplink = |link: &Link| {
+        adapters
+            .iter()
+            .filter(|adapter| adapter.index == link.index)
+            .all(|adapter| adapter.origin.may_be_uplink(adapter.kind))
+    };
+    detect_named(valid_alias, may_be_uplink, &links, &routes, true)
         .into_iter()
         .filter_map(|vpn| {
             let adapter = adapters.iter().find(|adapter| adapter.index == vpn.index)?;
@@ -435,12 +520,20 @@ pub fn tailscaled(image_path: &str, account: &str, program_files: &str) -> Optio
 }
 
 /// What refuses a connection. The exit node goes first: it may be what
-/// answers every name. A rule for every name counts whoever wrote it, as
+/// answers every name. A tunnel that carries the Internet and cannot be the
+/// uplink rules a session out: Windows sends direct traffic, and what its own
+/// VPN client and WireGuard send to our server, into it. A rule for every name counts whoever wrote it, as
 /// Windows follows it. The domains a local network advertises are its
 /// adapter's and never a rule.
 pub fn conflict(found: &[Found], rules: &NameRules) -> Option<Conflict> {
     if found.iter().any(|found| found.vpn.everything) {
         return Some(Conflict::ExitNode);
+    }
+    if found
+        .iter()
+        .any(|found| found.untrusted() && RoutePlan::carries_internet(&found.vpn.destinations))
+    {
+        return Some(Conflict::OtherInternet);
     }
     let Some(all) = rules.claims().iter().find(|rule| rule.answers_all()) else {
         return rules.unclear_answers_all.then_some(Conflict::OtherDns);
@@ -638,7 +731,7 @@ mod tests {
     }
 
     fn origin(kind: u32, guid: &str, index: u32, devices: &[Device]) -> Origin {
-        Origin::of(kind, guid, luid(kind, index).unwrap(), devices)
+        Origin::of(kind, guid, luid(kind, index).unwrap(), devices, &[])
     }
 
     #[test]
@@ -685,6 +778,145 @@ mod tests {
         assert_eq!(luid(VIRTUAL, 1), Some(0x0035_0000_0100_0000));
         assert_eq!(luid(0x1_0000, 1), None);
         assert_eq!(luid(VIRTUAL, 0x100_0000), None);
+    }
+
+    /// A connection as RAS lists it, for the entry with this GUID.
+    fn connection(entry: &str, device: &str) -> RasConnection {
+        RasConnection {
+            entry: entry.into(),
+            device: device.into(),
+        }
+    }
+
+    #[test]
+    fn a_dialled_line_is_told_from_a_dialled_vpn_by_its_device() {
+        let judge = |connections: &[RasConnection]| {
+            let guid = OFFICE.to_ascii_lowercase();
+            Origin::of(PPP, &guid, luid(PPP, 1).unwrap(), &devices(), connections)
+        };
+        for line in ["PPPoE", "modem", "ISDN"] {
+            let connections = [connection(OFFICE, line), connection(TAP, "vpn")];
+            assert_eq!(judge(&connections), Origin::Line, "{line}");
+        }
+        for connections in [
+            vec![],
+            vec![connection(OFFICE, "vpn")],
+            vec![connection(OFFICE, "")],
+            vec![connection(OFFICE, "GENERIC")],
+            // Another connection's line, and one GUID in two phonebooks.
+            vec![connection(TAP, "PPPoE")],
+            vec![connection("", "PPPoE")],
+            vec![connection(OFFICE, "PPPoE"), connection(OFFICE, "vpn")],
+        ] {
+            assert_eq!(judge(&connections), Origin::Dialled, "{connections:?}");
+        }
+        // No other kind of adapter becomes a line.
+        let line = [connection(OFFICE, "PPPoE")];
+        let of = |index| {
+            let luid = luid(VIRTUAL, index).unwrap();
+            Origin::of(VIRTUAL, OFFICE, luid, &devices(), &line)
+        };
+        assert_eq!(of(1), installed("WireGuard"));
+        assert_eq!(of(9), Origin::Unidentified);
+    }
+
+    #[test]
+    fn a_users_tunnel_is_never_the_uplink() {
+        let gateway = ip("192.0.2.1");
+        let on_link = ip("0.0.0.0");
+        let (card, tunnel) = (luid(ETHERNET, 5).unwrap(), luid(PPP, 1).unwrap());
+        // The tunnel's default route has the better metric.
+        let routes = [(tunnel, on_link), (card, gateway)];
+        let nic = installed("pci");
+        for (origin, kind, expected) in [
+            (Origin::Dialled, PPP, (card, gateway)),
+            (Origin::Unidentified, VIRTUAL, (card, gateway)),
+            (Origin::Line, PPP, (tunnel, on_link)),
+            (installed("wireguard"), VIRTUAL, (tunnel, on_link)),
+        ] {
+            let uplinks: Vec<u64> = [(card, &nic, ETHERNET), (tunnel, &origin, kind)]
+                .into_iter()
+                .filter(|(_, origin, kind)| origin.may_be_uplink(*kind))
+                .map(|(luid, ..)| luid)
+                .collect();
+            assert_eq!(uplink(&routes, &uplinks), Some(expected), "{origin:?}");
+            // Without another network there is none.
+            let alone = uplink(&routes[..1], &uplinks);
+            assert_eq!(alone.is_some(), expected.0 == tunnel, "{origin:?}");
+        }
+        // Nor is an interface that is not listed.
+        assert_eq!(uplink(&routes, &[]), None);
+    }
+
+    #[test]
+    fn a_users_tunnel_that_carries_the_internet_is_found_and_refuses() {
+        let card = adapter(1, "Ethernet", ETHERNET, Some("pci"));
+        let judge = |origin: Origin, kind, networks: &[&str]| {
+            let other = Adapter {
+                origin,
+                dns: vec![ip("198.51.100.66")],
+                ..adapter(3, "Other", kind, None)
+            };
+            let mut routes = vec![(1, net("0.0.0.0/0")), (1, net("192.0.2.0/24"))];
+            routes.extend(networks.iter().map(|network| (3, net(network))));
+            let found = find(&[card.clone(), other], &routes, &NameRules::default());
+            let refused = conflict(&found, &NameRules::default());
+            (found, refused)
+        };
+        for (origin, kind) in [(Origin::Dialled, PPP), (Origin::Unidentified, VIRTUAL)] {
+            for networks in [
+                &["0.0.0.0/0"][..],
+                &["::/0"],
+                &["0.0.0.0/1", "128.0.0.0/1"],
+                &["198.51.100.0/24", "0.0.0.0/0"],
+            ] {
+                let (found, refused) = judge(origin.clone(), kind, networks);
+                assert_eq!(found.len(), 1, "{networks:?}");
+                assert_eq!(found[0].vpn.interface, "Other");
+                assert!(found[0].untrusted() && !found[0].keepable());
+                assert!(found[0].servers.is_empty());
+                assert_eq!(refused, Some(Conflict::OtherInternet), "{networks:?}");
+            }
+            // With networks of its own it is only blocked.
+            let (found, refused) = judge(origin, kind, &["198.51.100.0/24"]);
+            assert!(found[0].untrusted());
+            assert_eq!(refused, None);
+        }
+        // A line, or an administrator's tunnel, is the uplink.
+        for (origin, kind) in [(Origin::Line, PPP), (installed("wireguard"), VIRTUAL)] {
+            let (found, refused) = judge(origin, kind, &["0.0.0.0/0"]);
+            assert!(found.is_empty());
+            assert_eq!(refused, None);
+        }
+    }
+
+    #[test]
+    fn our_own_dialled_session_is_no_other_vpn() {
+        let (session, wireguard, users) = (
+            luid(PPP, 1).unwrap(),
+            luid(VIRTUAL, 1).unwrap(),
+            luid(PPP, 2).unwrap(),
+        );
+        let own = [wireguard];
+        assert!(ours(session, &Origin::Dialled, Some(session), &own));
+        assert!(ours(wireguard, &installed("WireGuard"), None, &own));
+        // Another connection is not, nor one that only names our GUID.
+        assert!(!ours(users, &Origin::Dialled, Some(session), &own));
+        assert!(!ours(session, &Origin::Dialled, None, &own));
+        assert!(!ours(wireguard, &Origin::Unidentified, None, &own));
+
+        // Its full-tunnel routes refuse nothing, those of a user's do.
+        let routes = [(1, net("0.0.0.0/1")), (1, net("128.0.0.0/1"))];
+        let refused = |luid, session| {
+            let adapters: Vec<Adapter> = [adapter(1, "MasterVPN", PPP, None)]
+                .into_iter()
+                .filter(|adapter| !ours(luid, &adapter.origin, session, &own))
+                .collect();
+            let found = find(&adapters, &routes, &NameRules::default());
+            conflict(&found, &NameRules::default())
+        };
+        assert_eq!(refused(session, Some(session)), None);
+        assert_eq!(refused(users, Some(session)), Some(Conflict::OtherInternet));
     }
 
     #[test]

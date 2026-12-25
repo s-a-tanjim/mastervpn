@@ -299,7 +299,8 @@ impl WindowsRemote {
         if config.protocol().is_openconnect() {
             self.prepare_helper(config)?;
         }
-        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
+        let link = self.link.as_ref().map(|link| link.luid);
+        other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
         if clean {
             // One that stayed would answer the lookup below.
             self.clear_pin().await.map_err(|error| {

@@ -307,11 +307,14 @@ pub fn registry_name(name: &str) -> bool {
 /// carries this computer's Internet traffic is its uplink, not an exit
 /// beside ours, and is left out.
 pub fn detect(links: &[Link], routes: &[LinkRoute], tailscale: bool) -> Vec<Detected> {
-    detect_named(valid_link, links, routes, tailscale)
+    detect_named(valid_link, |_| true, links, routes, tailscale)
 }
 
+/// `may_be_uplink` says whether a link that carries the Internet may be this
+/// computer's uplink. One that may not is listed like any other.
 fn detect_named(
     valid: impl Fn(&str) -> bool,
+    may_be_uplink: impl Fn(&Link) -> bool,
     links: &[Link],
     routes: &[LinkRoute],
     tailscale: bool,
@@ -351,7 +354,9 @@ fn detect_named(
                 });
             }
             let destinations = IpNet::aggregate(&through(MAIN_TABLE));
-            if destinations.is_empty() || RoutePlan::carries_internet(&destinations) {
+            if destinations.is_empty()
+                || (RoutePlan::carries_internet(&destinations) && may_be_uplink(link))
+            {
                 return None;
             }
             Some(Detected {

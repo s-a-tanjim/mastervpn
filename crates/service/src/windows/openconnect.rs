@@ -14,7 +14,7 @@
 //! Threads: one reads the helper's messages; two carry packets once the guard
 //! permits the adapter. They end with their pipes, and are joined before the
 //! adapter goes.
-use super::{dll::beside_executable, net, pipe::Descriptor, wintun};
+use super::{dll::beside_executable, net, pipe::Descriptor, uplink, wintun};
 use crate::{
     openconnect_session::{
         self, Link, log_replaced_settings, requested_mtu, start_message, unexplained_end,
@@ -907,11 +907,10 @@ impl Connection {
         server: IpAddr,
         cancel: watch::Receiver<bool>,
     ) -> Result<Self, FailureCode> {
-        let bound = net::best_interface(
-            server,
-            &[super::openvpn::ADAPTER_GUID, super::tunnel::ADAPTER_GUID],
-        )
-        .map_err(|_| FailureCode::Transport)?;
+        let bound = uplink::interface_to(server).map_err(|error| {
+            crate::log_warn!("engine", "The VPN server cannot be reached: {error}");
+            FailureCode::Transport
+        })?;
         let interface = NonZeroU32::new(bound.0).ok_or(FailureCode::Transport)?;
         let message = start_message(config, server, interface).map_err(|refused| {
             crate::log_error!("engine", "{refused}");

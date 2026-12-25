@@ -173,43 +173,38 @@ impl HostRoute {
     }
 }
 
-/// The default route of this family on an interface that is not loopback
-/// and not in `exclude` (LUID values), on a connected interface. As Windows
-/// ranks them, the lowest route metric plus interface metric wins.
-/// Returns the interface's LUID value and the next hop (unspecified when the
-/// route is on-link, as on a PPP link).
-pub fn physical_default(ipv6: bool, exclude: &[u64]) -> io::Result<Option<(u64, IpAddr)>> {
+/// The default routes of this family on connected interfaces other than
+/// loopback: the interface's LUID value and the next hop (unspecified when the
+/// route is on-link, as on a PPP link). As Windows ranks them, the lowest route
+/// metric plus interface metric comes first.
+pub fn default_routes(ipv6: bool) -> io::Result<Vec<(u64, IpAddr)>> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let family = if ipv6 { AF_INET6 } else { AF_INET };
     // SAFETY: the OS allocates `table`; freed below.
     check(unsafe { GetIpForwardTable2(family, &mut table) })?;
-    let mut best: Option<(u32, u64, IpAddr)> = None;
+    let mut found: Vec<(u32, u64, IpAddr)> = Vec::new();
     // SAFETY: `NumEntries` rows follow the header.
     unsafe {
         let rows =
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         for row in rows {
             let luid = row.InterfaceLuid.Value;
-            if row.DestinationPrefix.PrefixLength != 0
-                || exclude.contains(&luid)
-                || luid >> 48 == LOOPBACK_TYPE
-            {
+            if row.DestinationPrefix.PrefixLength != 0 || luid >> 48 == LOOPBACK_TYPE {
                 continue;
             }
-            let Some(next_hop) = from_sockaddr(&row.NextHop) else {
-                continue;
-            };
-            let Some(interface) = connected_metric(row.InterfaceLuid, family) else {
-                continue;
-            };
-            let metric = row.Metric.saturating_add(interface);
-            if best.is_none_or(|(known, ..)| metric < known) {
-                best = Some((metric, luid, next_hop));
+            if let Some(next_hop) = from_sockaddr(&row.NextHop)
+                && let Some(interface) = connected_metric(row.InterfaceLuid, family)
+            {
+                found.push((row.Metric.saturating_add(interface), luid, next_hop));
             }
         }
         FreeMibTable(table.cast());
     }
-    Ok(best.map(|(_, luid, next_hop)| (luid, next_hop)))
+    found.sort_by_key(|(metric, ..)| *metric);
+    Ok(found
+        .into_iter()
+        .map(|(_, luid, next_hop)| (luid, next_hop))
+        .collect())
 }
 
 /// The interface's metric for `family`, if it is connected.
@@ -343,11 +338,9 @@ pub fn set_mtu(luid: NET_LUID_LH, family: ADDRESS_FAMILY, mtu: u32) -> io::Resul
 /// `IF_TYPE_SOFTWARE_LOOPBACK`, in the top 16 bits of a LUID.
 const LOOPBACK_TYPE: u64 = 24;
 
-/// The interface Windows would use to reach `destination` right now, other
-/// than MasterVPN's own adapters and loopback: where the OpenVPN transport
-/// socket is bound (`IP_UNICAST_IF`), so it never loops into the tunnel.
-/// Read before the tunnel's routes exist.
-pub fn best_interface(destination: IpAddr, own: &[GUID]) -> io::Result<(u32, NET_LUID_LH)> {
+/// The interface Windows would use to reach `destination` right now: its index
+/// and LUID.
+pub fn best_interface(destination: IpAddr) -> io::Result<(u32, NET_LUID_LH)> {
     let target = sockaddr(destination);
     // SAFETY: all-zero rows are valid out-parameters.
     let mut route: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
@@ -364,22 +357,15 @@ pub fn best_interface(destination: IpAddr, own: &[GUID]) -> io::Result<(u32, NET
             &mut source,
         )
     })?;
-    let luid = route.InterfaceLuid;
     // SAFETY: reading the integer view of the LUID union.
-    let value = unsafe { luid.Value };
-    let ours = own.iter().any(|guid| {
-        let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
-        // SAFETY: valid pointers; failure means that adapter does not exist.
-        let found = unsafe { ConvertInterfaceGuidToLuid(guid, &mut mine) };
-        found == NO_ERROR && unsafe { mine.Value } == value
-    });
-    if ours || value >> 48 == LOOPBACK_TYPE || route.InterfaceIndex == 0 {
+    let loopback = unsafe { route.InterfaceLuid.Value } >> 48 == LOOPBACK_TYPE;
+    if loopback || route.InterfaceIndex == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no physical route to the VPN server",
+            "no route to the VPN server",
         ));
     }
-    Ok((route.InterfaceIndex, luid))
+    Ok((route.InterfaceIndex, route.InterfaceLuid))
 }
 
 /// Whether the interface with this index and LUID still exists and is up.
@@ -440,31 +426,9 @@ pub fn set_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> io::Result<()> {
     Ok(())
 }
 
-/// Addresses (with prefix lengths) on this computer's interfaces, other than
-/// MasterVPN's own adapters (the `own` GUIDs), for "allow local network
-/// access". Read when a connection is requested; later changes do not widen
-/// the exemption.
-pub fn interface_addresses(own: &[GUID]) -> Vec<(IpAddr, u8)> {
-    let own_luids: Vec<u64> = own
-        .iter()
-        .filter_map(|guid| {
-            let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
-            // SAFETY: valid pointers; failure only means the adapter does not exist yet.
-            (unsafe { ConvertInterfaceGuidToLuid(guid, &mut mine) } == NO_ERROR)
-                .then_some(unsafe { mine.Value })
-        })
-        .collect();
-    unicast_addresses()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(luid, ..)| !own_luids.contains(luid))
-        .map(|(_, address, prefix)| (address, prefix))
-        .collect()
-}
-
 /// Every interface's addresses: the interface's LUID value, the address and
 /// its prefix length.
-fn unicast_addresses() -> io::Result<Vec<(u64, IpAddr, u8)>> {
+pub fn unicast_addresses() -> io::Result<Vec<(u64, IpAddr, u8)>> {
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     // SAFETY: the OS allocates `table`; freed below.
     check(unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) })?;

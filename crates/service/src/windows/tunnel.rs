@@ -553,7 +553,8 @@ impl crate::executor::Platform for WindowsTunnel {
             Action::Prepare { profile } => {
                 async {
                     // Before any lookup: beside a conflict nothing is asked.
-                    other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
+                    let link = self.adapter.as_ref().map(Adapter::luid);
+                    other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
                     self.resolve(config, &cancel).await?;
                     self.prepare(effect.attempt.session_id(), profile, config)?;
                     Ok(Event::Prepared)

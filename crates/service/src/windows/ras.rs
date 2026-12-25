@@ -11,6 +11,7 @@ use crate::{
     hosts_windows::{self, HostsFile, patiently},
     remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult},
 };
+use mastervpn_ipc::ras_connections;
 use std::{
     ffi::c_void,
     fs, io, mem,
@@ -34,7 +35,7 @@ use windows_sys::Win32::{
         Rras::{
             ERROR_BUFFER_TOO_SMALL, ET_RequireMax, HRASCONN, PROJECTION_INFO_TYPE_IKEv2,
             PROJECTION_INFO_TYPE_PPP, RAS_PROJECTION_INFO, RAS_STATS, RASAPIVERSION_601,
-            RASCM_PreSharedKey, RASCONNSTATE, RASCONNSTATUSW, RASCONNW, RASCREDENTIALSW,
+            RASCM_PreSharedKey, RASCONNSTATE, RASCONNSTATUSW, RASCREDENTIALSW,
             RASCS_PasswordExpired, RASCS_RetryAuthentication, RASDEVINFOW, RASDIALPARAMSW,
             RASENTRYW, RASEO_RemoteDefaultGateway, RASEO_RequireDataEncryption, RASEO_RequireEAP,
             RASEO_RequireMsCHAP2, RASEO2_DisableClassBasedStaticRoute,
@@ -42,7 +43,7 @@ use windows_sys::Win32::{
             RASEO2_DontNegotiateMultilink, RASEO2_DontUseRasCredentials, RASEO2_IPv4ExplicitMetric,
             RASEO2_IPv6ExplicitMetric, RASEO2_IPv6RemoteDefaultGateway, RASEO2_UsePreSharedKey,
             RASET_Vpn, RASFP_Ppp, RASIDS_Disabled, RASNP_Ip, RASNP_Ipv6, RasDeleteEntryW, RasDialW,
-            RasEnumConnectionsW, RasEnumDevicesW, RasGetConnectStatusW, RasGetConnectionStatistics,
+            RasEnumDevicesW, RasGetConnectStatusW, RasGetConnectionStatistics,
             RasGetProjectionInfoEx, RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW,
             VS_Ikev2Only, VS_L2tpOnly, VS_PptpOnly, VS_SstpOnly,
         },
@@ -468,32 +469,11 @@ pub fn gone(handle: HRASCONN) -> bool {
 /// earlier one.
 pub fn owned_connections(phonebook: &Path) -> io::Result<Vec<HRASCONN>> {
     let wanted = phonebook.to_string_lossy().to_lowercase();
-    let mut size = (4 * mem::size_of::<RASCONNW>()) as u32;
-    for _ in 0..3 {
-        let entries = (size as usize).div_ceil(mem::size_of::<RASCONNW>()).max(1);
-        // SAFETY: an all-zero RASCONNW is valid; the first carries dwSize.
-        let mut list: Vec<RASCONNW> = vec![unsafe { mem::zeroed() }; entries];
-        list[0].dwSize = mem::size_of::<RASCONNW>() as u32;
-        size = (entries * mem::size_of::<RASCONNW>()) as u32;
-        let mut count = 0u32;
-        // SAFETY: `list` holds `size` bytes.
-        match unsafe { RasEnumConnectionsW(list.as_mut_ptr(), &mut size, &mut count) } {
-            NO_ERROR => {
-                return Ok(list
-                    .iter()
-                    .take(count as usize)
-                    .filter(|connection| {
-                        read(&connection.szEntryName) == plan::ENTRY
-                            && read(&connection.szPhonebook).to_lowercase() == wanted
-                    })
-                    .map(|connection| connection.hrasconn)
-                    .collect());
-            }
-            ERROR_BUFFER_TOO_SMALL => continue,
-            code => return Err(io::Error::from_raw_os_error(code as i32)),
-        }
-    }
-    Err(io::Error::other("the RAS connection list did not fit"))
+    Ok(ras_connections::read()?
+        .into_iter()
+        .filter(|listed| listed.entry == plan::ENTRY && listed.phonebook.to_lowercase() == wanted)
+        .map(|listed| listed.handle)
+        .collect())
 }
 
 /// An interface as the pure plan sees it, with its DNS servers.

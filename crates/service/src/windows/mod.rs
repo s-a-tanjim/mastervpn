@@ -63,6 +63,7 @@ pub mod service;
 mod sign_in;
 pub mod store;
 mod tunnel;
+mod uplink;
 mod wfp;
 mod wintun;
 mod wireguard_nt;
@@ -77,9 +78,13 @@ pub(crate) use names::bind_to_index;
 pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
 
-/// Addresses on this computer's interfaces other than MasterVPN's own adapter.
+/// The addresses of this computer's own network. If they cannot be read, no
+/// local network stays off the tunnel.
 pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
-    net::interface_addresses(&[tunnel::ADAPTER_GUID, openvpn::ADAPTER_GUID])
+    uplink::addresses().unwrap_or_else(|error| {
+        crate::log_warn!("routing", "Local networks could not be read: {error}");
+        Vec::new()
+    })
 }
 
 /// The longest one step of "Restore networking" may take. Hanging up and the
