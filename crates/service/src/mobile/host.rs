@@ -29,7 +29,8 @@ pub trait TunnelHost: Send + Sync + 'static {
     fn configures_ipv6(&self, settings: &TunnelSettings) -> bool;
 
     /// Brings the TUN up with exactly these settings, replacing one that is
-    /// up. On an error nothing of these settings is in force.
+    /// up. On an error nothing of these settings is in force, or
+    /// [`applied`](Self::applied) still tells of them.
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure>;
 
     /// Keeps a socket's traffic out of the tunnel, before anything is sent on
