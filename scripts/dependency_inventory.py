@@ -160,6 +160,28 @@ def add_openvpn(bom, root=ROOT):
            'experiments/openvpn/source-license.json', 'experiments/openvpn/core_overlay.cmake'], root)
 
 
+def add_phone_engine(bom, root=ROOT):
+    """What a phone app is linked with besides crates: the OpenVPN engine, and the libraries inside it."""
+    add_openvpn(bom, root)
+    script = 'packaging/mobile/build-openvpn.sh'
+    source = (root / script).read_text()
+    commits = re.findall(r'^vcpkg_commit=([0-9a-f]{40})$', source, re.M)
+    versions = re.findall(r'^# vcpkg release \S+ \(OpenSSL (\S+), LZ4 (\S+), Asio (\S+)\)\.$', source, re.M)
+    require(len(commits) == 1 and len(versions) == 1, 'The phone engine build no longer names its vcpkg pin and versions.')
+    core = next(c for c in bom['components'] if c['name'] == 'openvpn3')
+    edge = next(edge for edge in bom['dependencies'] if edge['ref'] == core['bom-ref'])
+    core['properties'] = [p for p in core['properties'] if p['name'] != 'mastervpn:nativeDependencies']
+    licenses = {'openssl': 'Apache-2.0', 'lz4': 'BSD-2-Clause', 'asio': 'BSL-1.0'}
+    for (name, license), version in zip(licenses.items(), versions[0], strict=True):
+        reference = f'mastervpn:vcpkg:{name}@{version}'
+        bom['components'].append({'type': 'library', 'bom-ref': reference, 'name': name, 'version': version,
+                                  'licenses': [{'expression': license}],
+                                  'properties': [prop('vcpkgCommit', commits[0]), prop('linkage', 'static, in the app')]})
+        bom['dependencies'].append({'ref': reference, 'dependsOn': []})
+        edge['dependsOn'].append(reference)
+    inputs(bom['metadata']['properties'], [script], root)
+
+
 def validate_graph(bom):
     require(bom.get('bomFormat') == 'CycloneDX' and bom.get('specVersion') == '1.5', 'Unexpected SBOM format.')
     refs = [c['bom-ref'] for c in [bom['metadata']['component'], *bom['components']]]
@@ -190,6 +212,8 @@ def generate(component, target):
         if component == 'openvpn':
             add_openvpn(bom)
             inputs(bom['metadata']['properties'], ['Cargo.toml'], ROOT)
+        elif component == 'desktop' and re.search('-(android|ios)', target):
+            add_phone_engine(bom)
     inputs(bom['metadata']['properties'], ['scripts/dependency_inventory.py'], ROOT)
     bom['components'].sort(key=lambda c: c['bom-ref'])
     for edge in bom['dependencies']:

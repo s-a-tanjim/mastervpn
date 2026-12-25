@@ -1,14 +1,15 @@
 # iOS app
 
-In development and never run on a device or a simulator. CI compiles the Rust and the Swift, runs the Swift tests that need no iOS, and builds the unsigned app with its extension for the simulator. WireGuard and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
+In development and never run on a device or a simulator. CI compiles the Rust and the Swift, runs the Swift tests that need no iOS, and builds the unsigned app with its extension for the simulator. WireGuard, OpenVPN and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
 
 The window is the desktop app's. The controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`), and runs in a packet tunnel extension.
 
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the extension's `utun`, whose descriptor iOS keeps |
+| OpenVPN | The desktops' engine, linked into the extension, as [on Android](android.md#openvpn) |
 | SSTP | Our own [client](remote-access.md#sstp-client), as [on Android](android.md#sstp) but for [trust](#trust) |
-| Addresses, routes, DNS, MTU | One `NEPacketTunnelNetworkSettings` (`TunnelPlan.swift`), with SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
+| Addresses, routes, DNS, MTU | One `NEPacketTunnelNetworkSettings` (`TunnelPlan.swift`), with OpenVPN and SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Guard | The settings: from the moment iOS applied them, the session's networks enter the `utun` or go nowhere. They stay between attempts |
 | The engines' own packets | iOS keeps an extension's sockets out of its tunnel |
 | Network changes | `NWPathMonitor` and `getifaddrs`, without the interfaces of VPNs (`UnderlyingNetwork.swift`); also each wake |
@@ -36,7 +37,7 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 - Disconnect that the extension does not answer, and a start that takes too long, end with `stopVPNTunnel`.
 - `crates/mobile/include/mastervpn_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
 
-iOS ends an extension that uses more than about 50 MB. Rust's largest share is gotatun's packet buffers, 4 KiB each and at most 4000 kept (16 MB), made as traffic needs them. The runtime has two worker threads, and one more thread for each call that waits for iOS.
+iOS ends an extension that uses more than about 50 MB. Rust's largest share is gotatun's packet buffers, 4 KiB each and at most 4000 kept (16 MB), made as traffic needs them. The runtime has two worker threads, and one more thread for each call that waits for iOS. OpenVPN adds its engine: a thread, OpenSSL and its own buffers. Whether all of it stays under the limit is not measured.
 
 ## Connect On Demand
 
@@ -99,6 +100,15 @@ Without an account, for the simulator, which has no packet tunnels:
 XCODE_XCCONFIG_FILE="$PWD/../../native/ios/unsigned.xcconfig" npx tauri ios build --debug --target aarch64-sim
 ```
 
+For OpenVPN, build its engine before the app, and the app with the feature. Never run on a Mac so far:
+
+```sh
+../../packaging/mobile/build-openvpn.sh ios-sim    # for a device: ios
+npx tauri ios build --debug --target aarch64-sim --features openvpn-native
+```
+
+`build-library.sh` gives the extension the engine it finds under `target/openvpn-mobile`, and warns when there is none. The feature is for the app itself, which says what the extension can run while no extension does.
+
 `xcodebuild` alone cannot build the app: its build script asks the Tauri command that started it for options. `swift test --package-path native/ios`, from the repository's root, tests the Swift that needs no iOS.
 
 Cargo commands build for iOS 15 too: `.cargo/config.toml` sets `IPHONEOS_DEPLOYMENT_TARGET`.
@@ -129,6 +139,8 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 18. iOS starts the extension on demand without a request, and saving `isOnDemandEnabled` while the VPN starts or runs does not end it.
 19. After Disconnect iOS does not connect again, and after an extension that ended itself with an error it does.
 20. What apps can reach while iOS starts an extension that fails at once, again and again.
+21. `build-openvpn.sh` builds OpenSSL, LZ4 and the adapter for iOS, and both the app and the extension link them with the system's C++ library.
+22. The OpenVPN engine's sockets stay outside the tunnel, and the extension stays under its memory limit with it.
 
 ## Known gaps
 
@@ -147,4 +159,4 @@ What the code assumes and only a Mac or a device can show, likeliest failure fir
 
 ## Not built
 
-Always-on VPN (iOS has it for managed devices only), trusted networks for Connect On Demand, protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, rules per app, a signed release.
+Always-on VPN (iOS has it for managed devices only), trusted networks for Connect On Demand, protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, split DNS and domain rules, rules per app, a signed release.

@@ -53,8 +53,9 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | `mastervpn-desktop` | `network` (default) | Connection controls. `--no-default-features` builds a profile-only app |
 | `mastervpn-desktop` | `linux-lab` | Old name for `network`, kept for lab scripts |
 | `mastervpn-desktop` | `phone-controller` | For tests on Linux: builds the service with `mobile` |
+| `mastervpn-desktop` | `openvpn-native` | OpenVPN in the phone apps, with the engine that `packaging/mobile/build-openvpn.sh` built for the target. No effect on desktops |
 | `mastervpn-service` | `mobile` | The controller inside the Android and iOS apps |
-| `mastervpn-service` | `openvpn-native` | Links `libmastervpn_openvpn`. Set `MASTERVPN_OPENVPN_LIB_DIR` to its directory; `MASTERVPN_OPENVPN_RPATH` overrides the runtime path (`$ORIGIN`) |
+| `mastervpn-service` | `openvpn-native` | Links `libmastervpn_openvpn`. Set `MASTERVPN_OPENVPN_LIB_DIR` to its directory; `MASTERVPN_OPENVPN_RPATH` overrides the runtime path (`$ORIGIN`). For a phone, a variable with the target in its name (`MASTERVPN_OPENVPN_LIB_DIR_aarch64_linux_android`) replaces the directory above |
 
 ## Commands
 
@@ -68,6 +69,7 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | `npm run format` / `format:check` | Prettier |
 | `npm run desktop:build` | Tauri production build |
 | `scripts/android/build.sh --debug --apk` | [Android app](android.md#build) |
+| `packaging/mobile/build-openvpn.sh <android-arm64\|android-x64\|ios\|ios-sim>` | The OpenVPN engine for one phone target; the script above runs it |
 | `scripts/android/pin-dependencies.sh` | [Checksums of what Gradle downloads](android.md#build) |
 | `npm run demo` | Record `docs/images/demo.gif` |
 | `cargo test --workspace --locked` | Rust tests, with the service as desktops ship it |
@@ -93,6 +95,7 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Android Kotlin | `crates/mobile-plugin/android/src/test` | [Android](android.md#build) |
 | iOS Swift | `native/ios/SharedTests` | `swift test --package-path native/ios`, on a Mac |
 | Native OpenVPN | `experiments/openvpn` (CTest) | see below |
+| The phones' OpenVPN | `crates/service/src/mobile/openvpn/tests`; `live.rs` against a real server | `--features mobile`; [below](#privileged-tests-in-a-disposable-vm) |
 | Privileged harnesses | `scripts/linux/*-smoke.sh`, `scripts/macos/*smoke.py` | disposable VM or CI only |
 
 Tests use an injected credential store and never touch the real keychain.
@@ -165,6 +168,17 @@ sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_la
 ```
 
 `MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, `sign-in` its web sign-in cases, and `full` one full tunnel per transport and one through the controller. Their lockdown case is skipped unless the service has `openvpn-native`: build it with `MASTERVPN_OPENVPN_LIB_DIR=$PWD/target/openvpn` and without `MASTERVPN_OPENVPN_RPATH`. The packaged build (`target/network`) finds its engine only beside itself, so from there it does not start. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
+
+**The phones' OpenVPN.** Builds the engine as the phone apps have it, for this computer, runs its tests, and connects the phones' controller to a real server in a network namespace. Android's part is played by a socket pair in place of the TUN.
+
+```sh
+cmake -S experiments/openvpn -B target/openvpn-phone -DMVP_OVPN_PHONE=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build target/openvpn-phone --parallel --target mastervpn_openvpn openvpn_abi_test openvpn_lifecycle_test openvpn_tun_test
+ctest --test-dir target/openvpn-phone --output-on-failure -R 'openvpn_(abi|lifecycle|tun)$'
+export MASTERVPN_OPENVPN_LIB_DIR_x86_64_unknown_linux_gnu=$PWD/target/openvpn-phone
+cargo test -p mastervpn-service --features mobile --lib --no-run --locked    # prints the path for the next line
+sudo bash scripts/linux/openvpn-phone-smoke.sh target/debug/…/mastervpn_service-…
+```
 
 **Desktop end to end.** Drives a `linux-lab` desktop under Xvfb through `tauri-driver` against the WireGuard harness's peer: import, connect, disconnect, then controller kill and Restore networking. `MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots and the driver log.
 
@@ -261,6 +275,6 @@ bash scripts/linux/lab-bundle.sh   # target/mastervpn-lab.tar.gz for a VM on the
 
 | Workflow | Trigger | Does |
 | --- | --- | --- |
-| `check.yml` | pull requests (not docs), manual | Format, build, types, unit tests, Clippy, `npm audit --omit=dev` on Linux/Windows/macOS. Linux adds `linux-lab` desktop tests, dependency inventories, the packaging and harness helpers' own tests, controller IPC smoke, package checks and Playwright. `windows-packages` builds the OpenVPN DLL, the OpenConnect helper and the unsigned MSI when an engine, Windows packaging or release build inputs change (always on manual runs). `linux-lab` runs the privileged WireGuard and OpenVPN harnesses, fuzzing and sanitizers |
+| `check.yml` | pull requests (not docs), manual | Format, build, types, unit tests, Clippy, `npm audit --omit=dev` on Linux/Windows/macOS. Linux adds `linux-lab` desktop tests, dependency inventories, the packaging and harness helpers' own tests, controller IPC smoke, package checks and Playwright. `windows-packages` builds the OpenVPN DLL, the OpenConnect helper and the unsigned MSI when an engine, Windows packaging or release build inputs change (always on manual runs). The Linux and macOS legs also build the phone apps, with their OpenVPN engine. `linux-lab` runs the privileged WireGuard and OpenVPN harnesses, the phones' OpenVPN against a real server, fuzzing and sanitizers |
 | `macos-smoke.yml` | PRs touching controller code | `smoke`: `scripts/macos/smoke.py` under sudo against a loopback WireGuard peer, then the OpenConnect helper with its own tests and package install/update/uninstall. `protocols`: builds the OpenVPN dylib, charon and the OpenConnect helper, then runs `openvpn-smoke.py`, `pptp-smoke.py`, `openconnect-smoke.py` and `ikev2-smoke.py` in turn against loopback servers. `MASTERVPN_EXPECT_FEATURES` and `MASTERVPN_EXPECT_PROTOCOLS` make a feature or protocol that is not offered a failure, not a skip |
 | `release.yml` | `v*` tags, manual | Linux packages and APT repositories, macOS package, Windows MSI, install tests, signing, GitHub release |
