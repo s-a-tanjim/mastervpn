@@ -1450,16 +1450,10 @@ async fn refused_unlocks_take_only_a_callers_share_of_the_log() {
         crate::log_info!("elsewhere", "Between two refusals.");
     }
     let logged = || {
-        let mut lines = Vec::new();
-        let mut after = None;
-        loop {
-            let batch = crate::logging::read(after);
-            after = Some(batch.next.parse().unwrap());
-            lines.extend(batch.records.into_iter().map(|record| record.message));
-            if !batch.more {
-                break;
-            }
-        }
+        let mut lines: Vec<_> = crate::logging::everything()
+            .into_iter()
+            .map(|record| record.message)
+            .collect();
         lines.retain(|line| line.contains(&UID.to_string()));
         lines
     };
