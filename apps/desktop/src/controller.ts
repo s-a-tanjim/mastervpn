@@ -74,6 +74,13 @@ const SETTLE_MILLIS = 5000;
 
 const hidden = () => typeof document !== "undefined" && document.hidden;
 
+/** Whether a request has the backend save a password that was typed. */
+const savesLogin = (input: ConnectInput | undefined): boolean =>
+  input !== undefined &&
+  "rememberCredentials" in input &&
+  input.rememberCredentials &&
+  Boolean(input.password || ("proxyPassword" in input && input.proxyPassword));
+
 /** Serializes UI requests and ignores status reads begun before a command. */
 export class ControllerState {
   private state: State = {
@@ -218,7 +225,25 @@ export class ControllerState {
     }
   };
 
-  connect = async (id: string, input?: ConnectInput) => {
+  /**
+   * Told after every connection the user asks for, with the controller's
+   * answer: null when none came or another command was under way.
+   */
+  onUserConnect: (
+    profileId: string,
+    reply: RuntimeStatus | null,
+    loginSaved: boolean,
+  ) => void = () => {};
+  connect = async (id: string, input?: ConnectInput): Promise<void> => {
+    const loginSaved = savesLogin(input);
+    const reply = await this.startAutomatic(id, input);
+    this.onUserConnect(id, reply, loginSaved);
+  };
+  /** Starts a session for auto-connect. Returns the controller's answer. */
+  startAutomatic = async (
+    id: string,
+    input?: ConnectInput,
+  ): Promise<RuntimeStatus | null> => {
     const request: ConnectInput | undefined = input
       ? "username" in input
         ? {
@@ -238,7 +263,7 @@ export class ControllerState {
       : undefined;
     if (input && "username" in input) wipe(input);
     try {
-      await this.command(() =>
+      return await this.command(() =>
         request
           ? this.transport.connect(id, request)
           : this.transport.connect(id),
@@ -255,12 +280,15 @@ export class ControllerState {
     return this.endAutomatic(id);
   };
   /** Ends a session auto-connect started, by its own rules. */
-  endAutomatic = (id: string) =>
-    this.command(() => this.transport.disconnect(id));
-  setLockdown = (enabled: boolean, allowLan: boolean) =>
-    this.command(() => this.transport.setLockdown(enabled, allowLan));
-  pauseLockdown = (seconds: number) =>
-    this.command(() => this.transport.pauseLockdown(seconds));
+  endAutomatic = async (id: string): Promise<void> => {
+    await this.command(() => this.transport.disconnect(id));
+  };
+  setLockdown = async (enabled: boolean, allowLan: boolean): Promise<void> => {
+    await this.command(() => this.transport.setLockdown(enabled, allowLan));
+  };
+  pauseLockdown = async (seconds: number): Promise<void> => {
+    await this.command(() => this.transport.pauseLockdown(seconds));
+  };
 
   authentication = async (sessionId: string): Promise<AuthenticationPrompt> => {
     const revision = this.revision;
@@ -307,12 +335,17 @@ export class ControllerState {
   };
   clearError = () => this.update({ error: "" });
 
-  private async command(send: () => Promise<RuntimeStatus>) {
-    if (this.state.pending) return;
+  /** Returns the answer to this very command, or null without one. */
+  private async command(
+    send: () => Promise<RuntimeStatus>,
+  ): Promise<RuntimeStatus | null> {
+    if (this.state.pending) return null;
+    let reply: RuntimeStatus | null = null;
     this.revision += 1;
     this.update({ pending: true, error: "" });
     try {
-      this.accept(await send());
+      reply = await send();
+      this.accept(reply);
     } catch (error) {
       // An interrupted reply does not prove whether the controller accepted work.
       this.accept(null, { error: errorMessage(error) });
@@ -325,5 +358,6 @@ export class ControllerState {
     await this.refresh();
     // Resume the active cadence now rather than after an idle wait.
     this.schedule();
+    return reply;
   }
 }

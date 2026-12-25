@@ -37,6 +37,7 @@ import {
   autoConnectProblem,
   candidateTag,
   firstChoice,
+  rejectionTag,
   trafficOptions,
   typedDestinations,
 } from "./auto-connect";
@@ -453,7 +454,7 @@ export function App() {
         dns: input.dns,
         appRules: input.appRules,
       };
-      await controller.connect(id, input);
+      await autoConnect.send(id, input);
       const current = controller.getSnapshot();
       const session = current.status?.connection?.session;
       if (!session)
@@ -1056,13 +1057,15 @@ export function App() {
                           : [],
                         problem:
                           automatic.settings &&
-                          autoConnectProblem(
-                            automatic.settings,
-                            marked,
-                            marked ? routingFor(marked) : null,
-                            status,
-                            conflicting,
-                          ),
+                          (automatic.rejected
+                            ? rejectionTag(automatic.rejected)
+                            : autoConnectProblem(
+                                automatic.settings,
+                                marked,
+                                marked ? routingFor(marked) : null,
+                                status,
+                                conflicting,
+                              )),
                         network: automatic.network,
                         lockdown: status?.lockdown?.enabled === true,
                         pending: connecting || busy,
@@ -1213,10 +1216,10 @@ export function App() {
           }
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {
-            const send = () => controller.connect(openVpn.profile.id, input);
+            const { id } = openVpn.profile;
             await (openedAutomatically.current
-              ? autoConnect.starting(send)
-              : send());
+              ? autoConnect.send(id, input)
+              : controller.connect(id, input));
             const current = controller.getSnapshot();
             const session = current.status?.connection?.session;
             if (session) {

@@ -727,6 +727,34 @@ async fn transient_failure_retries_with_pinned_configuration_and_retained_protec
 }
 
 #[tokio::test]
+async fn a_failed_session_never_signs_in_again_with_the_first_callers_input() {
+    let log = Arc::new(Mutex::new(Log {
+        fail_prepare: Some(FailureCode::AuthenticationRejected),
+        ..Log::default()
+    }));
+    let (handle, worker) = start(log.clone(), None);
+    let connect = |config| handle.connect(1000, profile(), ProtectionMode::WhileActive, config);
+    connect(1).await.unwrap();
+    let failed = phase(&handle, ConnectionPhase::Failed).await;
+    assert_eq!(failed.failure, Some(FailureCode::AuthenticationRejected));
+    assert!(matches!(
+        connect(2).await,
+        Err(Error::Control(ControlError::RecoveryRequired))
+    ));
+    assert_eq!(log.lock().unwrap().events, ["prepare", "cleanup"]);
+    // Once it is cleared, the next Connect brings its own.
+    let id = failed.session.unwrap().id;
+    handle.disconnect(1000, id).await.unwrap();
+    phase(&handle, ConnectionPhase::Disconnected).await;
+    log.lock().unwrap().fail_prepare = None;
+    connect(2).await.unwrap();
+    let connected = phase(&handle, ConnectionPhase::Connected).await;
+    assert_eq!(connected.routing.unwrap().destination_count, 2);
+    drop(handle);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn cleanup_failure_blocks_retry_and_explicit_disconnect_can_recover() {
     let log = Arc::new(Mutex::new(Log {
         fail_start: 1,

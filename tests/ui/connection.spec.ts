@@ -814,6 +814,38 @@ test("nothing connects at start without the lookup approval", async ({
   expect(await commands(page)).toEqual([]);
 });
 
+test("a rejected sign-in keeps auto-connect stopped after a restart and on another network", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await markOffice(page);
+  await page.addInitScript(
+    (office) =>
+      localStorage.setItem(
+        "mastervpn.autoSignIns",
+        JSON.stringify({
+          rejected: {
+            [office]: { revision: 1, failure: "authenticationRejected" },
+          },
+          attempts: {},
+        }),
+      ),
+    OFFICE,
+  );
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await page.evaluate(() => {
+    window.__QUIT__.network.generation = 2;
+  });
+  await wake(page);
+  expect(await commands(page)).toEqual([]);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const tag = page.getByText("Sign-in rejected", { exact: true });
+  await expect(tag).toBeVisible();
+});
+
 test("an approval dropped by an edit counts even before Settings shows it", async ({
   page,
 }) => {

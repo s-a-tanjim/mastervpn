@@ -4,6 +4,7 @@ import type {
   AutoConnectSettings,
   ConnectionPhase,
   ConnectionSnapshot,
+  FailureCode,
   NetworkState,
   ProfileRecord,
   Protocol,
@@ -11,18 +12,27 @@ import type {
 } from "./bindings/models";
 import {
   attemptFailed,
+  attemptStarted,
   autoConnectInput,
   autoConnectProblem,
   candidateTag,
+  claimSession,
+  connectedByHand,
   connectedTime,
+  currentSignIns,
   decide,
   failureNotice,
   firstChoice,
   freshMemory,
+  HOURLY_ATTEMPTS,
   isStuck,
+  madeSession,
   observeNetwork,
   observeStatus,
+  parseSignIns,
+  rejectionTag,
   RETRY_DELAYS,
+  ROUND_MILLIS,
   STABLE_MILLIS,
   STUCK_MILLIS,
   stuckNotice,
@@ -491,9 +501,9 @@ describe("stuck notice", () => {
     expect(at(12 * STUCK_MILLIS)).toBeNull();
     expect(at(13 * STUCK_MILLIS)).toBe("stuck");
     // Another network; reading the same one again changes nothing.
-    current = observeNetwork(current, network());
+    current = observeNetwork(current, network(), NOW);
     expect(at(20 * STUCK_MILLIS)).toBeNull();
-    current = observeNetwork(current, network({ generation: 2 }));
+    current = observeNetwork(current, network({ generation: 2 }), NOW);
     expect(at(21 * STUCK_MILLIS)).toBeNull();
     expect(at(22 * STUCK_MILLIS)).toBe("stuck");
   });
@@ -512,30 +522,60 @@ describe("memory", () => {
     expect(observeStatus(away, status(), NOW).stopped).toBe(false);
   });
 
-  it("owns only the sessions it starts or left running", () => {
+  it("owns only the sessions it claims or left running", () => {
     const seen = (patch: Partial<Memory>) =>
-      observeStatus(memory(patch), session("connected"), NOW).session?.auto;
-    expect(seen({})).toBe(false);
-    expect(seen({ starting: true })).toBe(true);
-    expect(seen({ adopted: "s1" })).toBe(true);
-    expect(seen({ adopted: "s0" })).toBe(false);
+      observeStatus(memory(patch), session("connected"), NOW);
+    expect(seen({}).session?.auto).toBe(false);
+    expect(seen({ adopted: "s1" }).session?.auto).toBe(true);
+    expect(seen({ adopted: "s0" }).session?.auto).toBe(false);
+    expect(claimSession(seen({}), "s1").session?.auto).toBe(true);
+    expect(claimSession(seen({}), "s2").session?.auto).toBe(false);
   });
 
-  it("clears the latch on another network only", () => {
-    const stopped = memory({ stopped: true, failures: 4, generation: 1 });
-    const same = observeNetwork(stopped, network());
+  it("takes only a session at its very start as made by the answered Connect", () => {
+    const start = history("disconnected", "preparing");
+    expect(madeSession(session("preparing", { history: start }))).toBe("s1");
+    expect(madeSession(null)).toBeNull();
+    expect(madeSession(status())).toBeNull();
+    for (const there of [
+      session("connected", { history: worked }),
+      session("authenticating", { history: start }),
+      session("preparing", { history: history("preparing", "preparing") }),
+      session("preparing", { history: start, retryCount: 1 }),
+    ])
+      expect(madeSession(there)).toBeNull();
+  });
+
+  it("clears the latch on another network, and the attempts once per window", () => {
+    const stopped = memory({
+      stopped: true,
+      failures: 4,
+      retryAt: NOW + 1,
+      roundStart: NOW,
+      generation: 1,
+    });
+    const read = (before: Memory, patch: Partial<NetworkState>, at = NOW) =>
+      observeNetwork(before, network(patch), at);
+    const later = NOW + ROUND_MILLIS;
+    const same = read(stopped, {}, later);
     expect([same.stopped, same.failures]).toEqual([true, 4]);
-    expect(observeNetwork(stopped, null)).toEqual(stopped);
+    expect(observeNetwork(stopped, null, NOW)).toEqual(stopped);
+    // However often the network changes within the window.
+    let moving = stopped;
+    for (let generation = 2; generation < 50; generation++) {
+      moving = read(moving, { name: null, generation });
+      moving = read(moving, { generation }, later - 1);
+    }
+    expect([moving.stopped, moving.failures]).toEqual([false, 4]);
+    expect(moving.retryAt).toBe(NOW + 1);
+    // The change still counts when the window ends.
+    const renewed = read(moving, { generation: 49 }, later);
+    expect([renewed.failures, renewed.retryAt]).toEqual([0, 0]);
     // Losing and regaining the same network renews the attempts, no more.
-    const offline = observeNetwork(stopped, network({ name: null }));
-    expect(offline.stopped).toBe(true);
-    const back = observeNetwork(offline, network());
+    const back = read(read(stopped, { name: null }, later), {}, later);
     expect([back.stopped, back.failures]).toEqual([true, 0]);
-    const moved = observeNetwork(stopped, network({ generation: 2 }));
-    expect([moved.stopped, moved.failures]).toEqual([false, 0]);
     // The first reading after the start is no move.
-    const first = observeNetwork(memory({ stopped: true }), network());
-    expect(first.stopped).toBe(true);
+    expect(read(memory({ stopped: true }), {}).stopped).toBe(true);
   });
 
   it("counts a failed automatic session once and spaces the attempts", () => {
@@ -846,5 +886,175 @@ describe("choices", () => {
       rememberCredentials: false,
     });
     expect("remote" in remote || "response" in remote).toBe(false);
+  });
+});
+
+describe("a refused sign-in", () => {
+  const refused = (failure: FailureCode, revision = 1) =>
+    session("failed", {
+      session: { id: "s1", profileId: "office", profileRevision: revision },
+      history: never,
+      failure,
+    });
+  const choose = (before: Memory, now = NOW, current = status()) =>
+    decide({
+      settings,
+      problem: null,
+      network: network(),
+      status: current,
+      memory: before,
+      busy: false,
+      now,
+    });
+  const after = (before: Memory, failure: FailureCode) =>
+    observeStatus(before, refused(failure), NOW);
+  const rejected = after(memory(auto), "authenticationRejected");
+
+  it("stops auto-connect, unlike a failure of the network", () => {
+    for (const failure of [
+      "authenticationRejected",
+      "authenticationExpired",
+      "signInRejected",
+      "signInTimedOut",
+      "certificateRejected",
+      "proxyAuthenticationRejected",
+    ] as const) {
+      const { signIns } = after(memory(auto), failure);
+      expect(signIns.rejected).toEqual({ office: { revision: 1, failure } });
+    }
+    for (const failure of ["transport", "peerUnreachable"] as const)
+      expect(after(memory(auto), failure).signIns.rejected).toEqual({});
+    const current = refused("authenticationRejected");
+    expect(choose(rejected, NOW + 1e9, current).reason).toBe("rejected");
+  });
+
+  it("is seen behind a later failure of the same session", () => {
+    const events = history("preparing", "disconnecting", "failed");
+    const [first] = events.events;
+    const hidden = refused("cleanupIncomplete");
+    hidden.connection!.history = {
+      ...events,
+      events: events.events.map((event) =>
+        event === first
+          ? event
+          : { ...event, failure: "authenticationRejected" as const },
+      ),
+    };
+    expect(
+      observeStatus(memory(auto), hidden, NOW).signIns.rejected.office?.failure,
+    ).toBe("authenticationRejected");
+  });
+
+  it("holds on other networks, over time and across a restart", () => {
+    let moved = { ...rejected, session: null };
+    for (let generation = 2; generation < 9; generation++)
+      moved = {
+        ...observeNetwork(moved, network({ generation }), NOW + 1e9),
+        session: null,
+      };
+    expect(choose(moved, NOW + 1e9).reason).toBe("rejected");
+    const text = JSON.stringify(rejected.signIns);
+    const restarted = { ...freshMemory(null, parseSignIns(text)) };
+    expect(choose(restarted).reason).toBe("rejected");
+  });
+
+  it("ends with a login or session of the user, or an edited profile", () => {
+    const idle = { ...rejected, session: null };
+    const typed = connectedByHand(idle, "office", "s2", true);
+    expect(typed.signIns.rejected).toEqual({});
+    const unsaved = connectedByHand(idle, "office", "s1", false);
+    expect(unsaved.signIns.rejected).not.toEqual({});
+    const connected = session("connected");
+    expect(observeStatus(unsaved, connected, NOW).signIns.rejected).toEqual({});
+    // Someone else's session says nothing about this login.
+    expect(observeStatus(idle, connected, NOW).signIns.rejected).not.toEqual(
+      {},
+    );
+    const profiles = (revision: number) => [{ id: "office", revision }];
+    const kept = (revision: number) =>
+      currentSignIns(idle.signIns, profiles(revision), NOW).rejected;
+    expect(kept(1)).toEqual(idle.signIns.rejected);
+    expect(kept(2)).toEqual({});
+    expect(currentSignIns(idle.signIns, [], NOW).rejected).toEqual({});
+  });
+
+  it("is not taken from a session of another user", () => {
+    const seen = after(memory(manual), "authenticationRejected");
+    expect(seen.signIns.rejected).toEqual({});
+    const own = after(
+      memory({ ...manual, byHand: "s1" }),
+      "authenticationRejected",
+    );
+    expect(own.signIns.rejected).not.toEqual({});
+  });
+
+  it("is told once and is no stuck profile", () => {
+    const current = refused("authenticationRejected");
+    const facts = {
+      settings,
+      problem: "Password not saved",
+      network: network(),
+      status: status(),
+      memory: { ...rejected, session: null },
+      busy: false,
+      now: NOW,
+    };
+    expect(isStuck(facts, decide(facts))).toBe(false);
+    const decision = choose(rejected, NOW, current);
+    const first = failureNotice(rejected, decision, current);
+    expect(first.notice).toBe("failed");
+    expect(failureNotice(first.memory, decision, current).notice).toBeNull();
+  });
+
+  it("has a tag", () => {
+    expect(rejectionTag("authenticationRejected")).toBe("Sign-in rejected");
+    expect(rejectionTag("certificateRejected")).toBe("Certificate rejected");
+    expect(rejectionTag("signInTimedOut")).toBe("Sign-in timed out");
+  });
+
+  it("limits the attempts within an hour whatever the network does", () => {
+    const hour = 3_600_000;
+    let tried = memory();
+    for (let attempt = 0; attempt < HOURLY_ATTEMPTS; attempt++) {
+      expect(choose(tried).action).toBe("connect");
+      tried = attemptStarted(tried, "office", NOW + attempt);
+    }
+    expect(choose(tried, NOW + 100).reason).toBe("gaveUp");
+    expect(choose(tried, NOW + hour).action).toBe("connect");
+    // Setting the clock back frees nothing and does not block for longer.
+    const profiles = [{ id: "office", revision: 1 }];
+    const back = currentSignIns(tried.signIns, profiles, NOW - 5 * hour);
+    expect(back.attempts.office).toHaveLength(HOURLY_ATTEMPTS);
+    expect(
+      currentSignIns(back, profiles, NOW - 4 * hour).attempts.office,
+    ).toEqual([]);
+  });
+
+  it("reads damaged storage as far as it goes", () => {
+    const none = { rejected: {}, attempts: {} };
+    for (const text of [
+      null,
+      "",
+      "{",
+      "null",
+      "1",
+      '"x"',
+      "[]",
+      '{"rejected":1}',
+    ])
+      expect(parseSignIns(text)).toEqual(none);
+    const mixed = {
+      rejected: {
+        office: { revision: 1, failure: "signInRejected" },
+        a: null,
+        b: { revision: 1, failure: "toString" },
+        c: { failure: "signInRejected" },
+      },
+      attempts: { office: [1, "2", null], a: 5 },
+    };
+    expect(parseSignIns(JSON.stringify(mixed))).toEqual({
+      rejected: { office: mixed.rejected.office },
+      attempts: { office: [1] },
+    });
   });
 });

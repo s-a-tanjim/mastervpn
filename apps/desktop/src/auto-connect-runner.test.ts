@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import type { ConnectInput } from "./bridge";
 import type { RuntimeStatus } from "./bindings/models";
 import { AutoConnectRunner } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
@@ -37,7 +38,7 @@ vi.mock("./bridge", () => ({
         trusted: stored.trusted,
         trustedNetworks: [],
       }),
-    profiles: () => Promise.resolve([{ id: "office" }]),
+    profiles: () => Promise.resolve([{ id: "office", revision: 1 }]),
     notifyAutoConnect: notify,
   },
 }));
@@ -216,4 +217,151 @@ it("tells once when a trusted network ends the session", async () => {
   });
   for (let wakes = 0; wakes < 3; wakes++) await runner.wake();
   expect(notify.mock.calls).toEqual([["trusted"]]);
+});
+
+const input = (login = {}) =>
+  ({
+    destinations: [],
+    otherVpns: [],
+    dns: null,
+    domains: null,
+    ...login,
+  }) as unknown as ConnectInput;
+
+/**
+ * A runner whose Connect reaches a controller that starts `s1`, or answers
+ * with what `there` shows. `store` is the storage of the app.
+ */
+function connectingRunner(
+  store: Map<string, string>,
+  there: RuntimeStatus | null = null,
+) {
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => void store.set(key, value),
+  });
+  const event = {
+    sequence: "1",
+    elapsedMillis: "0",
+    unixMillis: null,
+    phase: "preparing" as const,
+    protection: "off" as const,
+    cleanupRequired: false,
+    retryCount: 0,
+    failure: null,
+  };
+  let current = structuredClone(failed);
+  Object.assign(current.connection!, {
+    session: null,
+    phase: "disconnected",
+    protection: "off",
+    failure: null,
+  });
+  const show = (patch: object) => {
+    current = structuredClone(current);
+    Object.assign(current.connection!, patch);
+  };
+  let answer = Promise.resolve();
+  const connect = vi.fn(async () => {
+    if (there) current = structuredClone(there);
+    else
+      show({
+        session: failed.connection!.session,
+        phase: "preparing",
+        history: { events: [event], truncated: false },
+      });
+    const reply = structuredClone(current);
+    await answer;
+    return reply;
+  });
+  const controller = new ControllerState({
+    status: () => Promise.resolve(structuredClone(current)),
+    connect,
+    disconnect: unused,
+    setLockdown: unused,
+    pauseLockdown: unused,
+    authentication: unused,
+    answerAuthentication: unused,
+  });
+  const runner = new AutoConnectRunner(controller);
+  runner.setHost({
+    busy: () => false,
+    problem: () => null,
+    connect: async (_, { id }) => {
+      await runner.send(id, input());
+      return "started";
+    },
+    authenticate: () => {},
+    failed: () => {},
+  });
+  return {
+    runner,
+    controller,
+    connect,
+    show,
+    hold: (until: Promise<void>) => (answer = until),
+  };
+}
+const rejectedNow = { phase: "failed", failure: "authenticationRejected" };
+const gone = { session: null, phase: "disconnected", failure: null };
+
+it("never sends a rejected login again, also after a restart", async () => {
+  const store = new Map<string, string>();
+  const first = connectingRunner(store);
+  await first.runner.wake();
+  expect(first.connect).toHaveBeenCalledTimes(1);
+  expect(store.get("mastervpn.autoSession")).toBe("s1");
+  first.show(rejectedNow);
+  await first.runner.wake();
+  expect(first.runner.getSnapshot().rejected).toBe("authenticationRejected");
+  expect(notify.mock.calls).toEqual([["failed"]]);
+  const second = connectingRunner(store);
+  await second.runner.wake();
+  expect(second.connect).not.toHaveBeenCalled();
+  expect(second.runner.getSnapshot().rejected).toBe("authenticationRejected");
+
+  // A login the user types and saves is a new one.
+  await second.controller.connect(
+    "office",
+    input({ username: "u", password: "typed", rememberCredentials: true }),
+  );
+  expect(second.runner.getSnapshot().rejected).toBeNull();
+  // Rejected in turn, it stops auto-connect again.
+  second.show(rejectedNow);
+  await second.runner.wake();
+  expect(second.runner.getSnapshot().rejected).toBe("authenticationRejected");
+  second.show({ phase: "connected", failure: null });
+  await second.runner.wake();
+  expect(second.runner.getSnapshot().rejected).toBeNull();
+});
+
+it("leaves a session alone that its own Connect did not make", async () => {
+  const there = structuredClone(failed);
+  Object.assign(there.connection!, { phase: "connected", failure: null });
+  const store = new Map<string, string>();
+  const { runner, connect } = connectingRunner(store, there);
+  await runner.wake();
+  expect(connect).toHaveBeenCalledTimes(1);
+  expect(store.has("mastervpn.autoSession")).toBe(false);
+});
+
+it("leaves the session to the user who pressed Connect meanwhile", async () => {
+  const store = new Map<string, string>();
+  const { runner, controller, connect, show, hold } = connectingRunner(store);
+  let release = () => {};
+  hold(new Promise((resolve) => (release = resolve)));
+  const waking = runner.wake();
+  await vi.waitFor(() => expect(connect).toHaveBeenCalled());
+  await controller.connect("office");
+  release();
+  await waking;
+  expect(connect).toHaveBeenCalledTimes(1);
+  expect(store.has("mastervpn.autoSession")).toBe(false);
+  // Its refusal still is one of the login saved here.
+  show(rejectedNow);
+  await runner.wake();
+  expect(runner.getSnapshot().rejected).toBe("authenticationRejected");
+  show(gone);
+  await runner.wake();
+  expect(connect).toHaveBeenCalledTimes(1);
 });

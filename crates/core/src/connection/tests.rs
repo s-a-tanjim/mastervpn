@@ -844,14 +844,14 @@ fn transient_retries_wait_for_cleanup_and_backoff_and_stop_at_the_budget() {
         prepare = network.complete(rescheduled).unwrap();
         assert_eq!(network.manager.snapshot().retry_count, retry);
     }
-    assert!(
+    let snapshot = network.manager.snapshot();
+    assert_eq!(
         network
             .manager
-            .connect(OWNER, profile(), ProtectionMode::WhileActive)
-            .unwrap()
-            .is_some()
+            .connect(OWNER, profile(), ProtectionMode::WhileActive),
+        Err(ControlError::RecoveryRequired)
     );
-    assert_eq!(network.manager.snapshot().retry_count, 0);
+    assert_eq!(network.manager.snapshot(), snapshot);
 }
 
 #[test]
@@ -967,7 +967,15 @@ fn authentication_certificate_and_policy_failures_do_not_retry_automatically() {
             .manager
             .report(prepare.attempt, Event::Failed(failure), network.now)
             .unwrap();
+        // Neither another Connect during the cleanup nor one after it signs in.
+        let connect_again = |network: &mut FakeNetwork| {
+            let mode = ProtectionMode::WhileActive;
+            let again = network.manager.connect(OWNER, profile(), mode);
+            assert_eq!(again, Err(ControlError::RecoveryRequired));
+        };
+        connect_again(&mut network);
         assert!(network.complete(cleanup).is_none());
+        connect_again(&mut network);
         let snapshot = network.manager.snapshot();
         assert_eq!(snapshot.phase, ConnectionPhase::Failed);
         assert_eq!(snapshot.failure, Some(failure));

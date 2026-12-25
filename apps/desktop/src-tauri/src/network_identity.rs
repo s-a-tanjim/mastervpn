@@ -25,6 +25,10 @@ use macos as platform;
 #[cfg(windows)]
 #[path = "network_identity/windows.rs"]
 mod platform;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "network_identity/wlan_profile.rs"]
+mod wlan_profile;
 
 const MAX_NAME: usize = 60;
 /// How often, and how far apart, a missing hardware address is read again.
@@ -74,7 +78,8 @@ impl std::fmt::Display for HardwareAddress {
     }
 }
 
-/// What a link is, and for Wi-Fi whether joining it takes a secret.
+/// What a link is, and for Wi-Fi whether joining it takes a secret that an
+/// imitation lacks: a password, or an enterprise sign-in to a checked server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) enum Medium {

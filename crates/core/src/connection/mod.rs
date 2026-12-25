@@ -331,7 +331,9 @@ impl ConnectionManager {
     }
 
     /// Retry policy is pinned with the first accepted configuration. Repeated
-    /// Connect cannot change it or restart a failed single-attempt session.
+    /// Connect cannot change it or restart a failed session: that would sign in
+    /// again with the first request's credentials, rejected or not, instead of
+    /// the ones it carries.
     pub fn connect_with_retry(
         &mut self,
         owner: u32,
@@ -351,16 +353,10 @@ impl ConnectionManager {
             }
             match self.stage {
                 Stage::Failed
-                    if self.snapshot.cleanup_required
-                        || session.retry_policy == RetryPolicy::SingleAttempt =>
-                {
-                    return Err(ControlError::RecoveryRequired);
-                }
-                Stage::Failed => {
-                    self.bump_attempt();
-                    self.snapshot.retry_count = 0;
-                    return Ok(Some(self.prepare()));
-                }
+                | Stage::Cleaning {
+                    destination: AfterCleanup::Failed,
+                    ..
+                } => return Err(ControlError::RecoveryRequired),
                 Stage::Cleaning {
                     destination: AfterCleanup::Disconnected,
                     ..

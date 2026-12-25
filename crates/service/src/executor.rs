@@ -384,7 +384,8 @@ impl<C> State<C> {
                 if result.is_ok() && self.config.is_none() {
                     self.config = Some(Arc::new(config));
                 }
-                // An idempotent Connect never replaces the session's pinned input.
+                // A Connect that joins a session under way never replaces its
+                // pinned input; one on a failed session is refused.
                 (result, reply)
             }
             Command::Disconnect {

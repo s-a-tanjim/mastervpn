@@ -65,6 +65,7 @@ mod other_vpns;
 mod pipe_windows;
 #[cfg(unix)]
 mod private_file;
+mod refusals;
 #[cfg(any(networked, test))]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
@@ -144,7 +145,6 @@ pub struct Peer {
 
 impl Peer {
     /// Who the caller is, for what only one user may do.
-    #[cfg(networked)]
     fn account(&self) -> Account {
         #[cfg(windows)]
         return self.account;
@@ -154,7 +154,7 @@ impl Peer {
 }
 
 /// Who a caller is, whole, to tell callers apart by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Account {
     Uid(u32),
     Sid(Sid),
@@ -169,7 +169,7 @@ impl From<u32> for Account {
 }
 
 /// The bytes of a Windows security identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sid {
     bytes: [u8; Sid::MAX_BYTES],
     length: usize,
@@ -245,6 +245,7 @@ enum Access {
 
 pub struct Controller {
     access: Access,
+    refusals: std::sync::Mutex<refusals::Refusals>,
     #[cfg(networked)]
     networks: Networks,
     #[cfg(networked)]
@@ -515,6 +516,7 @@ impl Controller {
     fn with_access(access: Access) -> Self {
         Self {
             access,
+            refusals: Default::default(),
             #[cfg(networked)]
             networks: Networks::default(),
             #[cfg(networked)]
@@ -543,24 +545,51 @@ impl Controller {
         .await
     }
 
+    /// Logs why a request of `peer` was not carried out. Callers decide how
+    /// often that happens, so each has only so many lines and then a count.
+    fn log_refusal(&self, peer: Peer, reason: std::fmt::Arguments<'_>) {
+        let now = std::time::Instant::now();
+        if self.refusals().admit(peer.account(), peer.uid, now) {
+            log_warn!("request", "{reason}");
+        }
+    }
+
+    /// Logs the counts that are due. Every request asks, so no timer has to.
+    fn log_refusal_counts(&self) {
+        let due = self.refusals().due(std::time::Instant::now());
+        for refusals::Count { caller, more } in due {
+            let caller = caller.map_or("other callers".into(), |caller| {
+                format!("{} {caller}", CALLERS.label)
+            });
+            log_warn!("request", "{more} more refused or failed from {caller}.");
+        }
+    }
+
+    fn refusals(&self) -> std::sync::MutexGuard<'_, refusals::Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub async fn handle_peer(&self, peer: Peer, request: Request) -> Response {
         let name = command_name(&request.command);
+        self.log_refusal_counts();
         let result = if !self.permits(peer.uid) {
-            log_warn!(
-                "request",
-                "Refused a request from {} {}: not the allowed user.",
-                CALLERS.label,
-                peer.uid
+            self.log_refusal(
+                peer,
+                format_args!(
+                    "Refused a request from {} {}: not the allowed user.",
+                    CALLERS.label, peer.uid
+                ),
             );
             Err(ErrorCode::PermissionDenied)
         } else if request.protocol_version != PROTOCOL_VERSION {
-            log_warn!(
-                "request",
-                "Refused a request from {} {}: protocol version {}, this controller speaks {}.",
-                CALLERS.label,
-                peer.uid,
-                request.protocol_version,
-                PROTOCOL_VERSION
+            self.log_refusal(
+                peer,
+                format_args!(
+                    "Refused a request from {} {}: protocol version {}, this controller speaks {}.",
+                    CALLERS.label, peer.uid, request.protocol_version, PROTOCOL_VERSION
+                ),
             );
             Err(ErrorCode::UnsupportedVersion)
         } else if let Command::HostNetwork { request } = request.command {
@@ -579,7 +608,8 @@ impl Controller {
                         }
                         self.command(SHARED_OWNER, peer, request.command).await
                     } else {
-                        log_warn!("request", "{}", CALLERS.decision(false, name, peer.uid));
+                        let refused = CALLERS.decision(false, name, peer.uid);
+                        self.log_refusal(peer, format_args!("{refused}"));
                         Err(ErrorCode::PermissionDenied)
                     }
                 }
@@ -596,7 +626,7 @@ impl Controller {
                     | ErrorCode::Locked
             )
         {
-            log_warn!("request", "The {name} request failed: {code:?}.");
+            self.log_refusal(peer, format_args!("The {name} request failed: {code:?}."));
         }
         Response {
             protocol_version: PROTOCOL_VERSION,

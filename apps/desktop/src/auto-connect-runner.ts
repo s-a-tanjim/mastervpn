@@ -2,23 +2,31 @@ import type {
   AutoConnectInput,
   AutoConnectNotice,
   AutoConnectSettings,
+  FailureCode,
   NetworkState,
   ProfileRecord,
   RuntimeStatus,
 } from "./bindings/models";
 import {
   attemptFailed,
+  attemptStarted,
+  claimSession,
+  connectedByHand,
+  currentSignIns,
   decide,
   failureNotice,
   freshMemory,
   isStuck,
+  madeSession,
   observeNetwork,
   observeStatus,
+  parseSignIns,
   staysOff,
   stuckNotice,
   type Memory,
+  type SignIns,
 } from "./auto-connect";
-import { backend, isDesktop } from "./bridge";
+import { backend, isDesktop, type ConnectInput } from "./bridge";
 import { authenticationSession } from "./connection";
 import type { ControllerState } from "./controller";
 import { onDesktopChange } from "./desktop-changes";
@@ -45,6 +53,8 @@ export type AutoConnectHost = {
 export type AutoConnectState = {
   settings: AutoConnectSettings | null;
   network: NetworkState | null;
+  /** The refusal that stopped the marked profile until the user connects. */
+  rejected: FailureCode | null;
 };
 
 const SESSION_KEY = "mastervpn.autoSession";
@@ -63,25 +73,51 @@ function storeSession(id: string) {
   }
 }
 
+const SIGN_INS_KEY = "mastervpn.autoSignIns";
+function loadSignIns(): SignIns {
+  try {
+    return parseSignIns(localStorage.getItem(SIGN_INS_KEY));
+  } catch {
+    return parseSignIns(null);
+  }
+}
+
 /**
  * Gathers the facts for `decide` and carries out its answer. It has no timer:
  * the desktop wakes it on every relevant change and every 30 seconds, also
  * while the window is hidden.
  */
 export class AutoConnectRunner {
-  private state: AutoConnectState = { settings: null, network: null };
-  private memory: Memory = freshMemory(loadSession());
+  private state: AutoConnectState = {
+    settings: null,
+    network: null,
+    rejected: null,
+  };
+  private memory: Memory = freshMemory(loadSession(), loadSignIns());
+  private storedSignIns = JSON.stringify(this.memory.signIns);
   private listeners = new Set<() => void>();
   private host: AutoConnectHost | null = null;
   private loaded = false;
   private running = false;
   private again = false;
   private asked: string | null = null;
+  /** Auto-connect's Connect is under way, and the user asked for one too. */
+  private sending = false;
+  private joined = false;
   /** The session a trusted network is ending. */
   private endingOnTrusted: string | null = null;
 
   constructor(private readonly controller: ControllerState) {
     controller.onUserDisconnect = () => this.stop();
+    controller.onUserConnect = (profileId, reply, loginSaved) => {
+      // The session both asked for is the user's.
+      if (this.sending) this.joined = true;
+      const id = madeSession(reply);
+      if (!id) return;
+      this.memory = connectedByHand(this.memory, profileId, id, loginSaved);
+      this.keepSignIns();
+      this.observe();
+    };
   }
 
   getSnapshot = () => this.state;
@@ -115,7 +151,25 @@ export class AutoConnectRunner {
     if (loading) return;
     this.memory = observeStatus(this.memory, status, Date.now());
     if (this.memory.session?.auto) storeSession(this.memory.session.id);
+    this.keepSignIns();
   };
+
+  /** Stores the sign-ins when they changed, and shows a refusal. */
+  private keepSignIns() {
+    const { signIns } = this.memory;
+    const text = JSON.stringify(signIns);
+    if (text !== this.storedSignIns) {
+      this.storedSignIns = text;
+      try {
+        localStorage.setItem(SIGN_INS_KEY, text);
+      } catch {
+        // They hold until the app quits.
+      }
+    }
+    const id = this.state.settings?.profileId;
+    const rejected = (id && signIns.rejected[id]?.failure) || null;
+    if (rejected !== this.state.rejected) this.update({ rejected });
+  }
 
   private stop() {
     this.memory = { ...this.memory, stopped: true };
@@ -172,9 +226,13 @@ export class AutoConnectRunner {
       await this.reload();
     const settings = this.state.settings;
     if (!settings) return;
-    const profile = (await backend.profiles()).find(
-      (record) => record.id === settings.profileId,
-    );
+    const profiles = await backend.profiles();
+    const profile = profiles.find(({ id }) => id === settings.profileId);
+    this.memory = {
+      ...this.memory,
+      signIns: currentSignIns(this.memory.signIns, profiles, Date.now()),
+    };
+    this.keepSignIns();
     const hidden = await backend.windowHidden().catch(() => false);
     const { status } = this.controller.getSnapshot();
     const facts = {
@@ -242,7 +300,7 @@ export class AutoConnectRunner {
       // Every further read could ask for the keychain password again.
       if (settings.block === "keychainLocked")
         throw new Error("The profile could not be read. Unlock your keychain.");
-      const result = await this.starting(() => host.connect(settings, profile));
+      const result = await host.connect(settings, profile);
       // The user answers or closes the dialog; it is not opened twice.
       if (result === "prompt") this.stop();
     } catch (error) {
@@ -251,14 +309,30 @@ export class AutoConnectRunner {
     }
   }
 
-  /** A session that starts during `work` counts as automatic. */
-  async starting<T>(work: () => Promise<T>): Promise<T> {
-    this.memory = { ...this.memory, starting: true };
+  /**
+   * Asks for a session on auto-connect's behalf. It is auto-connect's own only
+   * if this very request made it: one the user, another program or another
+   * user started meanwhile stays theirs.
+   */
+  async send(profileId: string, input: ConnectInput): Promise<void> {
+    // Stored first, so that quitting the app does not forget an attempt.
+    this.memory = attemptStarted(this.memory, profileId, Date.now());
+    this.keepSignIns();
+    const earlier = this.memory.session?.id;
+    this.sending = true;
+    this.joined = false;
     try {
-      return await work();
+      const reply = await this.controller.startAutomatic(profileId, input);
+      const id = madeSession(reply);
+      if (id && id !== earlier) {
+        this.observe();
+        this.memory = this.joined
+          ? connectedByHand(this.memory, profileId, id, false)
+          : claimSession(this.memory, id);
+      }
     } finally {
+      this.sending = false;
       this.observe();
-      this.memory = { ...this.memory, starting: false };
     }
   }
 
@@ -281,11 +355,12 @@ export class AutoConnectRunner {
   async reload(): Promise<void> {
     this.update({ settings: await backend.autoConnectSettings() });
     this.loaded = true;
+    this.keepSignIns();
   }
 
   async readNetwork(): Promise<void> {
     const network = await backend.networkState().catch(() => null);
-    this.memory = observeNetwork(this.memory, network);
+    this.memory = observeNetwork(this.memory, network, Date.now());
     this.update({ network });
   }
 
@@ -294,6 +369,7 @@ export class AutoConnectRunner {
     if (!this.memory.session) this.stop();
     this.update(await work());
     this.loaded = true;
+    this.keepSignIns();
     void this.wake();
   }
 

@@ -1,9 +1,14 @@
 //! Routes, adapters and neighbours from the IP Helper, the Network List
 //! Manager's network ID, and Wi-Fi security from the WLAN service.
 //! UNVERIFIED on Windows.
-use super::{HardwareAddress, Link, Medium, Route, internet_links};
+use super::{HardwareAddress, Link, Medium, Route, internet_links, wlan_profile};
 use crate::host_network::{forward_table, ip, is_vpn};
-use std::{collections::HashMap, net::Ipv4Addr, ptr};
+use mastervpn_core::other_vpn::windows::{Device, Origin, PPP};
+use mastervpn_ipc::{
+    network_devices,
+    ras_connections::{self, Listed},
+};
+use std::{cell::OnceCell, collections::HashMap, net::Ipv4Addr, path::PathBuf, ptr};
 use windows::Win32::{
     Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
     System::Com::{
@@ -26,7 +31,7 @@ use windows_sys::Win32::{
             DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_ENT_192,
             DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_NONE, DOT11_CIPHER_ALGO_WEP,
             DOT11_CIPHER_ALGO_WEP40, DOT11_CIPHER_ALGO_WEP104, WLAN_CONNECTION_ATTRIBUTES,
-            WlanCloseHandle, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+            WlanCloseHandle, WlanFreeMemory, WlanGetProfile, WlanOpenHandle, WlanQueryInterface,
             wlan_intf_opcode_current_connection,
         },
     },
@@ -49,12 +54,15 @@ pub(super) struct Adapter {
 /// Links that are up and belong to no recognised VPN. A tunnel or RAS link of
 /// other software stays in, as one that cannot be trusted.
 pub(super) fn links() -> Option<Vec<Link>> {
+    let system = System::default();
     let mut adapters: HashMap<u64, Option<(String, Adapter)>> = HashMap::new();
     let mut routes = Vec::new();
     for row in forward_table(AF_UNSPEC)? {
         // SAFETY: reading the integer view of a plain-data union.
         let luid = unsafe { row.InterfaceLuid.Value };
-        let known = adapters.entry(luid).or_insert_with(|| adapter(&row));
+        let known = adapters
+            .entry(luid)
+            .or_insert_with(|| adapter(&row, &system));
         let Some(destination) = ip(&row.DestinationPrefix.Prefix) else {
             continue;
         };
@@ -97,8 +105,58 @@ pub(super) fn links() -> Option<Vec<Link>> {
     )
 }
 
+/// What tells who made an adapter, read once and only when one needs it.
+/// Unread, nobody is known to have made any.
+#[derive(Default)]
+struct System {
+    devices: OnceCell<Vec<Device>>,
+    connections: OnceCell<Vec<Listed>>,
+}
+
+impl System {
+    /// Whether an adapter is MasterVPN's or that of VPN software it recognises.
+    /// A name proves that only with a device an administrator installed: any
+    /// user can dial a connection under any name.
+    fn recognises(&self, row: &MIB_IF_ROW2, name: &str, description: &str) -> bool {
+        let id = row.InterfaceGuid;
+        let guid = uuid::Uuid::from_fields(id.data1, id.data2, id.data3, &id.data4);
+        let guid = format!("{{{guid}}}");
+        if row.Type == PPP {
+            return self.dialled_by_controller(&guid);
+        }
+        // SAFETY: reading the integer view of a plain-data union.
+        let luid = unsafe { row.InterfaceLuid.Value };
+        is_vpn(name, description) && {
+            let devices = self
+                .devices
+                .get_or_init(|| network_devices::read().unwrap_or_default());
+            Origin::of(row.Type, &guid, luid, devices, &[]).installed()
+        }
+    }
+
+    /// Whether the connection was dialled from the controller's phonebook
+    /// (crates/service/src/windows/ras.rs), which users cannot open. A
+    /// phonebook of theirs can name the same GUID, so every connection with it
+    /// has to be the controller's.
+    fn dialled_by_controller(&self, guid: &str) -> bool {
+        let Some(data) = std::env::var_os("ProgramData") else {
+            return false;
+        };
+        let phonebook = PathBuf::from(data).join(r"MasterVPN\ras\session.pbk");
+        let phonebook = phonebook.to_string_lossy().to_lowercase();
+        let connections = self
+            .connections
+            .get_or_init(|| ras_connections::read().unwrap_or_default());
+        let mut own = connections
+            .iter()
+            .filter(|listed| listed.connection.on(guid))
+            .peekable();
+        own.peek().is_some() && own.all(|listed| listed.phonebook.to_lowercase() == phonebook)
+    }
+}
+
 /// The adapter of a route; `None` when it is down or a recognised VPN's.
-fn adapter(route: &MIB_IPFORWARD_ROW2) -> Option<(String, Adapter)> {
+fn adapter(route: &MIB_IPFORWARD_ROW2, system: &System) -> Option<(String, Adapter)> {
     let mut row = MIB_IF_ROW2 {
         InterfaceLuid: route.InterfaceLuid,
         ..Default::default()
@@ -110,7 +168,7 @@ fn adapter(route: &MIB_IPFORWARD_ROW2) -> Option<(String, Adapter)> {
         String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
     };
     let (name, description) = (text(&row.Alias), text(&row.Description));
-    if read && (row.OperStatus != IfOperStatusUp || is_vpn(&name, &description)) {
+    if read && (row.OperStatus != IfOperStatusUp || system.recognises(&row, &name, &description)) {
         return None;
     }
     let hardware = row.InterfaceAndOperStatusFlags._bitfield & HARDWARE != 0;
@@ -192,8 +250,40 @@ impl Drop for Wlan {
     }
 }
 
-/// How the current Wi-Fi connection is secured. Windows 11 refuses to tell
-/// without the location permission; the network then cannot be trusted.
+/// The saved profile of a Wi-Fi network, without its secrets. `name` ends with
+/// a NUL.
+fn profile(wlan: &Wlan, interface: &windows_sys::core::GUID, name: &[u16]) -> Option<String> {
+    let mut xml = ptr::null_mut();
+    // SAFETY: an open handle and a terminated name; `xml` receives an
+    // allocation freed below. Flags and access are optional.
+    let read = unsafe {
+        WlanGetProfile(
+            wlan.0,
+            interface,
+            name.as_ptr(),
+            ptr::null(),
+            &mut xml,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if read != ERROR_SUCCESS || xml.is_null() {
+        return None;
+    }
+    // SAFETY: the profile is NUL-terminated.
+    let text = unsafe {
+        let length = (0..).take_while(|at| *xml.add(*at) != 0).count();
+        String::from_utf16(std::slice::from_raw_parts(xml, length)).ok()
+    };
+    // SAFETY: allocated by WlanGetProfile; the text was copied out.
+    unsafe { WlanFreeMemory(xml.cast()) };
+    text
+}
+
+/// How the current Wi-Fi connection is secured. An enterprise network counts
+/// only when its profile checks who this computer signs in to. Windows 11
+/// refuses to tell without the location permission; the network then cannot be
+/// trusted.
 fn wifi_security(interface: &windows_sys::core::GUID) -> Medium {
     let (mut version, mut handle) = (0, ptr::null_mut());
     // SAFETY: client version 2; both outputs are writable.
@@ -217,24 +307,26 @@ fn wifi_security(interface: &windows_sys::core::GUID) -> Medium {
     if read != ERROR_SUCCESS || data.is_null() {
         return Medium::UnreadableWifi;
     }
-    let security = (size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()).then(|| {
+    let connection = (size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()).then(|| {
         // SAFETY: the allocation holds the structure this query returns.
-        unsafe { (*data.cast::<WLAN_CONNECTION_ATTRIBUTES>()).wlanSecurityAttributes }
+        unsafe { *data.cast::<WLAN_CONNECTION_ATTRIBUTES>() }
     });
     // SAFETY: allocated by WlanQueryInterface; nothing refers to it any more.
     unsafe { WlanFreeMemory(data) };
-    let Some(security) = security else {
+    let Some(connection) = connection else {
         return Medium::UnreadableWifi;
     };
-    let secret = matches!(
+    let security = connection.wlanSecurityAttributes;
+    let enterprise = matches!(
         security.dot11AuthAlgorithm,
         DOT11_AUTH_ALGO_WPA
-            | DOT11_AUTH_ALGO_WPA_PSK
             | DOT11_AUTH_ALGO_RSNA
-            | DOT11_AUTH_ALGO_RSNA_PSK
             | DOT11_AUTH_ALGO_WPA3_ENT_192
-            | DOT11_AUTH_ALGO_WPA3_SAE
             | DOT11_AUTH_ALGO_WPA3_ENT
+    );
+    let password = matches!(
+        security.dot11AuthAlgorithm,
+        DOT11_AUTH_ALGO_WPA_PSK | DOT11_AUTH_ALGO_RSNA_PSK | DOT11_AUTH_ALGO_WPA3_SAE
     );
     let weak = matches!(
         security.dot11CipherAlgorithm,
@@ -243,10 +335,20 @@ fn wifi_security(interface: &windows_sys::core::GUID) -> Medium {
             | DOT11_CIPHER_ALGO_WEP40
             | DOT11_CIPHER_ALGO_WEP104
     );
-    if security.bSecurityEnabled != 0 && secret && !weak {
-        Medium::SecuredWifi
-    } else {
-        Medium::UnsecuredWifi
+    if security.bSecurityEnabled == 0 || weak || !(enterprise || password) {
+        return Medium::UnsecuredWifi;
+    }
+    if password {
+        return Medium::SecuredWifi;
+    }
+    let name = connection.strProfileName;
+    if !name.contains(&0) {
+        return Medium::UnreadableWifi;
+    }
+    match profile(&wlan, interface, &name) {
+        Some(profile) if wlan_profile::checks_server(&profile) => Medium::SecuredWifi,
+        Some(_) => Medium::UnsecuredWifi,
+        None => Medium::UnreadableWifi,
     }
 }
 

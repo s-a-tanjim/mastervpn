@@ -5,6 +5,8 @@ import type {
   AutoConnectSettings,
   AutoConnectTraffic,
   ConnectionHistory,
+  ConnectionSnapshot,
+  ConnectionTransition,
   FailureCode,
   DnsChoice,
   NetworkState,
@@ -28,21 +30,82 @@ export const STABLE_MILLIS = 300_000;
 /** Not being able to act for this long is told; a wake-up comes every 30 s. */
 export const STUCK_MILLIS = 25_000;
 
+/**
+ * Attempts on one network, and the wait before the next, start over on
+ * another network at most this often: whoever can disturb the network decides
+ * how often it changes.
+ */
+export const ROUND_MILLIS = 900_000;
+/** Attempts for one profile within an hour, whatever the network does. */
+export const HOURLY_ATTEMPTS = 12;
+const HOUR_MILLIS = 3_600_000;
+
+/**
+ * What a failure means for the next attempt. "stop": the sign-in or the
+ * server's identity was refused, or the user has to take part. The same
+ * sign-in would fail again and can lock the account.
+ */
+const FAILURES: Record<FailureCode, "stop" | "retry"> = {
+  authenticationRejected: "stop",
+  authenticationExpired: "stop",
+  signInDisabled: "stop",
+  signInUnsupported: "stop",
+  signInPageRefused: "stop",
+  signInTimedOut: "stop",
+  signInRejected: "stop",
+  certificateRejected: "stop",
+  proxyAuthenticationRejected: "stop",
+  transport: "retry",
+  endpointResolutionFailed: "retry",
+  peerUnreachable: "retry",
+  proxyUnreachable: "retry",
+  proxyRefused: "retry",
+  serverSettingsChanged: "retry",
+  unsupportedConfiguration: "retry",
+  engineFailed: "retry",
+  policyVerificationFailed: "retry",
+  dnsMissing: "retry",
+  tailscaleExitNode: "retry",
+  tailscaleDns: "retry",
+  otherDns: "retry",
+  otherVpnInternet: "retry",
+  otherVpnChanged: "retry",
+  otherVpnTooWide: "retry",
+  protectionLost: "retry",
+  cleanupIncomplete: "retry",
+  controllerStopped: "retry",
+};
+
+/** A refused sign-in: nothing connects this revision of a profile by itself. */
+export type Rejection = { revision: number; failure: FailureCode };
+
+/** Kept across restarts of the app, by profile. Holds no secret. */
+export type SignIns = {
+  rejected: Record<string, Rejection>;
+  /** When auto-connect asked for a session within the last hour. */
+  attempts: Record<string, number[]>;
+};
+
 /** What earlier wake-ups left. Kept until the app quits. */
 export type Memory = {
+  signIns: SignIns;
   /** The user ended a session: wait for the next login or another network. */
   stopped: boolean;
   /** The session last seen, and whether auto-connect started it. */
   session: { id: string; auto: boolean } | null;
   /** The automatic session an earlier run of the app left. */
   adopted: string | null;
-  /** A new session is being started automatically. */
-  starting: boolean;
+  /** The session the user started in this app. */
+  byHand: string | null;
   /** The session auto-connect is ending; its end is not the user's. */
   ending: string | null;
   reachable: boolean;
   failures: number;
   retryAt: number;
+  /** When the first of the failures was. */
+  roundStart: number;
+  /** The network changed since; the attempts start over once they may. */
+  renewalDue: boolean;
   failedSession: string | null;
   generation: number | null;
   online: boolean | null;
@@ -54,15 +117,21 @@ export type Memory = {
   notifiedStuck: boolean;
 };
 
-export const freshMemory = (adopted: string | null = null): Memory => ({
+export const freshMemory = (
+  adopted: string | null = null,
+  signIns: SignIns = { rejected: {}, attempts: {} },
+): Memory => ({
+  signIns,
   stopped: false,
   session: null,
   adopted,
-  starting: false,
+  byHand: null,
   ending: null,
   reachable: false,
   failures: 0,
   retryAt: 0,
+  roundStart: 0,
+  renewalDue: false,
   failedSession: null,
   generation: null,
   online: null,
@@ -71,6 +140,132 @@ export const freshMemory = (adopted: string | null = null): Memory => ({
   stuckSince: null,
   notifiedStuck: false,
 });
+
+/** The stored sign-ins; anything damaged in them is left out. */
+export function parseSignIns(text: string | null): SignIns {
+  const signIns: SignIns = { rejected: {}, attempts: {} };
+  let stored: unknown;
+  try {
+    stored = JSON.parse(text ?? "null");
+  } catch {
+    return signIns;
+  }
+  const entries = (key: keyof SignIns): Array<[string, unknown]> => {
+    const value = (stored as Partial<Record<string, unknown>> | null)?.[key];
+    return value && typeof value === "object" ? Object.entries(value) : [];
+  };
+  for (const [id, value] of entries("rejected")) {
+    const { revision, failure } = (value ?? {}) as Partial<Rejection>;
+    if (
+      typeof revision === "number" &&
+      typeof failure === "string" &&
+      Object.hasOwn(FAILURES, failure)
+    )
+      signIns.rejected[id] = { revision, failure };
+  }
+  for (const [id, value] of entries("attempts"))
+    if (Array.isArray(value))
+      signIns.attempts[id] = value.filter((at) => typeof at === "number");
+  return signIns;
+}
+
+/**
+ * Drops what no longer counts: sign-ins of profiles that are gone or were
+ * edited since, and attempts older than an hour. One from the future, before
+ * the clock was set back, counts from now on.
+ */
+export function currentSignIns(
+  { rejected, attempts }: SignIns,
+  profiles: Array<Pick<ProfileRecord, "id" | "revision">>,
+  now: number,
+): SignIns {
+  const revisions = new Map(profiles.map(({ id, revision }) => [id, revision]));
+  return {
+    rejected: Object.fromEntries(
+      Object.entries(rejected).filter(
+        ([id, { revision }]) => revisions.get(id) === revision,
+      ),
+    ),
+    attempts: Object.fromEntries(
+      Object.entries(attempts)
+        .filter(([id]) => revisions.has(id))
+        .map(([id, times]) => [
+          id,
+          times
+            .map((at) => Math.min(at, now))
+            .filter((at) => now - at < HOUR_MILLIS),
+        ]),
+    ),
+  };
+}
+
+/** Auto-connect is about to ask for a session. */
+export function attemptStarted(
+  memory: Memory,
+  profileId: string,
+  now: number,
+): Memory {
+  const { rejected, attempts } = memory.signIns;
+  const times = [...(attempts[profileId] ?? []), now];
+  return {
+    ...memory,
+    signIns: { rejected, attempts: { ...attempts, [profileId]: times } },
+  };
+}
+
+function withRejection(
+  memory: Memory,
+  profileId: string,
+  rejection: Rejection | null,
+): Memory {
+  const { [profileId]: _, ...rejected } = memory.signIns.rejected;
+  if (rejection) rejected[profileId] = rejection;
+  return { ...memory, signIns: { ...memory.signIns, rejected } };
+}
+
+/**
+ * The session a Connect made, by the controller's answer to it. An answer can
+ * also show a session that was there already, which has gone further.
+ */
+export function madeSession(reply: RuntimeStatus | null): string | null {
+  const connection = reply?.connection;
+  return connection?.phase === "preparing" &&
+    connection.retryCount === 0 &&
+    latestSession(connection.history).length <= 1
+    ? (connection.session?.id ?? null)
+    : null;
+}
+
+/** Auto-connect's own Connect made this session. */
+export function claimSession(memory: Memory, id: string): Memory {
+  return memory.session?.id === id
+    ? { ...memory, session: { id, auto: true } }
+    : memory;
+}
+
+/** The user connected `profileId` in this app and got the session `id`. */
+export function connectedByHand(
+  memory: Memory,
+  profileId: string,
+  id: string,
+  loginSaved: boolean,
+): Memory {
+  const next = { ...memory, byHand: id };
+  return loginSaved ? withRejection(next, profileId, null) : next;
+}
+
+/** Nothing connects by itself until the network changes or time passes. */
+const spent = (memory: Memory, profileId: string, now: number): boolean =>
+  memory.failures > RETRY_DELAYS.length ||
+  (memory.signIns.attempts[profileId] ?? []).filter(
+    (at) => now - at < HOUR_MILLIS,
+  ).length >= HOURLY_ATTEMPTS;
+
+/** The events of the latest session, without its start if that was dropped. */
+function latestSession({ events }: ConnectionHistory): ConnectionTransition[] {
+  const phases = events.map(({ phase }) => phase);
+  return events.slice(phases.lastIndexOf("disconnected") + 1);
+}
 
 /**
  * Whether the latest session was ever connected, and for how long in all.
@@ -84,9 +279,7 @@ export function connectedTime(history: ConnectionHistory): {
   connected: boolean;
   millis: number;
 } {
-  const { events } = history;
-  const before = events.map(({ phase }) => phase).lastIndexOf("disconnected");
-  const own = events.slice(before + 1);
+  const own = latestSession(history);
   let millis = 0;
   own.forEach(({ phase, elapsedMillis }, index) => {
     const next = own[index + 1];
@@ -96,7 +289,7 @@ export function connectedTime(history: ConnectionHistory): {
   return {
     connected:
       own.some(({ phase }) => phase === "connected") ||
-      (before < 0 && history.truncated),
+      (own.length === history.events.length && history.truncated),
     millis,
   };
 }
@@ -105,7 +298,18 @@ export function connectedTime(history: ConnectionHistory): {
 export function attemptFailed(memory: Memory, now: number): Memory {
   const failures = memory.failures + 1;
   const delay = RETRY_DELAYS[Math.min(failures, RETRY_DELAYS.length) - 1];
-  return { ...memory, failures, retryAt: now + delay };
+  const round = memory.failures ? {} : { roundStart: now, renewalDue: false };
+  return { ...memory, ...round, failures, retryAt: now + delay };
+}
+
+/** The refusal a failed session met, also when a later failure hides it. */
+function refusal(connection: ConnectionSnapshot): FailureCode | null {
+  return (
+    [
+      connection.failure,
+      ...latestSession(connection.history).map(({ failure }) => failure),
+    ].find((failure) => failure && FAILURES[failure] === "stop") ?? null
+  );
 }
 
 export function observeStatus(
@@ -127,8 +331,19 @@ export function observeStatus(
   if (current && !next.session)
     next.session = {
       id: current,
-      auto: next.starting || next.adopted === current,
+      auto: next.adopted === current,
     };
+  const { session } = connection;
+  // Another user's session proves nothing about the login saved here.
+  if (session && (next.session?.auto || next.byHand === session.id)) {
+    const { profileId, profileRevision: revision } = session;
+    const failure = connection.phase === "failed" ? refusal(connection) : null;
+    const known = next.signIns.rejected[profileId];
+    if (failure && (known?.failure !== failure || known.revision !== revision))
+      next = withRejection(next, profileId, { revision, failure });
+    else if (connection.phase === "connected" && known)
+      next = withRejection(next, profileId, null);
+  }
   if (
     next.session?.auto &&
     connection.phase === "failed" &&
@@ -144,12 +359,16 @@ export function observeStatus(
 export function observeNetwork(
   memory: Memory,
   network: NetworkState | null,
+  now: number,
 ): Memory {
   if (!network) return memory;
   if (network.name === null) return { ...memory, online: false };
   const moved =
     memory.generation !== null && memory.generation !== network.generation;
-  const again = moved || memory.online === false;
+  const renewalDue =
+    memory.failures > 0 &&
+    (memory.renewalDue || moved || memory.online === false);
+  const again = renewalDue && now - memory.roundStart >= ROUND_MILLIS;
   return {
     ...memory,
     generation: network.generation,
@@ -157,6 +376,7 @@ export function observeNetwork(
     stopped: memory.stopped && !moved,
     failures: again ? 0 : memory.failures,
     retryAt: again ? 0 : memory.retryAt,
+    renewalDue: renewalDue && !again,
     stuckSince: moved ? null : memory.stuckSince,
     notifiedStuck: moved ? false : memory.notifiedStuck,
   };
@@ -188,6 +408,8 @@ export type Decision = {
     /** Traffic of a session that worked stays blocked until the user acts. */
     | "guarded"
     | "gaveUp"
+    /** The sign-in was refused: only the user goes on. */
+    | "rejected"
     | "waiting"
     | "retry"
     | "problem"
@@ -229,7 +451,8 @@ function rule(facts: Facts): Decision {
   const trusted = staysOff(settings, network, status);
   const limit = (): Decision | null => {
     if (memory.stopped) return nothing("stopped");
-    if (memory.failures > RETRY_DELAYS.length) return nothing("gaveUp");
+    if (memory.signIns.rejected[settings.profileId]) return nothing("rejected");
+    if (spent(memory, settings.profileId, now)) return nothing("gaveUp");
     return now < memory.retryAt ? nothing("waiting") : null;
   };
 
@@ -271,22 +494,24 @@ export function failureNotice(
   { reason }: Decision,
   status: RuntimeStatus | null,
 ): { memory: Memory; notice: AutoConnectNotice | null } {
+  // These come only after a give-up is over.
+  const over = ["ready", "retry", "waiting", "active"].includes(reason);
   const next: Memory = {
     ...memory,
-    notifiedGiveUp:
-      memory.notifiedGiveUp && memory.failures > RETRY_DELAYS.length,
+    notifiedGiveUp: memory.notifiedGiveUp && !over,
   };
+  const gaveUp = reason === "gaveUp" || reason === "rejected";
   const connection = status?.connection;
   const session = connection?.session?.id ?? null;
   const due =
     session !== null && next.notifiedSession === session
       ? false
-      : reason === "gaveUp"
+      : gaveUp
         ? !next.notifiedGiveUp
         : reason === "guarded" && session !== null;
   if (!due) return { memory: next, notice: null };
   next.notifiedSession = session;
-  next.notifiedGiveUp ||= reason === "gaveUp";
+  next.notifiedGiveUp ||= gaveUp;
   return {
     memory: next,
     notice:
@@ -304,13 +529,14 @@ export function failureNotice(
  * not count.
  */
 export function isStuck(
-  { settings, network, status, memory }: Facts,
+  { settings, network, status, memory, now }: Facts,
   { reason }: Decision,
 ): boolean {
   if (
     !settings ||
     memory.stopped ||
-    memory.failures > RETRY_DELAYS.length ||
+    memory.signIns.rejected[settings.profileId] ||
+    spent(memory, settings.profileId, now) ||
     memory.online === false ||
     memory.session?.auto === false ||
     staysOff(settings, network, status)
@@ -372,6 +598,23 @@ export function candidateTag(
     !status.supportedProtocols.includes(protocol)
     ? unavailableTag(unavailableReason(status, protocol))
     : null;
+}
+
+/** Why auto-connect stopped until the user connects, as a tag. */
+export function rejectionTag(failure: FailureCode): string {
+  switch (failure) {
+    case "certificateRejected":
+      return "Certificate rejected";
+    case "authenticationExpired":
+    case "signInTimedOut":
+      return "Sign-in timed out";
+    case "signInDisabled":
+    case "signInUnsupported":
+    case "signInPageRefused":
+      return "Sign-in needed";
+    default:
+      return "Sign-in rejected";
+  }
 }
 
 /** Why the current network cannot be trusted, as a tag. */
