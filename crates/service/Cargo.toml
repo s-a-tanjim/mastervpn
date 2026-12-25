@@ -106,3 +106,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+# The server of the Android smoke test. On a computer gotatun comes with `mobile`.
+[[example]]
+name = "smoke_peer"
+required-features = ["mobile"]

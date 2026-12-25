@@ -68,7 +68,7 @@ fn question(name: &str, qtype: u16) -> Vec<u8> {
     address_query(0x4d56, name, qtype).unwrap().1
 }
 
-fn lookup(app: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
+pub(in crate::mobile) fn lookup(app: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
     udp(app, at(RESOLVER), &question(name, qtype)).unwrap()
 }
 
@@ -92,7 +92,7 @@ pub(in crate::mobile) fn vpn_answer(
 }
 
 /// The code and addresses of the resolver's next answer.
-async fn answered(
+pub(in crate::mobile) async fn answered(
     apps: &UnixDatagram,
     app: SocketAddr,
     name: &str,
