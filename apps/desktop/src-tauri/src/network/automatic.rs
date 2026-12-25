@@ -2,7 +2,7 @@
 //! profile, with the request the window prepared for it. Only the window knows
 //! the routing map, so nothing here makes up a request, and one that no longer
 //! fits its profile is not sent.
-use super::{ControllerClient, connect_with_input, remote_access};
+use super::{ControllerClient, connect_with_input, openvpn, remote_access};
 use crate::{SharedState, access, auto_connect, store::CredentialStore, store::ProfileStore};
 #[cfg(any(target_os = "android", test))]
 use mastervpn_core::{
@@ -14,9 +14,10 @@ use mastervpn_core::{
     connection::model::FailureCode,
     import::ImportedProfile,
     model::{
-        AutoConnectBlock, AutoConnectInput, AutoConnectSettings, ProfileRecord, Protocol,
-        RemoteAccessConnectInput, RuntimeStatus, WireGuardConnectInput,
+        AutoConnectBlock, AutoConnectInput, AutoConnectSettings, OpenVpnConnectInput,
+        ProfileRecord, Protocol, RemoteAccessConnectInput, RuntimeStatus, WireGuardConnectInput,
     },
+    openvpn::proxy::HttpProxy,
 };
 use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
 #[cfg(any(target_os = "android", test))]
@@ -43,6 +44,7 @@ pub(crate) enum NotConnected {
 /// A request for one profile, as its window sends it.
 enum Input {
     WireGuard(WireGuardConnectInput),
+    OpenVpn(OpenVpnConnectInput),
     RemoteAccess(RemoteAccessConnectInput),
 }
 
@@ -52,6 +54,18 @@ impl Input {
     fn parse(protocol: &Protocol, json: &str) -> Option<Self> {
         match protocol {
             Protocol::WireGuard => serde_json::from_str(json).ok().map(Self::WireGuard),
+            Protocol::OpenVPN => {
+                let input: OpenVpnConnectInput = serde_json::from_str(json).ok()?;
+                let sign_ins = [
+                    &input.username,
+                    &input.password,
+                    &input.response,
+                    &input.proxy_username,
+                    &input.proxy_password,
+                ];
+                let empty = sign_ins.iter().all(|entered| entered.is_empty());
+                empty.then_some(Self::OpenVpn(input))
+            }
             protocol if protocol.is_remote_access() => {
                 let input: RemoteAccessConnectInput = serde_json::from_str(json).ok()?;
                 let empty =
@@ -65,15 +79,20 @@ impl Input {
     fn revision(&self) -> u32 {
         match self {
             Self::WireGuard(input) => input.expected_revision,
+            Self::OpenVpn(input) => input.expected_revision,
             Self::RemoteAccess(input) => input.expected_revision,
         }
     }
 
     /// The standing approval and the profile decide, whatever the window put
-    /// there. `keeps_login`: the one in the vault signs in, and stays there.
+    /// there. `keeps_login`: what is in the vault signs in, and stays there.
     fn settle(&mut self, lookup_approved: bool, keeps_login: bool) {
         match self {
             Self::WireGuard(input) => input.allow_bootstrap_dns = lookup_approved,
+            Self::OpenVpn(input) => {
+                input.allow_bootstrap_dns = lookup_approved;
+                input.remember_credentials = keeps_login;
+            }
             Self::RemoteAccess(input) => {
                 input.allow_bootstrap_dns = lookup_approved;
                 input.remember_credentials = keeps_login;
@@ -140,10 +159,17 @@ pub(crate) fn prepare<V: CredentialStore>(
         .filter(|input| input.revision() == record.revision)
         .ok_or_else(|| user("The routing for this profile has to be chosen again."))?;
     let profile = profiles.load(&profile_id).map_err(NotConnected::Failed)?;
-    let keeps_login = matches!(
-        profile.profile,
-        ImportedProfile::RemoteAccess(profile) if profile.requires_password()
-    );
+    let keeps_login = match profile.profile {
+        ImportedProfile::WireGuard(_) => false,
+        ImportedProfile::OpenVpn(profile) => {
+            if profile.has_static_challenge() {
+                return Err(user("The profile asks for a code each time."));
+            }
+            let proxy = profile.proxy();
+            profile.requires_password() || proxy.is_some_and(HttpProxy::requires_password)
+        }
+        ImportedProfile::RemoteAccess(profile) => profile.requires_password(),
+    };
     input.settle(lookup_approved, keeps_login);
     Ok(Prepared { record, input })
 }
@@ -156,6 +182,7 @@ async fn send(
 ) -> Result<RuntimeStatus, String> {
     match input {
         Input::WireGuard(input) => connect_with_input(state, record.id, Some(input), client).await,
+        Input::OpenVpn(input) => openvpn::connect_using(state, record.id, input, client).await,
         Input::RemoteAccess(input) => {
             remote_access::connect_using(state, record.id, input, client).await
         }

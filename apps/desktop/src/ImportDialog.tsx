@@ -69,6 +69,9 @@ export function ImportDialog({
   dtls: boolean;
 }) {
   const phone = usePhone();
+  const phoneFiles = openVpnAvailable
+    ? "WireGuard .conf or OpenVPN .ovpn"
+    : "WireGuard .conf";
   const servers = offeredProtocols(phone, supported);
   const input = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
@@ -126,7 +129,7 @@ export function ImportDialog({
       setError(
         profiles.length === 0
           ? phone
-            ? "Include one WireGuard .conf file."
+            ? `Include one ${phoneFiles} file.`
             : "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
           : "Select one VPN configuration at a time, together with its certificate and key files.",
       );
@@ -632,7 +635,7 @@ export function ImportDialog({
             </h3>
             <p className="max-w-sm text-sm text-muted-foreground">
               {phone
-                ? "WireGuard .conf"
+                ? phoneFiles
                 : "WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the certificate and key files too if your profile came with them."}
             </p>
             <div className="flex flex-wrap justify-center gap-2">
