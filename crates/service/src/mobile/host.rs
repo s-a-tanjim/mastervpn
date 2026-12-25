@@ -37,6 +37,18 @@ pub trait TunnelHost: Send + Sync + 'static {
     /// them alone ([`TunnelSettings::apps`]). iOS can only on managed devices.
     fn sets_apps_apart(&self) -> bool;
 
+    /// This app, as the system names it among those that can be set apart. It is
+    /// no choice for a user: its own traffic is the session's.
+    fn own_package(&self) -> Option<String> {
+        None
+    }
+
+    /// How many of the chosen apps the VPN in force was made without, because
+    /// the system does not find them.
+    fn apps_left_out(&self) -> usize {
+        0
+    }
+
     /// Whether the TUN gets IPv6 for these settings, which takes an MTU of
     /// [`IPV6_MINIMUM_MTU`]. Android refuses a family it carries nothing of by
     /// itself; iOS needs an address of it also to block it.

@@ -202,8 +202,9 @@ impl Phone {
 
     /// The apps a request sets apart. Android either gives the whole VPN to the
     /// chosen apps or to all others, so destinations for everything else cannot
-    /// come with apps that alone use it.
-    fn apps(
+    /// come with apps that alone use it. This app is no choice: apps that alone
+    /// use the VPN could be none at all then.
+    async fn apps(
         &self,
         mode: Option<AppMode>,
         packages: Vec<String>,
@@ -219,6 +220,12 @@ impl Phone {
         if !self.host.sets_apps_apart() || (mode == AppMode::TunnelOnly && has_destinations) {
             return Err(ErrorCode::AppRulesUnavailable);
         }
+        let own = ask(&self.host, |host| host.own_package())
+            .await
+            .map_err(|_| ErrorCode::NetworkingUnavailable)?;
+        if own.is_some_and(|own| packages.contains(&own)) {
+            return Err(ErrorCode::AppRulesUnavailable);
+        }
         PackageRules::new(mode, packages)
             .map(Some)
             .ok_or(ErrorCode::AppRulesUnavailable)
@@ -232,7 +239,9 @@ impl Phone {
         mut input: RemoteAccessInput,
     ) -> Result<remote_access::Request, ErrorCode> {
         let chosen = input.destinations != ["0.0.0.0/0"];
-        let packages = self.apps(input.app_rules, std::mem::take(&mut input.apps), chosen)?;
+        let packages = self
+            .apps(input.app_rules, std::mem::take(&mut input.apps), chosen)
+            .await?;
         let local = if input.allow_lan {
             self.local_networks().await?
         } else {
@@ -288,7 +297,9 @@ impl Phone {
     async fn openvpn_session(&self, mut input: OpenVpnInput) -> Result<OpenVpnSession, ErrorCode> {
         let everything = |network: &String| network == "0.0.0.0/0" || network == "::/0";
         let chosen = !input.destinations.iter().all(everything);
-        let packages = self.apps(input.app_rules, std::mem::take(&mut input.apps), chosen)?;
+        let packages = self
+            .apps(input.app_rules, std::mem::take(&mut input.apps), chosen)
+            .await?;
         let local = if input.allow_lan {
             self.local_networks().await?
         } else {
@@ -554,7 +565,7 @@ impl Controller {
                 self.throttle()?;
                 let profile = ProfileRef::new(&profile_id, profile_revision)
                     .map_err(|_| ErrorCode::InvalidProfile)?;
-                let apps = phone.apps(app_rules, apps, destinations.is_some())?;
+                let apps = phone.apps(app_rules, apps, destinations.is_some()).await?;
                 let local = if allow_lan {
                     phone.local_networks().await?
                 } else {

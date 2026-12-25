@@ -32,19 +32,24 @@ internal class AppsMissing : Exception("None of the chosen apps is installed")
 
 /**
  * Hands each package to the builder's list for its mode; [allow] and [disallow]
- * return `false` for one that is not installed. A missing one is left out. With
- * no app on the list of those allowed, Android would give the VPN to every app,
- * so that fails.
+ * return `false` for one that is not installed, or that Android does not show
+ * to this app. Such a one is left out, and so is [own], this app. With no app on
+ * the list of those allowed, Android would give the VPN to every app, so that
+ * fails. Returns how many were left out.
  */
 internal fun setApart(
     apps: AppRules,
+    own: String,
     allow: (String) -> Boolean,
     disallow: (String) -> Boolean,
-) {
-    when (apps.mode) {
-        AppMode.DIRECT -> apps.packages.forEach { disallow(it) }
-        AppMode.TUNNEL_ONLY -> if (apps.packages.count(allow) == 0) throw AppsMissing()
-    }
+): Int {
+    val others = apps.packages.filter { it != own }
+    val set =
+        when (apps.mode) {
+            AppMode.DIRECT -> others.count(disallow)
+            AppMode.TUNNEL_ONLY -> others.count(allow).also { if (it == 0) throw AppsMissing() }
+        }
+    return apps.packages.size - set
 }
 
 /** The apps in the launcher but this one, as `LauncherApp`s of Rust. */

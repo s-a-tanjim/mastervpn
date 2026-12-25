@@ -154,13 +154,15 @@ class MasterVpnService : VpnService() {
                 },
             )
         }
-        plan.apps?.let { apps ->
-            setApart(
-                apps,
-                allow = { isInstalled { builder.addAllowedApplication(it) } },
-                disallow = { isInstalled { builder.addDisallowedApplication(it) } },
-            )
-        }
+        leftOut =
+            plan.apps?.let { apps ->
+                setApart(
+                    apps,
+                    packageName,
+                    allow = { isInstalled { builder.addAllowedApplication(it) } },
+                    disallow = { isInstalled { builder.addDisallowedApplication(it) } },
+                )
+            } ?: 0
         return builder.establish()?.detachFd()
     }
 
@@ -233,6 +235,7 @@ class MasterVpnService : VpnService() {
         private var wanted = false
         private var running: MasterVpnService? = null
         private var applied: String? = null
+        private var leftOut = 0
         private val systemStart = SystemStart()
 
         private fun forget() {
@@ -289,6 +292,8 @@ class MasterVpnService : VpnService() {
             lock.withLock { running }?.protect(socket) ?: false
 
         fun applied(): String? = lock.withLock { applied }
+
+        fun appsLeftOut(): Int = lock.withLock { leftOut }
 
         /**
          * The TUN is closed. Waits until Android has taken the VPN down. The

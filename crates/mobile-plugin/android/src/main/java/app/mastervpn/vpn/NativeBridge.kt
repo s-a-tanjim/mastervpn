@@ -155,6 +155,13 @@ object NativeBridge {
     fun open(context: ByteArray, sealed: ByteArray): ByteArray = Vault.open(context, sealed)
 
     @JvmStatic
+    fun ownPackage(): String = ProcessStart.context.packageName
+
+    /** How many of the chosen apps the VPN in force was made without. */
+    @JvmStatic
+    fun appsLeftOut(): Int = MasterVpnService.appsLeftOut()
+
+    @JvmStatic
     fun launcherApps(): String = appsInLauncher(ProcessStart.context)
 
     @JvmStatic
