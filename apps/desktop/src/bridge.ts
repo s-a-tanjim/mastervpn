@@ -83,6 +83,9 @@ export const backend = {
   /** The system's page of VPNs, the only place to change it. */
   openVpnSettings: (): Promise<void> =>
     isDesktop() ? invoke("open_vpn_settings") : desktopOnly(),
+  /** Deletes what a phone's system kept of the images that the user chose. */
+  discardPhotos: (): Promise<void> =>
+    isDesktop() ? invoke("discard_photos") : Promise.resolve(),
   autoConnectSettings: (): Promise<AutoConnectSettings | null> =>
     isDesktop() ? invoke("auto_connect_settings") : Promise.resolve(null),
   autoConnectCandidates: (): Promise<AutoConnectCandidate[]> =>

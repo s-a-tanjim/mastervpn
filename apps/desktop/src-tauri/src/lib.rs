@@ -20,6 +20,7 @@ mod network;
 mod network_identity;
 #[cfg(mobile)]
 mod phone;
+mod photos;
 #[cfg_attr(mobile, path = "phone/quit.rs")]
 mod quit;
 #[cfg(any(target_os = "macos", test))]
@@ -661,6 +662,7 @@ pub fn run() {
             background::set_open_at_login,
             always_on::always_on_vpn,
             always_on::open_vpn_settings,
+            photos::discard_photos,
             auto_connect::auto_connect_candidates,
             auto_connect::auto_connect_settings,
             auto_connect::set_auto_connect,

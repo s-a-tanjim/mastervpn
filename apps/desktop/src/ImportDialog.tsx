@@ -4,6 +4,7 @@ import {
   FileUp,
   FileCheck2,
   KeyRound,
+  QrCode,
   ArrowLeft,
   ShieldAlert,
 } from "lucide-react";
@@ -43,6 +44,7 @@ import {
   PROFILE_EXTENSIONS,
   type MaterialFiles,
 } from "./profile";
+import { readQrImage } from "./qr-image";
 import { MaterialPicker } from "./MaterialPicker";
 import { RemoteAccessForm } from "./RemoteAccessForm";
 
@@ -64,6 +66,7 @@ export function ImportDialog({
 }) {
   const phone = usePhone();
   const input = useRef<HTMLInputElement>(null);
+  const camera = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
   const mounted = useRef(true);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -96,9 +99,20 @@ export function ImportDialog({
     };
   }, []);
 
+  // Also a photo that was taken and not used, and on iOS chosen files.
+  useEffect(
+    () =>
+      phone ? () => void backend.discardPhotos().catch(() => {}) : undefined,
+    [phone],
+  );
+
   async function readFiles(files: File[]) {
     if (files.length === 0 || busy) return;
     setError("");
+    if (phone && files.length === 1 && files[0].type.startsWith("image/")) {
+      await scan(files[0]);
+      return;
+    }
     let selection = files;
     if (phone) selection = await Promise.all(files.map(withProfileExtension));
     const profiles = selection.filter((f) => isProfileFile(f.name));
@@ -131,11 +145,29 @@ export function ImportDialog({
       if (mounted.current) setPasted("");
       return;
     }
-    await readPasted(text);
+    await readText(text, "Pasted profile");
   }
 
-  async function readPasted(text: string) {
-    const file = await withProfileExtension(new File([text], "Pasted profile"));
+  /** The image can hold a private key, so no copy of it stays. */
+  async function scan(image: File) {
+    setBusy(true);
+    setError("");
+    const text = await readQrImage(image);
+    const deleted = await backend.discardPhotos().then(
+      () => true,
+      () => false,
+    );
+    for (const { current } of [input, camera]) if (current) current.value = "";
+    if (!mounted.current) return;
+    setBusy(false);
+    if (text === null) setError("No readable QR code in this image.");
+    else await readText(text, "Scanned profile");
+    if (!deleted && mounted.current)
+      setError("The photo of the QR code could not be deleted.");
+  }
+
+  async function readText(text: string, name: string) {
+    const file = await withProfileExtension(new File([text], name));
     const invalid = validateFile(file);
     if (invalid) setError(invalid);
     else await start(file, [], false);
@@ -548,6 +580,21 @@ export function ImportDialog({
             onChange={(e) => void readFiles([...(e.target.files ?? [])])}
             disabled={busy || !isDesktop()}
           />
+          {phone && (
+            <input
+              ref={camera}
+              className="sr-only"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              aria-label="Photo of a QR code"
+              onChange={(e) => {
+                const image = e.target.files?.[0];
+                if (image) void scan(image);
+              }}
+              disabled={busy || !isDesktop()}
+            />
+          )}
           <div
             className={cn(
               "grid justify-items-center gap-3 rounded-xl border-2 border-dashed bg-muted/50 px-6 py-8 text-center transition-colors",
@@ -587,14 +634,24 @@ export function ImportDialog({
                 Choose files
               </Button>
               {phone && (
-                <Button
-                  variant="outline"
-                  onClick={() => void paste()}
-                  disabled={busy}
-                >
-                  <ClipboardPaste />
-                  Paste
-                </Button>
+                <>
+                  <Button
+                    variant="outline"
+                    onClick={() => camera.current?.click()}
+                    disabled={busy || !isDesktop()}
+                  >
+                    <QrCode />
+                    Scan QR code
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => void paste()}
+                    disabled={busy}
+                  >
+                    <ClipboardPaste />
+                    Paste
+                  </Button>
+                </>
               )}
               <Button
                 variant="outline"
@@ -613,7 +670,7 @@ export function ImportDialog({
               className="grid gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                void readPasted(pasted);
+                void readText(pasted, "Pasted profile");
               }}
             >
               <Textarea

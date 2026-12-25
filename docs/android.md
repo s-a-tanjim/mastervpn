@@ -14,6 +14,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
 | Permission | Android's own question, before Connect is sent; without it nothing is sent |
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
+| QR code of a profile | A photo by the system's camera app, read in the window (`qr-image.ts`) and deleted (`Photos.kt`); see [QR code](#qr-code) |
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
 | Backups | Off, also from device to device |
 | Screenshots, recordings, recent apps | Show nothing of the window (`FLAG_SECURE`, `ProcessStart.kt`) |
@@ -62,6 +63,12 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 - An app's DNS goes where the app goes.
 - "Block connections without VPN" also blocks apps outside the VPN.
 
+## QR code
+
+**Scan QR code** in the import dialog is a file input with `capture`: Android's camera app takes the photo, so the app has no camera permission. **Choose files** takes an image that is there already. The window reduces the image to at most 1600 pixels a side and reads it with [qr](dependencies.md#frontend); the text then goes the way of a pasted profile.
+
+wry has the camera app write to `Android/data/app.mastervpn.mobile/files/Pictures` and leaves the file there. The app deletes everything in that directory as soon as the image is read, when the dialog closes, and when a window opens. The manifest's `<queries>` names the camera intent, as wry looks for a camera app first; without one, Android's file picker opens.
+
 ## Build
 
 Needs the [Android prerequisites](development.md#prerequisites).
@@ -96,6 +103,8 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
+- The camera app sees the photo of a QR code, and some keep a copy of their own in the gallery or a cloud. Until the photo is deleted, Android 10 lets apps with the storage permission read it.
+- An image from **Choose files** belongs to the user and is not deleted.
 - The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
 ## Not built

@@ -152,6 +152,10 @@ export function App() {
     ? isPhonePlatform(status.platform)
     : looksLikePhone(navigator);
   useEffect(() => (phone ? backStack.start() : undefined), [phone]);
+  // One is left if the app or its window ended before the import read it.
+  useEffect(() => {
+    if (phone) void backend.discardPhotos().catch(() => {});
+  }, [phone]);
   useLayoutEffect(
     () =>
       backStack.setPages(trail.length, () =>

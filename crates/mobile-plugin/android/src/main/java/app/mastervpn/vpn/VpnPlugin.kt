@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import app.tauri.PermissionState
@@ -82,6 +83,17 @@ class VpnPlugin(activity: Activity) : Plugin(activity) {
             invoke.resolve()
         } catch (_: ActivityNotFoundException) {
             invoke.reject("This device has no VPN settings.")
+        }
+    }
+
+    @Command
+    fun discardPhotos(invoke: Invoke) {
+        val context = ProcessStart.context
+        val pictures = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+        if (deletePhotos(pictures, context.cacheDir)) {
+            invoke.resolve()
+        } else {
+            invoke.reject("A photo could not be deleted.")
         }
     }
 

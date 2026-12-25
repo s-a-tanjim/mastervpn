@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import encodeQR from "qr";
 import type {
   AppMode,
   ConnectionPhase,
@@ -23,6 +24,7 @@ declare global {
       /** What Android says of its setting; null as on iOS. */
       alwaysOn: string | null;
       vpnSettingsOpened: number;
+      photosDiscarded: number;
     };
   }
 }
@@ -72,6 +74,7 @@ async function phoneFixture(
         phase,
         alwaysOn: "unknown",
         vpnSettingsOpened: 0,
+        photosDiscarded: 0,
         profiles: [
           {
             id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
@@ -157,6 +160,9 @@ async function phoneFixture(
                 return state.alwaysOn;
               case "open_vpn_settings":
                 state.vpnSettingsOpened += 1;
+                return;
+              case "discard_photos":
+                state.photosDiscarded += 1;
                 return;
               case "list_apps":
                 return [
@@ -477,6 +483,61 @@ test("a file without an extension is recognised by its content", async ({
   expect(await page.evaluate(() => window.__PHONE__.previews)).toEqual([
     OPENVPN,
   ]);
+});
+
+test("a photo of a QR code is imported as a pasted profile is, and deleted", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Connections");
+  await page.getByRole("button", { name: "Import profile" }).tap();
+  const add = await expectInViewport(page, "Add a connection");
+  await page.screenshot({ path: test.info().outputPath("scan.png") });
+  expect(await tooSmall(page)).toEqual([]);
+  expect(await overflow(page)).toEqual([]);
+  const discarded = () => page.evaluate(() => window.__PHONE__.photosDiscarded);
+  const before = await discarded();
+
+  // The button opens the camera, whose photo is the input's file.
+  const chooser = page.waitForEvent("filechooser");
+  await add.getByRole("button", { name: "Scan QR code" }).tap();
+  const camera = (await chooser).element();
+  expect(await camera.getAttribute("capture")).toBe("environment");
+  const photo = (name: string, buffer: Buffer) => ({
+    name,
+    mimeType: "image/gif",
+    buffer,
+  });
+  await camera.setInputFiles(photo("blurred.gif", Buffer.from("no image")));
+  await expect(add.getByRole("alert")).toHaveText(
+    "No readable QR code in this image.",
+  );
+  expect(await discarded()).toBe(before + 1);
+  expect(await page.evaluate(() => window.__PHONE__.previews)).toEqual([]);
+
+  // Larger than what is decoded.
+  const code = photo(
+    "code.gif",
+    Buffer.from(encodeQR(WIREGUARD, "gif", { scale: 40 })),
+  );
+  await camera.setInputFiles(code);
+  const review = page.getByRole("dialog", { name: "Review your connection" });
+  await expect(review.getByLabel("Connection name")).toHaveValue(
+    "Scanned profile",
+  );
+  expect(await discarded()).toBe(before + 2);
+
+  // An image that is there already is a file like any other.
+  await review.getByRole("button", { name: "Choose another file" }).tap();
+  await add.getByLabel("Choose VPN configuration").setInputFiles(code);
+  await expect(review).toBeVisible();
+  expect(await discarded()).toBe(before + 3);
+  expect(await page.evaluate(() => window.__PHONE__.previews)).toEqual([
+    WIREGUARD,
+    WIREGUARD,
+  ]);
+  await review.getByRole("button", { name: "Close" }).tap();
+  await expect.poll(discarded).toBeGreaterThan(before + 3);
 });
 
 test("a destination's exit is chosen in the list and sent on connect", async ({

@@ -51,6 +51,12 @@ IPv6 carried or blocked needs an MTU of 1280 or more; Connect fails with less.
 
 If the session has DNS servers, every name goes to them.
 
+## QR code
+
+**Scan QR code** and **Choose files** work as on [Android](android.md#qr-code), but the camera is WebKit's screen inside the app. iOS therefore asks the user for the camera, with the text in `Info.ios.plist`; without that text it would end the app.
+
+WebKit writes the photo, and a copy of each chosen file, to directories in the app's `tmp`. It deletes the copies with the web view at the earliest and the photo not at all. The app deletes both (`Uploads.swift`) as soon as an image is read, when the dialog closes and when the app starts. WebKit's source names the directories `WKWebFileUpload-…` and `WKFileUploadPanel-…`; no interface promises that.
+
 ## Build
 
 On a Mac with Xcode, the [iOS prerequisites](development.md#prerequisites) and, for a device, an Apple developer account that may use the Network Extension capability:

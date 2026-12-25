@@ -12,6 +12,7 @@
     "allow-set-open-at-login",
     "allow-always-on-vpn",
     "allow-open-vpn-settings",
+    "allow-discard-photos",
     "allow-auto-connect-candidates",
     "allow-auto-connect-settings",
     "allow-set-auto-connect",
