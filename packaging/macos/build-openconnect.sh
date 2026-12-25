@@ -45,7 +45,7 @@ mkdir -p "$work/pkgconfig" "$downloads"
 archive="$downloads/openconnect-$OPENCONNECT_VERSION.tar.gz"
 has_pinned_hash() { [ -f "$archive" ] && echo "$OPENCONNECT_SHA256  $archive" | shasum -a 256 -c - >/dev/null 2>&1; }
 if ! has_pinned_hash; then
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -A curl -o "$archive" "$OPENCONNECT_URL"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors -A curl -o "$archive" "$OPENCONNECT_URL"
 fi
 "$helper/fetch-source.sh" "$work/source" "$archive"
 

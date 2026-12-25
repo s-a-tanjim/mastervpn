@@ -68,7 +68,16 @@ function Assert-Exit([string] $what) {
 function Get-Pinned($file) {
     $path = Join-Path $downloads $file.Name
     if ((Test-Path $path) -and (Get-FileHash $path -Algorithm SHA256).Hash -eq $file.Sha256) { return $path }
-    Invoke-WebRequest -UseBasicParsing -UserAgent 'curl' -Uri $file.Url -OutFile $path
+    # A server that drops one connection is asked again; the hash below judges what came.
+    foreach ($attempt in 1..3) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -UserAgent 'curl' -Uri $file.Url -OutFile $path
+            break
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    }
     $hash = (Get-FileHash $path -Algorithm SHA256).Hash
     if ($hash -ne $file.Sha256) {
         Remove-Item -Force $path

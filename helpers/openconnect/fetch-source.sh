@@ -19,7 +19,7 @@ if [ $# -eq 2 ]; then
 	cp "$2" "$archive"
 else
 	curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-		--connect-timeout 20 --retry 3 --user-agent curl --output "$archive" "$OPENCONNECT_URL"
+		--connect-timeout 20 --retry 3 --retry-all-errors --user-agent curl --output "$archive" "$OPENCONNECT_URL"
 fi
 if command -v sha256sum >/dev/null; then
 	actual=$(sha256sum "$archive")
