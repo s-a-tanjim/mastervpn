@@ -193,6 +193,21 @@ macro_rules! log_debug {
     };
 }
 
+/// Every record kept, which can be more than one `read` returns.
+#[cfg(test)]
+pub(crate) fn everything() -> Vec<mastervpn_core::logs::LogRecord> {
+    let mut records = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = read(after);
+        after = batch.next.parse().ok();
+        records.extend(batch.records);
+        if !batch.more {
+            return records;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
