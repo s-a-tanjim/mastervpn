@@ -75,7 +75,7 @@ Direct dependencies declared for `cfg(any(target_os = "android", target_os = "io
 
 ## Android app dependencies
 
-`crates/mobile` and `crates/mobile-plugin` are dependencies of the desktop package for phones only, which leaves out its tray, autostart, single-instance, notification and `keyring` parts. Linux-generated inventories omit them; use `--target aarch64-linux-android`.
+`crates/mobile` and `crates/mobile-plugin` are dependencies of the desktop package for phones only, which leaves out its tray, autostart, single-instance, notification and, on Android, `keyring` parts. Linux-generated inventories omit them; use `--target aarch64-linux-android`.
 
 | Dependency | Version | Licence | Used for |
 | --- | --- | --- | --- |
@@ -85,6 +85,18 @@ Direct dependencies declared for `cfg(any(target_os = "android", target_os = "io
 | `org.json:json` | 20240303 | Public domain | Kotlin tests only, for the class that Android has built in |
 
 The Gradle project that Tauri generates adds its own AndroidX, Material, Jackson and Kotlin libraries, which no inventory lists. There is no Google Play service and no analytics.
+
+## iOS app dependencies
+
+Use `--target aarch64-apple-ios` for an inventory.
+
+| Dependency | Version | Licence | Used for |
+| --- | --- | --- | --- |
+| `keyring` (crate) | 3.6.3, `apple-native` | MIT OR Apache-2.0 | The app's keychain, through `security-framework` 2 |
+| `libc` (crate) | 0.2 | MIT OR Apache-2.0 | Finding the extension's `utun` |
+| `swift-rs` (Swift package) | 1.0.9 or a later 1.x | MIT OR Apache-2.0 | Tauri's plugin API. Swift's package manager fetches it from GitHub during the build, by version and without a pinned hash |
+
+`tauri ios init` installs XcodeGen and CocoaPods with Homebrew, unpinned; the app uses no pod. The extension links the Rust library and Apple's frameworks only.
 
 ## SSTP client
 

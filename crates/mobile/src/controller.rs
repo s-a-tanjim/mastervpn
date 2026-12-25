@@ -1,7 +1,13 @@
 //! The one controller of a phone's process, on a runtime of its own: it keeps
-//! running while the app has no window.
+//! running while the app has no window. On iOS that process is the tunnel
+//! extension's.
+#[cfg(target_os = "ios")]
+use mastervpn_ipc::Command;
+#[cfg(target_os = "android")]
 use mastervpn_ipc::{client::ClientError, in_process::Handler};
 use mastervpn_service::{Controller, mobile::TunnelHost};
+#[cfg(target_os = "ios")]
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::runtime::{Builder, Runtime};
 
@@ -52,8 +58,50 @@ pub fn running() -> Option<&'static PhoneController> {
 }
 
 impl PhoneController {
+    /// Answers one request of the app in the other process, on this thread.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn answer(&self, request: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let controller = &self.controller;
+        self.runtime
+            .block_on(crate::envelope::answer(request, async |request| {
+                controller.answer_in_app(request).await
+            }))
+    }
+
+    /// Calls `end` each time a session is over, until the process ends.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn end_when_over(
+        &self,
+        released: Arc<tokio::sync::Notify>,
+        end: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.runtime
+            .spawn(crate::lifetime::end_when_over(self.ask(), released, end));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn ask(&self) -> impl Fn(Command) -> Pin<Box<dyn crate::lifetime::Answer>> + use<> {
+        let controller = self.controller.clone();
+        move |command| {
+            let controller = controller.clone();
+            Box::pin(async move { controller.handle_in_app(command).await })
+        }
+    }
+
+    /// Disconnects the session on this thread. `false` if it took longer than
+    /// `limit`; it then goes on.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn disconnect(&self, limit: std::time::Duration) -> bool {
+        self.runtime.block_on(async {
+            tokio::time::timeout(limit, crate::lifetime::disconnect(self.ask()))
+                .await
+                .is_ok()
+        })
+    }
+
     /// For `mastervpn_ipc::in_process::install`. A command goes on when its
     /// caller stops waiting, as one sent over a desktop's socket does.
+    #[cfg(target_os = "android")]
     pub fn handler(&'static self) -> Handler {
         Arc::new(move |command| {
             let controller = self.controller.clone();
@@ -70,6 +118,7 @@ impl PhoneController {
         })
     }
 
+    #[cfg(target_os = "android")]
     pub fn vpn_revoked(&self) {
         self.controller.vpn_revoked();
     }

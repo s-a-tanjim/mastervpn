@@ -1,0 +1,203 @@
+//! The C interface of the static library in the tunnel extension of iOS.
+//! `include/mastervpn_mobile.h` declares it for Swift and says what each
+//! function promises; the two change together (`header_tests`). The Swift side
+//! is `native/ios/Tunnel/ControllerHost.swift`. UNVERIFIED: never linked or
+//! run.
+//!
+//! No panic unwinds into Swift. The settings and network lists that cross as
+//! JSON hold no key; a request can, and Rust wipes its own copies.
+mod utun;
+
+use crate::{
+    bytes::{Bytes, lent},
+    controller::{self, StartError},
+};
+pub use mastervpn_service::mobile::answer_without_controller;
+use mastervpn_service::mobile::{
+    HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
+};
+use serde::de::DeserializeOwned;
+use std::{
+    ffi::c_void,
+    os::fd::RawFd,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+/// `MasterVpnHost`: what Swift does for the controller, on Rust's threads.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCalls {
+    context: *mut c_void,
+    establish: extern "C" fn(*mut c_void, *const u8, usize, *mut Bytes) -> bool,
+    applied: extern "C" fn(*mut c_void) -> Bytes,
+    underlying: extern "C" fn(*mut c_void) -> Bytes,
+    release: extern "C" fn(*mut c_void),
+    end: extern "C" fn(*mut c_void),
+}
+
+// SAFETY: the header has Swift keep the context for the life of the process
+// and take these calls on any thread.
+unsafe impl Send for HostCalls {}
+// SAFETY: as above.
+unsafe impl Sync for HostCalls {}
+
+impl HostCalls {
+    fn end(&self) {
+        (self.end)(self.context);
+    }
+}
+
+/// `NEPacketTunnelProvider` as the controller's [`TunnelHost`].
+struct IosHost {
+    calls: HostCalls,
+    released: Arc<Notify>,
+}
+
+impl TunnelHost for IosHost {
+    /// iOS asks when the app saves its VPN configuration, and starts no
+    /// extension without one.
+    fn permitted(&self) -> bool {
+        true
+    }
+
+    fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
+        let settings =
+            serde_json::to_vec(settings).map_err(|error| HostFailure::System(error.to_string()))?;
+        let mut failure = Bytes::NONE;
+        let established = (self.calls.establish)(
+            self.calls.context,
+            settings.as_ptr(),
+            settings.len(),
+            &mut failure,
+        );
+        // SAFETY: Swift leaves it alone or sets it to bytes that
+        // `mastervpn_bytes_copy` made.
+        let failure = unsafe { failure.take() };
+        if !established {
+            let words = failure.map_or_else(
+                || "iOS refused the tunnel's settings".into(),
+                |words| String::from_utf8_lossy(&words).into_owned(),
+            );
+            return Err(HostFailure::System(words));
+        }
+        let Some(descriptor) = utun::find() else {
+            // Nothing may stay in force after an error.
+            (self.calls.release)(self.calls.context);
+            return Err(HostFailure::System("iOS gave no TUN".into()));
+        };
+        Ok(Tun {
+            descriptor: TunDescriptor::Borrowed(descriptor),
+            family_header: true,
+        })
+    }
+
+    /// iOS keeps the sockets of a tunnel extension out of its tunnel.
+    fn protect(&self, _: RawFd) -> bool {
+        true
+    }
+
+    fn applied(&self) -> Option<TunnelSettings> {
+        json((self.calls.applied)(self.calls.context))
+    }
+
+    fn underlying(&self) -> Underlying {
+        json((self.calls.underlying)(self.calls.context)).unwrap_or_default()
+    }
+
+    fn release(&self) {
+        (self.calls.release)(self.calls.context);
+        self.released.notify_one();
+    }
+}
+
+/// What a call of Swift's said, `None` for nothing.
+fn json<T: DeserializeOwned>(answer: Bytes) -> Option<T> {
+    // SAFETY: Swift makes its answers with `mastervpn_bytes_copy` and gives
+    // each away once.
+    serde_json::from_slice(&unsafe { answer.take() }?).ok()
+}
+
+/// `otherwise` after a panic, whose message is already in the log.
+fn guarded<T>(otherwise: T, work: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or(otherwise)
+}
+
+fn start(calls: HostCalls) -> Result<(), StartError> {
+    if controller::running().is_some() {
+        return Ok(());
+    }
+    mastervpn_ipc::crash::disable_dumps();
+    let released = Arc::new(Notify::new());
+    let controller = controller::start(IosHost {
+        calls,
+        released: released.clone(),
+    })?;
+    controller.end_when_over(released, move || calls.end());
+    Ok(())
+}
+
+/// # Safety
+/// `host` points to a `MasterVpnHost` whose context lives as long as the
+/// process, and `failure` to a `MasterVpnBytes` that can be written.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mastervpn_start(host: *const HostCalls, failure: *mut Bytes) -> bool {
+    guarded(false, || {
+        // SAFETY: the caller's promise.
+        let calls = unsafe { *host };
+        let Err(error) = start(calls) else {
+            return true;
+        };
+        // SAFETY: the caller's promise. What was there owns nothing.
+        unsafe { failure.write(Bytes::copy(error.to_string().as_bytes())) };
+        false
+    })
+}
+
+/// # Safety
+/// `length` bytes at `request` can be read during the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mastervpn_answer(request: *const u8, length: usize) -> Bytes {
+    guarded(Bytes::NONE, || {
+        // SAFETY: the caller's promise.
+        let request = unsafe { lent(request, length) };
+        controller::running()
+            .and_then(|controller| controller.answer(request))
+            .map_or(Bytes::NONE, |reply| Bytes::copy(&reply))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mastervpn_disconnect(milliseconds: u32) -> bool {
+    guarded(false, || {
+        let limit = Duration::from_millis(milliseconds.into());
+        controller::running().is_none_or(|controller| controller.disconnect(limit))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mastervpn_network_changed() {
+    guarded((), || {
+        if let Some(controller) = controller::running() {
+            controller.network_changed();
+        }
+    });
+}
+
+/// # Safety
+/// `length` bytes at `data` can be read during the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mastervpn_bytes_copy(data: *const u8, length: usize) -> Bytes {
+    // SAFETY: the caller's promise.
+    guarded(Bytes::NONE, || Bytes::copy(unsafe { lent(data, length) }))
+}
+
+/// # Safety
+/// `bytes` came from this library and is freed once.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mastervpn_bytes_free(bytes: Bytes) {
+    // SAFETY: the caller's promise. Dropping them wipes them.
+    guarded((), || drop(unsafe { bytes.take() }));
+}

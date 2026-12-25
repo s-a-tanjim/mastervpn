@@ -20,6 +20,7 @@ mod tun;
 mod tunnel;
 
 pub(crate) use controller::Phone;
+pub use controller::{answer_without_controller, idle_status};
 pub use host::{HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying};
 
 use mastervpn_ipc::ControllerFeature;

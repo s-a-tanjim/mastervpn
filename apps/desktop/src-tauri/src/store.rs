@@ -16,7 +16,6 @@ mod auto_connect;
 #[cfg(windows)]
 mod dpapi;
 #[cfg_attr(target_os = "android", path = "store/keychain_android.rs")]
-#[cfg_attr(target_os = "ios", path = "store/keychain_ios.rs")]
 mod keychain;
 mod secret_text;
 #[cfg(any(windows, target_os = "android", test))]
@@ -37,10 +36,8 @@ pub trait CredentialStore: Send {
     fn delete_login(&self, id: &str) -> Result<(), String>;
 }
 
-// The two places of a keychain, which iOS does not have yet.
-#[cfg(not(target_os = "ios"))]
+// The two places of a keychain.
 const PROFILES: &str = "app.mastervpn.profiles";
-#[cfg(not(target_os = "ios"))]
 const LOGINS: &str = "app.mastervpn.logins";
 #[cfg(desktop)]
 mod words {

@@ -2,18 +2,24 @@
 //! asked by function calls.
 use super::{FEATURES, TunnelHost, host::ask, tunnel::PhoneTunnel};
 use crate::{
-    Account, Controller, Engine, Networks,
+    Account, Availability, Controller, Engine, Networks,
     changes::NetworkCounter,
     command_name, control_error,
     executor::Executor,
     session_config::{Session, refuse_unsupported},
 };
 use ipnet::IpNet;
-use mastervpn_core::connection::{
-    ConnectionManager, ProfileRef,
-    model::{ConnectionSnapshot, ProtectionMode},
+use mastervpn_core::{
+    connection::{
+        ConnectionManager, ProfileRef,
+        model::{ConnectionSnapshot, ProtectionMode},
+    },
+    logs::LogBuffer,
+    model::Protocol,
 };
-use mastervpn_ipc::{Command, ControllerStatus, ErrorCode, Reply, SignInUrl};
+use mastervpn_ipc::{
+    Command, ControllerStatus, ErrorCode, PROTOCOL_VERSION, Reply, Request, Response, SignInUrl,
+};
 use std::{error::Error, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -87,25 +93,56 @@ impl Phone {
     }
 
     fn status(&self, connection: ConnectionSnapshot) -> ControllerStatus {
-        let protocols = self.networks.protocols();
-        ControllerStatus {
-            version: env!("CARGO_PKG_VERSION").into(),
-            tunnel_available: !protocols.available.is_empty(),
-            supported_protocols: protocols.available,
-            // None of the reasons there are fits; the app shows a protocol in
-            // neither list as unavailable.
-            unavailable_protocols: protocols.unavailable,
-            supported_features: FEATURES.to_vec(),
-            checks: Vec::new(),
+        let changes = self.networks.changes.as_ref();
+        status(
+            self.networks.protocols(),
             connection,
-            lockdown: None,
-            app_rules: None,
-            network_changes: self
-                .networks
-                .changes
-                .as_ref()
-                .map_or(0, NetworkCounter::value),
+            changes.map_or(0, NetworkCounter::value),
+        )
+    }
+}
+
+fn status(
+    protocols: Availability,
+    connection: ConnectionSnapshot,
+    network_changes: u32,
+) -> ControllerStatus {
+    ControllerStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        tunnel_available: !protocols.available.is_empty(),
+        supported_protocols: protocols.available,
+        // None of the reasons there are fits; the app shows a protocol in
+        // neither list as unavailable.
+        unavailable_protocols: protocols.unavailable,
+        supported_features: FEATURES.to_vec(),
+        checks: Vec::new(),
+        connection,
+        lockdown: None,
+        app_rules: None,
+        network_changes,
+    }
+}
+
+/// What a phone's controller reports before its first session.
+pub fn idle_status() -> ControllerStatus {
+    let protocols = Availability {
+        available: vec![Protocol::WireGuard],
+        unavailable: Vec::new(),
+    };
+    status(protocols, ConnectionSnapshot::default(), 0)
+}
+
+/// What a controller without a session answers, for an app whose controller
+/// runs only during one (iOS). Nothing connects here.
+pub fn answer_without_controller(command: &Command) -> Result<Reply, ErrorCode> {
+    match command {
+        // Also Disconnect: there is nothing left to end.
+        Command::Status {} | Command::Disconnect { .. } => {
+            Ok(Reply::Status(Box::new(idle_status())))
         }
+        Command::Logs { .. } => Ok(Reply::Logs(LogBuffer::default().read(None))),
+        Command::EnsureAppRules {} => Err(ErrorCode::AppRulesUnavailable),
+        _ => Err(ErrorCode::NetworkingUnavailable),
     }
 }
 
@@ -166,6 +203,28 @@ impl Controller {
         };
         log_failure(name, &result);
         result
+    }
+
+    /// Answers a request from the app in another process (iOS, where the system
+    /// lets no other program reach the tunnel's), in the envelope that a
+    /// desktop's socket carries.
+    pub async fn answer_in_app(&self, request: Request) -> Response {
+        let result = if request.protocol_version == PROTOCOL_VERSION {
+            self.handle_in_app(request.command).await
+        } else {
+            crate::log_warn!(
+                "request",
+                "Refused a request from the app: protocol version {}, this controller speaks {}.",
+                request.protocol_version,
+                PROTOCOL_VERSION
+            );
+            Err(ErrorCode::UnsupportedVersion)
+        };
+        Response {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result,
+        }
     }
 
     /// The system ended the VPN, or may have: the session is checked at once,

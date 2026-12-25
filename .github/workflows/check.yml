@@ -29,7 +29,7 @@ jobs:
     steps:
       - name: Free runner disk space
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -46,6 +46,44 @@ jobs:
       - run: npm run format:check
       - run: cargo fmt --all -- --check
       - run: npm run build
+      # The commands of docs/android.md. Lint and tests cover the plugin's
+      # Kotlin; nothing here runs on a device.
+      - name: Install the Android SDK parts and Rust target
+        if: runner.os == 'Linux'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.0" "ndk;$ANDROID_NDK_VERSION" > /dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+          ndk="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$tools/aarch64-linux-android29-clang"
+          {
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "NDK_HOME=$ndk"
+            echo "CC_aarch64_linux_android=$tools/aarch64-linux-android29-clang"
+            echo "CXX_aarch64_linux_android=$tools/aarch64-linux-android29-clang++"
+            echo "AR_aarch64_linux_android=$tools/llvm-ar"
+          } >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+        env:
+          ANDROID_NDK_VERSION: 29.0.14206865
+      - name: Check the Rust code for Android
+        if: runner.os == 'Linux'
+        run: >
+          cargo clippy -p mastervpn-desktop -p mastervpn-mobile -p tauri-plugin-mastervpn
+          -p mastervpn-service -p mastervpn-ipc
+          --target aarch64-linux-android --locked -- -D warnings
+      - name: Build the Android debug APK, test and lint its Kotlin
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: |
+          npx tauri android init --ci
+          npx tauri android build --debug --apk --target aarch64
+          cd src-tauri/gen/android
+          ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
+      - name: Free the disk space of the Android build
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android apps/desktop/src-tauri/gen/android
       - run: npm run types:check
       - run: npm test
       # The desktop crate's lib unit-test executable cannot load on Windows
@@ -58,6 +96,35 @@ jobs:
           cargo test --workspace --locked --exclude mastervpn-desktop
           cargo test -p mastervpn-desktop --test acl --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The commands of docs/ios.md. A simulator has no packet tunnel, so this
+      # shows that the app and its extension build, not that they connect.
+      - name: Check the Rust code for iOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo clippy -p mastervpn-desktop -p mastervpn-mobile -p tauri-plugin-mastervpn \
+              -p mastervpn-service -p mastervpn-ipc --target "$target" --locked -- -D warnings
+          done
+      - name: Test the Swift that the iOS tunnel extension shares with no system
+        if: runner.os == 'macOS'
+        run: swift test --package-path native/ios
+      - name: Build the controller library of the iOS tunnel extension
+        if: runner.os == 'macOS'
+        run: cargo build -p mastervpn-mobile --lib --target aarch64-apple-ios-sim --locked
+      - name: Generate the Xcode project with the tunnel extension
+        if: runner.os == 'macOS'
+        run: |
+          (cd apps/desktop && npx tauri ios init --ci)
+          native/ios/add-extension.sh
+      # Tauri runs xcodebuild: the app target's build script asks the Tauri
+      # command that started it for its options.
+      - name: Build the unsigned iOS app and tunnel extension for the simulator
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          XCODE_XCCONFIG_FILE: ${{ github.workspace }}/native/ios/unsigned.xcconfig
+        run: npx tauri ios build --debug --target aarch64-sim --ci
       - name: Check offline dependency inventories
         if: runner.os == 'Linux'
         run: |

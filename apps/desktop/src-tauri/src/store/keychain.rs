@@ -1,4 +1,5 @@
-//! The keychain of a desktop.
+//! The keychain of a desktop, and of an iPhone, where it is the app's own: no
+//! other app reads it, and neither does the tunnel extension.
 use super::{CredentialStore, DELETE_FAILED, LOAD_FAILED, LOGINS, PROFILES, SAVE_FAILED};
 #[cfg(windows)]
 use super::{secret_text, vault_files::VaultFiles};

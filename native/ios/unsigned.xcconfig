@@ -1,0 +1,3 @@
+// For XCODE_XCCONFIG_FILE: a simulator build without an Apple account.
+CODE_SIGNING_ALLOWED = NO
+CODE_SIGNING_REQUIRED = NO

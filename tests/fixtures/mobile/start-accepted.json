@@ -1,0 +1,35 @@
+{
+  "protocolVersion": 36,
+  "requestId": 1,
+  "result": {
+    "Ok": {
+      "type": "status",
+      "data": {
+        "version": "0.2.1",
+        "tunnelAvailable": true,
+        "supportedProtocols": [
+          "WireGuard"
+        ],
+        "unavailableProtocols": [],
+        "supportedFeatures": [],
+        "checks": [],
+        "connection": {
+          "sequence": "0",
+          "phase": "disconnected",
+          "protection": "off",
+          "session": null,
+          "routing": null,
+          "statistics": null,
+          "failure": null,
+          "retryCount": 0,
+          "cleanupRequired": false,
+          "history": {
+            "events": [],
+            "truncated": false
+          }
+        },
+        "networkChanges": 0
+      }
+    }
+  }
+}
