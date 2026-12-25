@@ -63,6 +63,7 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | `npm run groups` / `groups:check` | Regenerate / check [routing groups](routing-groups.md) |
 | `npm run format` / `format:check` | Prettier |
 | `npm run desktop:build` | Tauri production build |
+| `scripts/android/build.sh --debug --apk` | [Android app](android.md#build) |
 | `npm run demo` | Record `docs/images/demo.gif` |
 | `cargo test --workspace --locked` | Rust tests |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Lints |

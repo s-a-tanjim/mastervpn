@@ -269,7 +269,7 @@ function Server({ endpoints, proxy }: { endpoints: string[]; proxy?: string }) {
           className="flex min-w-0 items-center gap-1.5"
           title={endpoints.join("\n")}
         >
-          <Endpoint value={address} />
+          <Endpoint value={address} oneLine />
           {transport && (
             <Badge variant="outline" className="shrink-0">
               {transport}

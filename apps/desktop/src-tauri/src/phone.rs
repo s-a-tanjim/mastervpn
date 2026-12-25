@@ -36,9 +36,8 @@ pub(super) fn open_window(app: &tauri::AppHandle) {
     let Some(main) = app.config().app.windows.first() else {
         return;
     };
-    if let Err(error) =
-        tauri::WebviewWindowBuilder::from_config(app, main).and_then(|window| window.build())
-    {
-        eprintln!("The window did not open: {error}");
+    match tauri::WebviewWindowBuilder::from_config(app, main).and_then(|window| window.build()) {
+        Ok(_) => crate::controller_watch::wake(),
+        Err(error) => eprintln!("The window did not open: {error}"),
     }
 }

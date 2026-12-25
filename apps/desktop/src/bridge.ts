@@ -38,6 +38,9 @@ import type {
 export type ConnectInput =
   OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
 
+/** Android's "Always-on VPN"; "blocking" with "Block connections without VPN". */
+export type AlwaysOnVpn = "unknown" | "off" | "on" | "blocking";
+
 export const isDesktop = () => isTauri();
 const desktopOnly = () =>
   Promise.reject(
@@ -74,6 +77,12 @@ export const backend = {
     isDesktop() ? invoke("open_at_login") : Promise.resolve(null),
   setOpenAtLogin: (enabled: boolean): Promise<void> =>
     isDesktop() ? invoke("set_open_at_login", { enabled }) : desktopOnly(),
+  /** Null where the system has no such setting that an app can read. */
+  alwaysOnVpn: (): Promise<AlwaysOnVpn | null> =>
+    isDesktop() ? invoke("always_on_vpn") : Promise.resolve(null),
+  /** The system's page of VPNs, the only place to change it. */
+  openVpnSettings: (): Promise<void> =>
+    isDesktop() ? invoke("open_vpn_settings") : desktopOnly(),
   autoConnectSettings: (): Promise<AutoConnectSettings | null> =>
     isDesktop() ? invoke("auto_connect_settings") : Promise.resolve(null),
   autoConnectCandidates: (): Promise<AutoConnectCandidate[]> =>

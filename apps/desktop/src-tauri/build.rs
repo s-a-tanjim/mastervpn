@@ -7,6 +7,8 @@ fn main() {
             "set_close_to_tray",
             "open_at_login",
             "set_open_at_login",
+            "always_on_vpn",
+            "open_vpn_settings",
             "auto_connect_candidates",
             "auto_connect_settings",
             "set_auto_connect",

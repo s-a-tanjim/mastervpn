@@ -479,7 +479,11 @@ export function ImportDialog({
             onCheckedChange={setRemember}
             disabled={busy}
             icon={<KeyRound />}
-            title="Keep this profile in my system keychain"
+            title={
+              phone
+                ? "Keep this profile on this device"
+                : "Keep this profile in my system keychain"
+            }
             description={
               remember
                 ? undefined

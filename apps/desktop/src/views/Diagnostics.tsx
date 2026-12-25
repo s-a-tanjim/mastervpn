@@ -65,7 +65,7 @@ export function Diagnostics({
               title={phone ? "Phone" : "Desktop environment"}
               detail={
                 isDesktop()
-                  ? `Running on ${status?.platform ?? "your computer"}`
+                  ? `Running on ${status?.platform ?? "this device"}`
                   : "Browser preview. Launch the desktop app for native features."
               }
               state={isDesktop() ? "detected" : "unverified"}

@@ -23,6 +23,7 @@ import {
   settingsChanges,
   type SettingsErrors,
 } from "./openvpn-settings";
+import { usePhone } from "./platform";
 import { RemoteAccessFields } from "./RemoteAccessFields";
 import { Detail, ProfileDetails } from "./views/ProfileDetails";
 
@@ -53,6 +54,7 @@ export function ProfileEditor({
   onSaved: (profile: ProfileRecord) => void;
   onStorageChange: () => void;
 }) {
+  const phone = usePhone();
   const [settings, setSettings] = useState(initial.settings);
   const wireguard =
     initial.settings.protocol === "WireGuard" ? initial.settings : null;
@@ -239,7 +241,9 @@ export function ProfileEditor({
               remains{" "}
               {initial.profile.storage === "session"
                 ? "session only"
-                : "in the system keychain"}
+                : phone
+                  ? "on this device"
+                  : "in the system keychain"}
               .
             </ModalDescription>
             <Button

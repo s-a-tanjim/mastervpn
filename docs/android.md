@@ -24,6 +24,8 @@ The app, its window and the VPN controller are one process. The window is the de
 - `NativeBridge` is the only class with calls in either direction.
 - `MasterVpnService` is a foreground service while a session holds a TUN. Closing the window leaves it and the process running; opening the app again makes a new window in that process.
 - When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
+- The app reads the controller's status every 2 seconds while it has a window or a session, otherwise not at all.
+- Settings shows "Always-on VPN" and "Block connections without VPN" while the VPN runs, the only time Android tells them, and opens the system's page to change them.
 - After Android has ended the process nothing reconnects. An always-on VPN is started by Android without a session and stops at once; "Block connections without VPN" then keeps blocking.
 
 ## Address families
@@ -43,13 +45,11 @@ IPv6 through the tunnel needs an MTU of 1280 or more; Connect fails with less.
 Needs the [Android prerequisites](development.md#prerequisites).
 
 ```sh
-cd apps/desktop
-npx tauri android init --ci   # once, and after a change of the app ID
-npx tauri android build --debug --apk --target aarch64 --target x86_64
-(cd src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug)
+scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
+(cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug)
 ```
 
-`src-tauri/gen/android` is generated and not committed. Settings are in `tauri.android.conf.json`.
+`apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
 
 ## Not built
 

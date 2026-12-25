@@ -447,7 +447,7 @@ function Outcome({
           <h2 className="text-base">When you connect</h2>
         </CardTitle>
         {several && (
-          <CardAction>
+          <CardAction className="max-sm:col-span-full max-sm:col-start-1 max-sm:row-span-1 max-sm:row-start-2 max-sm:justify-self-start">
             <NativeSelect
               aria-label="Profile"
               size="sm"

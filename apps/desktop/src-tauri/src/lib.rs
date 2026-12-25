@@ -1,3 +1,4 @@
+mod always_on;
 mod apps;
 mod auto_connect;
 #[cfg_attr(mobile, path = "phone/background.rs")]
@@ -533,7 +534,7 @@ fn controller_status(
                 "VPN controller",
                 CheckState::Detected,
                 format!(
-                    "Connected to system controller {}. {}",
+                    "Connected to controller {}. {}",
                     status.version,
                     if available {
                         "Connection controls are enabled."
@@ -572,7 +573,7 @@ fn controller_status(
         lockdown,
         app_rules,
         checks,
-        message: if available { "MasterVPN can connect through the system controller." }
+        message: if available { "MasterVPN can connect through the controller." }
             else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
     }
 }
@@ -644,6 +645,8 @@ pub fn run() {
             background::set_close_to_tray,
             background::open_at_login,
             background::set_open_at_login,
+            always_on::always_on_vpn,
+            always_on::open_vpn_settings,
             auto_connect::auto_connect_candidates,
             auto_connect::auto_connect_settings,
             auto_connect::set_auto_connect,
