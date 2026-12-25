@@ -16,6 +16,7 @@ import type {
 } from "../bindings/models";
 import { protocolTags, readEndpoint } from "../profile";
 import { unavailableTag } from "../connection";
+import { Endpoint, Endpoints } from "@/components/app/endpoints";
 import { StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -147,6 +148,7 @@ function Row({
   onDelete: (profile: ProfileRecord) => void;
 }) {
   const nameId = useId();
+  const [notes, setNotes] = useState(false);
   const { summary } = profile;
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2 pr-2 pl-4 @2xl/main:col-span-full @2xl/main:grid-cols-subgrid">
@@ -173,13 +175,21 @@ function Row({
         )}
         {unavailable && <Badge variant="secondary">{unavailable}</Badge>}
         {summary.warnings.length > 0 && (
-          <TriangleAlert
-            role="img"
-            aria-label="Has profile notes"
-            className="size-4 shrink-0 text-warning"
+          <button
+            type="button"
+            aria-describedby={nameId}
+            aria-expanded={notes}
+            className="tap-target shrink-0 rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+            onClick={() => setNotes(!notes)}
           >
-            <title>{summary.warnings.join("\n")}</title>
-          </TriangleAlert>
+            <TriangleAlert
+              role="img"
+              aria-label="Has profile notes"
+              className="size-4 text-warning"
+            >
+              <title>{summary.warnings.join("\n")}</title>
+            </TriangleAlert>
+          </button>
         )}
       </span>
       <span className="col-start-2 row-span-2 row-start-1 flex self-start @2xl/main:col-start-4 @2xl/main:row-span-1 @2xl/main:self-center">
@@ -216,33 +226,58 @@ function Row({
           <Trash2 />
         </Button>
       </span>
+      {notes && (
+        <ul className="col-span-full grid gap-1 pr-2 text-xs text-muted-foreground">
+          {summary.warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
+        </ul>
+      )}
     </li>
   );
 }
 
-/** The first server on one line, over its proxy; the tooltip lists them all. */
+/** The first server on one line, over its proxy; a tag opens the others. */
 function Server({ endpoints, proxy }: { endpoints: string[]; proxy?: string }) {
+  const [open, setOpen] = useState(false);
   if (endpoints.length === 0)
     return <span className="hidden @2xl/main:block" />;
   const { address, transport } = readEndpoint(endpoints[0]);
+  const toggle = endpoints.length > 1 && (
+    <Badge asChild variant="secondary" className="tap-target shrink-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-label={
+          open ? "Show fewer servers" : `Show all ${endpoints.length} servers`
+        }
+        onClick={() => setOpen(!open)}
+      >
+        {open ? "Show fewer" : `+${endpoints.length - 1}`}
+      </button>
+    </Badge>
+  );
   return (
     <span className="col-start-1 grid min-w-0 text-muted-foreground @2xl/main:col-start-2">
-      <span
-        className="flex min-w-0 items-center gap-1.5"
-        title={endpoints.join("\n")}
-      >
-        <span className="network-value truncate">{address}</span>
-        {transport && (
-          <Badge variant="outline" className="shrink-0">
-            {transport}
-          </Badge>
-        )}
-        {endpoints.length > 1 && (
-          <Badge variant="secondary" className="shrink-0">
-            +{endpoints.length - 1}
-          </Badge>
-        )}
-      </span>
+      {open ? (
+        <span className="grid justify-items-start gap-1.5">
+          <Endpoints values={endpoints} />
+          {toggle}
+        </span>
+      ) : (
+        <span
+          className="flex min-w-0 items-center gap-1.5"
+          title={endpoints.join("\n")}
+        >
+          <Endpoint value={address} />
+          {transport && (
+            <Badge variant="outline" className="shrink-0">
+              {transport}
+            </Badge>
+          )}
+          {toggle}
+        </span>
+      )}
       {proxy && (
         <span className="truncate text-xs" title={proxy}>
           Proxy <span className="network-value ml-0.5">{proxy}</span>

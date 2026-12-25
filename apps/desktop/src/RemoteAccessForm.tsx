@@ -15,7 +15,9 @@ import {
 } from "@/components/app/form-field";
 import { ModalFooter } from "./Modal";
 import { settingsList } from "./ProfileEditor";
+import { usePhone } from "./platform";
 import {
+  MATERIAL_EXTENSIONS,
   MAX_MATERIAL_BYTES,
   isOpenConnect,
   isUntested,
@@ -173,6 +175,7 @@ function PemFile({
   onChange: (value: string | null) => void;
   onError: (message: string) => void;
 }) {
+  const phone = usePhone();
   return (
     <FormField label={label}>
       {(id) => (
@@ -180,7 +183,7 @@ function PemFile({
           <Input
             id={id}
             type="file"
-            accept=".pem,.crt,.cer,.key,.txt"
+            accept={phone ? undefined : MATERIAL_EXTENSIONS}
             required={required && !value}
             disabled={disabled}
             onChange={async (event) => {

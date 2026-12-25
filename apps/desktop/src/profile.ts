@@ -80,6 +80,68 @@ export function nameFromFile(filename: string): string {
 export const isProfileFile = (name: string) =>
   /\.(conf|ovpn|sswan)$/i.test(name);
 
+/**
+ * What the file pickers offer. Not on phones, whose pickers grey out files of
+ * a type they do not know.
+ */
+export const MATERIAL_EXTENSIONS = ".pem,.crt,.cer,.key,.txt";
+export const PROFILE_EXTENSIONS = `.conf,.ovpn,.sswan,${MATERIAL_EXTENSIONS}`;
+
+/**
+ * The extension a profile's content calls for, or null for anything else. It
+ * recognises no more than the importer accepts, which has the last word.
+ */
+export function profileExtension(
+  content: string,
+): "conf" | "ovpn" | "sswan" | null {
+  const text = content.replace(/^\uFEFF/, "");
+  if (text.trimStart().startsWith("{")) return isSswan(text) ? "sswan" : null;
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !/^[#;]/.test(line));
+  if (lines[0] === "[Interface]") return "conf";
+  const directives = new Set<string>();
+  let block: string | null = null;
+  for (const line of lines) {
+    if (block !== null) {
+      if (line === `</${block}>`) block = null;
+      continue;
+    }
+    block = /^<([a-z0-9-]+)>$/.exec(line)?.[1] ?? null;
+    if (block === null) directives.add(line.split(/\s/, 1)[0]);
+  }
+  return directives.has("client") && directives.has("remote") ? "ovpn" : null;
+}
+
+function isSswan(text: string): boolean {
+  try {
+    const { type, remote } = JSON.parse(text);
+    return typeof type === "string" && typeof remote?.addr === "string";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A profile whose name does not say so, given the extension its content calls
+ * for; any other file as it is. A phone's file provider can hide the name's
+ * extension, or add `.txt` to one it does not know.
+ */
+export async function withProfileExtension(file: File): Promise<File> {
+  if (
+    isProfileFile(file.name) ||
+    /\.(pem|crt|cer|key)$/i.test(file.name) ||
+    file.size > MAX_PROFILE_BYTES
+  )
+    return file;
+  // Text that is not UTF-8 is no profile either.
+  const extension = profileExtension(await readUtf8(file).catch(() => ""));
+  if (!extension) return file;
+  const name = file.name.replace(/\.txt$/i, "");
+  return new File([file], isProfileFile(name) ? name : `${name}.${extension}`);
+}
+
 /** The protocols openconnect connects: its program on Linux, its library elsewhere. */
 export type OpenConnectProtocol = "AnyConnect" | "GlobalProtect" | "Fortinet";
 

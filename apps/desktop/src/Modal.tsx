@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { XIcon } from "lucide-react";
+import { useBackToClose } from "./back-stack";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -26,6 +27,9 @@ export function Modal({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  useBackToClose(true, () => {
+    if (!busy) onClose();
+  });
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -39,7 +43,7 @@ export function Modal({
     <dialog
       ref={ref}
       className={cn(
-        "modal fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg scroll-pb-24 overflow-y-auto rounded-xl border bg-card p-0 text-card-foreground shadow-[var(--shadow-dialog)]",
+        "modal fixed top-(--inset-top) right-(--inset-right) bottom-(--inset-bottom) left-(--inset-left) m-auto max-h-[calc(100dvh-2rem-var(--inset-top)-var(--inset-bottom))] w-[calc(100%-2rem-var(--inset-left)-var(--inset-right))] max-w-lg scroll-pb-24 overflow-y-auto rounded-xl border bg-card p-0 text-card-foreground shadow-[var(--shadow-dialog)]",
         className,
       )}
       aria-labelledby={titleId}
