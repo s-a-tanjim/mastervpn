@@ -31,6 +31,10 @@ use std::{
 };
 use tokio::net::UnixDatagram;
 
+/// The server of `scripts/android/smoke.py`, which no emulator is needed for.
+#[path = "../../examples/smoke_peer/peer.rs"]
+mod smoke_peer;
+
 pub(super) const OWNER: u32 = 1000;
 pub(super) const PROFILE: &str = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
 const OWN_PACKAGE: &str = "org.example.vpn";
@@ -591,6 +595,81 @@ async fn a_revoked_vpn_ends_the_session() {
         assert!(!notice || started.elapsed() < Duration::from_secs(3));
         assert!(apps.send(b"closed").await.is_err());
         assert!(host.system().released >= 1);
+    }
+}
+
+/// An ICMP echo request, or with `kind` 0 the reply, whose checksum is not set.
+fn echo(source: &str, destination: &str, kind: u8) -> Vec<u8> {
+    let mut packet = packet(source, destination, &[kind, 0, 0, 0, 0, 7, 0, 1, b'p']);
+    packet[9] = 1;
+    packet
+}
+
+/// The Android smoke test relies on each of these answers and counts.
+#[tokio::test]
+async fn the_smoke_tests_server_answers_and_counts() {
+    const NAME: &str = "peer.smoke.example";
+    let full: Option<&[&str]> = None;
+    for (destinations, names) in [
+        (full, None),
+        (Some(&[]), names::tests::tunnel_names(&[NAME])),
+    ] {
+        let host = android();
+        let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr();
+        let port = port.unwrap().port();
+        let client = *public(CLIENT_KEY).as_bytes();
+        let server = smoke_peer::Peer::start(SERVER_KEY, client, port);
+        let server = server.await.unwrap();
+        let endpoint = SocketAddr::from(([127, 0, 0, 1], port));
+        let keys = (text(&CLIENT_KEY), text(public(SERVER_KEY).as_bytes()));
+        let source = smoke_peer::profile(&keys.0, &keys.1, endpoint);
+        let named = names.is_some();
+        let mut command = connect(source, destinations, false);
+        if let Command::Connect { domains, .. } = &mut command {
+            *domains = names;
+        }
+        let controller = controller(&host);
+        ask(&controller, command).await.unwrap();
+        wait_for(&controller, connected).await;
+        let settings = host.system().established[0].clone();
+        assert_eq!(settings.addresses, networks(&["198.51.100.2/32"]));
+        assert_eq!(settings.mtu, 1380);
+
+        let apps = host.apps();
+        let mut target = "198.51.100.1".to_owned();
+        if named {
+            let app = "198.51.100.2:40000".parse().unwrap();
+            let lookup = names::tests::lookup(app, NAME, 1);
+            apps.send(&lookup).await.unwrap();
+            let (code, told) = names::tests::answered(&apps, app, NAME, 1).await;
+            assert_eq!((code, told.len()), (0, 1));
+            target = told[0].to_string();
+        } else {
+            assert_eq!(settings.routes, networks(&["0.0.0.0/0"]));
+            let elsewhere = packet("198.51.100.2", "203.0.113.7", b"dropped");
+            apps.send(&elsewhere).await.unwrap();
+            let blocked = packet("2001:db8::2", "2001:db8::7", b"blocked");
+            apps.send(&blocked).await.unwrap();
+        }
+        let request = echo("198.51.100.2", &target, 8);
+        apps.send(&request).await.unwrap();
+        let reply = receive(&apps).await;
+        let sent = echo(&target, "198.51.100.2", 0);
+        assert_eq!(reply[9], 1);
+        assert_eq!((&reply[12..22], &reply[24..]), (&sent[12..22], &sent[24..]));
+
+        let arrived = server.arrived().into_iter();
+        let arrived: Vec<_> = arrived
+            .map(|one| (one.to.to_string(), one.protocol, one.packets))
+            .collect();
+        let expected = if named {
+            [("198.51.100.1", 17, 1), ("198.51.100.9", 1, 1)]
+        } else {
+            [("198.51.100.1", 1, 1), ("203.0.113.7", 253, 1)]
+        };
+        assert_eq!(arrived, expected.map(|(to, p, n)| (to.to_owned(), p, n)));
+        disconnect(&controller).await;
+        wait_for(&controller, idle).await;
     }
 }
 
