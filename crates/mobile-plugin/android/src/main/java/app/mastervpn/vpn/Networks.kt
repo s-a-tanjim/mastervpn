@@ -91,6 +91,17 @@ internal data class Underlying(
 internal fun namesProvider(providers: Collection<String?>, last: Boolean): Boolean =
     if (providers.isEmpty()) last else providers.any { it != null }
 
+/**
+ * Whether a route of this `RouteInfo.RTN_*` carries packets, or refuses them. No
+ * other type counts as either: one of them sends packets on to the routes
+ * outside the VPN.
+ */
+internal fun isCarried(type: Int): Boolean =
+    when (type) {
+        RouteInfo.RTN_UNICAST -> true
+        RouteInfo.RTN_UNREACHABLE -> false
+        else -> error("a route of type $type")
+    }
 
 /** Of `LinkProperties.getDomains`, one text for all. */
 internal fun searchDomains(domains: String?): List<String> =
@@ -203,10 +214,19 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
         }
 
     /** This app's VPN. Android names the owner of a VPN to that app alone. */
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun ownLink(): LinkProperties? =
+        vpns()
+            .firstOrNull { (capabilities, _) -> capabilities.ownerUid == Process.myUid() }
+            ?.second
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    fun hasOwnVpn(): Boolean = ownLink() != null
+
+    /** Fails for a route of a kind that this app does not know. */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     fun ownVpn(): VpnNetwork? {
-        val own = vpns().firstOrNull { (capabilities, _) -> capabilities.ownerUid == Process.myUid() }
-        val link = own?.second ?: return null
+        val link = ownLink() ?: return null
         return VpnNetwork(
             addresses = link.linkAddresses.map { "${literal(it.address)}/${it.prefixLength}" },
             routes =
@@ -214,7 +234,7 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
                     val network = it.destination
                     VpnRoute(
                         "${literal(network.address)}/${network.prefixLength}",
-                        carried = it.type == RouteInfo.RTN_UNICAST,
+                        carried = isCarried(it.type),
                     )
                 },
             dnsServers = link.dnsServers.map(::literal),

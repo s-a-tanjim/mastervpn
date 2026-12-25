@@ -6,8 +6,8 @@ use mastervpn_service::mobile::{
     HostFailure, Ikev2Settings, SystemIkev2, SystemSession, SystemVpn,
 };
 
-/// `VpnManager` tells of a profile's state from this version on.
-const ANDROID: u32 = 13;
+/// On an older version MasterVPN does not use it (`SystemVpn.kt`).
+const ANDROID: u32 = 14;
 
 pub(super) struct AndroidIkev2;
 
@@ -47,6 +47,7 @@ impl SystemIkev2 for AndroidIkev2 {
             Ok(0) => Ok(()),
             Ok(1) => Err(HostFailure::NotPermitted),
             Ok(2) => Err(HostFailure::AlwaysOn),
+            Ok(4) => Err(HostFailure::AddedAuthorities),
             _ => Err(HostFailure::System(
                 "Android did not take the profile".into(),
             )),
@@ -65,8 +66,10 @@ impl SystemIkev2 for AndroidIkev2 {
             .map_err(|_| HostFailure::System("Android did not end it".into()))
     }
 
-    fn left_behind(&self) -> Option<SystemSession> {
-        let session = bridge::text_of("ikev2LeftBehind").ok().flatten()?;
-        serde_json::from_str(&session).ok()
+    fn left_behind(&self) -> Result<Option<SystemSession>, HostFailure> {
+        let session = bridge::text_of("ikev2LeftBehind").map_err(system)?;
+        session
+            .map(|session| serde_json::from_str(&session).map_err(system))
+            .transpose()
     }
 }

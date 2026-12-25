@@ -44,12 +44,19 @@ internal interface SystemClient {
 
     fun delete()
 
+    fun hasNetwork(): Boolean
+
+    /** Fails for a network that this app cannot judge. */
     fun network(): VpnNetwork?
 }
 
-/** Where the ids of the session outlive the process. They are no secret. */
+/** What outlives the process. None of it is secret. */
 internal interface SessionRecord {
+    /** The ids of the session. */
     var session: String?
+
+    /** Android's always-on VPN was on for this app when it last told. */
+    var alwaysOn: Boolean
 }
 
 /**
@@ -73,16 +80,34 @@ internal class Ikev2Session(
 
     /**
      * [session] goes on record before Android has anything: a process that ends
-     * in between leaves nothing unknown.
+     * in between leaves nothing unknown. [hasAddedAuthorities] is whether others
+     * than Android's own could vouch for a server.
      */
-    fun start(session: String, plan: Ikev2Plan, secret: ByteArray): Int {
+    @Synchronized
+    fun start(
+        session: String,
+        plan: Ikev2Plan,
+        secret: ByteArray,
+        hasAddedAuthorities: () -> Boolean,
+    ): Int {
+        if (record.alwaysOn) {
+            // Android tells of the setting only while a VPN runs, so nobody
+            // would learn that the user has turned it off since. The next start
+            // finds out, and ends at once if not.
+            record.alwaysOn = false
+            return ALWAYS_ON
+        }
+        if (plan.takesAnyAuthority && hasAddedAuthorities()) return ADDED_AUTHORITIES
         key = null
         heard = null
         record.session = session
         if (!client.provision(plan, secret)) return end(NOT_PERMITTED)
         key = client.start()
         // Only a session that runs tells of it.
-        if (client.state()?.alwaysOn == true) return end(ALWAYS_ON)
+        if (client.state()?.alwaysOn == true) {
+            record.alwaysOn = true
+            return end(ALWAYS_ON)
+        }
         return STARTED
     }
 
@@ -96,21 +121,40 @@ internal class Ikev2Session(
      * "Block connections without VPN" when the profile that runs is deleted, so
      * one that does not stop stays, and this fails.
      */
+    @Synchronized
     fun stop() {
         client.stop()
-        var left = LOOKS
-        while (runs() && left-- > 0) pause()
-        check(!runs()) { "Android still runs the IKEv2 session" }
+        check(waitUntil(::isGone)) { "Android still runs the IKEv2 session" }
         client.delete()
         record.session = null
         key = null
         heard = null
     }
 
-    private fun runs(): Boolean {
-        val state = client.state()?.state ?: DISCONNECTED
-        return state == CONNECTING || state == CONNECTED || client.network() != null
+    /**
+     * For a process without a controller, which would stop the session on record:
+     * once Android has given it up, so that it does not keep the sign-in.
+     */
+    @Synchronized
+    fun stopIfOver() {
+        if (record.session != null && waitUntil(::isOver)) stop()
     }
+
+    private fun waitUntil(done: () -> Boolean): Boolean {
+        repeat(LOOKS) {
+            if (done()) return true
+            pause()
+        }
+        return done()
+    }
+
+    private fun isOver(): Boolean {
+        val state = client.state()?.state
+        return state != CONNECTING && state != CONNECTED && !client.hasNetwork()
+    }
+
+    /** A profile of any state is still Android's current one. */
+    private fun isGone(): Boolean = client.state() == null && !client.hasNetwork()
 
     /** An event of another session, such as the one before, says nothing of this one. */
     fun hear(sessionKey: String?, event: VpnEvent?) {
@@ -123,6 +167,7 @@ internal class Ikev2Session(
     fun state(): String {
         // One with another key is not ours, which is over then.
         val state = client.state()?.takeIf { key == null || it.sessionKey == key }
+        if (state?.alwaysOn == true) record.alwaysOn = true
         val event = heard?.takeIf { it.first == key }?.second
         return JSONObject()
             .put("state", nameOf(state?.state ?: DISCONNECTED))
@@ -138,6 +183,7 @@ internal class Ikev2Session(
         const val NOT_PERMITTED = 1
         const val ALWAYS_ON = 2
         const val FAILED = 3
+        const val ADDED_AUTHORITIES = 4
 
         // Of `VpnProfileState`.
         const val DISCONNECTED = 0

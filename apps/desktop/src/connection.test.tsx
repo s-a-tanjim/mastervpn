@@ -589,9 +589,9 @@ describe("IKEv2 that the phone's system runs", () => {
   const session = { id: "one", profileId: "profile", profileRevision: 1 };
 
   it("is unavailable with one short reason", () => {
-    const old = { kind: "needsSystemVersion" as const, version: 13 };
-    expect(unavailableTag(old)).toBe("Needs Android 13");
-    expect(unavailableText("IKEv2", old)).toBe("IKEv2 needs Android 13.");
+    const old = { kind: "needsSystemVersion" as const, version: 14 };
+    expect(unavailableTag(old)).toBe("Needs Android 14");
+    expect(unavailableText("IKEv2", old)).toBe("IKEv2 needs Android 14.");
     const none = { kind: "notOnThisDevice" as const };
     expect(unavailableTag(none)).toBe("Not on this device");
     expect(unavailableRemedy(old) ?? unavailableRemedy(none)).toBeUndefined();

@@ -35,6 +35,9 @@ pub(crate) struct Client {
     refuses: Option<HostFailure>,
     /// The system goes on with the session after it was told to stop.
     keeps_session: bool,
+    refuses_to_stop: bool,
+    /// Something is on record, and not what it is.
+    unreadable_record: bool,
 }
 
 pub(crate) struct FakeClient(Mutex<Client>);
@@ -58,6 +61,8 @@ impl Default for FakeClient {
             calls: Vec::new(),
             refuses: None,
             keeps_session: false,
+            refuses_to_stop: false,
+            unreadable_record: false,
         }))
     }
 }
@@ -88,14 +93,22 @@ impl SystemIkev2 for FakeClient {
     fn stop(&self) -> Result<(), HostFailure> {
         let mut client = self.told();
         client.calls.push("stop");
+        if client.refuses_to_stop {
+            return Err(HostFailure::System("still there".into()));
+        }
         if !client.keeps_session {
             client.state = nothing();
             client.record = None;
+            client.unreadable_record = false;
         }
         Ok(())
     }
-    fn left_behind(&self) -> Option<SystemSession> {
-        self.told().record.clone()
+    fn left_behind(&self) -> Result<Option<SystemSession>, HostFailure> {
+        let client = self.told();
+        if client.unreadable_record {
+            return Err(HostFailure::System("no session".into()));
+        }
+        Ok(client.record.clone())
     }
 }
 
@@ -466,7 +479,7 @@ fn the_systems_word_has_one_meaning() {
             Standing::Failed(FailureCode::EndpointResolutionFailed),
         ),
         (said(Connected, None, None), true, UNSETTLED),
-        // Android 13 after a loss.
+        // Android can say this after a loss.
         (
             said(
                 Connected,
@@ -501,7 +514,7 @@ async fn an_interruption_reconnects_without_stopping_the_systems_client() {
     let session = snapshot(&controller).await.session;
     let interruptions: [fn(&mut SystemVpn); 2] = [
         |state| state.state = SystemVpnState::Connecting,
-        // As Android 13 has it.
+        // As Android can have it.
         |state| state.network = Some(network(&["198.51.100.7/32"], &[], ALL, &["10.8.0.1"])),
     ];
     for interrupt in interruptions {
@@ -583,7 +596,14 @@ async fn a_server_that_never_answers_fails_after_a_while() {
 #[tokio::test]
 async fn a_start_the_system_refuses_leaves_nothing() {
     for (refusal, reason) in [
-        (HostFailure::NotPermitted, FailureCode::ProtectionLost),
+        (
+            HostFailure::NotPermitted,
+            FailureCode::UnsupportedConfiguration,
+        ),
+        (
+            HostFailure::AddedAuthorities,
+            FailureCode::ServerAuthorityNeeded,
+        ),
         (HostFailure::AlwaysOn, FailureCode::AlwaysOnVpn),
         (
             HostFailure::System("refused".into()),
@@ -618,7 +638,7 @@ async fn without_the_users_permission_the_system_is_told_nothing() {
     let controller = controller(&host);
     start(&controller, ALL).await;
     let snapshot = wait_for(&controller, failed).await;
-    assert_failed_cleanly(&snapshot, FailureCode::ProtectionLost);
+    assert_failed_cleanly(&snapshot, FailureCode::UnsupportedConfiguration);
     assert!(host.1.told().settings.is_empty());
 }
 
@@ -685,6 +705,45 @@ async fn what_a_dead_process_left_without_a_session_is_deleted() {
     assert!(idle(&snapshot(&controller).await));
     assert_eq!(calls(&host), ["stop"]);
     assert!(host.1.told().record.is_none());
+}
+
+/// Whatever is on record may still run, with the sign-in.
+#[tokio::test]
+async fn an_unreadable_record_counts_as_a_session_left_behind() {
+    let host = phone();
+    host.1.told().unreadable_record = true;
+    connect_with(&host, everything());
+    let first = controller(&host);
+    assert!(idle(&snapshot(&first).await));
+    assert_eq!(calls(&host), ["stop"]);
+    assert_eq!(host.1.told().state, nothing());
+}
+
+#[tokio::test]
+async fn a_failed_tidy_up_at_the_start_blocks_another_session() {
+    use crate::mobile::tests::{BOTH_FAMILIES, connect, profile};
+    for unreadable in [false, true] {
+        let host = phone();
+        {
+            let mut client = host.1.told();
+            client.refuses_to_stop = true;
+            client.unreadable_record = unreadable;
+            client.record = Some(left_session());
+        }
+        let controller = controller(&host);
+        let shown = snapshot(&controller).await;
+        assert_eq!(shown.failure, Some(FailureCode::CleanupIncomplete));
+        assert!(shown.cleanup_required);
+        never_protected(&shown);
+        let wireguard = connect(profile(BOTH_FAMILIES, 51820), None, false);
+        let refused = ask(&controller, wireguard).await;
+        assert!(matches!(refused, Err(ErrorCode::Busy)));
+
+        host.1.told().refuses_to_stop = false;
+        disconnect(&controller).await;
+        wait_for(&controller, idle).await;
+        assert_eq!(calls(&host), ["stop", "stop"]);
+    }
 }
 
 #[tokio::test]
@@ -775,7 +834,7 @@ async fn what_the_client_cannot_do_is_refused_before_anything_starts() {
 #[tokio::test]
 async fn a_system_without_a_client_says_why_and_refuses() {
     for reason in [
-        UnavailableReason::NeedsSystemVersion { version: 13 },
+        UnavailableReason::NeedsSystemVersion { version: 14 },
         UnavailableReason::NotOnThisDevice,
     ] {
         let host = phone();

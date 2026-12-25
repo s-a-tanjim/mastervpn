@@ -820,14 +820,14 @@ test("a refused IKEv2 sign-in may be a refused certificate", async ({
 test("a phone without IKEv2 says why beside the profile", async ({ page }) => {
   await phoneFixture(page, {
     protocol: "IKEv2",
-    noIkev2: { kind: "needsSystemVersion", version: 13 },
+    noIkev2: { kind: "needsSystemVersion", version: 14 },
   });
-  await expect(page.locator("#protocol-state")).toHaveText("Needs Android 13");
+  await expect(page.locator("#protocol-state")).toHaveText("Needs Android 14");
   await expect(
     page.getByRole("button", { name: "Connect", exact: true }),
   ).toBeDisabled();
   await visit(page, "Diagnostics");
-  await expect(page.locator("main main")).toContainText("Needs Android 13.");
+  await expect(page.locator("main main")).toContainText("Needs Android 14.");
 });
 
 test("a destination's exit is chosen in the list and sent on connect", async ({

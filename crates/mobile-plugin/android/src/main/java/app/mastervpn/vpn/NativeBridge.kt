@@ -5,7 +5,6 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.util.Log
-import java.security.KeyStore
 
 /**
  * Everything that crosses between Kotlin and Rust (`crates/mobile/src/android`).
@@ -24,6 +23,10 @@ object NativeBridge {
 
     /** The app's one, which Tauri loads with its first window. */
     private const val LIBRARY = "mastervpn_desktop"
+
+    /** Rust, and with it a controller, is in this process. */
+    internal val isAttached: Boolean
+        get() = attached
 
     /** Rust's library is loaded. */
     fun connect() {
@@ -102,7 +105,7 @@ object NativeBridge {
 
     @JvmStatic
     fun systemAuthorities(): String =
-        pemOfSystemAuthorities(KeyStore.getInstance("AndroidCAStore").apply { load(null) })
+        pemOfSystemAuthorities(authorities())
 
     /** 0 where Android has an IKEv2 client that this app uses. */
     @JvmStatic
@@ -112,7 +115,7 @@ object NativeBridge {
     @JvmStatic
     fun startIkev2(session: String, settings: String, secret: ByteArray): Int =
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 SystemVpn.start(session, settings, secret)
             } else {
                 Ikev2Session.FAILED
@@ -123,17 +126,17 @@ object NativeBridge {
 
     @JvmStatic
     fun ikev2State(): String? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.state() else null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) SystemVpn.state() else null
 
     /** Fails if the session goes on; its profile then stays. */
     @JvmStatic
     fun stopIkev2() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.stop()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) SystemVpn.stop()
     }
 
     @JvmStatic
     fun ikev2LeftBehind(): String? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemVpn.leftBehind() else null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) SystemVpn.leftBehind() else null
 
     @JvmStatic
     fun hasActivity(): Boolean = ProcessStart.hasActivity()

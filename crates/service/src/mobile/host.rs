@@ -193,6 +193,10 @@ pub enum HostFailure {
     /// Android's always-on VPN is set to this app.
     #[error("the system keeps its always-on VPN on for this app")]
     AlwaysOn,
+    /// The profile names no authority for the server's certificate, and the
+    /// system would take the word of one that somebody added to this device.
+    #[error("authorities that were added to this device could vouch for the server")]
+    AddedAuthorities,
     /// The system's own words, for the log.
     #[error("{0}")]
     System(String),
