@@ -209,7 +209,7 @@ It needs `adb` on `PATH` or `ANDROID_HOME`, and an image of Android 10 to 16 wit
 - **What it changes** it puts back, also after a failure or Ctrl+C; `--help` has the list. An app that was installed before stays, with its profiles.
 - **After a failure** it prints a directory with its log, the app's logcat, page and status. A screenshot of the device shows the app black (`FLAG_SECURE`).
 - **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in.
-- **Android 17** keeps an app that targets it from the local network without `ACCESS_LOCAL_NETWORK`, which the app does not ask for. The test refuses to run there; a VPN server in the user's own network is affected too.
+- **Android 17** is refused: this computer is in the emulator's or phone's local network, which the app cannot reach there ([Known gaps](#known-gaps)).
 - **Not covered:** apps with their own exit, OpenVPN, SSTP, IKEv2, always-on VPN and a change of network.
 
 A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with the options AND-20 and AND-21 of the [security checklist](security-checklist.md) again.
@@ -220,6 +220,7 @@ A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with
 - wry asks the WebView for its version when the app starts, and panics if Android's main thread answers only after 10 seconds. No session exists yet.
 - At a start by Android, traffic is held back only by "Block connections without VPN" until the session has its TUN.
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
+- On Android 17 and later an app that targets it, as this one does, reaches the [local network](https://developer.android.com/privacy-and-security/local-network-permission) only with the permission `ACCESS_LOCAL_NETWORK`, which the app does not ask for. A VPN server on the user's own network is then expected to be unreachable, as Android's source has no exception for protected sockets: `UNVERIFIED`.
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
 - The camera app sees the photo of a QR code, and some keep a copy of their own in the gallery or a cloud. Until the photo is deleted, Android 10 lets apps with the storage permission read it.
