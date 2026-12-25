@@ -9,6 +9,7 @@ fn main() {
             "set_open_at_login",
             "always_on_vpn",
             "open_vpn_settings",
+            "discard_photos",
             "auto_connect_candidates",
             "auto_connect_settings",
             "set_auto_connect",

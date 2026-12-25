@@ -62,6 +62,12 @@ pub async fn open_vpn_settings() -> Result<(), PluginInvokeError> {
     run("openVpnSettings", ()).await
 }
 
+/// Deletes what the system wrote for the web view's file inputs: photos and, on
+/// iOS, copies of chosen files. Fails if one is left.
+pub async fn discard_photos() -> Result<(), PluginInvokeError> {
+    run("discardPhotos", ()).await
+}
+
 /// The system's own setting for this app's VPN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]

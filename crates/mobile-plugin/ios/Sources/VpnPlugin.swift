@@ -48,6 +48,15 @@ final class VpnPlugin: Plugin {
     invoke.resolve(NoAlwaysOn())
   }
 
+  @objc public func discardPhotos(_ invoke: Invoke) {
+    do {
+      try deleteUploads(in: FileManager.default.temporaryDirectory)
+      invoke.resolve()
+    } catch {
+      invoke.reject(error.localizedDescription)
+    }
+  }
+
   @objc public func openUrl(_ invoke: Invoke) throws {
     let address = try invoke.parseArgs(Address.self).url
     guard address.hasPrefix("https://") else {
