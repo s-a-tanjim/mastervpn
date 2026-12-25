@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Android app; arguments go to `tauri android build`, for example
 #   scripts/android/build.sh --debug --apk --target aarch64
+# Without a target it builds both that the app is for: aarch64 and x86_64. Each
+# gets its OpenVPN engine first (packaging/mobile/build-openvpn.sh).
 # The Android project is generated, not committed: this makes it when it is
 # missing, gives it the app's icon in place of Tauri's, and pins the Gradle, the
 # plugins and the libraries it downloads.
@@ -11,7 +13,34 @@ set -euo pipefail
 gradle=gradle-9.6.1-bin.zip
 gradle_sha256=9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14
 
-cd "$(dirname "$0")/../../apps/desktop"
+targets=()
+after_target=
+for argument in "$@"; do
+  case "$argument" in
+  -t | --target) after_target=yes ;;
+  --target=*) targets+=("${argument#--target=}") ;;
+  -*) after_target= ;;
+  *) [[ -z $after_target ]] || targets+=("$argument") ;;
+  esac
+done
+if [[ ${#targets[@]} == 0 ]]; then
+  targets=(aarch64 x86_64)
+  set -- "$@" --target "${targets[@]}"
+fi
+
+cd "$(dirname "$0")/../.."
+for target in "${targets[@]}"; do
+  case "$target" in
+  aarch64) packaging/mobile/build-openvpn.sh android-arm64 ;;
+  x86_64) packaging/mobile/build-openvpn.sh android-x64 ;;
+  *)
+    echo "The app is built for aarch64 and x86_64, not for $target." >&2
+    exit 2
+    ;;
+  esac
+done
+
+cd apps/desktop
 project=src-tauri/gen/android
 
 [[ -d $project ]] || npx tauri android init --ci
@@ -38,4 +67,4 @@ echo "distributionSha256Sum=$gradle_sha256" >> "$wrapper"
 cp ../../scripts/android/verification-metadata.xml "$project/gradle/"
 
 # After `--` for cargo, also for the builds that Gradle starts.
-npx tauri android build "$@" -- --locked
+npx tauri android build --features openvpn-native "$@" -- --locked

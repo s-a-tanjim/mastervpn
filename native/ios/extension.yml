@@ -45,6 +45,7 @@ targets:
       - sdk: Network.framework
       - sdk: NetworkExtension.framework
       # What the Rust library uses.
+      - sdk: libc++.tbd
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: libiconv.tbd
@@ -54,6 +55,8 @@ targets:
   mastervpn-desktop_iOS:
     dependencies:
       - target: MasterVPNTunnel
+      # Of the OpenVPN engine, which the app's library has as well.
+      - sdk: libc++.tbd
     entitlements:
       properties:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
