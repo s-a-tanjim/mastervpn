@@ -9,6 +9,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | WireGuard | WireGuardNT (`wireguard.dll`) |
 | OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
+| AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos), a service of its own, over Wintun; status reports `notInBuild` without it, `engineNotLoaded` if it was changed. Not yet run |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), split so that none ends at an address of this computer: Windows makes a host route of a route's last address, and IKEv2 and PPTP then send nothing; `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
@@ -16,7 +17,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
 | Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
-Status reports every feature in `supportedFeatures` but `webSignIn`: OpenVPN [web sign-in](openvpn-import.md#web-sign-in) is refused. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
+Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRules`. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
 
 ## Authorization
 
@@ -32,18 +33,22 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | Weight | Action | Match |
 | --- | --- | --- |
 | 15 | permit | port 53 on the tunnel to a session's DNS server inside another VPN's networks |
+| 15 | permit | AnyConnect, GlobalProtect and Fortinet: the server's one TCP port, `openconnect-helper.exe` under its own account only |
 | 14 | block | anything else on the tunnel to that server |
+| 14 | block | everything else of the OpenConnect helper's account except loopback, whatever is routed |
 | 14 | permit | loopback |
 | 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted; not yet run |
 | 13 | permit | tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
+| 13 | permit | web sign-in: this network's DNS servers, port 53, `mastervpn-service.exe` as LocalSystem only |
 | 12 | block | outbound port 53, 853, 5353, 5355; everything outbound of the DNS Client service, by its service SID; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
 | 11 | permit | a reachable VPN's interface, to the networks pinned at Connect |
 | 10 | block | the interface of every other VPN found |
 | 9 | permit | local networks left off the tunnel; learned direct-ruled addresses |
+| 9 | permit | web sign-in: outbound TCP 443 to the sites' looked-up addresses, any program |
 | 9 | permit | outbound UDP and TCP of `tailscaled.exe` as LocalSystem, while Tailscale is reachable |
 | 1 | block | protected destinations (split mode) |
 | 0 | block | everything (full tunnel) |
@@ -104,12 +109,15 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
 - **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's, unless another program has that route already; one that leads elsewhere refuses the address. Direct routes of our own are written to `learned-routes` before they exist, move to the new gateway when that default route changes (checked every 5 s), and are removed on cleanup, at start and by `windows-restore-networking`.
 - **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route. The map's direct resolvers are asked through that adapter too, so one reached only through a second adapter does not answer. Never run with added resolvers.
+- **Web sign-in:** rule `{5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a04}` sends the page's host and the profile's sites to `127.77.77.53`. A group policy with name rules refuses the sign-in. Not yet run.
 - **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 
 ## Lifetime and recovery
 
 - **Start** matches retained filters with `session.json`: both recover the session (Disconnect releases it); filters alone get a fresh session ID; a journal alone is deleted. A RAS connection from the service's phonebook counts as retained.
 - **Crash or error stop** restarts the service after 5 s.
+- **Web sign-in window:** its filters are dynamic, so they end with the process; its name rule is removed at the next start.
+- **OpenConnect helper:** its job ends it with the service. One that is left is stopped when the service starts and before each attempt.
 - **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive` when it journals a session, and the MSI reads it.
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking`; failure rolls it back. Administrators can run it any time.
 - **The OpenConnect helper's user profile**, in a package with the helper, exists from the install on, as the installer [runs the helper once](#packaging). It outlasts an uninstall if the helper has started since Windows did, so always one without a restart since the install: Windows keeps the profile loaded until it restarts. What stays is a folder under `%SystemRoot%\ServiceProfiles` and its `ProfileList` key, with nothing of MasterVPN's in them; only SYSTEM, Administrators and the removed service's own SID may write to the folder. A restart before the uninstall avoids it; to remove one that was left, install, restart and uninstall.
@@ -155,11 +163,12 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 - `packaging/windows/service-fragment.wxs` adds the service (auto start, restart on failure, depends on BFE and NSI), the three DLLs, the Event Log source, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI. Component GUIDs are fixed; never change them.
 - `packaging/windows/openconnect-fragment.wxs` adds the OpenConnect helper as a service of its own when it was built. The installer runs it once without waiting for it, so that Windows' first check of its files, which may need the network, does not fall into the first Connect. Not yet run.
 - `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs only with `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
+- `packaging/windows/build-openconnect.ps1` builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) with a pinned MinGW into `target\openconnect-stage`. When that exists, the MSI installs it in `openconnect\` beside the service, as the demand-start service `MasterVPNOpenConnect` (`openconnect-fragment.wxs`: virtual account, `SeChangeNotifyPrivilege` alone, restricted SID, start and change for LocalSystem only). Administrators cannot stop it with `sc`.
 - DLLs load only from beside the service (`dll.rs`); other libraries only from System32.
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
 - [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. A helper's profile that is left passes only while it is loaded and closed to others. `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
 
-CI runs clippy and unit tests on `windows-latest` in `check.yml`; its `windows-packages` job builds the OpenVPN DLL with its ABI test and the MSI when the engine or packaging inputs change. Type-check on Linux:
+CI runs clippy and unit tests on `windows-latest` in `check.yml`; its `windows-packages` job builds the OpenVPN DLL with its ABI test, the OpenConnect helper and the MSI when the engine or packaging inputs change. Type-check on Linux:
 
 ```sh
 printf '#!/bin/sh\nexit 0\n' > /tmp/fakecc && chmod +x /tmp/fakecc
@@ -181,3 +190,5 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
 10. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants, and SSTP altogether, including the TLS version Windows agrees (the lab server logs it and refuses less than 1.2); see [remote access](remote-access.md#windows).
+11. The OpenConnect helper (every AnyConnect case, not yet run): that it starts under its restricted account and job, that WFP matches that account, the relay's throughput, and that a failed upgrade restores the service's settings.
+12. Web sign-in (`sign-in-*`, not yet run): that the DNS Client picks up the name rule, dynamic filters under the guard's provider, a page left open at the end.

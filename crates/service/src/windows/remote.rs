@@ -1127,12 +1127,6 @@ mod tests {
             }
             _ => {}
         }
-        // Windows still refuses what only the OpenConnect helper connects.
-        let platform = if protocol == "Fortinet" {
-            Platform::Linux
-        } else {
-            Platform::Windows
-        };
         let input = RemoteAccessInput {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
@@ -1148,7 +1142,7 @@ mod tests {
             password: Zeroizing::new("secret".into()),
             code: Zeroizing::default(),
         };
-        RemoteAccessConfiguration::parse(input, &[], platform).unwrap()
+        RemoteAccessConfiguration::parse(input, &[], Platform::Windows).unwrap()
     }
 
     #[test]

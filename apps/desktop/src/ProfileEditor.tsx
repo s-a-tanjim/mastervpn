@@ -37,6 +37,7 @@ export function settingsList(value: string): string[] {
 export function ProfileEditor({
   initial,
   webSignIn,
+  dtls,
   active,
   onClose,
   onSaved,
@@ -45,6 +46,8 @@ export function ProfileEditor({
   initial: ProfileSettings;
   /** The controller can run a web sign-in. */
   webSignIn: boolean;
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
   active: boolean;
   onClose: () => void;
   onSaved: (profile: ProfileRecord) => void;
@@ -254,6 +257,7 @@ export function ProfileEditor({
             settings={settings}
             dns={dns}
             busy={busy}
+            dtls={dtls}
             onDns={setDns}
             onChange={(next) =>
               setSettings({

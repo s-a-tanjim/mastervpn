@@ -8,7 +8,7 @@ One engine per platform runs these protocols under the same controller, guard, r
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
 | PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
 | SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun |
-| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | No | No |
+| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
@@ -115,7 +115,7 @@ A JSON document, written by **Add server** in the import dialog; strongSwan `.ss
 - `signIn` is `password`, `passwordAndCode`, or for AnyConnect also `certificate` or `browser`. The one-time code is typed at Connect and sent once.
 - `path` and `authGroup` are AnyConnect's: the path of the address, which some servers use to choose a group, and the choice in the server's list. A server with several groups needs `authGroup`.
 - The server is proven by a certificate for its name against the system's authorities, or the profile's `caCertificates` in their place. `publicKeyPin` (`pin-sha256:` and the base64 SHA-256 of the public key) replaces chain, name and dates: only that key is accepted. Both together are refused.
-- `dtls` (AnyConnect) lets the tunnel use DTLS on UDP 443 too. It needs the legacy-crypto consent, given at import or by turning it on in an edit, because the server alone chooses the DTLS cipher ([accepted risk](security.md#accepted-risks)). GlobalProtect and Fortinet run over TLS alone.
+- `dtls` (AnyConnect) lets the tunnel use DTLS on UDP 443 too. It needs the legacy-crypto consent, given at import or by turning it on in an edit, because the server alone chooses the DTLS cipher ([accepted risk](security.md#accepted-risks)). GlobalProtect and Fortinet run over TLS alone, and so does AnyConnect on Windows and macOS, whatever the profile says; the controller logs that, and the app offers DTLS on Linux only.
 - GlobalProtect connects to a gateway, not a portal. It and Fortinet are tagged **Untested**, as is the browser sign-in.
 - AnyConnect `.xml` and NetworkManager files are not read.
 
@@ -150,6 +150,8 @@ Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
 
 ## OpenConnect
 
+This is the Linux engine; [Windows and macOS](#helper-on-windows-and-macos) run a helper of ours on the same library.
+
 `openconnect` parses everything these servers send, so it runs apart from the controller, one process per attempt, as the user `mastervpn-openconnect` with no capability, no supplementary group and `no_new_privs`. Code: `wireguard/remote/openconnect.rs`, `openconnect_report.rs`; what is read from it: `crates/core/src/remote_access/openconnect.rs`.
 
 - **Started with** options in a sealed memory file, and the certificate, key and authorities in others; the password and code go through its standard input. Its command line holds only the server's address and path. `--non-inter` makes it fail where it would ask, an untrusted certificate included. `--resolve` pins the approved address.
@@ -168,6 +170,18 @@ Before the tunnel is up the network sees the server's name in the TLS handshake.
 
 Open: every lab case; GlobalProtect and Fortinet altogether.
 
+### Helper on Windows and macOS
+
+[`helpers/openconnect`](../helpers/openconnect/README.md) links a patched libopenconnect 9.21 ([source](dependencies.md#openconnect-helper-windows-macos)). It runs one attempt, without privileges, and never holds the tunnel's device: the controller owns that and passes packets on after a check. Code: `crates/core/src/remote_access/openconnect/channel.rs` and `openconnect_session.rs` for both, `windows/openconnect.rs`, `macos/remote/openconnect.rs`. Not yet run on either system.
+
+- **Confinement.** Windows: the service `MasterVPNOpenConnect` under its own virtual account, in a job of one process ([packaging](windows.md#packaging)). macOS: the user `_mastervpnoc` ([packaging](macos.md#packaging)). Neither has a system-call filter ([accepted risk](security.md#accepted-risks)).
+- **Channel.** Two pipes on Windows, socket pairs on macOS; `channel.h` is the specification. The controller sends options and secrets once. The helper reports that the server is proven, then what it assigned, and at the end why it ended.
+- **Checks.** Both ways a packet must be whole, of a family the tunnel carries, within the MTU (at most 1400; IPv6 needs 1280), and carry the tunnel's own address on this side. A second report ends the session.
+- **Server.** As on Linux, and with a CA or the system's authorities the certificate must allow server use. The system's authorities are the machine's root store on Windows, `/etc/ssl/cert.pem` on macOS and not the Keychain. TLS only.
+- **Sign-in.** The helper answers fields by name and type; a form with a field it does not know is refused before anything is sent. A group must match a whole label or an exact name. Without port 29786 a browser sign-in ends as `signInUnsupported`.
+- **Compression** that the server switches on unasked ends the session in the helper, also at a reconnect, as `unsupportedConfiguration`.
+- **End.** Disconnect gives the helper 3 s to log out, then it is killed. After a server was reached, an attempt without a tunnel is final, as on Linux.
+
 ## SSTP client
 
 `crates/sstp` is a sans-IO client for [MS-SSTP] revision 21.0 on the PPP of `crates/pptp`; `crates/service/src/sstp.rs` drives it on Linux and macOS. Its tests run the whole client on loopback against its own server role, without privileges.
@@ -181,7 +195,7 @@ Open: every lab case; GlobalProtect and Fortinet altogether.
 
 ## Windows
 
-RAS runs all four, so they are always offered. Code: `windows/remote.rs`, `windows/ras.rs`.
+RAS runs IKEv2, L2TP, PPTP and SSTP, so they are always offered; the others need the [helper](#helper-on-windows-and-macos). Code: `windows/remote.rs`, `windows/ras.rs`.
 
 - Each attempt writes `%ProgramData%\MasterVPN\ras\session.pbk` with one entry and dials it with `RasDialW`: one protocol, maximum encryption, never the remote default gateway, no stored credentials.
 - IKEv2 dials the server identity, which must be the profile's server name (the certificate's) and needs the lookup approval; the name is pinned in the hosts file (`# MasterVPN session`) for the session. L2TP and PPTP dial the IPv4 address.
@@ -197,14 +211,14 @@ Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows'
 
 ## macOS
 
-L2TP, PPTP and SSTP are offered on every Mac; IKEv2 only with the bundled charon installed. Code: `macos/remote.rs`, `macos/remote/`.
+L2TP, PPTP and SSTP are offered on every Mac; IKEv2 only with the bundled charon installed, AnyConnect, GlobalProtect and Fortinet only with the [helper](#helper-on-windows-and-macos). Code: `macos/remote.rs`, `macos/remote/`.
 
 - **IKEv2.** Package component `com.mastervpn.strongswan` (strongSwan 5.9.14 with `kernel-libipsec`, `kernel-pfroute`, `vici`, `eap-mschapv2`, static OpenSSL 3.0.15) at `/Library/PrivilegedHelperTools/mastervpn-charon`. Utun MTU from the profile or 1400. kernel-libipsec routes the traffic selectors itself, so the CHILD_SA proposes only the selection; the server is routed via the physical default route first.
 - **L2TP.** A System Configuration service `MasterVPN L2TP`, MS-CHAPv2, `OverridePrimary = 0`. Secrets go only into `SCNetworkConnectionStart` options; without `linger`, it stops if the controller dies.
 - **PPTP.** macOS dropped PPTP, so `crates/pptp` implements the client: the RFC 2637 control connection and GRE, LCP, MS-CHAPv2 with the server's proof checked, stateless MPPE-128 only, and IPCP with DNS. It is sans-IO and tested against RFC 2759 and 3079 vectors and its own server role. One thread in the controller (`macos/remote/pptp.rs`) drives it over TCP 1723, a raw GRE socket and a utun it creates, which stays until the controller stops the attempt. The server is routed via the physical default route first; IPv4 only.
 - **SSTP.** macOS never had SSTP. The [client](#sstp-client) runs as a thread of the controller on a utun, trusts `/etc/ssl/cert.pem` unless the profile says otherwise, and routes the server as PPTP does.
-- **Guard.** The [macOS anchor](macos.md#guard) passes UDP 500 and 4500 to the server; L2TP adds UDP 1701 and ESP; PPTP passes only TCP 1723 and GRE; SSTP only its TCP port.
+- **Guard.** The [macOS anchor](macos.md#guard) passes UDP 500 and 4500 to the server; L2TP adds UDP 1701 and ESP; PPTP passes only TCP 1723 and GRE; SSTP only its TCP port, as do the helper's protocols, for its user alone.
 - **Names.** Name rules, split DNS and Block app DNS run the [shared forwarder](macos.md#names) on the link. IKEv2 carries only its selectors, so a tunnel-ruled address outside the selection is held, and a map of names only is refused.
-- **Recovery.** `remote-access.json` records charon's PID and start time, the session directory and the L2TP service ID; Disconnect and `macos-restore-networking` remove them.
+- **Recovery.** `remote-access.json` records charon's PID and start time, the session directory and the L2TP service ID; Disconnect and `macos-restore-networking` remove them. A left OpenConnect helper is found by its user.
 
 Open: IKEv2 against a server on another host; PPTP on a Mac against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; SSTP, which has not run on a Mac at all; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.

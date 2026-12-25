@@ -12,6 +12,7 @@ export function OpenConnectFields({
   busy,
   ownCa = false,
   signInTag,
+  dtls,
   onChange,
 }: {
   protocol: OpenConnectProtocol;
@@ -21,6 +22,8 @@ export function OpenConnectFields({
   ownCa?: boolean;
   /** Said of the browser sign-in where the way to sign in is not a choice. */
   signInTag?: string;
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
   onChange: (settings: OpenConnectSettings) => void;
 }) {
   const [sites, setSites] = useState(settings.signInSites.join(", "));
@@ -103,7 +106,7 @@ export function OpenConnectFields({
           />
         )}
       </FormField>
-      {protocol === "AnyConnect" && (
+      {protocol === "AnyConnect" && dtls && (
         <CheckboxCard
           checked={settings.dtls}
           onCheckedChange={(dtls) => set({ dtls })}

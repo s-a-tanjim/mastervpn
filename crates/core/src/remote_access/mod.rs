@@ -739,9 +739,6 @@ impl RemoteAccessProfile {
                     None
                 }
             }
-            (Platform::Windows | Platform::MacOs, protocol) if protocol.is_openconnect() => {
-                Some("MasterVPN connects this VPN on Linux only.")
-            }
             _ => None,
         }
     }

@@ -204,6 +204,7 @@ export function RemoteAccessForm({
   onBack,
   onContinue,
   unavailable,
+  dtls,
 }: {
   busy: boolean;
   error: string;
@@ -211,6 +212,8 @@ export function RemoteAccessForm({
   onContinue: (document: string, name: string) => void;
   /** Protocols the controller cannot run; such a profile can still be saved. */
   unavailable?: UnavailableProtocol[];
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
 }) {
   const [draft, setDraft] = useState(emptyDraft);
   const [localError, setLocalError] = useState("");
@@ -375,6 +378,7 @@ export function RemoteAccessForm({
             settings={draft.openconnect}
             busy={busy}
             ownCa={!!draft.caCertificate}
+            dtls={dtls}
             onChange={(next) => set({ openconnect: next })}
           />
         </>

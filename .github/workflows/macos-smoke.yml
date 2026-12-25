@@ -91,6 +91,8 @@ jobs:
       - name: Build the package
         run: ./packaging/macos/build-pkg.sh
       - name: Install, update and uninstall it
+        env:
+          MASTERVPN_EXPECT_PROTOCOLS: "AnyConnect GlobalProtect Fortinet"
         run: ./scripts/macos/package-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -109,8 +111,7 @@ jobs:
   #     root-owned where the controller expects it, against Homebrew's
   #     strongSwan. One host, so a split selection and one-way data only.
   #   AnyConnect: the helper (packaging/macos/build-openconnect.sh) under its own
-  #     user, against scripts/linux/anyconnect-sso-peer.py. A skip while the
-  #     controller does not offer it.
+  #     user, against scripts/linux/anyconnect-sso-peer.py.
   protocols:
     runs-on: macos-latest
     timeout-minutes: 120
@@ -156,6 +157,8 @@ jobs:
       - name: Load the engine from the service
         run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
       - name: Run the OpenVPN smoke test
+        env:
+          MASTERVPN_EXPECT_FEATURES: webSignIn
         run: python3 scripts/macos/openvpn-smoke.py
       - name: Run the PPTP smoke test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -179,6 +182,8 @@ jobs:
             target/openconnect-macos/source/config.log
       - name: Run the OpenConnect smoke test
         if: ${{ !cancelled() && steps.openconnect.outcome == 'success' }}
+        env:
+          MASTERVPN_EXPECT_PROTOCOLS: AnyConnect
         run: python3 scripts/macos/openconnect-smoke.py
       - name: Build and install the bundled charon
         id: charon

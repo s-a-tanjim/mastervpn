@@ -180,6 +180,7 @@ describe("SSTP documents", () => {
           }}
           dns=""
           busy={false}
+          dtls
           onChange={() => {}}
           onDns={() => {}}
         />,
@@ -261,7 +262,7 @@ describe("openconnect documents", () => {
   });
 
   it("edits a group and path for AnyConnect only", () => {
-    const fields = (protocol: Protocol) =>
+    const fields = (protocol: Protocol, dtls = true) =>
       renderToStaticMarkup(
         <RemoteAccessFields
           settings={{
@@ -276,6 +277,7 @@ describe("openconnect documents", () => {
           }}
           dns=""
           busy={false}
+          dtls={dtls}
           onChange={() => {}}
           onDns={() => {}}
         />,
@@ -284,6 +286,9 @@ describe("openconnect documents", () => {
       expect(fields("AnyConnect")).toContain(label);
       expect(fields("GlobalProtect")).not.toContain(label);
     }
+    const withoutDtls = fields("AnyConnect", false);
+    expect(withoutDtls).toContain("Group");
+    expect(withoutDtls).not.toContain("DTLS");
     expect(fields("GlobalProtect")).toContain(pin);
     expect(fields("AnyConnect")).not.toContain("Sign-in sites");
   });

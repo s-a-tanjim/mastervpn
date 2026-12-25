@@ -80,7 +80,7 @@ export function nameFromFile(filename: string): string {
 export const isProfileFile = (name: string) =>
   /\.(conf|ovpn|sswan)$/i.test(name);
 
-/** The protocols the `openconnect` program connects. */
+/** The protocols openconnect connects: its program on Linux, its library elsewhere. */
 export type OpenConnectProtocol = "AnyConnect" | "GlobalProtect" | "Fortinet";
 
 export const isOpenConnect = (

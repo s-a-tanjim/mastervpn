@@ -88,8 +88,8 @@ const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(250);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
-/// its hook are installed, the OpenConnect protocols only with their helper; L2TP (System Configuration), PPTP and SSTP (built
-/// in) always.
+/// its hook are installed, the OpenConnect protocols only with their helper;
+/// L2TP (System Configuration), PPTP and SSTP (built in) always.
 pub(super) fn availability() -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
@@ -108,23 +108,19 @@ pub(super) fn availability() -> crate::Availability {
     result.available.push(Protocol::L2TP);
     result.available.push(Protocol::PPTP);
     result.available.push(Protocol::SSTP);
-    if plan::OPENCONNECT {
-        let protocols = [
-            Protocol::AnyConnect,
-            Protocol::GlobalProtect,
-            Protocol::Fortinet,
-        ];
-        match openconnect::unavailable() {
-            None => result.available.extend(protocols),
-            Some(reason) => {
-                result
-                    .unavailable
-                    .extend(protocols.map(|protocol| UnavailableProtocol {
-                        protocol,
-                        reason: reason.clone(),
-                    }))
-            }
-        }
+    let helped = [
+        Protocol::AnyConnect,
+        Protocol::GlobalProtect,
+        Protocol::Fortinet,
+    ];
+    match openconnect::unavailable() {
+        None => result.available.extend(helped),
+        Some(reason) => result
+            .unavailable
+            .extend(helped.map(|protocol| UnavailableProtocol {
+                protocol,
+                reason: reason.clone(),
+            })),
     }
     result
 }

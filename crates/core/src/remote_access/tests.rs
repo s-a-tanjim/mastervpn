@@ -924,13 +924,13 @@ fn openconnect_settings_change_but_not_the_sign_in() {
 }
 
 #[test]
-fn openconnect_runs_on_linux_only() {
+fn openconnect_runs_on_every_platform() {
     for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
         let section = json!({ "port": 443, "signIn": "password" });
         let profile = parse(&openconnect(protocol, section)).unwrap();
-        assert!(profile.unsupported_on(Platform::Linux).is_none());
-        assert!(profile.unsupported_on(Platform::Windows).is_some());
-        assert!(profile.unsupported_on(Platform::MacOs).is_some());
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+            assert!(profile.unsupported_on(platform).is_none());
+        }
     }
 }
 

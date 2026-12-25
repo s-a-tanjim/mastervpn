@@ -10,6 +10,7 @@ describe("import dialog", () => {
           onClose={() => {}}
           onSave={() => {}}
           openVpnAvailable={openVpnAvailable}
+          dtls
         />,
       );
     const refusal = "This controller cannot start OpenVPN connections";

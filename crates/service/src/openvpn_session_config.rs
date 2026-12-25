@@ -346,8 +346,8 @@ mod tests {
     }
 
     #[test]
-    fn a_web_sign_in_is_refused_here_and_carried_where_it_is_built() {
-        use crate::session_config::{MACOS_FEATURES, WINDOWS_FEATURES};
+    fn a_web_sign_in_is_carried_where_it_is_built() {
+        use crate::session_config::FEATURES;
         use mastervpn_core::{
             model::OpenVpnWebSignIn,
             openvpn::web_sign_in::{MAX_WINDOW, SignInPage},
@@ -359,16 +359,12 @@ mod tests {
             });
             OpenVpnSession::parse_supported(supported, request, &[])
         };
-        for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
-            assert!(parse(supported, Some(&[]), "").is_err());
-            assert!(parse(supported, None, "").unwrap().sign_in().is_none());
-        }
-        let all = mastervpn_ipc::ControllerFeature::ALL;
-        assert!(parse(all, None, "").unwrap().sign_in().is_none());
-        assert!(parse(all, Some(&["192.0.2.1"]), "").is_err());
+        assert!(parse(&[], Some(&[]), "").is_err());
+        assert!(parse(FEATURES, None, "").unwrap().sign_in().is_none());
+        assert!(parse(FEATURES, Some(&["192.0.2.1"]), "").is_err());
         // The profile's sites, and no longer than half the key renewal.
         for (directives, limit) in [("", MAX_WINDOW.as_secs()), ("reneg-sec 300\n", 150)] {
-            let session = parse(all, Some(&["*.idp.example"]), directives).unwrap();
+            let session = parse(FEATURES, Some(&["*.idp.example"]), directives).unwrap();
             let sign_in = session.sign_in().unwrap();
             let page = SignInPage::from_url("https://login.idp.example/").unwrap();
             sign_in.begin(page, Some(MAX_WINDOW * 2)).unwrap();

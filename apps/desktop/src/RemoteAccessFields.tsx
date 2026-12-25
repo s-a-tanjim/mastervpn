@@ -11,6 +11,7 @@ export function RemoteAccessFields({
   settings,
   dns,
   busy,
+  dtls,
   onChange,
   onDns,
 }: {
@@ -18,6 +19,8 @@ export function RemoteAccessFields({
   /** DNS servers as typed, one per line or comma-separated. */
   dns: string;
   busy: boolean;
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
   onChange: (settings: RemoteAccessSettings) => void;
   onDns: (dns: string) => void;
 }) {
@@ -136,6 +139,7 @@ export function RemoteAccessFields({
           settings={settings.openconnect}
           busy={busy}
           signInTag="Untested"
+          dtls={dtls}
           onChange={(openconnect) => onChange({ ...settings, openconnect })}
         />
       )}

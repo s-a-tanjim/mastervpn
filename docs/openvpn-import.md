@@ -93,7 +93,7 @@ Older OpenVPN and SoftEther servers (many VPN Gate relays) offer only AES-CBC wi
 
 ## Web sign-in
 
-Some servers accept the password or certificate, then hold the connection until the user signs in at a web page. A file cannot say so; **Web sign-in** in the profile's advanced settings allows it, off by default. Linux only.
+Some servers accept the password or certificate, then hold the connection until the user signs in at a web page. A file cannot say so; **Web sign-in** in the profile's advanced settings allows it, off by default.
 
 - **Page:** `WEB_AUTH` with no flags or `external`, or `OPEN_URL`. The address must be `https` on port 443 of a public DNS name, at most 2048 bytes, with no user part, IP address or control characters. Anything else ends the attempt.
 - **Flow:** Overview shows the page's host and the time left. **Open sign-in** opens it in the system browser; nothing opens by itself, also after a retry. The server learns the result from its provider, and the tunnel comes up.

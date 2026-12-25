@@ -281,7 +281,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ### Web sign-in
 
-A profile that allows it announces `IV_SSO=webauth,openurl`. On `AUTH_PENDING` the session waits up to 10 s for the page, which `crates/core/src/openvpn/web_sign_in.rs` checks, then shows its host in Status until `openSignIn` (`openvpn/session/web_sign_in.rs`).
+The window on [Windows](windows.md#names) and [macOS](macos.md#openvpn) follows the same rules. A profile that allows it announces `IV_SSO=webauth,openurl`. On `AUTH_PENDING` the session waits up to 10 s for the page, which `crates/core/src/openvpn/web_sign_in.rs` checks, then shows its host in Status until `openSignIn` (`openvpn/session/web_sign_in.rs`).
 
 - **Window** (`wireguard/sign_in.rs`): one transaction replaces the session's table with the same rules plus passes for TCP 443 to the sites' addresses and for port 53 to the network's DNS servers, the latter only for root's sockets with the session mark. The passes come after the drops for other VPNs. Under lockdown the session's own guard decides, as in any session.
 - **Names**: a temporary TUN link `mvpw…` (192.0.0.8, no routes) holds systemd-resolved's routing domains for the sites. Its resolver (`names/sign_in.rs`) asks this network's DNS servers for the listed names only and adds an address to the guard before it answers; other names get SERVFAIL. Domains the local network advertises below a listed site go on this link too, since resolved asks only the longest match. Private and local addresses are dropped, and a name another VPN claims stays with that VPN.

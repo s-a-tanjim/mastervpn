@@ -46,6 +46,7 @@ export function ImportDialog({
   onSave,
   openVpnAvailable = false,
   unavailable,
+  dtls,
 }: {
   onClose: () => void;
   onSave: (profile: ProfileRecord) => void;
@@ -53,6 +54,8 @@ export function ImportDialog({
   openVpnAvailable?: boolean;
   /** Protocols the connected controller cannot run, and why. */
   unavailable?: UnavailableProtocol[];
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
@@ -451,6 +454,7 @@ export function ImportDialog({
         <RemoteAccessForm
           busy={busy}
           unavailable={unavailable}
+          dtls={dtls}
           error={error}
           onBack={() => {
             setManual(false);

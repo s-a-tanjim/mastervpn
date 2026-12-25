@@ -1,8 +1,9 @@
 //! The validated, pinned input for one WireGuard session, shared by the
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
-//! Windows and macOS build every feature Linux does (replacement DNS servers
-//! only for OpenVPN and remote access).
+//! Windows and macOS build every feature Linux does but two: apps with their
+//! own exit, and editing this computer's connections. Replacement DNS servers
+//! work only for OpenVPN and remote access.
 //! [`FEATURES`] is what each reports in Status; a request that needs anything
 //! else is refused, never ignored. WireGuard refuses replacement servers on
 //! every platform: its profiles name their own.
@@ -37,6 +38,7 @@ pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
     ControllerFeature::Lockdown,
     ControllerFeature::DnsRoutes,
     ControllerFeature::OtherVpns,
+    ControllerFeature::WebSignIn,
 ];
 /// The features the macOS controller builds: the same.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
@@ -457,12 +459,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_linux_offers_a_web_sign_in() {
+    fn a_web_sign_in_needs_its_feature() {
         for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
-            assert!(!supported.contains(&ControllerFeature::WebSignIn));
-            assert!(refuse_unsupported(supported, None, None, &[], true).is_err());
+            assert!(supported.contains(&ControllerFeature::WebSignIn));
+            assert!(refuse_unsupported(supported, None, None, &[], true).is_ok());
         }
-        assert!(refuse_unsupported(ControllerFeature::ALL, None, None, &[], true).is_ok());
+        assert!(refuse_unsupported(&[], None, None, &[], true).is_err());
     }
 
     #[test]

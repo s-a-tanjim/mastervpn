@@ -28,6 +28,7 @@ import {
   authenticationSession,
   connectionControl,
   failureLabel,
+  offersDtls,
   supportedFeatures,
 } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
@@ -1147,12 +1148,14 @@ export function App() {
               ? status.unavailableProtocols
               : undefined
           }
+          dtls={offersDtls(status)}
         />
       )}
       {settings && (
         <ProfileEditor
           initial={settings}
           webSignIn={features.includes("webSignIn")}
+          dtls={offersDtls(status)}
           active={
             status?.connection?.session?.profileId === settings.profile.id
           }

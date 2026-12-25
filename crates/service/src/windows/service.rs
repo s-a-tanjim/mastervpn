@@ -31,8 +31,13 @@ use super::{
     tunnel::WindowsTunnel,
     wfp,
 };
-use crate::{Controller, SHARED_OWNER, executor::Executor};
-use mastervpn_core::{connection::ConnectionManager, model::Protocol};
+use crate::{
+    Controller, SHARED_OWNER, executor::Executor, remote_access_windows::openconnect::Unfit,
+};
+use mastervpn_core::{
+    connection::ConnectionManager,
+    model::{Protocol, UnavailableProtocol, UnavailableReason},
+};
 use std::{error::Error, ffi::OsString, io, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use windows_service::{
@@ -316,7 +321,7 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
                 executor
             });
             controller.networks.remote = Some(remote_handle);
-            controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(crate::Availability {
+            let mut remote = crate::Availability {
                 available: vec![
                     Protocol::IKEv2,
                     Protocol::L2TP,
@@ -324,7 +329,27 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
                     Protocol::SSTP,
                 ],
                 unavailable: Vec::new(),
-            });
+            };
+            let helped = [
+                Protocol::AnyConnect,
+                Protocol::GlobalProtect,
+                Protocol::Fortinet,
+            ];
+            match super::openconnect::check_installed() {
+                Ok(()) => remote.available.extend(helped),
+                Err(unfit) => {
+                    crate::log_warn!("service", "{unfit}");
+                    let reason = match unfit {
+                        Unfit::Missing => UnavailableReason::NotInBuild,
+                        _ => UnavailableReason::EngineNotLoaded,
+                    };
+                    remote.unavailable.extend(helped.map(|protocol| UnavailableProtocol {
+                        protocol,
+                        reason: reason.clone(),
+                    }));
+                }
+            }
+            controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(remote);
             controller.networks.unavailable = unavailable;
             let listener = pipe::bind()?;
             report(

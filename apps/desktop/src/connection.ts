@@ -134,6 +134,10 @@ export function supportedFeatures(
   );
 }
 
+/** DTLS is Linux's: elsewhere a profile that allows it connects over TLS alone. */
+export const offersDtls = (status: RuntimeStatus | null): boolean =>
+  status?.platform !== "windows" && status?.platform !== "macos";
+
 export function authenticationSession(
   status: RuntimeStatus | null,
 ): string | null {

@@ -60,7 +60,6 @@ use crate::{
     names::{forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
     other_vpns::Yield,
-    session_config::FEATURES,
     sign_in::SignIn,
 };
 use ipnet::IpNet;
@@ -82,7 +81,6 @@ use mastervpn_core::{
     },
     policy::PolicyError,
 };
-use mastervpn_ipc::ControllerFeature;
 use std::{net::IpAddr, num::NonZeroU32, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
@@ -446,14 +444,7 @@ impl WindowsOpenVpn {
         } else {
             SignInRequest::Pending
         };
-        let waited = self.attempt(config).wait(request).await;
-        waited.map_err(|code| match code {
-            // No setting of the profile helps while it cannot be on.
-            FailureCode::SignInDisabled if !FEATURES.contains(&ControllerFeature::WebSignIn) => {
-                FailureCode::SignInUnsupported
-            }
-            code => code,
-        })
+        self.attempt(config).wait(request).await
     }
 
     /// Bind a pending transport socket to the interface that reaches the

@@ -389,10 +389,7 @@ mod tests {
         for platform in [Platform::Windows, Platform::MacOs] {
             let mut value = document("Fortinet", "192.0.2.1");
             value["openconnect"] = json!({ "port": 443, "signIn": "password" });
-            assert!(matches!(
-                Request::parse(input(value), &[], platform),
-                Err(RequestError::Unsupported(_))
-            ));
+            assert!(Request::parse(input(value), &[], platform).is_ok());
         }
     }
 

@@ -1125,7 +1125,7 @@ pub enum UnavailableReason {
     /// Linux: the service was started without capabilities that the protocol
     /// needs, by their names in capabilities(7).
     MissingCapabilities { capabilities: Vec<String> },
-    /// macOS: the package was built without this protocol.
+    /// Windows and macOS: the package was built without this protocol.
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,

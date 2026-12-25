@@ -10,6 +10,7 @@ import {
   ALL_FEATURES,
   connectionControl,
   installCommand,
+  offersDtls,
   supportedFeatures,
   unavailableRemedy,
   unavailableTag,
@@ -221,6 +222,13 @@ describe("controller features", () => {
     ).not.toContain("appRules");
     const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
     expect(supportedFeatures(reachable)).toEqual([]);
+  });
+
+  it("offers DTLS on Linux only", () => {
+    const on = (platform: RuntimeStatus["platform"]) =>
+      offersDtls({ ...runtime(null), platform });
+    expect(offersDtls(null)).toBe(true);
+    expect(["linux", "windows", "macos"].map(on)).toEqual([true, false, false]);
   });
 });
 

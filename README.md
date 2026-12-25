@@ -16,8 +16,8 @@ A rich desktop VPN client with custom routing support.
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
 | SSTP        | In development | In development | In development |
-| AnyConnect  | In development | No             | No             |
-| GlobalProtect, Fortinet | Untested | No       | No             |
+| AnyConnect  | In development | In development | In development |
+| GlobalProtect, Fortinet | Untested | Untested | Untested       |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. MFA prompts, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.

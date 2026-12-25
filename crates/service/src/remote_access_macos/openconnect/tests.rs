@@ -6,14 +6,13 @@ use crate::{
     },
     remote_access::Request,
 };
-use mastervpn_core::remote_access::{Platform, openconnect::TunnelReport};
+use mastervpn_core::remote_access::openconnect::TunnelReport;
 use serde_json::json;
 use std::io::{Read, Write};
 
 const OWN: [&str; 2] = ["198.51.100.7", "2001:db8:1::7"];
 
 fn request(protocol: &str, section: serde_json::Value) -> Request {
-    // Refused for macOS until the engine is switched on.
     openconnect_session::tests::request(protocol, section, None)
 }
 
@@ -322,13 +321,4 @@ async fn a_helper_that_does_not_stop_is_not_waited_for() {
     let waited = asked.elapsed();
     assert!(waited >= STOP_WAIT && waited < STOP_WAIT + Duration::from_secs(2));
     assert_eq!(session.client.link(), Err(FailureCode::ControllerStopped));
-}
-
-#[test]
-fn every_switch_agrees_on_whether_macos_has_openconnect() {
-    for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
-        let request = request(protocol, json!({ "port": 443, "signIn": "password" }));
-        let refused = request.profile.unsupported_on(Platform::MacOs).is_some();
-        assert_eq!(refused, !crate::remote_access_macos::OPENCONNECT);
-    }
 }

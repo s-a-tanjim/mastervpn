@@ -80,6 +80,7 @@ describe("profile editing presentation", () => {
           },
         }}
         webSignIn={false}
+        dtls
         active={false}
         onClose={() => {}}
         onSaved={() => {}}
@@ -167,6 +168,7 @@ describe("profile editing presentation", () => {
       <ProfileEditor
         initial={initial}
         webSignIn={false}
+        dtls
         active
         onClose={() => {}}
         onSaved={() => {}}

@@ -29,10 +29,6 @@ use zeroize::Zeroizing;
 
 pub(crate) mod openconnect;
 
-/// Whether AnyConnect, GlobalProtect and Fortinet are offered here. A profile
-/// is refused on its own account too, by `unsupported_on` in the core crate.
-pub(crate) const OPENCONNECT: bool = false;
-
 /// The bundled charon (strongSwan, GPLv2, a separate program).
 pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";
 /// The updown hook that reports the virtual addresses and DNS servers.
