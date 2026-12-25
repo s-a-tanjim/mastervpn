@@ -17,6 +17,8 @@ default = ["network"]
 network = []
 # Former name of `network`, kept for existing lab scripts.
 linux-lab = ["network"]
+# For tests on Linux: a system start against the controller that phones run.
+phone-controller = ["mastervpn-service/mobile"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
@@ -57,7 +59,7 @@ tokio = { workspace = true, features = ["test-util"] }
 
 # The phones' controller, for a system start without a window.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-mastervpn-service = { path = "../../../crates/service", features = ["mobile"] }
+mastervpn-service = { path = "../../../crates/service" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

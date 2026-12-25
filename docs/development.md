@@ -52,6 +52,8 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | --- | --- | --- |
 | `mastervpn-desktop` | `network` (default) | Connection controls. `--no-default-features` builds a profile-only app |
 | `mastervpn-desktop` | `linux-lab` | Old name for `network`, kept for lab scripts |
+| `mastervpn-desktop` | `phone-controller` | For tests on Linux: builds the service with `mobile` |
+| `mastervpn-service` | `mobile` | The controller inside the Android and iOS apps |
 | `mastervpn-service` | `openvpn-native` | Links `libmastervpn_openvpn`. Set `MASTERVPN_OPENVPN_LIB_DIR` to its directory; `MASTERVPN_OPENVPN_RPATH` overrides the runtime path (`$ORIGIN`) |
 
 ## Commands
@@ -68,7 +70,8 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | `scripts/android/build.sh --debug --apk` | [Android app](android.md#build) |
 | `scripts/android/pin-dependencies.sh` | [Checksums of what Gradle downloads](android.md#build) |
 | `npm run demo` | Record `docs/images/demo.gif` |
-| `cargo test --workspace --locked` | Rust tests |
+| `cargo test --workspace --locked` | Rust tests, with the service as desktops ship it |
+| `cargo test -p mastervpn-service -p mastervpn-desktop --features linux-lab,phone-controller --locked` | The same two crates with the phones' controller, on Linux |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Lints |
 | `bash scripts/fuzz.sh <target\|all> [seconds]` | [Fuzz](#fuzzing) the Rust parsers (nightly Rust, cargo-fuzz) |
 | `python3 scripts/linux/build_release.py OUT --unsigned` | Linux `.deb` and APT repository for this distribution |

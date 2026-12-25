@@ -665,7 +665,7 @@ async fn the_start_ends_with_the_systems_hold_and_for_a_session_of_the_users() {
 }
 
 /// Against the controller a phone runs, whose system is a fake.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "phone-controller"))]
 mod controller {
     use super::*;
     use mastervpn_service::{

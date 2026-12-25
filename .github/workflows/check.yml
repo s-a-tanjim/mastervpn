@@ -160,11 +160,13 @@ jobs:
                               executables[0], "--ignored", "--exact", test],
                              check=True, timeout=30)
           PY
-      - name: Check opt-in Linux desktop controls
+      # The workspace's tests above have the service as desktops ship it, without
+      # its feature `mobile`; `phone-controller` turns that on.
+      - name: Check the phones' controller and opt-in Linux desktop controls
         if: runner.os == 'Linux'
         run: |
-          cargo test -p mastervpn-desktop --features linux-lab --locked
-          cargo clippy -p mastervpn-desktop --all-targets --features linux-lab --locked -- -D warnings
+          cargo test -p mastervpn-service -p mastervpn-desktop --features linux-lab,phone-controller --locked
+          cargo clippy -p mastervpn-service -p mastervpn-desktop --all-targets --features linux-lab,phone-controller --locked -- -D warnings
       # Root's lab scripts refuse a computer that does not say it is a virtual
       # machine (scripts/linux/lab_machine.py). A hosted runner is thrown away
       # whatever it says.
