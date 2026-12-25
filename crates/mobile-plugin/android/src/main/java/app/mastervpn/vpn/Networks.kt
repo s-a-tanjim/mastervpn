@@ -19,6 +19,12 @@ internal data class KnownNetwork(
     val kind: Kind,
     /** The device's own, with their prefix lengths. */
     val addresses: List<String>,
+    /** What apps use on it without a VPN. */
+    val dnsServers: List<String> = emptyList(),
+    val searchDomains: List<String> = emptyList(),
+    val interfaceName: String? = null,
+    /** The user named a provider in Android's Private DNS. */
+    val privateDns: Boolean = false,
 ) {
     /** In the order Android prefers them. */
     enum class Kind { ETHERNET, WIFI, OTHER, CELLULAR }
@@ -34,10 +40,49 @@ internal fun preferred(networks: Collection<KnownNetwork>): KnownNetwork? =
     )
 
 /** `Underlying` of `crates/service/src/mobile/host.rs`. */
-internal data class Underlying(val addresses: List<String>, val online: Boolean) {
+internal data class Underlying(
+    val addresses: List<String>,
+    val online: Boolean,
+    val dnsServers: List<String> = emptyList(),
+    val searchDomains: List<String> = emptyList(),
+    val interfaceName: String? = null,
+    val privateDns: Boolean = false,
+) {
     fun toJson(): String =
-        JSONObject().put("addresses", JSONArray(addresses)).put("online", online).toString()
+        JSONObject()
+            .put("addresses", JSONArray(addresses))
+            .put("online", online)
+            .put("dnsServers", JSONArray(dnsServers))
+            .put("searchDomains", JSONArray(searchDomains))
+            // Nothing is put for null.
+            .put("interface", interfaceName)
+            .put("privateDns", privateDns)
+            .toString()
+
+    companion object {
+        fun of(network: KnownNetwork?): Underlying =
+            if (network == null) {
+                Underlying(emptyList(), online = false)
+            } else {
+                Underlying(
+                    network.addresses,
+                    online = true,
+                    network.dnsServers,
+                    network.searchDomains,
+                    network.interfaceName,
+                    network.privateDns,
+                )
+            }
+    }
 }
+
+/** Whether the controller has to look at the network again. */
+internal fun moved(before: KnownNetwork?, now: KnownNetwork?): Boolean =
+    before?.id != now?.id || Underlying.of(before) != Underlying.of(now)
+
+/** Of `LinkProperties.getDomains`, one text for all. */
+internal fun searchDomains(domains: String?): List<String> =
+    domains.orEmpty().split(' ', ',').filter(String::isNotBlank)
 
 /** Watches the networks under the VPN for as long as the process runs. */
 internal object Networks : ConnectivityManager.NetworkCallback() {
@@ -60,8 +105,7 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
     }
 
     @Synchronized
-    fun underlying(): Underlying =
-        Underlying(current?.addresses.orEmpty(), online = current != null)
+    fun underlying(): Underlying = Underlying.of(current)
 
     override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
         update { this.capabilities[network] = capabilities }
@@ -75,14 +119,14 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
     }
 
     private fun update(change: () -> Unit) {
-        val moved =
+        val hasMoved =
             synchronized(this) {
                 change()
                 val before = current
                 current = preferred(capabilities.keys.mapNotNull(::known))
-                before?.id != current?.id || before?.addresses != current?.addresses
+                moved(before, current)
             }
-        if (moved) NativeBridge.tellNetworkChanged()
+        if (hasMoved) NativeBridge.tellNetworkChanged()
     }
 
     private fun known(network: Network): KnownNetwork? {
@@ -103,6 +147,10 @@ internal object Networks : ConnectivityManager.NetworkCallback() {
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
             kind,
             link.linkAddresses.map { "${literal(it.address)}/${it.prefixLength}" },
+            link.dnsServers.map(::literal),
+            searchDomains(link.domains),
+            link.interfaceName,
+            link.privateDnsServerName != null,
         )
     }
 

@@ -22,7 +22,7 @@ use mastervpn_ipc::{
     HostNetworkRequest, PROTOCOL_VERSION, Reply, Request, Response,
 };
 use std::{
-    net::{IpAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     os::fd::{BorrowedFd, OwnedFd, RawFd},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -73,6 +73,8 @@ pub(super) struct System {
     pub(super) at_protect: Vec<(bool, Option<TunnelSettings>)>,
     /// The one authority the system trusts.
     pub(super) authority: Option<Vec<u8>>,
+    /// DNS servers outside the tunnel, and where they really listen.
+    pub(super) whereabouts: Vec<(IpAddr, SocketAddr)>,
 }
 
 pub(super) struct FakeHost(Mutex<System>);
@@ -97,12 +99,14 @@ impl FakeHost {
             underlying: Underlying {
                 addresses: vec!["192.168.7.20/24".parse().unwrap()],
                 online: true,
+                ..Default::default()
             },
             refuses_after: None,
             refusal_ends_vpn: false,
             reports_first: false,
             at_protect: Vec::new(),
             authority: None,
+            whereabouts: Vec::new(),
         })))
     }
 
@@ -177,6 +181,12 @@ impl TunnelHost for FakeHost {
     fn underlying(&self) -> Underlying {
         self.system().underlying.clone()
     }
+    fn whereabouts(&self, server: SocketAddr) -> SocketAddr {
+        let system = self.system();
+        let mut known = system.whereabouts.iter();
+        let found = known.find(|(address, _)| *address == server.ip());
+        found.expect("a server the test knows").1
+    }
     fn system_trust(&self) -> Result<Trust, HostFailure> {
         self.system()
             .authority
@@ -210,7 +220,7 @@ pub(super) fn profile(addresses: &str, port: u16) -> String {
     )
 }
 
-const BOTH_FAMILIES: &str = "10.8.0.2/32, fd00::2/128";
+pub(super) const BOTH_FAMILIES: &str = "10.8.0.2/32, fd00::2/128";
 
 pub(super) fn connect(source: String, destinations: Option<&[&str]>, allow_lan: bool) -> Command {
     Command::Connect {
@@ -229,13 +239,13 @@ pub(super) fn connect(source: String, destinations: Option<&[&str]>, allow_lan: 
 }
 
 /// The server's end: another gotatun, with a TUN of its own.
-struct Server {
+pub(super) struct Server {
     device: Device<(UdpSocketFactory, TunWriter, TunReader)>,
-    network: UnixDatagram,
+    pub(super) network: UnixDatagram,
 }
 
 impl Server {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let (network, tun) = std::os::unix::net::UnixDatagram::pair().unwrap();
         network.set_nonblocking(true).unwrap();
         let tun = Arc::new(
@@ -253,8 +263,8 @@ impl Server {
         let device = gotatun::device::build()
             .with_default_udp()
             .with_ip_pair(
-                TunWriter(tun.clone()),
-                TunReader::new(tun, everything, 1420),
+                TunWriter(tun.clone(), None),
+                TunReader::new(tun, everything, 1420, None),
             )
             .with_private_key(StaticSecret::from(SERVER_KEY))
             .with_peer(client)
@@ -267,7 +277,7 @@ impl Server {
         }
     }
 
-    async fn port(&self) -> u16 {
+    pub(super) async fn port(&self) -> u16 {
         self.device.read(async |device| device.listen_port()).await
     }
 }
@@ -874,7 +884,16 @@ async fn chosen_apps_go_to_the_system_with_the_rest_of_the_settings() {
         )
         .await
         .unwrap();
-        assert_eq!(status.supported_features, [ControllerFeature::AppRules]);
+        assert_eq!(
+            status.supported_features,
+            [
+                ControllerFeature::AppRules,
+                ControllerFeature::NameRules,
+                ControllerFeature::SplitDns,
+                ControllerFeature::BlockAppDns,
+                ControllerFeature::DnsRoutes,
+            ]
+        );
         wait_for(&controller, connected).await;
         let status = ask(&controller, Command::Status {}).await.unwrap();
         let rules = status.app_rules.unwrap();

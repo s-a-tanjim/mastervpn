@@ -2,7 +2,11 @@
 //! from a socket, and filters them both ways. The engine never holds the TUN:
 //! Android gives another one with every change of settings, and iOS only lends
 //! its own.
-use super::{Tun, TunDescriptor, tun::OpenTun};
+use super::{
+    Tun, TunDescriptor,
+    names::{Gate, NamesPath, Way, made},
+    tun::OpenTun,
+};
 use ipnet::IpNet;
 use socket2::{Domain, Socket, Type};
 use std::{
@@ -84,15 +88,17 @@ impl Pump {
         link: OwnedFd,
         family_header: bool,
         filter: Filter,
+        names: Option<NamesPath>,
     ) -> io::Result<Self> {
         let link = Arc::new(OpenTun::new(Tun {
             descriptor: TunDescriptor::Owned(link),
             family_header,
         })?);
         let filter = Arc::new(filter);
+        let gate = names.as_ref().map(|names| names.gate.clone());
         Ok(Self {
-            outbound: tokio::spawn(outbound(tun.clone(), link.clone(), filter.clone())),
-            inbound: tokio::spawn(inbound(tun, link, filter)),
+            outbound: tokio::spawn(outbound(tun.clone(), link.clone(), filter.clone(), names)),
+            inbound: tokio::spawn(inbound(tun, link, filter, gate)),
         })
     }
 
@@ -112,12 +118,27 @@ impl Drop for Pump {
     }
 }
 
-async fn outbound(tun: Arc<OpenTun>, link: Arc<OpenTun>, filter: Arc<Filter>) {
+async fn outbound(
+    tun: Arc<OpenTun>,
+    link: Arc<OpenTun>,
+    filter: Arc<Filter>,
+    mut names: Option<NamesPath>,
+) {
     let mut packet = vec![0; LONGEST];
     loop {
-        match tun.read(&mut packet).await {
+        let read = tokio::select! {
+            read = tun.read(&mut packet) => read,
+            made = made(&mut names) => {
+                let _ = link.write(&made).await;
+                continue;
+            }
+        };
+        match read {
             Ok(length) => {
-                if filter.leaves(&packet[..length]) {
+                let way = names.as_ref().map_or(Way::Ordinary, |names| {
+                    names.gate.outbound(&mut packet[..length])
+                });
+                if way == Way::Tunnel || way == Way::Ordinary && filter.leaves(&packet[..length]) {
                     // Where a full socket is an error (Apple's), the packet is
                     // dropped, as on any link.
                     let _ = link.write(&packet[..length]).await;
@@ -128,14 +149,20 @@ async fn outbound(tun: Arc<OpenTun>, link: Arc<OpenTun>, filter: Arc<Filter>) {
     }
 }
 
-async fn inbound(tun: Arc<OpenTun>, link: Arc<OpenTun>, filter: Arc<Filter>) {
+async fn inbound(
+    tun: Arc<OpenTun>,
+    link: Arc<OpenTun>,
+    filter: Arc<Filter>,
+    gate: Option<Arc<Gate>>,
+) {
     let mut packet = vec![0; LONGEST];
     // The engine's end is closed when the engine stops; the platform sees why.
     while let Ok(length) = link.read(&mut packet).await {
-        if filter.enters(&packet[..length]) {
+        let packet = &mut packet[..length];
+        if filter.enters(packet) && gate.as_ref().is_none_or(|gate| gate.inbound(packet)) {
             // A TUN that takes no more drops it; one that is gone ends the
             // other direction.
-            let _ = tun.write(&packet[..length]).await;
+            let _ = tun.write(packet).await;
         }
     }
 }
@@ -173,7 +200,7 @@ mod tests {
         Ends {
             apps,
             engine: UnixDatagram::from_std(engine.into()).unwrap(),
-            pump: Pump::start(tun.clone(), link, engine_header, filter).unwrap(),
+            pump: Pump::start(tun.clone(), link, engine_header, filter, None).unwrap(),
             tun,
         }
     }
@@ -277,7 +304,7 @@ mod tests {
             carried: Vec::new(),
             own: Vec::new(),
         };
-        let _pump = Pump::start(tun.clone(), link, false, filter).unwrap();
+        let _pump = Pump::start(tun.clone(), link, false, filter, None).unwrap();
         assert!(!tun.ended());
         drop(apps);
         tokio::time::timeout(Duration::from_secs(5), async {

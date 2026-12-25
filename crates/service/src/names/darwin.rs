@@ -1,7 +1,8 @@
 //! The macOS names host's pure parts, tested on any platform: pf table
 //! commands, `pfctl -T show` and `netstat -rn` listings, this computer's own
 //! resolvers as the dynamic store lists them, and how one batch of
-//! [`Work`](super::forwarder::Work) splits into tables and routes.
+//! [`Work`](super::forwarder::Work) splits into tables and routes. Phones read
+//! their network's resolvers with [`ordinary`] too.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use super::state::DirectServer;
 use mastervpn_core::domain::Placement;

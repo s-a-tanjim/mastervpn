@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     Controller,
-    mobile::tests::{ask, *},
+    mobile::{
+        names::tests::{a_tunnel_name_works, tunnel_names},
+        tests::{ask, *},
+    },
     openvpn_engine::{Handle, Info},
 };
 use fake::{Attempt, Office, Step};
@@ -150,6 +153,42 @@ async fn a_session_blocks_from_a_placeholder_then_carries_only_what_it_may() {
     assert!(apps.send(&allowed).await.is_err(), "the TUN is closed");
     assert!(engine.send(&answer).await.is_err(), "the pump stopped");
     assert_eq!(host.system().released, 1);
+}
+
+/// The server's DNS server and address are known only once it answered.
+#[tokio::test]
+async fn names_work_with_what_the_server_pushed_also_after_it_was_gone() {
+    let (host, office, controller) = phone(vec![Attempt::good()]);
+    host.system().sets_apps_apart = true;
+    let mut named = input(FIXTURE, &["10.0.0.0/8"]);
+    named.domains = tunnel_names(&["example.com"]);
+    ask(&controller, command(named)).await.unwrap();
+    wait_for(&controller, connected).await;
+    {
+        let system = host.system();
+        let [first, second] = &system.established[..] else {
+            panic!("{:?}", system.established);
+        };
+        // Lookups fail behind the placeholder, which holds the range too.
+        assert!(is_placeholder(first));
+        assert_eq!(first.routes, networks(&["10.0.0.0/8", "198.18.0.0/15"]));
+        assert_eq!(
+            second.dns_servers,
+            ["198.18.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert!(second.routes.contains(&"198.18.0.0/15".parse().unwrap()));
+    }
+    let apps = host.apps();
+    let dns = "192.0.2.53:53";
+    let told = a_tunnel_name_works(&apps, &office.packets(), ADDRESS, dns).await;
+    office.fail(1);
+    wait_for(&controller, |snapshot| {
+        connected(snapshot) && snapshot.retry_count == 1
+    })
+    .await;
+    let again = a_tunnel_name_works(&apps, &office.packets(), ADDRESS, dns).await;
+    assert_eq!(told, again);
+    assert_eq!(host.system().established.len(), 2);
 }
 
 #[tokio::test]
@@ -539,11 +578,11 @@ async fn what_the_command_cannot_hold_is_refused() {
             |input| input.other_vpns = vec!["tun9".into()],
             ErrorCode::InvalidProfile,
         ),
+        // It would have to leave a tunnel that takes everything.
         (
             |input| {
-                input.destinations.clear();
                 input.domains = Some(DomainSelection {
-                    tunnel: vec!["example.com".into()],
+                    direct: vec!["example.com".into()],
                     ..Default::default()
                 });
             },

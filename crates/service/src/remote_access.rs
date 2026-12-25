@@ -47,7 +47,7 @@ pub struct Request {
     pub routes: RoutePlan,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub dns_servers: Vec<IpAddr>,
-    /// How names are looked up. A phone refuses every choice.
+    /// How names are looked up. A phone's `names` has it.
     #[cfg(desktop)]
     pub(crate) lookup: LookupPolicy,
     /// Compiled name rules, with this computer's networks wired direct when allowed.
@@ -60,6 +60,10 @@ pub struct Request {
     /// the user.
     #[cfg(target_os = "linux")]
     pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
+    /// Name rules and how names are looked up, on a phone; present only when the
+    /// session needs the DNS forwarder.
+    #[cfg(mobile)]
+    pub(crate) names: Option<Arc<crate::names::state::DomainState>>,
     /// Apps with their own exit, on Android; set by the phones' controller.
     #[cfg(mobile)]
     pub(crate) packages: Option<mastervpn_core::app_rules::PackageRules>,
@@ -182,6 +186,15 @@ impl Request {
                 address.is_ipv4() || profile.protocol().carries_ipv6()
             })
             .map_err(|_| RequestError::Routing)?;
+        // The profile assigns no names, and the server's addresses come later.
+        #[cfg(mobile)]
+        let names = domains
+            .clone()
+            .filter(|rules| !rules.is_empty() || lookup.needs_forwarder())
+            .map(|rules| {
+                let routes = routes.clone();
+                crate::names::state::DomainState::with_lookup(rules, routes, None, lookup.clone())
+            });
         Ok(Self {
             profile: Arc::new(profile),
             routes,
@@ -194,6 +207,8 @@ impl Request {
             other_vpns,
             #[cfg(target_os = "linux")]
             app_rules: None,
+            #[cfg(mobile)]
+            names,
             #[cfg(mobile)]
             packages: None,
             allow_bootstrap_dns: input.allow_bootstrap_dns,

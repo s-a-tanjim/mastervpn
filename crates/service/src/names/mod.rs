@@ -6,7 +6,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, mem::size_of, os::fd::RawFd};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", mobile, test))]
 pub(crate) mod darwin;
 // A phone's forwarder has no sockets of its own.
 #[cfg(networked)]

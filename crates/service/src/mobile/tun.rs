@@ -4,7 +4,10 @@
 //! gotatun's own TUN device is not used: it cannot leave the descriptor open
 //! between two attempts, and it passes on every packet that a peer's allowed
 //! addresses cover, also those of networks the session blocks.
-use super::{Tun, TunDescriptor};
+use super::{
+    Tun, TunDescriptor,
+    names::{Gate, NamesPath, Way, made},
+};
 use gotatun::{
     packet::{Ip, Packet, PacketBufPool},
     tun::{IpRecv, IpSend, MtuWatcher},
@@ -194,16 +197,34 @@ fn set_nonblocking(descriptor: RawFd) -> io::Result<()> {
 
 /// Packets from the device's apps to gotatun: only those for the networks the
 /// session carries. All others are dropped here, so a blocked network's never
-/// reach a peer, whatever its allowed addresses are.
+/// reach a peer, whatever its allowed addresses are. For a session with names,
+/// also the lookups that the controller sends through the tunnel.
 pub(super) struct TunReader {
     tun: Arc<OpenTun>,
     carried: Vec<IpNet>,
     mtu: u16,
+    names: Option<NamesPath>,
 }
 
 impl TunReader {
-    pub(super) fn new(tun: Arc<OpenTun>, carried: Vec<IpNet>, mtu: u16) -> Self {
-        Self { tun, carried, mtu }
+    pub(super) fn new(
+        tun: Arc<OpenTun>,
+        carried: Vec<IpNet>,
+        mtu: u16,
+        names: Option<NamesPath>,
+    ) -> Self {
+        Self {
+            tun,
+            carried,
+            mtu,
+            names,
+        }
+    }
+
+    fn way(&self, packet: &mut [u8]) -> Way {
+        self.names
+            .as_ref()
+            .map_or(Way::Ordinary, |names| names.gate.outbound(packet))
     }
 
     fn carries(&self, packet: &Packet<Ip>) -> bool {
@@ -222,11 +243,22 @@ impl IpRecv for TunReader {
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
         loop {
             let mut packet = pool.get();
-            match self.tun.read(&mut packet).await {
+            let read = tokio::select! {
+                read = self.tun.read(&mut packet) => read,
+                made = made(&mut self.names) => {
+                    if let Ok(made) = Packet::from_bytes(made.as_slice().into()).try_into_ip() {
+                        return Ok(std::iter::once(made));
+                    }
+                    continue;
+                }
+            };
+            match read {
                 Ok(length) => {
                     packet.truncate(length);
-                    if let Ok(packet) = packet.try_into_ip()
-                        && self.carries(&packet)
+                    let way = self.way(&mut packet);
+                    if way != Way::Taken
+                        && let Ok(packet) = packet.try_into_ip()
+                        && (way == Way::Tunnel || self.carries(&packet))
                     {
                         return Ok(std::iter::once(packet));
                     }
@@ -245,12 +277,19 @@ impl IpRecv for TunReader {
     }
 }
 
-/// Packets from the peers to the device's apps.
-pub(super) struct TunWriter(pub(super) Arc<OpenTun>);
+/// Packets from the peers to the device's apps, through the gate of a session
+/// with names.
+pub(super) struct TunWriter(pub(super) Arc<OpenTun>, pub(super) Option<Arc<Gate>>);
 
 impl IpSend for TunWriter {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
-        self.0.write(&packet.into_bytes()).await
+        let mut packet = packet.into_bytes();
+        if let Some(gate) = &self.1
+            && !gate.inbound(&mut packet)
+        {
+            return Ok(());
+        }
+        self.0.write(&packet).await
     }
 }
 

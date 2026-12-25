@@ -116,7 +116,15 @@ class TunnelPlanTest {
             ),
             TunnelSettings.parse(File(fixtures, "tunnel-settings.json").readText()),
         )
-        val underlying = Underlying(listOf("192.0.2.23/24", "2001:db8:1::23/64"), online = true)
+        val underlying =
+            Underlying(
+                listOf("192.0.2.23/24", "2001:db8:1::23/64"),
+                online = true,
+                dnsServers = listOf("192.0.2.53", "fe80::53"),
+                searchDomains = listOf("home.example"),
+                interfaceName = "wlan0",
+                privateDns = false,
+            )
         val written = JSONObject(underlying.toJson())
         val expected = JSONObject(File(fixtures, "underlying.json").readText())
         assertEquals(expected.keys().asSequence().toSet(), written.keys().asSequence().toSet())

@@ -5,6 +5,12 @@ struct Underlying: Codable, Equatable {
   /// The device's own on the network under the VPN, with prefix lengths.
   var addresses: [String]
   var online: Bool
+  /// What name rules need, which iOS has none of: it tells no app its DNS
+  /// servers.
+  var dnsServers: [String] = []
+  var searchDomains: [String] = []
+  var interface: String? = nil
+  var privateDns = false
 
   static let none = Underlying(addresses: [], online: false)
 }
