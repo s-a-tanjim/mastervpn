@@ -3,7 +3,11 @@
 //! it runs in the tunnel extension ([`extension`]). The other modules under
 //! `phone` stand in for a desktop's of the same names. UNVERIFIED on a device.
 #[cfg(target_os = "ios")]
+mod backups;
+#[cfg(target_os = "ios")]
 mod extension;
+#[cfg(target_os = "ios")]
+pub(super) use backups::exclude_from_backups;
 
 /// Lets the window reach the controller, which starts here on Android. Without
 /// one the app still opens its profiles and says that it has no controller.

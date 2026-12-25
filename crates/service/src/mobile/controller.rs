@@ -125,11 +125,16 @@ fn status(
 
 /// What a phone's controller reports before its first session.
 pub fn idle_status() -> ControllerStatus {
+    idle_with(ConnectionSnapshot::default())
+}
+
+/// What the app shows of `connection` without a controller.
+pub(super) fn idle_with(connection: ConnectionSnapshot) -> ControllerStatus {
     let protocols = Availability {
         available: vec![Protocol::WireGuard],
         unavailable: Vec::new(),
     };
-    status(protocols, ConnectionSnapshot::default(), 0)
+    status(protocols, connection, 0)
 }
 
 /// What a controller without a session answers, for an app whose controller

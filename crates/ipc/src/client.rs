@@ -229,12 +229,16 @@ fn validate_authentication(
 
 /// How long to wait for the reply. NetworkManager answers before a change of
 /// this computer's connections is, and a sign-in page is let through the guard
-/// first, so those outlast the controller's own limit for a request. On iOS
-/// Connect first starts the process the controller runs in; the plugin that
-/// waits for it (`VpnPlugin.swift`) gives up before this does.
+/// first, so those outlast the controller's own limit for a request.
+///
+/// On iOS Connect starts the process the controller runs in, looks up the
+/// server and has iOS apply the settings, and a tunnel that leaves Disconnect
+/// unanswered is stopped by iOS. The plugin that does so
+/// (`TunnelSession.swift`) gives up before this does.
 pub(crate) fn deadline(command: &Command) -> Duration {
     match command {
-        Command::Connect { .. } if cfg!(target_os = "ios") => Duration::from_secs(20),
+        Command::Connect { .. } if cfg!(target_os = "ios") => Duration::from_secs(45),
+        Command::Disconnect { .. } if cfg!(target_os = "ios") => Duration::from_secs(5),
         Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
         _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }

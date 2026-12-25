@@ -41,17 +41,28 @@ typedef struct {
   MasterVpnBytes (*_Nonnull underlying)(void *_Nullable context);
   // Takes the settings back. The session can go on with another attempt.
   void (*_Nonnull release)(void *_Nullable context);
-  // The session is over, and with it the extension's work.
-  void (*_Nonnull end)(void *_Nullable context);
+  // The session's settings are in force for the first time, so the start that
+  // iOS waits for is complete. At most once for each mastervpn_start.
+  void (*_Nonnull started)(void *_Nullable context);
+  // The session is over with nothing in force, and with it the extension's
+  // work: a start that is not complete fails, a tunnel that runs ends. `reason`
+  // is the `FailureCode` (crates/core/src/connection/model.rs) of a session
+  // that failed, and empty for one that was disconnected. At most once for each
+  // mastervpn_start, and the last call for it. mastervpn_answer gives nothing
+  // from then on. Must not wait for a thread that is in mastervpn_answer.
+  void (*_Nonnull end)(void *_Nullable context,
+                       const uint8_t *_Nonnull reason, size_t length);
 } MasterVpnHost;
 
-// Starts the controller, once in a process: later calls change nothing.
-// `false` leaves a message in `failure`.
+// Before each session: starts the controller if this process has none, with the
+// first `host` for good, and ends a session that an earlier start left. The
+// next request is the Connect. `false` leaves a message in `failure`.
 bool mastervpn_start(const MasterVpnHost *_Nonnull host,
                      MasterVpnBytes *_Nonnull failure);
 
 // The `Response` to one `Request` (crates/ipc/src/lib.rs), both JSON. Nothing
-// before mastervpn_start and for what is no request. Waits for the controller.
+// before mastervpn_start, after `end` or mastervpn_disconnect, and for what is
+// no request. Waits for the controller.
 MasterVpnBytes mastervpn_answer(const uint8_t *_Nullable request,
                                 size_t length);
 

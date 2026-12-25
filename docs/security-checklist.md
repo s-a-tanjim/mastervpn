@@ -49,7 +49,7 @@ Look in `apps/desktop/src-tauri/src` (`store.rs`, `network.rs`), `crates/core/sr
 - **SEC-3** A helper gets its secrets over stdin or a private socket. Where a file is unavoidable it is owner-only, in the session directory, and deleted once used, at cleanup and by crash recovery.
 - **SEC-4** Sign-ins are remembered only when the user opts in. One-time codes and challenge responses are never stored or sent twice, and a refused OpenVPN sign-in ends the attempt, also one the server calls temporary. The exception is a refused session token, which only a server already proven can have issued: OpenVPN Core then drops the token and signs in again with the password, once per refused token, as a long session does when its token expires.
 - **SEC-5** No tool that prints secrets is run (`wg showconf`, `wg show dump`), and raw engine or helper output is never forwarded.
-- **SEC-6** The service and the desktop app turn core dumps off first thing in `main`, and their child processes inherit it: `RLIMIT_CORE` 1 on Linux, which also stops dumps piped to a crash handler, and 0 on macOS, with the same limit in the units and the plist. On Windows both turn the fault dialog off, keep the heap out of reports and exclude themselves from Windows Error Reporting. MasterVPN uploads no crash report.
+- **SEC-6** The service and the desktop app turn core dumps off first thing in `main`, and their child processes inherit it: `RLIMIT_CORE` 1 on Linux, which also stops dumps piped to a crash handler, and 0 on macOS, with the same limit in the units and the plist. On Windows both turn the fault dialog off, keep the heap out of reports and exclude themselves from Windows Error Reporting. On phones the app and the extension set `RLIMIT_CORE` too, but Android's tombstones and iOS's crash reports are the system's. MasterVPN uploads no crash report.
 
 ## 4. Profiles and other untrusted input
 
@@ -248,10 +248,11 @@ Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The hos
 - **MOB-2** Each owned TUN has one owner that closes it once, when the session ends; one still in use is reported as a failed cleanup, not as closed. A descriptor the system owns (iOS) is never closed. After a disconnect the system is asked whether the VPN is gone.
 - **MOB-3** Every WireGuard socket, also one bound again after a change of network, is kept out of the tunnel (`protect`) before its first datagram. A refusal fails the attempt with nothing sent.
 - **MOB-4** The system gets the session's addresses, routes, blocked networks and DNS servers in one declaration, before WireGuard starts. Only packets to the session's networks pass from the TUN to a peer; those to a blocked network are dropped, whatever the peer's allowed addresses are.
-- **MOB-5** Blocking and Enforcing are reported only while the system says that exactly the session's settings are in force. The TUN stays open between attempts. A VPN that the system ended ends the session, by its notice or by the next check, and is reported as Off.
+- **MOB-5** Blocking and Enforcing are reported only while exactly the session's settings are in force: on iOS by the system's word, on Android by the app's record of `establish` and `onRevoke`, as Android has no query. Settings the system refused outright are a failed attempt with nothing in force; anything less certain demands a cleanup. The TUN stays open between attempts. A VPN that the system ended ends the session, by its notice or by the next check, and is reported as Off.
 - **MOB-6** An endpoint's name is looked up only with the user's consent and only while no TUN exists.
 - **MOB-7** What a phone cannot enforce (lockdown, rules per app or domain, resolver choices, other VPNs, host configuration, other protocols) is refused, never ignored.
 - **MOB-8** Keys stay in zeroizing types. The settings handed to the system hold no key and no endpoint, and the log carries no secret.
+- **MOB-9** A profile that is pasted cannot be read from a screenshot or the list of recent apps. Not built: Android would need `FLAG_SECURE`.
 
 **Android**
 
@@ -263,18 +264,20 @@ Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Preferr
 - **AND-4** Connect is sent only after Android says that the user allows this app a VPN. A start of the service without a session stops it.
 - **AND-5** A family that a session only blocks is never named to the builder, so that Android blocks all of it. `allowFamily` is called only for a family that the session names nothing of. Carried IPv6 with an MTU below 1280 is refused.
 - **AND-6** The notification shows the state only: no profile, server, address or app.
-- **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose Java copies are wiped on both ways. Each TUN descriptor is detached once and has one owner.
+- **AND-7** Rust and Kotlin meet in `NativeBridge` alone. Rust's functions catch panics, and a Java exception is cleared and becomes an error. No key crosses but the plain text of the vault, whose arrays the bridge wipes on both ways; what the Keystore's cipher keeps, and the Java `String` in which an imported profile crosses the WebView's bridge, are out of its reach. Each TUN descriptor is detached once and has one owner.
 - **AND-8** The WebView can call no command of the plugin. The app's own commands use it only to ask before Connect, to read the always-on state and to open the system's VPN settings. The browser gets `https` addresses only, and a failure logs none.
-- **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller.
-- **AND-10** The end of a WebView's renderer, by a crash or by Android, ends neither the process nor the session. Every WebView the app shows, also a rebuilt one, has the client that handles it, and that client passes every other callback on to wry's, so what the window may load and where it may go stay wry's and Tauri's decision. The dead WebView is removed and destroyed. A renderer that ends again within a minute of a rebuild closes the window and rebuilds nothing until the user opens the app.
+- **AND-9** A process whose window is gone keeps the session, and a new window controls that same session; there is never a second controller. No event of the app's own is sent to a hidden window; the scripts that can still meet a destroyed one, and end the process, are listed in [android.md](android.md#known-gaps).
+- **AND-10** The end of a WebView's renderer, by a crash or by Android, ends neither the process nor the session. Every WebView the app shows, also a rebuilt one, has the client that handles it, and that client passes every other callback on to wry's, so what the window may load and where it may go stay wry's and Tauri's decision. The dead WebView is removed and destroyed. A hidden window is not closed but rebuilt when it is shown. Only a visible one that loses its renderer within a minute of a rebuild is closed, and nothing is rebuilt until the user opens the app.
+- **AND-11** The end of the app's process, for memory, by a force-stop or a panic, ends the TUN and fails open unless the user turned on Android's "Block connections without VPN". Nothing reconnects by itself.
+- **AND-12** `scripts/android/build.sh` passes `--locked` to every cargo build, also those Gradle starts, and gives the Gradle wrapper the checksum of the one distribution it accepts.
 
 **iOS**
 
 Look in `native/ios/`, `crates/mobile/src/ios.rs`, `crates/mobile-plugin/ios/` and `apps/desktop/src-tauri/src/phone/extension.rs`. None of the Swift has been compiled or run, so every item is `UNVERIFIED` beyond what the Rust tests and `native/ios/SharedTests` show, until it ran on a device.
 
 - **IOS-1** The controller runs in the packet tunnel extension only. Its requests come from the start options and `sendProviderMessage`, which iOS takes from the containing app alone; there is no app group, shared file, URL scheme or Darwin notification. A request is parsed, bounded and checked for its protocol version as one on a desktop's socket is.
-- **IOS-2** The saved VPN configuration names the extension and MasterVPN, and holds no profile, key, server or name of a profile. A request with a profile crosses only as a start option or a message, and neither is logged.
-- **IOS-3** A start without a request, or with one that is no Connect, fails with an error and applies no settings. A message that comes before Connect was accepted, or after the tunnel began to end, does not reach the controller.
+- **IOS-2** The saved VPN configuration names the extension and MasterVPN, and holds no profile, key, server or name of a profile. A request with a profile crosses only as a start option or a message, and MasterVPN logs neither. Whether iOS stores or logs start options is `UNVERIFIED`.
+- **IOS-3** A start without a request, or with one that is no Connect, fails with an error and applies no settings. The app takes a start as accepted only from an answer with a session. A message that comes before Connect was accepted, or after the tunnel began to end, does not reach the controller.
 - **IOS-4** The `utun` is found by its kernel control, never by a guessed number. Rust borrows the descriptor and never closes it. If none is found, the settings are taken back and the attempt fails.
 - **IOS-5** Each family that a session carries or blocks has settings with an address, a placeholder if need be, and all its networks as included routes. Only a family that the session names nothing of has none. IPv6 with an MTU below 1280 is refused, also where it is only blocked.
 - **IOS-6** The settings count as in force only after iOS reported success, and no longer once a stop began. If iOS does not take them back, the cleanup is reported as failed.
@@ -282,6 +285,9 @@ Look in `native/ios/`, `crates/mobile/src/ios.rs`, `crates/mobile-plugin/ios/` a
 - **IOS-8** Rust makes and frees every buffer of the C interface, with a length, and wipes it. No panic crosses the interface.
 - **IOS-9** The WebView can call no command of the plugin. The browser gets `https` addresses only, and a failure logs none.
 - **IOS-10** The app and the extension have the `packet-tunnel-provider` entitlement and no other. No development team or profile is in the repository.
+- **IOS-11** The start completes, and iOS shows the VPN as connected, only once the settings are in force. The extension ends after every failure that leaves nothing in force; one that may leave settings keeps it until Disconnect. A Connect and the decision to end exclude each other.
+- **IOS-12** The app's directory, which holds the profiles' names, servers and networks, is excluded from backups at each start.
+- **IOS-13** Deleting the app deletes its profiles and sign-ins. iOS may keep keychain items for a later installation: `UNVERIFIED`.
 
 ## 15. Adding a protocol
 

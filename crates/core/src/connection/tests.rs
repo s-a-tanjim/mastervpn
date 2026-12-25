@@ -561,6 +561,88 @@ fn off_is_never_accepted_as_retained_protection_after_arming_or_a_protected_retr
 }
 
 #[test]
+fn a_guard_that_never_came_up_fails_the_attempt_and_leaves_nothing_to_restore() {
+    // What cleanup finds decides, not the report alone.
+    for (resources_removed, protection, clean) in [
+        (true, ProtectionState::Off, true),
+        (false, ProtectionState::Off, false),
+        (true, ProtectionState::Degraded, false),
+    ] {
+        let mut network = FakeNetwork::new();
+        let prepare = network.begin(ProtectionMode::WhileActive);
+        let arm = network.complete(prepare).unwrap();
+        let cleanup = network
+            .manager
+            .report(
+                arm.attempt,
+                Event::NotArmed(FailureCode::ProtectionLost),
+                network.now,
+            )
+            .unwrap();
+        network.manager.report(
+            cleanup.attempt,
+            Event::Reconciled {
+                resources_removed,
+                protection,
+            },
+            network.now,
+        );
+        let snapshot = network.manager.snapshot();
+        assert_eq!(snapshot.phase, ConnectionPhase::Failed);
+        assert_eq!(snapshot.cleanup_required, !clean);
+        assert_eq!(
+            snapshot.failure,
+            Some(if clean {
+                FailureCode::ProtectionLost
+            } else {
+                FailureCode::CleanupIncomplete
+            })
+        );
+        // As after any failure: Disconnect clears it, then Connect starts anew.
+        let mode = ProtectionMode::WhileActive;
+        let again = network.manager.connect(OWNER, profile(), mode);
+        assert_eq!(again, Err(ControlError::RecoveryRequired));
+        let cleanup = network.disconnect();
+        assert!(network.complete(cleanup).is_none());
+        let again = network.manager.connect(OWNER, profile(), mode);
+        assert!(again.unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_guard_that_was_up_before_is_not_excused_by_a_failed_arming() {
+    let mut network = FakeNetwork::new();
+    let initial = network.begin(ProtectionMode::WhileActive);
+    let attempt = network.finish_setup(initial);
+    let cleanup = network
+        .manager
+        .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+        .unwrap();
+    let waiting = network.complete(cleanup).unwrap();
+    let prepare = network.complete(waiting).unwrap();
+    let arm = network.complete(prepare).unwrap();
+    let cleanup = network
+        .manager
+        .report(
+            arm.attempt,
+            Event::NotArmed(FailureCode::ProtectionLost),
+            network.now,
+        )
+        .unwrap();
+    network.manager.report(
+        cleanup.attempt,
+        Event::Reconciled {
+            resources_removed: true,
+            protection: ProtectionState::Off,
+        },
+        network.now,
+    );
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.failure, Some(FailureCode::CleanupIncomplete));
+    assert!(snapshot.cleanup_required);
+}
+
+#[test]
 fn preflight_cleanup_still_requires_resource_removal_and_retains_any_committed_guard() {
     for (resources_removed, protection) in [
         (false, ProtectionState::Off),

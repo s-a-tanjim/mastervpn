@@ -13,38 +13,59 @@ pub(super) fn register(api: &PluginApi<Wry, ()>) -> Result<PluginHandle<Wry>, Pl
     api.register_ios_plugin(init_plugin_mastervpn)
 }
 
+/// How a request goes to the extension.
+#[derive(Clone, Copy)]
+pub enum Exchange<'a> {
+    /// To one that runs.
+    Message,
+    /// The same, and iOS is told to stop the tunnel if no answer comes.
+    Stop,
+    /// Starts the extension with the request unless it runs. The answer is its
+    /// first one to `status`, a Status request. Without one in time iOS is told
+    /// to stop the tunnel.
+    Start { status: &'a str },
+}
+
 /// What became of a request.
 pub enum Answer {
     /// The controller's reply, as JSON.
     Reply(String),
-    /// The extension did not start, for this `ErrorCode`.
-    Refused(String),
+    /// No extension runs, and iOS says why the last one ended: an `ErrorCode`
+    /// if it refused its start, or its session's `FailureCode`.
+    Ended(String),
     /// There is no session, and so no controller.
     NotRunning,
 }
 
-/// Sends one request, which is JSON. With `status`, a Status request, the
-/// extension is started with `request` unless it runs, and the answer is its
-/// first one to `status`.
+/// Sends one request, which is JSON.
 ///
 /// The request can hold a profile. Tauri and iOS copy it on the way, and those
 /// copies are not wiped.
-pub async fn exchange(request: &str, status: Option<&str>) -> Result<Answer, PluginInvokeError> {
+pub async fn exchange(request: &str, exchange: Exchange<'_>) -> Result<Answer, PluginInvokeError> {
     #[derive(Serialize)]
-    struct Exchange<'a> {
+    struct Arguments<'a> {
         request: &'a str,
         status: Option<&'a str>,
+        stops: bool,
     }
     /// `TunnelSession.Answer`.
     #[derive(Deserialize)]
     struct Outcome {
         reply: Option<String>,
-        refused: Option<String>,
+        ended: Option<String>,
     }
-    let outcome: Outcome = run("exchange", Exchange { request, status }).await?;
-    Ok(match (outcome.reply, outcome.refused) {
+    let arguments = Arguments {
+        request,
+        status: match exchange {
+            Exchange::Start { status } => Some(status),
+            Exchange::Message | Exchange::Stop => None,
+        },
+        stops: matches!(exchange, Exchange::Stop),
+    };
+    let outcome: Outcome = run("exchange", arguments).await?;
+    Ok(match (outcome.reply, outcome.ended) {
         (Some(reply), _) => Answer::Reply(reply),
-        (None, Some(code)) => Answer::Refused(code),
+        (None, Some(reason)) => Answer::Ended(reason),
         (None, None) => Answer::NotRunning,
     })
 }

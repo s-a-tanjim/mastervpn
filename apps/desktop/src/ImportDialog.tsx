@@ -85,7 +85,7 @@ export function ImportDialog({
   const [manual, setManual] = useState(false);
   /** Pasted by hand, once the clipboard could not be read; null before. */
   const [pasted, setPasted] = useState<string | null>(null);
-  /** The ignored option whose reason shows. */
+  /** The ignored option whose reason shows on a phone, which has no tooltip. */
   const [explained, setExplained] = useState<string | null>(null);
 
   useEffect(() => {
@@ -438,23 +438,33 @@ export function ImportDialog({
                 <ul className="flex flex-wrap gap-1.5">
                   {preview.ignored.map(({ option, reason }) => (
                     <li key={option} className="flex">
-                      <Badge
-                        asChild
-                        variant="secondary"
-                        className="tap-target font-mono text-[11px] font-normal"
-                        title={reason}
-                      >
-                        <button
-                          type="button"
-                          aria-expanded={explained === option}
-                          onClick={() =>
-                            setExplained(explained === option ? null : option)
-                          }
+                      {phone ? (
+                        <Badge
+                          asChild
+                          variant="secondary"
+                          className="tap-target font-mono text-[11px] font-normal"
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={explained === option}
+                            onClick={() =>
+                              setExplained(explained === option ? null : option)
+                            }
+                          >
+                            {option}
+                            <span className="sr-only">: {reason}</span>
+                          </button>
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="secondary"
+                          className="font-mono text-[11px] font-normal"
+                          title={reason}
                         >
                           {option}
                           <span className="sr-only">: {reason}</span>
-                        </button>
-                      </Badge>
+                        </Badge>
+                      )}
                     </li>
                   ))}
                 </ul>

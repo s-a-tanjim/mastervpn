@@ -1,10 +1,10 @@
 //! What `NativeBridge` calls. A panic must not unwind into Java.
-use super::{ACTIVITY_LISTENER, bridge};
+use super::{ACTIVITY_LISTENER, ACTIVITY_VISIBLE, bridge};
 use crate::controller;
 use jni::{JNIEnv, objects::JClass};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::PoisonError,
+    sync::{PoisonError, atomic::Ordering},
 };
 
 fn guarded(work: impl FnOnce()) {
@@ -43,6 +43,7 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_networkChanged(_: JNIEnv,
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activityStarted(_: JNIEnv, _: JClass) {
     guarded(|| {
+        ACTIVITY_VISIBLE.store(true, Ordering::Relaxed);
         let listener = ACTIVITY_LISTENER
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -50,4 +51,10 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activityStarted(_: JNIEnv
             listener();
         }
     });
+}
+
+/// No activity is visible. Android stops an activity before it destroys it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activitiesHidden(_: JNIEnv, _: JClass) {
+    guarded(|| ACTIVITY_VISIBLE.store(false, Ordering::Relaxed));
 }

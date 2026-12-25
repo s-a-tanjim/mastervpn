@@ -58,11 +58,14 @@ class ProcessStart : ContentProvider() {
 }
 
 /**
- * Tells Rust of a new activity: it needs a window when the last one is gone.
- * Each activity can lose its renderer.
+ * Tells Rust of a new activity, which needs a window when the last one is gone,
+ * and when none is visible. Each activity can lose its renderer.
  */
 private object ActivityWatch : Application.ActivityLifecycleCallbacks {
     val count = AtomicInteger()
+
+    /** A new activity can start before the last one has stopped. Main thread only. */
+    private var visible = 0
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         count.incrementAndGet()
@@ -71,7 +74,11 @@ private object ActivityWatch : Application.ActivityLifecycleCallbacks {
     override fun onActivityPostCreated(activity: Activity, savedInstanceState: Bundle?) =
         LostRenderer.watch(activity)
 
-    override fun onActivityStarted(activity: Activity) = NativeBridge.tellActivityStarted()
+    override fun onActivityStarted(activity: Activity) {
+        visible++
+        LostRenderer.shown(activity)
+        NativeBridge.tellActivityStarted()
+    }
 
     override fun onActivityDestroyed(activity: Activity) {
         count.decrementAndGet()
@@ -81,7 +88,10 @@ private object ActivityWatch : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityPaused(activity: Activity) {}
 
-    override fun onActivityStopped(activity: Activity) {}
+    override fun onActivityStopped(activity: Activity) {
+        visible--
+        if (visible == 0) NativeBridge.tellActivitiesHidden()
+    }
 
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
 }

@@ -18,6 +18,11 @@ impl TunnelHost for AndroidHost {
             .unwrap_or(false)
     }
 
+    /// As `planTunnel` in `TunnelPlan.kt` decides.
+    fn configures_ipv6(&self, settings: &TunnelSettings) -> bool {
+        settings.carries_ipv6()
+    }
+
     fn establish(&self, settings: &TunnelSettings) -> Result<Tun, HostFailure> {
         let settings = serde_json::to_string(settings).map_err(system)?;
         let descriptor = bridge::call(|env, class| {

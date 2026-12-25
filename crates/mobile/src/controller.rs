@@ -21,6 +21,9 @@ pub enum StartError {
     Runtime(#[from] std::io::Error),
     #[error("{0}")]
     Controller(&'static str),
+    #[cfg(target_os = "ios")]
+    #[error("The last VPN session has not ended yet. Connect again.")]
+    LeftoverSession,
 }
 
 pub struct PhoneController {
@@ -58,45 +61,30 @@ pub fn running() -> Option<&'static PhoneController> {
 }
 
 impl PhoneController {
-    /// Answers one request of the app in the other process, on this thread.
+    /// Runs `work` on this thread, with the threads and timers of the controller.
     #[cfg(target_os = "ios")]
-    pub(crate) fn answer(&self, request: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        let controller = &self.controller;
-        self.runtime
-            .block_on(crate::envelope::answer(request, async |request| {
-                controller.answer_in_app(request).await
-            }))
-    }
-
-    /// Calls `end` each time a session is over, until the process ends.
-    #[cfg(target_os = "ios")]
-    pub(crate) fn end_when_over(
-        &self,
-        released: Arc<tokio::sync::Notify>,
-        end: impl Fn() + Send + Sync + 'static,
-    ) {
-        self.runtime
-            .spawn(crate::lifetime::end_when_over(self.ask(), released, end));
+    pub(crate) fn block_on<T>(&self, work: impl Future<Output = T>) -> T {
+        self.runtime.block_on(work)
     }
 
     #[cfg(target_os = "ios")]
-    fn ask(&self) -> impl Fn(Command) -> Pin<Box<dyn crate::lifetime::Answer>> + use<> {
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(work);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) async fn answer(&self, request: mastervpn_ipc::Request) -> mastervpn_ipc::Response {
+        self.controller.answer_in_app(request).await
+    }
+
+    /// The controller, as [`crate::lifetime`] asks it.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn ask(&self) -> impl Fn(Command) -> Pin<Box<dyn crate::lifetime::Answer>> + use<> {
         let controller = self.controller.clone();
         move |command| {
             let controller = controller.clone();
             Box::pin(async move { controller.handle_in_app(command).await })
         }
-    }
-
-    /// Disconnects the session on this thread. `false` if it took longer than
-    /// `limit`; it then goes on.
-    #[cfg(target_os = "ios")]
-    pub(crate) fn disconnect(&self, limit: std::time::Duration) -> bool {
-        self.runtime.block_on(async {
-            tokio::time::timeout(limit, crate::lifetime::disconnect(self.ask()))
-                .await
-                .is_ok()
-        })
     }
 
     /// For `mastervpn_ipc::in_process::install`. A command goes on when its

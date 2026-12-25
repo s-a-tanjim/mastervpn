@@ -23,7 +23,8 @@ pub(super) fn start(app: tauri::AppHandle) {
             let observed = Instant::now();
             #[cfg(mobile)]
             let goes_on = keeps_reading(&result, has_window(&app));
-            let due = wake.observe(Seen::new(&result), observed);
+            // A hidden phone window is told once it is shown again.
+            let due = can_tell_window() && wake.observe(Seen::new(&result), observed);
             let status: RuntimeStatus = crate::controller_status(result);
             if tray::update(&app, status, observed).await.is_err() {
                 break;
@@ -39,6 +40,15 @@ pub(super) fn start(app: tauri::AppHandle) {
             tokio::time::sleep(INTERVAL).await;
         }
     });
+}
+
+#[cfg(target_os = "android")]
+fn can_tell_window() -> bool {
+    mastervpn_mobile::android::is_visible()
+}
+#[cfg(not(target_os = "android"))]
+fn can_tell_window() -> bool {
+    true
 }
 
 /// Ends the pause of a phone without a window or a session.

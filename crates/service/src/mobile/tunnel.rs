@@ -5,11 +5,13 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse without the user's permission for a VPN, look up
-//!    hostname endpoints when the user approved it (no TUN exists yet).
+//! 1. `Prepare`: refuse without the user's permission for a VPN and settings
+//!    the system could not apply, look up hostname endpoints when the user
+//!    approved it (no TUN exists yet).
 //! 2. `ArmProtection`: establish the TUN with the session's addresses, routes
 //!    and DNS. Nothing reads it, so its networks are blocked. A retry finds it
-//!    in force and keeps it.
+//!    in force and keeps it. The system takes the settings as a whole, so a
+//!    failure leaves nothing in force (`NotArmed`); the cleanup checks that.
 //! 3. `StartTunnel`: start gotatun on the TUN, on a socket the system keeps
 //!    out of it.
 //! 4. `VerifyPolicy`: wait for a handshake while the system still reports the
@@ -22,7 +24,7 @@
 //! that the VPN is gone, the session ends ([`PhoneTunnel::state`]).
 use super::{
     HostFailure, TunnelHost, TunnelSettings,
-    host::ask,
+    host::{IPV6_MINIMUM_MTU, ask},
     socket::ProtectedSockets,
     tun::{OpenTun, TunReader, TunWriter},
 };
@@ -105,6 +107,7 @@ impl PhoneTunnel {
             crate::log_error!("tunnel", "{}.", HostFailure::NotPermitted);
             return Err(FailureCode::ProtectionLost);
         }
+        self.require_applicable(TunnelSettings::of(config)).await?;
         if config.endpoints.get().is_none() {
             if self.armed.is_some() {
                 // Never resolve through, or around, an established TUN.
@@ -117,6 +120,20 @@ impl PhoneTunnel {
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?;
         }
         Ok(Event::Prepared)
+    }
+
+    /// Refuses settings the host would refuse, while the reason can be told.
+    async fn require_applicable(&self, settings: TunnelSettings) -> Result<(), FailureCode> {
+        if settings.mtu < IPV6_MINIMUM_MTU
+            && ask(&self.host, move |host| host.configures_ipv6(&settings)).await?
+        {
+            crate::log_error!(
+                "tunnel",
+                "This session needs IPv6 on the tunnel, and so an MTU of at least {IPV6_MINIMUM_MTU}."
+            );
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
+        Ok(())
     }
 
     async fn arm(&mut self, session: Uuid, config: &Session) -> Result<Event, FailureCode> {
@@ -358,7 +375,13 @@ impl crate::executor::Platform for PhoneTunnel {
             // The executor owns timers and response dispatch; WireGuard has no prompts.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
-        result.unwrap_or_else(Event::Failed)
+        match result {
+            Ok(event) => event,
+            Err(code) if effect.action == Action::ArmProtection && self.armed.is_none() => {
+                Event::NotArmed(code)
+            }
+            Err(code) => Event::Failed(code),
+        }
     }
 
     async fn inspect(

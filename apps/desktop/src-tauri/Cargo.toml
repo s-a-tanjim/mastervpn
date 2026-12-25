@@ -45,6 +45,7 @@ tauri-plugin-mastervpn = { path = "../../../crates/mobile-plugin" }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+core-foundation = { version = "0.10", features = ["mac_os_10_8_features"] }
 
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }

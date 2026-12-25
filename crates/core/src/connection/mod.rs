@@ -169,6 +169,9 @@ impl Verification {
 pub enum Event {
     Prepared,
     ProtectionArmed,
+    /// Arming failed as a whole: nothing of the guard was ever in force, so the
+    /// attempt ends like a failed preflight. Cleanup still has to confirm it.
+    NotArmed(FailureCode),
     TunnelStarted,
     Verified(Verification),
     Observed(CounterSample),
@@ -468,6 +471,10 @@ impl ConnectionManager {
                 self.snapshot.phase = ConnectionPhase::Authenticating;
                 self.changed();
                 Some(self.effect(Action::StartTunnel))
+            }
+            (Stage::Arming, Event::NotArmed(code)) => {
+                self.stage = Stage::Preparing;
+                self.fail(code, now)
             }
             (Stage::Starting, Event::TunnelStarted) => {
                 self.stage = Stage::Verifying;
