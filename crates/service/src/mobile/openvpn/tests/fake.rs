@@ -119,6 +119,14 @@ pub(super) fn offer(address: &str, dns: &[&str], mtu: u32) -> abi::TunOffer {
     offer
 }
 
+/// What the engine publishes only after a look found nothing.
+#[derive(Clone, Copy)]
+pub(super) enum Late {
+    /// `mvp_failure`.
+    Failure(u32),
+    Challenge,
+}
+
 #[derive(Default)]
 struct Record {
     attempts: VecDeque<Attempt>,
@@ -128,6 +136,8 @@ struct Record {
     flags: Vec<u32>,
     /// `mvp_failure` of the engine that runs now.
     failure: u32,
+    /// The next look at the tunnel finds it closed, and this right after it.
+    late: Option<Late>,
     /// The engine's end of the pump's socket pair.
     packets: Option<StdUnixDatagram>,
 }
@@ -188,6 +198,11 @@ impl Office {
     /// The running engine reports this `mvp_failure`.
     pub(super) fn fail(&self, failure: u32) {
         self.record().failure = failure;
+    }
+
+    /// The running engine closes its tunnel between two looks of one poll.
+    pub(super) fn close_with(&self, late: Late) {
+        self.record().late = Some(late);
     }
 
     /// The engine's side of the tunnel, for the test to be the server.
@@ -429,6 +444,14 @@ unsafe extern "C" fn tun_read(handle: Handle, out: *mut abi::TunOffer) -> i32 {
     let mut offer = engine.script.tun.filter(|_| answered).unwrap_or_default();
     if engine.has_packets {
         offer.state = TUN_HANDED_OFF;
+    }
+    let late = engine.office.record().late.take_if(|_| engine.has_packets);
+    if let Some(late) = late {
+        offer.state = 0;
+        match late {
+            Late::Failure(failure) => engine.office.record().failure = failure,
+            Late::Challenge => engine.script.challenge = true,
+        }
     }
     give(out, offer)
 }
