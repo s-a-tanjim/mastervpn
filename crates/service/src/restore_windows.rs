@@ -1,4 +1,5 @@
-//! What `windows-restore-networking`, and so an uninstall, does in which order.
+//! What `windows-restore-networking` does in which order, for an administrator
+//! and for an uninstall.
 //!
 //! The filters go first: whatever is at the data directory's path, and however
 //! long a call on it would wait, the network is free by then. Every step has a
@@ -21,6 +22,15 @@ pub(crate) enum Trace {
     SessionFlag,
     /// That the service has a data directory.
     Record,
+}
+
+/// What the networking is restored for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// An administrator asked. The service stays installed.
+    Recovery,
+    /// The service is about to be removed, and with it all it remembers.
+    Uninstall,
 }
 
 /// The computer. Windows implements it.
@@ -75,7 +85,7 @@ impl<C: Computer> Run<C> {
 }
 
 /// Runs every step, each for at most `limit`. Names those that failed.
-pub(crate) fn restore<C: Computer>(computer: C, limit: Duration) -> io::Result<()> {
+pub(crate) fn restore<C: Computer>(computer: C, reason: Reason, limit: Duration) -> io::Result<()> {
     let mut run = Run {
         computer: Arc::new(computer),
         limit,
@@ -94,8 +104,10 @@ pub(crate) fn restore<C: Computer>(computer: C, limit: Duration) -> io::Result<(
     run.remove("lockdown", Trace::Lockdown);
     run.remove("name rules", Trace::NameRules);
     run.remove("hosts file", Trace::HostsPin);
+    let (mut stays_trusted, mut others_were_let_in) = (false, false);
     match run.bounded(C::inspect_store) {
-        Ok(Remains::Ours(settled)) => {
+        Ok(Remains::Ours { settled, trusted }) => {
+            (stays_trusted, others_were_let_in) = (trusted, !trusted);
             // Something foreign may lead anywhere; what follows links keeps
             // out then.
             let all_ours = settled.is_ok();
@@ -127,8 +139,12 @@ pub(crate) fn restore<C: Computer>(computer: C, limit: Duration) -> io::Result<(
     }
     run.remove("session flag", Trace::SessionFlag);
     // With the record gone, nothing in the directory counts any more, so it
-    // stays until nothing is left to clean up there.
-    if run.failed.is_empty() {
+    // stays until nothing is left to clean up there, and after a recovery for as
+    // long as the directory does: the next start then keeps it, and the log.
+    // One that others were let into only looks closed now, as they may still
+    // hold it open: it must not count at another start, whatever failed.
+    let finished = run.failed.is_empty() && !(reason == Reason::Recovery && stays_trusted);
+    if finished || others_were_let_in {
         run.remove("the service's record", Trace::Record);
     }
     if run.failed.is_empty() {
@@ -252,16 +268,24 @@ mod tests {
         "HostsPin",
     ];
 
+    /// For an uninstall.
     fn restored(fake: Fake) -> (Vec<String>, String) {
+        restored_for(Reason::Uninstall, fake)
+    }
+
+    fn restored_for(reason: Reason, fake: Fake) -> (Vec<String>, String) {
         let done = fake.done.clone();
-        let result = restore(fake, Duration::from_millis(200));
+        let result = restore(fake, reason, Duration::from_millis(200));
         let done = done.lock().unwrap().clone();
         let error = result.err().map(|error| error.to_string());
         (done, error.unwrap_or_default())
     }
 
     fn ours() -> Remains {
-        Remains::Ours(Ok(()))
+        Remains::Ours {
+            settled: Ok(()),
+            trusted: true,
+        }
     }
 
     #[test]
@@ -328,11 +352,45 @@ mod tests {
         assert!(!done.contains(&"Record".to_owned()));
 
         // What may lead elsewhere is not followed, and that is no success.
-        let mixed = || Remains::Ours(Err(io::Error::other("held open")));
+        let mixed = || Remains::Ours {
+            settled: Err(io::Error::other("held open")),
+            trusted: true,
+        };
         let (done, error) = restored(Fake::new(Outcome::Works, mixed));
         assert_eq!(error, "data directory: held open");
         assert!(done.contains(&"LockdownSetting".to_owned()));
         assert!(!done.contains(&"Phonebook".to_owned()));
+    }
+
+    #[test]
+    fn a_recovery_keeps_the_record_of_a_trusted_directory_alone() {
+        let forgets = |reason, remains: fn() -> Remains, fails| {
+            let mut fake = Fake::new(Outcome::Works, remains);
+            fake.fails = fails;
+            let (done, error) = restored_for(reason, fake);
+            assert_eq!(error.is_empty(), fails.is_none(), "{error}");
+            done.contains(&"Record".to_owned())
+        };
+        let let_in = || Remains::Ours {
+            settled: Ok(()),
+            trusted: false,
+        };
+        let nothing = || Remains::Nothing {
+            moved: Ok(()),
+            routes: Ok(None),
+        };
+        assert!(!forgets(Reason::Recovery, ours, None));
+        assert!(forgets(Reason::Recovery, nothing, None));
+        for remains in [ours, let_in, nothing] {
+            assert!(forgets(Reason::Uninstall, remains, None));
+        }
+        // Its access list is closed by now, so a second try would trust it.
+        for reason in [Reason::Recovery, Reason::Uninstall] {
+            for fails in [None, Some("Journal")] {
+                assert!(forgets(reason, let_in, fails));
+            }
+            assert!(!forgets(reason, ours, Some("Journal")));
+        }
     }
 
     #[test]

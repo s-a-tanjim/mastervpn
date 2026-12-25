@@ -6,6 +6,7 @@ The default package is the read-only development controller. With
 computer's routes, DNS and firewall for connections its configured user starts.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -64,6 +65,13 @@ def runpaths(path):
     return re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath): \[(.*)\]', dynamic)
 
 
+def expected_engine_abi():
+    source = (ROOT / 'crates/core/src/openvpn/abi.rs').read_text()
+    found = re.search(r'^pub const ABI_VERSION: u32 = (\d+);', source, re.MULTILINE)
+    require(found is not None, 'crates/core/src/openvpn/abi.rs names no ABI_VERSION.')
+    return int(found[1])
+
+
 def package_version(version, revision, build_id=None):
     """`build_id` tells builds of one version apart; a release has none."""
     require(build_id is None or re.fullmatch(r'[0-9a-z.]+', build_id), 'A build ID has digits, small letters and dots only.')
@@ -84,6 +92,9 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
         openvpn_library = openvpn_library.resolve(strict=True)
         require(openvpn_library.is_file() and elf(openvpn_library, architecture, (3,)),
                 'Expected the native libmastervpn_openvpn.so built for this architecture.')
+        abi, expected = ctypes.CDLL(str(openvpn_library)).mvp_ovpn_abi_version(), expected_engine_abi()
+        require(abi == expected,
+                f'{openvpn_library} has ABI version {abi}, but the controller expects {expected}. Build it again.')
         # The library is installed beside the controller, never on the system path.
         require(runpaths(binary) == ['$ORIGIN'],
                 'Build the networking controller with MASTERVPN_OPENVPN_RPATH=$ORIGIN.')

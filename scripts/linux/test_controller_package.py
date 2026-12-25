@@ -144,6 +144,12 @@ class NetworkArchive(unittest.TestCase):
                         body.index('/usr/lib/mastervpn/mastervpn-service lockdown off --offline'))
         self.assertIn('deb-systemd-helper enable mastervpn-lockdown.service', postinst)
 
+    def test_library_with_another_abi_version_is_refused(self):
+        with mock.patch.object(package, 'expected_engine_abi', return_value=package.expected_engine_abi() + 1), \
+                self.assertRaisesRegex(ValueError, 'ABI version'):
+            package.build(self.binary, self.directory / 'refused.deb', 1795046400, self.library)
+        self.assertFalse((self.directory / 'refused.deb').exists())
+
     def test_controller_without_origin_runpath_is_refused(self):
         copied = self.directory / 'relinked'
         shutil.copyfile(self.binary, copied)

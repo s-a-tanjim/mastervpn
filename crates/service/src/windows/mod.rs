@@ -79,6 +79,7 @@ use std::{io, thread::JoinHandle, time::Duration};
 
 pub(crate) use names::bind_to_index;
 pub use openvpn::OpenVpnConfiguration;
+pub use restore_windows::Reason;
 pub use tunnel::Configuration;
 
 /// The addresses of this computer's own network. If they cannot be read, no
@@ -98,13 +99,14 @@ const RESTORE_STEP_LIMIT: Duration = Duration::from_secs(30);
 /// "Restore networking": hangs up MasterVPN's IKEv2, L2TP, PPTP or SSTP
 /// connection, removes its phonebook and hosts pin, every MasterVPN filter and
 /// name rule, the journal, the lockdown setting and what the service
-/// remembers. For administrators and the uninstaller, with the service stopped;
-/// touches nothing else.
+/// remembers; for a recovery, not that the data directory is its own if it is.
+/// For administrators and the uninstaller, with the service stopped; touches
+/// nothing else.
 ///
 /// The filters go before anything touches the data directory, and every step
 /// is tried even after one failed ([`restore_windows`]).
-pub fn restore_networking() -> io::Result<()> {
-    restore_windows::restore(ThisComputer, RESTORE_STEP_LIMIT)
+pub fn restore_networking(reason: Reason) -> io::Result<()> {
+    restore_windows::restore(ThisComputer, reason, RESTORE_STEP_LIMIT)
 }
 
 struct ThisComputer;
