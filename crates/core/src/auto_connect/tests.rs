@@ -291,6 +291,29 @@ fn a_refusal_lasts_until_the_user_acts_and_across_a_restart() {
 }
 
 #[test]
+fn a_question_to_the_user_stops_until_the_profile_connects() {
+    let mut memory = sign_ins(Protocol::OpenVPN);
+    let asked = session("one", ConnectionPhase::AwaitingAuthentication, None);
+    // What a desktop also takes in means nothing yet.
+    memory.observe(&asked);
+    assert_eq!(memory.hold(NOW), None);
+    memory.needs_answer(&session("one", ConnectionPhase::Authenticating, None));
+    assert_eq!(memory.hold(NOW), None);
+    let mut other = asked.clone();
+    other.session.as_mut().unwrap().profile_id = "another".into();
+    memory.needs_answer(&other);
+    assert_eq!(memory.hold(NOW), None);
+
+    memory.needs_answer(&asked);
+    let stopped = Some(Hold::Refused(FailureCode::AuthenticationExpired));
+    assert_eq!(memory.hold(NOW), stopped);
+    memory.moved();
+    assert_eq!(memory.hold(NOW), stopped);
+    memory.observe(&session("one", ConnectionPhase::Connected, None));
+    assert_eq!(memory.hold(NOW), None);
+}
+
+#[test]
 fn a_refusal_hidden_by_a_later_failure_counts() {
     let lost = Some(FailureCode::ProtectionLost);
     let mut connection = session("1", ConnectionPhase::Failed, lost);

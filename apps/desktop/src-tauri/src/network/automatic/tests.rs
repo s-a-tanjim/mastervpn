@@ -138,6 +138,8 @@ enum Fate {
     /// The same with the traffic blocked.
     FailsBlocking(FailureCode),
     ConnectsThenFails,
+    /// The server asks for a code.
+    Asks,
     /// The user connected the same profile a moment before.
     Joins,
 }
@@ -213,6 +215,10 @@ impl Server {
                 connection.phase = ConnectionPhase::Failed;
                 connection.protection = ProtectionState::Blocking;
                 connection.failure = Some(failure);
+            }
+            (ConnectionPhase::Preparing, Fate::Asks) => {
+                connection.phase = ConnectionPhase::AwaitingAuthentication;
+                connection.protection = ProtectionState::Blocking;
             }
             (ConnectionPhase::Preparing, Fate::ConnectsThenFails) => {
                 connection.phase = ConnectionPhase::Failed;
@@ -468,6 +474,30 @@ async fn an_openvpn_profile_that_asks_for_a_code_waits_for_the_user() {
     })
     .unwrap();
     needs_user(&state).await;
+}
+
+/// Each start would have the server send another code.
+#[tokio::test(start_paused = true)]
+async fn a_start_whose_process_ends_at_a_question_is_the_last_until_the_user_connects() {
+    let state = state();
+    signed_in(&state);
+    let start = Start::new(&state, [Fate::Asks]);
+    start
+        .until(|start| start.server.sessions() == 1 && start.shows(Notice::Connecting))
+        .await;
+    start.after(1).await;
+    start.running.abort();
+
+    let next = Start::new(&state, [Fate::Connects]);
+    let server = next.server.clone();
+    assert_eq!(next.end().await, End::NeedsUser);
+    assert_eq!(server.sessions(), 0);
+
+    // The user answers, in a session of their own.
+    let mut answered = start.server.connection.lock().unwrap().clone();
+    answered.phase = ConnectionPhase::Connected;
+    observe(&state, &answered).await.unwrap();
+    assert_eq!(refused(&state).await.unwrap(), None);
 }
 
 #[tokio::test]

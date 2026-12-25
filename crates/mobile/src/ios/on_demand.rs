@@ -88,6 +88,10 @@ pub(super) fn observe(connection: &ConnectionSnapshot) -> Result<(), StoreError>
     shared::observe(&Keychain, connection)
 }
 
+pub(super) fn needs_answer(connection: &ConnectionSnapshot) -> Result<(), StoreError> {
+    shared::needs_answer(&Keychain, connection)
+}
+
 /// The group with its team. Without one iOS would take the app's own group,
 /// which the extension cannot read.
 fn group() -> Result<CFString, StoreError> {

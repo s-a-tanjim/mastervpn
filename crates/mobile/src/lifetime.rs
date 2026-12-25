@@ -46,6 +46,9 @@ pub(crate) trait Extension {
     /// The session connected or failed, or is another one that did. `false` if
     /// that could not be noted; it is told again then.
     fn came_to(&self, connection: &ConnectionSnapshot) -> bool;
+    /// The session that iOS started waits for an answer of the user's. `false`
+    /// as for [`came_to`](Self::came_to).
+    fn asked(&self, connection: &ConnectionSnapshot) -> bool;
     /// The session's settings are in force: the start is complete.
     fn started(&self);
     /// The session is over and nothing of it has to stay in force. After a
@@ -122,6 +125,11 @@ impl OnDemand {
 }
 
 impl Session {
+    /// The id of the session that iOS's own start made.
+    fn by_ios(&self) -> Option<String> {
+        self.on_demand.as_ref().map(|made| made.session.clone())
+    }
+
     fn standing(&mut self, status: &ControllerStatus) -> Standing {
         let gives_way = |on_demand: &mut OnDemand| on_demand.gives_way(status);
         if self.on_demand.as_mut().is_some_and(gives_way) {
@@ -171,7 +179,8 @@ pub(crate) struct Lifetime<E> {
 
 impl<E: Extension> Lifetime<E> {
     /// `changed` is notified whenever the controller released the system's
-    /// settings. The status is polled too: often until they are first in force.
+    /// settings or its session came to another phase. The status is polled too:
+    /// often until the settings are first in force.
     pub(crate) fn new(extension: E, changed: Arc<Notify>) -> Self {
         Self {
             extension,
@@ -181,13 +190,18 @@ impl<E: Extension> Lifetime<E> {
         }
     }
 
-    async fn status<A: Answer>(&self, ask: &impl Fn(Command) -> A) -> Option<ControllerStatus> {
+    /// `by_ios` is the session that iOS's own start made.
+    async fn status<A: Answer>(
+        &self,
+        ask: &impl Fn(Command) -> A,
+        by_ios: Option<&str>,
+    ) -> Option<ControllerStatus> {
         let status = ask(Command::Status {}).await.ok()?.into_status()?;
-        self.see(&status.connection);
+        self.see(&status.connection, by_ios);
         Some(status)
     }
 
-    fn see(&self, connection: &ConnectionSnapshot) {
+    fn see(&self, connection: &ConnectionSnapshot, by_ios: Option<&str>) {
         let Some(session) = &connection.session else {
             return;
         };
@@ -196,11 +210,16 @@ impl<E: Extension> Lifetime<E> {
         if *seen == now {
             return;
         }
-        let ended_up = matches!(
-            connection.phase,
-            ConnectionPhase::Connected | ConnectionPhase::Failed
-        );
-        if !ended_up || self.extension.came_to(connection) {
+        let noted = match connection.phase {
+            ConnectionPhase::Connected | ConnectionPhase::Failed => {
+                self.extension.came_to(connection)
+            }
+            ConnectionPhase::AwaitingAuthentication if by_ios == Some(session.id.as_str()) => {
+                self.extension.asked(connection)
+            }
+            _ => true,
+        };
+        if noted {
             *seen = now;
         }
     }
@@ -261,7 +280,11 @@ impl<E: Extension> Lifetime<E> {
     }
 
     fn told(&self, stage: &mut Stage, status: &ControllerStatus) {
-        self.see(&status.connection);
+        let by_ios = match stage {
+            Stage::Running(session) => session.by_ios(),
+            _ => None,
+        };
+        self.see(&status.connection, by_ios.as_deref());
         match stage {
             Stage::Open { on_demand } => {
                 let Some(session) = &status.connection.session else {
@@ -300,7 +323,7 @@ impl<E: Extension> Lifetime<E> {
         let Stage::Running(session) = &mut *stage else {
             return None;
         };
-        let status = self.status(ask).await?;
+        let status = self.status(ask, session.by_ios().as_deref()).await?;
         let reason = match session.standing(&status) {
             Standing::InForce => {
                 session.over = None;
@@ -331,7 +354,7 @@ impl<E: Extension> Lifetime<E> {
     /// Disconnects the session, whatever it is doing, and returns once there is
     /// none. The caller sets the limit.
     async fn disconnect<A: Answer>(&self, ask: impl Fn(Command) -> A) {
-        while let Some(status) = self.status(&ask).await {
+        while let Some(status) = self.status(&ask, None).await {
             let connection = status.connection;
             let Some(session) = connection.session else {
                 return;
@@ -474,6 +497,7 @@ mod tests {
     struct FakeExtension {
         told: StdMutex<Vec<Told>>,
         came_to: StdMutex<Vec<ConnectionPhase>>,
+        asked: StdMutex<usize>,
         /// As when the keychain fails.
         forgets: AtomicBool,
     }
@@ -482,6 +506,11 @@ mod tests {
         fn came_to(&self, connection: &ConnectionSnapshot) -> bool {
             self.came_to.lock().unwrap().push(connection.phase);
             !self.forgets.load(Ordering::Relaxed)
+        }
+        fn asked(&self, connection: &ConnectionSnapshot) -> bool {
+            assert_eq!(connection.phase, AwaitingAuthentication);
+            *self.asked.lock().unwrap() += 1;
+            true
         }
         fn started(&self) {
             self.told.lock().unwrap().push(Told::Started);
@@ -753,6 +782,19 @@ mod tests {
         let ask = |command| phone.controller.ask(command);
         assert!(phone.lifetime.stop(ask, SOON).await);
         assert_eq!(came_to(), [Connected, Failed]);
+    }
+
+    /// The user is there for a question in a session of their own.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_is_told_once_and_only_of_a_session_that_ios_started() {
+        for on_demand in [true, false] {
+            let phone = Phone::started(on_demand).await;
+            phone.controller.is(AwaitingAuthentication, Blocking);
+            phone.told_within(IN_FORCE * 3).await;
+            let extension = &phone.lifetime.extension;
+            assert_eq!(*extension.asked.lock().unwrap(), usize::from(on_demand));
+            assert_eq!(*extension.came_to.lock().unwrap(), []);
+        }
     }
 
     #[tokio::test(start_paused = true)]

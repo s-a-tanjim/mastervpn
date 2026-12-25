@@ -75,6 +75,13 @@ impl PhoneController {
         self.runtime.spawn(work);
     }
 
+    /// Calls `listener` whenever a session comes to another phase.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn on_session_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        let _inside = self.runtime.enter();
+        self.controller.on_session_change(listener);
+    }
+
     #[cfg(target_os = "ios")]
     pub(crate) async fn answer(&self, request: mastervpn_ipc::Request) -> mastervpn_ipc::Response {
         self.controller.answer_in_app(request).await

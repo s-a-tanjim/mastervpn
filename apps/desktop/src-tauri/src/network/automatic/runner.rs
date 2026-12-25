@@ -1,6 +1,8 @@
 //! Keeps the chosen profile connected for as long as the system holds the VPN
 //! service, by the rules of a desktop's window (`auto-connect.ts`).
-use super::{NotConnected, change_sign_ins, connect, hold, observe, prepare, with_profiles};
+use super::{
+    NotConnected, change_sign_ins, connect, hold, needs_answer, observe, prepare, with_profiles,
+};
 use crate::{SharedState, network::ControllerClient};
 use mastervpn_core::{
     auto_connect::{Hold, Round, SignIns, is_guarded},
@@ -99,7 +101,13 @@ pub(crate) async fn run(
                     phone.show(notice);
                 }
                 if seen.replace(connection.phase) != Some(connection.phase) {
-                    if let Err(reason) = observe(state, &connection).await {
+                    let noted = match connection.phase {
+                        ConnectionPhase::AwaitingAuthentication => {
+                            needs_answer(state, &connection).await
+                        }
+                        _ => observe(state, &connection).await,
+                    };
+                    if let Err(reason) = noted {
                         // It may be a refusal, which the next attempt has to know.
                         eprintln!("The system's start ends. {reason}");
                         return End::NeedsUser;

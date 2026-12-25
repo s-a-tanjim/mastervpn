@@ -280,7 +280,7 @@ impl SignIns {
         let Some(session) = &connection.session else {
             return;
         };
-        if session.profile_id != self.profile_id || session.profile_revision != self.revision {
+        if !self.is_own(session) {
             return;
         }
         match connection.phase {
@@ -296,6 +296,29 @@ impl SignIns {
             }
             _ => {}
         }
+    }
+
+    /// A start by a phone's system waits for an answer that only the user has. The
+    /// server got the password for it and may have sent a code, as it would for
+    /// each further start: until the profile connects none is made, even if the
+    /// process ends before the session does. Not for a desktop, whose window
+    /// makes the attempts and shows the question.
+    pub fn needs_answer(&mut self, connection: &ConnectionSnapshot) {
+        if connection.phase == ConnectionPhase::AwaitingAuthentication
+            && connection
+                .session
+                .as_ref()
+                .is_some_and(|session| self.is_own(session))
+        {
+            self.rejection = Some(Rejection {
+                failure: FailureCode::AuthenticationExpired,
+                here_only: false,
+            });
+        }
+    }
+
+    fn is_own(&self, session: &SessionIdentity) -> bool {
+        session.profile_id == self.profile_id && session.profile_revision == self.revision
     }
 
     fn refused(&mut self, session: &SessionIdentity, failure: FailureCode) {
