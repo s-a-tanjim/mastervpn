@@ -11,6 +11,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | SSTP | Our own [client](remote-access.md#sstp-client); see [SSTP](#sstp) |
 | Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration (`TunnelPlan.kt`), with OpenVPN and SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Apps with their own exit | The builder's list of allowed or of disallowed apps (`Apps.kt`); see [Apps](#apps) |
+| Names and lookups | The desktops' DNS forwarder behind an address inside the TUN, only for sessions that need it; see [Names](#names) |
 | Guard | The TUN: from `establish` on, the session's networks enter it or go nowhere. It stays open between attempts |
 | The engines' own packets | `VpnService.protect` on each socket before its first datagram or its connection |
 | Network changes | `ConnectivityManager` callback for the networks under the VPN (`Networks.kt`) |
@@ -112,6 +113,21 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 - An app's DNS goes where the app goes.
 - "Block connections without VPN" also blocks apps outside the VPN.
 
+## Names
+
+Hostnames on the [routing map](routing-map.md), this network's DNS, added resolvers and Block app DNS work with all three protocols (`crates/service/src/mobile/names.rs`). Android fixes a VPN's routes when it is established, so an address that a name resolves to later cannot get a route. Instead:
+
+1. The session declares one DNS server, `198.18.0.1` (`fdb3:5c1e:9a47:1::1` where the tunnel has no IPv4 address), and routes that address's range: `198.18.0.0/15`, and `fdb3:5c1e:9a47:1::/64` where the tunnel has IPv6.
+2. The controller reads the queries from the TUN and answers them with the desktops' [forwarder](ARCHITECTURE.md#7-dns-and-domain-rules). A lookup through the tunnel is a packet it gives to the engine. One around the tunnel uses a socket that Android has protected.
+3. An app is told an address of the range for each address of a tunnel name, with a TTL of at most 60 s. In packets to it the controller puts the real address, and in those from the real one the address the app knows.
+
+- **A session that needs none of this** has the VPN's own DNS servers and no such range. Block app DNS starts off, and names that go direct are looked up by the VPN until something is wired to **This network's DNS**.
+- **Direct names** work only while everything else goes direct. With a full tunnel the map says so and Connect is refused.
+- **Apps alone in the VPN** use its DNS, with or without Block app DNS.
+- **Private DNS** with a provider's hostname refuses such a session, and ends one if it is turned on later, blocked. "Automatic" is no obstacle: TCP to the resolver is reset, so Android should ask on port 53.
+- **A network inside a range**, the device's, the profile's or one on the map, refuses the session.
+- An address keeps its translation until the session ends, also over retries. Between attempts lookups are not answered.
+
 ## QR code
 
 **Scan QR code** in the import dialog is a file input with `capture`: Android's camera app takes the photo, so the app has no camera permission. **Choose files** takes an image that is there already. The window reduces the image to at most 1600 pixels a side and reads it with [qr](dependencies.md#frontend); the text then goes the way of a pasted profile.
@@ -159,6 +175,11 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 - An image from **Choose files** belongs to the user and is not deleted.
 - The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
+- With [names](#names), an app that asks a DNS server of its own is not caught: outside the tunnel unless the session carries that server's address. Nor is an address that an app knew before.
+- The resolver answers over UDP only. An answer that does not fit loses addresses, or fails.
+- A translated address that an app still holds after Disconnect leads nowhere, for up to 60 s.
+- A browser that guards local networks (Chrome's Local Network Access) may take a translated address for a local one and ask the user.
+
 ## Not built
 
-Protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, split DNS and domain rules, trusted networks for the always-on profile (their names need the location permission), a release signature.
+Protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, direct names in a full tunnel, replacements for the DNS servers a server assigns, trusted networks for the always-on profile (their names need the location permission), a release signature.

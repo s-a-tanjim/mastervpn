@@ -73,7 +73,7 @@ iOS lets an address family pass a VPN that has no settings for it. For each fami
 
 IPv6 carried or blocked needs an MTU of 1280 or more; Connect fails with less.
 
-If the session has DNS servers, every name goes to them.
+If the session has DNS servers, every name goes to them. [Name rules, resolvers and Block app DNS](android.md#names) are Android's only: the window says so, and the controller refuses them.
 
 ## QR code
 
