@@ -77,8 +77,7 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: apps/desktop
         run: |
-          npx tauri android init --ci
-          npx tauri android build --debug --apk --target aarch64
+          ../../scripts/android/build.sh --debug --apk --target aarch64
           cd src-tauri/gen/android
           ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
       - name: Free the disk space of the Android build
