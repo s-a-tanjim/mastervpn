@@ -118,21 +118,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      # vcpkg reuses the packages it built when their ABI is unchanged; the
-      # runner image is in the key.
-      - name: Prepare the vcpkg binary cache
-        id: vcpkg
-        run: |
-          dir="$RUNNER_TEMP/vcpkg-archives"
-          mkdir -p "$dir"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=$dir" >> "$GITHUB_ENV"
-          echo "dir=$dir" >> "$GITHUB_OUTPUT"
-          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.vcpkg.outputs.dir }}
-          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh', 'packaging/macos/build-openconnect.sh') }}
-          restore-keys: vcpkg-
+      # No cache of vcpkg's binary packages, unlike macos-smoke.yml: no hash
+      # covers them, and what is released must come from the pinned sources.
       - name: Build the OpenConnect helper
         run: ./packaging/macos/build-openconnect.sh
       - name: Build the package
