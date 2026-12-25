@@ -25,7 +25,7 @@ What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.
 - Not a license review. Declared SPDX expressions are copied; legacy `MIT/Apache-2.0` forms are marked for review; missing declarations stay missing.
-- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
+- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows, macOS, Android and iOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library, on phones into the app and the extension. For a phone target the desktop inventory lists them and Core. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
 
 ## OpenVPN Core
 
@@ -102,7 +102,7 @@ Use `--target aarch64-apple-ios` for an inventory.
 | `security-framework` (crate) | 3 | MIT OR Apache-2.0 | iOS's own check of an SSTP server's certificate; the macOS controller has it too |
 | `swift-rs` (Swift package) | 1.0.9 or a later 1.x | MIT OR Apache-2.0 | Tauri's plugin API. Swift's package manager fetches it from GitHub during the build, by version and without a pinned hash |
 
-`tauri ios init` installs XcodeGen and CocoaPods with Homebrew, unpinned; the app uses no pod. The extension links the Rust library and Apple's frameworks only.
+`tauri ios init` installs XcodeGen and CocoaPods with Homebrew, unpinned; the app uses no pod. The extension links the Rust library, with the OpenVPN engine inside, and Apple's frameworks and libraries only.
 
 ## SSTP client
 

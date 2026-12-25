@@ -1,14 +1,15 @@
 # Android app
 
-In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard and SSTP, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
+In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later. App ID `app.mastervpn.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on the TUN that `VpnService` hands over |
+| OpenVPN | The desktops' [engine](linux-controller.md#openvpn-engine), built for phones and linked into the app; see [OpenVPN](#openvpn) |
 | SSTP | Our own [client](remote-access.md#sstp-client); see [SSTP](#sstp) |
-| Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration (`TunnelPlan.kt`), with SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
+| Addresses, routes, DNS, MTU | One `VpnService.Builder` declaration (`TunnelPlan.kt`), with OpenVPN and SSTP a second one when the server has assigned an address; see [Address families](#address-families) |
 | Apps with their own exit | The builder's list of allowed or of disallowed apps (`Apps.kt`); see [Apps](#apps) |
 | Guard | The TUN: from `establish` on, the session's networks enter it or go nowhere. It stays open between attempts |
 | The engines' own packets | `VpnService.protect` on each socket before its first datagram or its connection |
@@ -69,6 +70,19 @@ The server assigns the address only once it is reached, and until then the sessi
 - **Trust:** the authorities of Android's own store (`AndroidCAStore`, `Authorities.kt`), without the ones the user turned off and without the ones the user or an administrator added. A profile's own CA or certificate replaces them, as on [Linux](remote-access.md#profiles).
 - The server needs an IPv4 address and the device an IPv4 network: an IPv6-only network with NAT64 is not enough.
 
+## OpenVPN
+
+The server assigns the address here too, so the session starts behind the placeholder of [SSTP](#sstp) and its packets take the same filtered way (`crates/service/src/mobile/openvpn.rs`). The differences:
+
+- **The engine** offers each socket before it connects it, also one for a retry or for a proxy's sign-in. Rust borrows it, has the system protect it, and only then lets the engine go on. A refusal ends the attempt with nothing sent.
+- **The settings** the server pushes are checked as on a desktop: the user's selection is the only source of routes. The address, DNS servers, search domains and MTU come from the server. A server that assigns no DNS server the tunnel carries, or that has networks go outside it, is refused.
+- **The engine never holds the TUN.** It gets one end of a socket pair once the system reports the pushed settings in force, and is ended before the pump that empties the pair.
+- **Retries** use a new engine and a new connection, and end as on a desktop: a refused sign-in is final. When the device loses the address it connected from, it connects again at once.
+- **Sign-in:** username and password, a profile's own challenge, and codes the server asks for. A sign-in at a web page needs a way out of the VPN for the browser, which a phone does not have: such profiles are refused.
+- **At a start by Android** a profile with a challenge is not offered. One whose server asks for a code blocks until the user opens the app and answers, or the question expires, which counts as a refused sign-in.
+
+A build without the engine shows OpenVPN as "Not in this build".
+
 ## Address families
 
 Android blocks an address family that a VPN names nothing of, unless the VPN lets it pass. For each family of a session:
@@ -88,7 +102,7 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 | Everything else | The chosen apps | Builder |
 | --- | --- | --- |
 | Tunnel | Outside the VPN | `addDisallowedApplication` |
-| Direct | Alone in the VPN, with the profile's own routing, for SSTP all IPv4; what that does not carry is blocked for them | `addAllowedApplication` |
+| Direct | Alone in the VPN, with the profile's own routing, for OpenVPN and SSTP all IPv4; what that does not carry is blocked for them | `addAllowedApplication` |
 
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
 - An app that is not installed is left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
@@ -106,7 +120,7 @@ wry has the camera app write to `Android/data/app.mastervpn.mobile/files/Picture
 
 ## Build
 
-Needs the [Android prerequisites](development.md#prerequisites).
+Needs the [Android prerequisites](development.md#prerequisites), and CMake for the OpenVPN engine.
 
 ```sh
 scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
@@ -119,7 +133,9 @@ The release build has no signature, so Android does not install it:
 scripts/android/build.sh --apk --target aarch64
 ```
 
-It is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
+The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64` and `x86_64`; the app is for no other.
+
+The release build is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
 
 `apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
 
@@ -145,4 +161,4 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Not built
 
-Protocols other than WireGuard and SSTP (their profiles can be imported and read, but not made), split DNS and domain rules, trusted networks for the always-on profile (their names need the location permission), a release signature.
+Protocols other than WireGuard, OpenVPN and SSTP (their profiles can be imported and read, but not made), sign-ins at a web page, split DNS and domain rules, trusted networks for the always-on profile (their names need the location permission), a release signature.
