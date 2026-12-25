@@ -196,9 +196,9 @@ impl PhoneOpenVpn {
         Ok(Event::TunnelStarted)
     }
 
-    /// One poll of the engine: reviews whatever it proposes and reports its
-    /// state. Errors are the failure to report.
-    async fn progress(&mut self, config: &OpenVpnSession) -> Result<Progress, FailureCode> {
+    /// What the engine published of its attempt. Errors are the failure to
+    /// report.
+    fn published(&mut self) -> Result<Progress, FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
         let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
         let observation =
@@ -237,6 +237,34 @@ impl PhoneOpenVpn {
             }
             _ => {}
         }
+        Ok(Progress::Observed(observation))
+    }
+
+    /// Why a connection is lost: Core publishes a refusal or a challenge just
+    /// before it closes the tunnel, so that a look can find the tunnel closed
+    /// and have missed the cause. A lost connection alone is tried again with
+    /// the password.
+    fn lost(&mut self) -> Result<Progress, FailureCode> {
+        match self.published()? {
+            Progress::Challenged => Ok(Progress::Challenged),
+            Progress::Observed(_) => Err(FailureCode::Transport),
+        }
+    }
+
+    /// One poll of the engine: reviews whatever it proposes and reports its
+    /// state.
+    async fn progress(&mut self, config: &OpenVpnSession) -> Result<Progress, FailureCode> {
+        match self.review(config).await {
+            Err(FailureCode::Transport) => self.lost(),
+            progress => progress,
+        }
+    }
+
+    async fn review(&mut self, config: &OpenVpnSession) -> Result<Progress, FailureCode> {
+        let observation = match self.published()? {
+            Progress::Observed(observation) => observation,
+            Progress::Challenged => return Ok(Progress::Challenged),
+        };
         // Finished without a cause, or reconnected inside this handle: a fresh
         // attempt behind the VPN handles both.
         if observation.phase() != EnginePhase::Running
@@ -421,12 +449,15 @@ impl PhoneOpenVpn {
     ) -> Result<Event, FailureCode> {
         if depth == Depth::Full {
             self.vpn.require_in_force().await?;
-            self.follow_network().await?;
-            if let Some(names) = self.names() {
-                names.check().await?;
+        }
+        let mut progress = self.progress(config).await?;
+        if depth == Depth::Full && matches!(progress, Progress::Observed(_)) {
+            match self.look_at_network().await {
+                Err(FailureCode::Transport) => progress = self.lost()?,
+                looked => looked?,
             }
         }
-        let observation = match self.progress(config).await? {
+        let observation = match progress {
             Progress::Observed(observation) => observation,
             Progress::Challenged => return self.suspend_authentication(cancel).await,
         };
@@ -437,6 +468,15 @@ impl PhoneOpenVpn {
             Some(sample) => Event::Observed(sample),
             None => Event::StatisticsUnavailable,
         })
+    }
+
+    /// `Transport` when the device moved to a network that takes another attempt.
+    async fn look_at_network(&mut self) -> Result<(), FailureCode> {
+        self.follow_network().await?;
+        match self.names() {
+            Some(names) => names.check().await,
+            None => Ok(()),
+        }
     }
 
     /// The engine's socket ends with the address it was connected from: another

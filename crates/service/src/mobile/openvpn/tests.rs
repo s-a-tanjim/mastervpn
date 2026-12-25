@@ -10,7 +10,7 @@ use crate::{
     },
     openvpn_engine::{Handle, Info},
 };
-use fake::{Attempt, Office, Step};
+use fake::{Attempt, Late, Office, Step};
 use mastervpn_core::{
     app_rules::PackageRules,
     connection::model::ConnectionPhase,
@@ -430,6 +430,40 @@ async fn an_address_told_earlier_does_not_leave_around_a_tunnel_without_its_fami
         host.apps().send(&to_it).await.unwrap();
         assert_eq!(receive(&office.packets()).await, there);
         assert_eq!(host.system().released, 0);
+    }
+}
+
+/// Core publishes why it ends just before it closes the tunnel: a look that
+/// began earlier finds only that.
+#[tokio::test]
+async fn a_cause_published_during_a_look_is_not_taken_for_a_lost_connection() {
+    for moves in [false, true] {
+        let (host, office, controller) = phone(vec![Attempt::good()]);
+        start(&controller, EVERYTHING).await;
+        wait_for(&controller, connected).await;
+        // Together with another network, which alone takes a new attempt.
+        if moves {
+            host.system().underlying.addresses = networks(&["203.0.113.20/24"]);
+        }
+        office.close_with(Late::Failure(2));
+        controller.network_changed();
+        let snapshot = wait_for(&controller, failed).await;
+        assert_eq!(snapshot.failure, Some(FailureCode::AuthenticationRejected));
+        assert_eq!((snapshot.retry_count, office.credentials().len()), (0, 1));
+
+        let (host, office, controller) = phone(vec![Attempt::good()]);
+        start(&controller, EVERYTHING).await;
+        wait_for(&controller, connected).await;
+        if moves {
+            host.system().underlying.addresses = networks(&["203.0.113.20/24"]);
+        }
+        office.close_with(Late::Challenge);
+        controller.network_changed();
+        wait_for(&controller, |snapshot| {
+            snapshot.phase == ConnectionPhase::AwaitingAuthentication
+        })
+        .await;
+        assert_eq!(office.credentials().len(), 1);
     }
 }
 
