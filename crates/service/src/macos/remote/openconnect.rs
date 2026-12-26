@@ -341,6 +341,11 @@ impl OpenConnect {
         }
     }
 
+    /// Whether the helper lost the server and reconnects by itself.
+    pub fn reconnecting(&self) -> bool {
+        self.client.reconnecting()
+    }
+
     pub fn counters(&self) -> (u64, u64) {
         self.client.counters()
     }

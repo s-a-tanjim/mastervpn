@@ -998,6 +998,12 @@ impl crate::executor::Platform for WindowsRemote {
         config.sign_in.as_deref()
     }
 
+    fn reconnecting(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(Connection::reconnecting)
+    }
+
     async fn execute(
         &mut self,
         effect: &Effect,

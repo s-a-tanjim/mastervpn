@@ -58,6 +58,11 @@
  *                   time. From now on credentials may have been sent, so an
  *                   attempt that brings no tunnel up is not repeated.
  *     REPORT  (17)  text of section 4, 1 to REPORT_MAX bytes.
+ *     RECONNECTING (19)  empty body, only after the tunnel's REPORT. The server
+ *                   is lost: dead peer detection found it silent, or a new
+ *                   connection to it failed. The helper goes on trying.
+ *     RECONNECTED (20)  empty body, after RECONNECTING: the server took the
+ *                   session's cookie again.
  *     ENDED   (18)  u16 status of section 5. The last message; the helper then
  *                   exits and closes both connections.
  *
@@ -150,7 +155,9 @@
  *   SIGNING_IN may send one sign-in    -> CARRYING after the tunnel's REPORT,
  *              REPORT                     or ENDED
  *   CARRYING   packets; reconnects by  -> ENDED
- *              itself for 30 s
+ *              itself for 30 s and the
+ *              time its attempts take,
+ *              and may say so each time
  *   ENDED      sent, then the process exits. An exit without it is a crash, or
  *              the end of the control stream.
  *   The helper has no deadline of its own but the reconnect's: the service sets
@@ -188,6 +195,8 @@ enum message_type {
 	MESSAGE_REACHED = 16,
 	MESSAGE_REPORT = 17,
 	MESSAGE_ENDED = 18,
+	MESSAGE_RECONNECTING = 19,
+	MESSAGE_RECONNECTED = 20,
 };
 
 /* In brackets, the failure the service reports for it. */

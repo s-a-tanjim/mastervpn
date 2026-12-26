@@ -28,6 +28,8 @@ const STOP_TYPE: u16 = 2;
 const REACHED: u16 = 16;
 const REPORT: u16 = 17;
 const ENDED: u16 = 18;
+const RECONNECTING: u16 = 19;
+const RECONNECTED: u16 = 20;
 
 const MAX_START: usize = 256 * 1024;
 const MAX_HOST: usize = 253;
@@ -409,6 +411,10 @@ pub enum Message {
     SignIn(Result<SignInPage, PageRefusal>),
     /// What the server assigned; packets follow on their own channel.
     Tunnel(TunnelReport),
+    /// The tunnel's server is lost, and the helper reconnects by itself.
+    Reconnecting,
+    /// The server took the session's cookie again.
+    Reconnected,
     /// The last message.
     Ended {
         status: Status,
@@ -523,6 +529,7 @@ impl Reader {
         let (in_turn, lengths) = match kind {
             REACHED => (self.stage == Stage::Connecting, 0..=0),
             REPORT => (self.stage == Stage::SigningIn, 1..=MAX_REPORT),
+            RECONNECTING | RECONNECTED => (self.stage == Stage::Carrying, 0..=0),
             ENDED => (true, 2..=2),
             _ => return Err(Malformed::Header),
         };
@@ -542,6 +549,8 @@ impl Reader {
                 self.stage = Stage::SigningIn;
                 Ok(Message::Reached)
             }
+            RECONNECTING => Ok(Message::Reconnecting),
+            RECONNECTED => Ok(Message::Reconnected),
             REPORT => match Report::parse(body).map_err(|_| Malformed::Report)? {
                 Report::SignIn(page) => {
                     if !std::mem::take(&mut self.page_allowed) {

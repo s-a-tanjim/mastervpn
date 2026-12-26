@@ -72,6 +72,11 @@ pub(crate) trait Platform {
     async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+    /// Whether the engine, as of the last `inspect`, has lost its server and
+    /// reconnects to it by itself.
+    fn reconnecting(&self) -> bool {
+        false
+    }
     /// Connected observation can also suspend an interactive authentication exchange.
     async fn observe(
         &mut self,
@@ -80,6 +85,7 @@ pub(crate) trait Platform {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         match self.inspect(true, depth, config, cancel).await {
+            Ok(Some(sample)) if self.reconnecting() => Event::EngineReconnecting(sample),
             Ok(Some(sample)) => Event::Observed(sample),
             Ok(None) => Event::StatisticsUnavailable,
             Err(code) => Event::Failed(code),
@@ -745,7 +751,9 @@ enum Reason {
 fn passed(event: Option<&Event>) -> bool {
     matches!(
         event,
-        None | Some(Event::Observed(_) | Event::StatisticsUnavailable)
+        None | Some(
+            Event::Observed(_) | Event::EngineReconnecting(_) | Event::StatisticsUnavailable
+        )
     )
 }
 
@@ -763,7 +771,9 @@ enum Look {
 impl Look {
     fn at(snapshot: &ConnectionSnapshot) -> Option<Self> {
         match (snapshot.phase, snapshot.protection) {
-            (ConnectionPhase::Connected, _) => Some(Self::Connection),
+            (ConnectionPhase::Connected, _)
+            // Only the engine reconnects: a retry's guard blocks everything.
+            | (ConnectionPhase::Reconnecting, ProtectionState::Enforcing) => Some(Self::Connection),
             (ConnectionPhase::Failed, ProtectionState::Off) => None,
             (ConnectionPhase::Failed, ProtectionState::Blocking) if !snapshot.cleanup_required => {
                 Some(Self::Guard)

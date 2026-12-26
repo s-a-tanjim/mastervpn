@@ -310,7 +310,7 @@ pub struct ConnectionSnapshot {
     #[ts(optional)]
     pub web_sign_in: Option<WebSignInStatus>,
     /// The LUID of the interface the session is connected over, in decimal, so
-    /// that the desktop tells it from one a user dialled. Only while connected,
+    /// that the desktop tells it from one a user dialled. Only while it is up,
     /// and only on Windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

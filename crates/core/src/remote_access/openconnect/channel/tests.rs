@@ -305,6 +305,8 @@ fn the_helpers_messages_are_read_from_pieces_of_any_size() {
         vector("reached"),
         vector("report-sign-in"),
         vector("report-tunnel"),
+        vector("reconnecting"),
+        vector("reconnected"),
         vector("ended-session-ended"),
     ]
     .concat();
@@ -318,6 +320,8 @@ fn the_helpers_messages_are_read_from_pieces_of_any_size() {
                 Message::Reached,
                 Message::SignIn(page.clone()),
                 Message::Tunnel(tunnel()),
+                Message::Reconnecting,
+                Message::Reconnected,
                 Message::Ended {
                     status: Status::SessionEnded,
                     failure: FailureCode::Transport,
@@ -369,8 +373,13 @@ fn messages_out_of_their_turn_are_refused() {
         vector("report-sign-in"),
         vector("report-tunnel"),
     );
+    let (reconnecting, reconnected) = (vector("reconnecting"), vector("reconnected"));
     let end = ended(0);
     for messages in [
+        vec![&reconnecting],
+        vec![&reached, &reconnecting],
+        vec![&reached, &reconnected],
+        vec![&end, &reconnecting],
         vec![&page],
         vec![&tunnel],
         vec![&reached, &reached],
@@ -398,7 +407,7 @@ fn messages_out_of_their_turn_are_refused() {
 #[test]
 fn malformed_headers_are_refused_before_their_body() {
     // Types of the controller's, unknown ones, and a second field.
-    for kind in [0, START, STOP_TYPE, 15, 19, 0x1000, u16::MAX] {
+    for kind in [0, START, STOP_TYPE, 15, 21, 0x1000, u16::MAX] {
         assert_eq!(says(&[&header(kind, 0)]), Err(Malformed::Header), "{kind}");
     }
     for at in [2, 3] {
@@ -420,6 +429,11 @@ fn malformed_headers_are_refused_before_their_body() {
         assert_eq!(refused, Err(Malformed::Length), "{kind} {length}");
     }
     assert_eq!(says(&[&header(REACHED, 1)]), Err(Malformed::Length));
+    let tunnel = vector("report-tunnel");
+    for kind in [RECONNECTING, RECONNECTED] {
+        let refused = says(&[&reached, &tunnel, &header(kind, 1)]);
+        assert_eq!(refused, Err(Malformed::Length), "{kind}");
+    }
 }
 
 #[test]

@@ -1058,6 +1058,10 @@ impl crate::executor::Platform for MacRemote {
         config.sign_in.as_deref()
     }
 
+    fn reconnecting(&self) -> bool {
+        matches!(&self.engine, Some(Engine::OpenConnect(client)) if client.reconnecting())
+    }
+
     async fn execute(
         &mut self,
         effect: &Effect,

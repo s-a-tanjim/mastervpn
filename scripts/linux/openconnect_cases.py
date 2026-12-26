@@ -22,6 +22,7 @@ import urllib.parse
 from pathlib import Path
 
 import ipc_client
+import ipv6_only_cases
 import lab_capture
 import split_dns_cases
 
@@ -35,6 +36,9 @@ DTLS_PORT = 443
 USER, OTP_SECRET = "mastervpn-openconnect", b"lab-otp-secret-1"
 LOGIN = "login.lab.test"
 CALLBACK = ("::1", 29786)
+# openconnect finds a server dead 60 to 75 s after its last packet: twice its interval of 30 s, seen only at the next
+# probe. With the looks at that and at the status, and some room.
+SILENCE_LIMIT = 90
 HELLO_TEXT = "hello through remote access"
 
 
@@ -320,9 +324,29 @@ def reached(user, targets):
 
 def helper_dropped(lab):
     """Packets of openconnect's user that the session's guard has dropped."""
-    table = "mvpn_" + lab.status()["session"]["id"].replace("-", "")
-    listed = json.loads(lab.sh("nft", "-j", "list", "table", "inet", table, check=True))["nftables"]
-    return next(entry["counter"]["packets"] for entry in listed if entry.get("counter", {}).get("name") == "helper_dropped")
+    return ipv6_only_cases.counted(lab, "helper_dropped")
+
+
+def reconnecting_after(lab, limit):
+    """Seconds until the session is shown to reconnect, None if it is `connected` all the time. openconnect does
+    that by itself: the guard stays as it is and no attempt is counted."""
+    began = time.monotonic()
+    while (waited := time.monotonic() - began) <= limit:
+        current = lab.status()
+        lab.expect(current["protection"] == "enforcing" and current["retryCount"] == 0 and current["phase"] in ("connected", "reconnecting"),
+                   f"after {waited:.0f} s: phase {current['phase']} failure {current['failure']} protection {current['protection']} "
+                   f"retry {current['retryCount']}")
+        if current["phase"] == "reconnecting":
+            return waited
+        time.sleep(1)
+    return None
+
+
+def expect_loss_seen(lab):
+    """To be called as the server falls silent."""
+    waited = reconnecting_after(lab, SILENCE_LIMIT)
+    lab.expect(waited is not None, f"still connected {SILENCE_LIMIT} s after the server fell silent")
+    print(f"    reconnecting {waited:.0f} s after the server fell silent")
 
 
 def case_confinement(lab, case):
@@ -360,13 +384,38 @@ def case_confinement(lab, case):
             works(lab)
             lab.peer("outage", "on")
             try:
-                lab.wait({"reconnecting"})
+                expect_loss_seen(lab)
                 judge("while reconnecting", {target for target in allowed if lab.SERVER not in target})
             finally:
                 lab.peer("outage", "off")
             current = lab.wait({"connected", "failed"}, 180)
             lab.expect(current["phase"] == "connected", f"no reconnect: {current['phase']} {current['failure']}")
             works(lab)
+
+
+def case_server_silent(lab, case):
+    """An idle session stays connected. Once its server is silent it is shown to reconnect in time, with the
+    guard in force, and the same openconnect comes back without a sign-in."""
+    def process():
+        return next((fields["Pid"] for name, fields, *_ in processes() if name == "openconnect"), None)
+
+    with lab.session(case, lab.everything_but_lan()):
+        lab.expect(lab.fetch(lab.INTERNET) == lab.TUNNEL_EXIT, "not through the tunnel before the outage")
+        before = process()
+        lab.expect(before, "openconnect does not run")
+        lab.expect(reconnecting_after(lab, SILENCE_LIMIT) is None, "an idle session was taken for a lost one")
+        lab.peer("outage", "on")
+        try:
+            expect_loss_seen(lab)
+            leak = lab.fetch(lab.INTERNET, 4)
+            lab.expect(not leak.startswith("exit="), f"traffic flowed during the outage: {leak}")
+        finally:
+            lab.peer("outage", "off")
+        current = lab.wait({"connected", "failed"}, 180)
+        lab.expect(current["phase"] == "connected" and current["retryCount"] == 0,
+                   f"no reconnect: {current['phase']} {current['failure']} retry {current['retryCount']}")
+        lab.expect(process() == before, "another openconnect carries the session")
+        lab.expect(lab.fetch(lab.INTERNET) == lab.TUNNEL_EXIT, "not through the tunnel after the outage")
 
 
 def case_server_restart(lab, case):
@@ -566,10 +615,11 @@ CASES = {
     "tls-floor": case_tls_floor,
     "helper": case_helper,
     "confinement": case_confinement,
+    "server-silent": case_server_silent,
     "server-restart": case_server_restart,
     "terms-shown": case_terms_shown,
     "compression-forced": case_compression_forced,
     "compressing-server": case_compressing_server,
     "browser-sign-in": case_browser_sign_in,
 }
-APPLIES = {**dict.fromkeys(CASES, {"anyconnect"}), "helper": ANYCONNECT}
+APPLIES = {**dict.fromkeys(CASES, {"anyconnect"}), "helper": ANYCONNECT, "server-silent": {"anyconnect", "anyconnect-dtls"}}

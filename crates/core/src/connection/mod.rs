@@ -174,6 +174,9 @@ pub enum Event {
     TunnelStarted,
     Verified(Verification),
     Observed(CounterSample),
+    /// The engine lost its server and reconnects by itself, with everything
+    /// else in place. The next `Observed` says that it has.
+    EngineReconnecting(CounterSample),
     StatisticsUnavailable,
     Failed(FailureCode),
     /// A failed session's guard is not as it should be, and another cleanup
@@ -525,10 +528,11 @@ impl ConnectionManager {
                 None
             }
             (Stage::Connected { .. }, Event::Observed(sample)) => {
-                let meter = &mut self.session.as_mut().unwrap().meter;
-                meter.observe(sample, now);
-                self.snapshot.statistics = meter.snapshot();
-                self.changed();
+                self.observed(ConnectionPhase::Connected, sample, now);
+                None
+            }
+            (Stage::Connected { .. }, Event::EngineReconnecting(sample)) => {
+                self.observed(ConnectionPhase::Reconnecting, sample, now);
                 None
             }
             (Stage::Connected { .. }, Event::StatisticsUnavailable) => {
@@ -640,6 +644,14 @@ impl ConnectionManager {
         }
     }
 
+    fn observed(&mut self, phase: ConnectionPhase, sample: CounterSample, now: Instant) {
+        let meter = &mut self.session.as_mut().unwrap().meter;
+        meter.observe(sample, now);
+        self.snapshot.statistics = meter.snapshot();
+        self.snapshot.phase = phase;
+        self.changed();
+    }
+
     fn prepare(&mut self) -> Effect {
         self.stage = Stage::Preparing;
         self.snapshot.phase = ConnectionPhase::Preparing;
@@ -721,7 +733,7 @@ impl ConnectionManager {
     }
 
     fn changed(&mut self) {
-        if self.snapshot.phase != ConnectionPhase::Connected {
+        if !matches!(self.stage, Stage::Connected { .. }) {
             // From here on Windows may give the LUID to another interface.
             self.snapshot.interface_luid = None;
         }

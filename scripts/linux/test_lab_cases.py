@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import ipaddress
+import itertools
 import json
 from pathlib import Path
 import re
@@ -357,6 +358,23 @@ class AnyConnect(unittest.TestCase):
             self.assertEqual(offered, versions)
             self.assertIn(0x1301, ciphers)
             self.assertIn(0x0804, signatures)
+
+    def test_how_long_a_silent_server_is_shown_as_connected(self):
+        def lab(*phases, protection="enforcing", retries=0):
+            shown = [{"phase": phase, "failure": None, "protection": protection, "retryCount": retries} for phase in phases]
+            return mock.Mock(status=mock.Mock(side_effect=shown), expect=expect)
+
+        def expect(condition, message):
+            if not condition:
+                raise AssertionError(message)
+
+        with mock.patch.object(openconnect_cases.time, "monotonic", mock.Mock(side_effect=itertools.count(step=10))), \
+                mock.patch.object(openconnect_cases.time, "sleep"):
+            self.assertEqual(openconnect_cases.reconnecting_after(lab("connected", "connected", "reconnecting"), 75), 30)
+            self.assertIsNone(openconnect_cases.reconnecting_after(lab(*["connected"] * 7), 75))
+            for wrong in (lab("failed"), lab("reconnecting", protection="blocking"), lab("reconnecting", retries=1)):
+                with self.assertRaises(AssertionError):
+                    openconnect_cases.reconnecting_after(wrong, 75)
 
     def test_a_refusing_server_writes_down_each_sign_in(self):
         with tempfile.TemporaryDirectory() as directory:

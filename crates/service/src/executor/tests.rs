@@ -15,6 +15,7 @@ struct Log {
     fail_start: u32,
     fail_cleanup: bool,
     lose_guard: bool,
+    reconnecting: bool,
     /// As on Windows and macOS.
     cleanup_leaves_guard: bool,
     fail_withdrawal: bool,
@@ -49,6 +50,9 @@ impl Platform for Fake {
     }
     fn cleanup_restores_guard(&self) -> bool {
         !self.log.lock().unwrap().cleanup_leaves_guard
+    }
+    fn reconnecting(&self) -> bool {
+        self.log.lock().unwrap().reconnecting
     }
     async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
         let mut log = self.log.lock().unwrap();
@@ -451,7 +455,7 @@ async fn stopping_a_recovery_controller_preserves_unverified_state_without_mutat
 
 #[test]
 fn what_is_looked_at_follows_from_the_state() {
-    use ConnectionPhase::{Connected, Disconnected, Failed, Preparing};
+    use ConnectionPhase::{Connected, Disconnected, Failed, Preparing, Reconnecting};
     use ProtectionState::{Blocking, Degraded, Enforcing, Off};
     for (phase, protection, cleanup_required, look) in [
         (Failed, Blocking, false, Some(Look::Guard)),
@@ -460,6 +464,9 @@ fn what_is_looked_at_follows_from_the_state() {
         (Failed, Degraded, true, Some(Look::Leftovers)),
         (Failed, Off, false, None),
         (Connected, Enforcing, false, Some(Look::Connection)),
+        (Reconnecting, Enforcing, false, Some(Look::Connection)),
+        (Reconnecting, Blocking, false, None),
+        (Reconnecting, Degraded, true, None),
         (Preparing, Blocking, false, None),
         (Disconnected, Off, false, None),
     ] {
@@ -471,6 +478,54 @@ fn what_is_looked_at_follows_from_the_state() {
         };
         assert_eq!(Look::at(&snapshot), look, "{phase:?} {protection:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_whose_engine_reconnects_is_checked_as_before_and_comes_back() {
+    let log = Arc::new(Mutex::new(Log {
+        statistics: Some(CounterSample {
+            received_bytes: 1,
+            sent_bytes: 1,
+            handshake: None,
+            latency: None,
+            direct: None,
+        }),
+        ..Log::default()
+    }));
+    let (handle, worker) = start(log.clone(), None);
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    // An idle session: its counters never move.
+    phase(&handle, ConnectionPhase::Connected).await;
+    heartbeats(30).await;
+    assert_eq!(handle.snapshots.borrow().phase, ConnectionPhase::Connected);
+
+    log.lock().unwrap().reconnecting = true;
+    let lost = phase(&handle, ConnectionPhase::Reconnecting).await;
+    assert_eq!(lost.protection, ProtectionState::Enforcing);
+    log.lock().unwrap().depths.clear();
+    heartbeats(3).await;
+    assert!(log.lock().unwrap().depths.contains(&Depth::Full));
+
+    log.lock().unwrap().reconnecting = false;
+    let back = phase(&handle, ConnectionPhase::Connected).await;
+    assert_eq!((back.retry_count, back.session), (0, lost.session));
+    // One start in all, so one sign-in.
+    assert_eq!(
+        log.lock().unwrap().events,
+        ["prepare", "arm", "start", "verify"]
+    );
+
+    // The guard counts while it reconnects, too.
+    log.lock().unwrap().reconnecting = true;
+    phase(&handle, ConnectionPhase::Reconnecting).await;
+    log.lock().unwrap().lose_guard = true;
+    let failed = phase(&handle, ConnectionPhase::Failed).await;
+    assert_eq!(failed.failure, Some(FailureCode::ProtectionLost));
+    drop(handle);
+    worker.await.unwrap();
 }
 
 /// A session whose guard was lost while it was connected.

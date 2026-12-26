@@ -480,4 +480,10 @@ impl Engine for Any {
             _ => FailureCode::PeerUnreachable,
         }
     }
+    fn reconnecting(&self) -> bool {
+        match self {
+            Self::OpenConnect(engine) => engine.reconnecting(),
+            _ => false,
+        }
+    }
 }

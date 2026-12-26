@@ -264,6 +264,8 @@ struct Told {
     reached: bool,
     page: Option<Result<SignInPage, PageRefusal>>,
     link: Option<Link>,
+    /// The helper lost the server and is not back.
+    reconnecting: bool,
     ended: Option<FailureCode>,
     received: u64,
     sent: u64,
@@ -331,6 +333,10 @@ impl Client {
             Some(code) => Err(code),
             None => Ok(told.link.clone()),
         }
+    }
+
+    pub fn reconnecting(&self) -> bool {
+        lock(&self.told).reconnecting
     }
 
     /// The page the server wants the user to sign in at.
@@ -553,6 +559,8 @@ impl Carrier {
                     }
                     lock(&self.told).link = Some(link);
                 }
+                Message::Reconnecting => lock(&self.told).reconnecting = true,
+                Message::Reconnected => lock(&self.told).reconnecting = false,
                 Message::Ended { status, failure } => {
                     if self.stopping.is_none() {
                         crate::log_error!(

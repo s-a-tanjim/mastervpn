@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 HOST = "vpn.example.com"
-START, STOP, REACHED, REPORT, ENDED = 1, 2, 16, 17, 18
+START, STOP, REACHED, REPORT, ENDED, RECONNECTING, RECONNECTED = 1, 2, 16, 17, 18, 19, 20
 STOPPED, BAD_MESSAGE, BAD_VERSION, UNREACHABLE, TLS_FAILED, CERTIFICATE_REJECTED, SIGN_IN_REFUSED = 0, 1, 2, 5, 6, 7, 8
 INTERNAL = 4
 FIELD_REFUSED, GROUP_REFUSED, SIGN_IN_ENDED, WEB_UNSUPPORTED, PORT_BUSY, HOST_SCAN, REDIRECTED = 9, 10, 11, 12, 13, 14, 15
@@ -110,9 +110,10 @@ class Server:
     """Answers the POSTs of a sign-in with `answers` in turn, then CONNECT with `settings`, then echoes packets.
     A GlobalProtect tunnel is echoed too."""
 
-    def __init__(self, answers=(), settings=SETTINGS, identity=SERVER, versions=(), ciphers=None, clients=None, drop_tunnels=0,
+    def __init__(self, answers=(), settings=SETTINGS, identity=SERVER, versions=(), ciphers=None, clients=None, drop_tunnels=0, silent_tunnels=0,
                  address="127.0.0.1"):
         self.answers, self.settings, self.drop_tunnels = list(answers), settings, drop_tunnels
+        self.silent_tunnels = silent_tunnels
         self.requests, self.tunnels, self.said_goodbye = [], 0, False
         self.packets = []
         self.stream = None
@@ -128,6 +129,7 @@ class Server:
             self.tls.verify_mode = ssl.CERT_REQUIRED
             self.tls.load_verify_locations(cadata=pem(clients).decode())
         self.listener = socket.create_server((address, 0), family=socket.AF_INET6 if ":" in address else socket.AF_INET)
+        self.listener.settimeout(None)
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -178,6 +180,10 @@ class Server:
         stream.sendall("".join(["HTTP/1.1 200 CONNECTED\r\n", *lines, "\r\n"]).encode())
         self.stream = stream
         if self.tunnels <= self.drop_tunnels:
+            return
+        if self.tunnels <= self.silent_tunnels:
+            stream.settimeout(None)
+            reader.read()
             return
         while len(head := reader.read(8)) == 8 and head[:4] == STF:
             length, kind = struct.unpack(">HB", head[4:7])
@@ -237,7 +243,7 @@ class Helper:
         control.close()
         packets.close()
         self.reached = False
-        self.reports = []
+        self.reports, self.reconnects = [], []
         usual = {"protocol": ANYCONNECT, "host": HOST, "port": port, "address": ipaddress.ip_address("127.0.0.1").packed,
                  "interface": socket.if_nametoindex(LOOPBACK), "mtu": 1400, "sign_in": PASSWORD, "username": "alice",
                  "password": "correct horse", "trust": CA, "ca": pem(AUTHORITY[0])}
@@ -279,6 +285,9 @@ class Helper:
                 self.reached = True
             elif kind == REPORT:
                 self.reports.append(body.decode())
+            elif kind in (RECONNECTING, RECONNECTED):
+                assert body == b""
+                self.reconnects.append(kind)
             else:
                 assert kind == ENDED and len(body) == 2, (kind, body)
                 assert self.next() == (None, None)
@@ -487,7 +496,21 @@ def test_reconnect():
     helper.send_packet(PACKET)
     assert helper.receive_packet() == PACKET and server.tunnels == 2
     helper.stop()
-    assert helper.ended() == STOPPED and not helper.reports
+    # The server was there at once, so it was never lost.
+    assert helper.ended() == STOPPED and not helper.reports and not helper.reconnects
+
+
+def test_silent_server():
+    """Dead peer detection finds it silent, which the service is told, and that it is back."""
+    server = Server([LOGIN, SUCCESS], silent_tunnels=1)
+    helper, _ = tunnel(server)
+    helper.control.settimeout(90)
+    assert helper.next() == (RECONNECTING, b"")
+    assert helper.next() == (RECONNECTED, b"") and server.tunnels == 2
+    helper.send_packet(PACKET)
+    assert helper.receive_packet() == PACKET
+    helper.stop()
+    assert helper.ended() == STOPPED and len(server.submitted()) == 1
 
 
 ENCODINGS = [(f"X-{channel}-Content-Encoding", encoding) for channel, encoding in

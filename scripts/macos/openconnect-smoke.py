@@ -16,8 +16,8 @@ itself, so a ping is a real round trip through the helper. Addresses are in
 198.18.0.0/15, a range reserved for tests.
 
 Cases: connect with everything selected, the helper's process and user, the
-guard's rules for that user, a blocked leak, a restart of the server, a clean
-disconnect; with one network selected, what that user reaches; SIGKILL of the
+guard's rules for that user, a blocked leak, a restart of the server, a server that
+falls silent, a clean disconnect; with one network selected, what that user reaches; SIGKILL of the
 daemon with a running and with a stopped helper, and with a process of that
 user that outlives it; a wrong password; and compression that the server forces.
 
@@ -28,7 +28,7 @@ the rule, which names the user.
 Without a built helper, or in a build without the feature, this is a SKIP,
 unless MASTERVPN_EXPECT_PROTOCOLS names AnyConnect.
 """
-import json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, uuid
+import json, os, pathlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
@@ -43,6 +43,8 @@ DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 SERVICE_LOG = "/Library/Logs/MasterVPN/service.log"
 SERVER, PORT = "198.18.204.1", 4452
 ASSIGNED, PEER_TUNNEL, TUNNEL_NETWORK = "198.18.205.2", "198.18.205.1", "198.18.205.0/24"
+# The helper finds a server dead 60 to 75 s after its last packet; with some room.
+SILENCE_LIMIT = 90
 EVERYTHING = ["0.0.0.0/0", "::/0"]
 # A reserved documentation domain that really serves pages, looked up at start,
 # before any guard exists. Unresolvable: an unroutable address skips the leak checks.
@@ -400,6 +402,26 @@ def server_restart(uid):
     note("server restart", f"process {pid} came back with its cookie; one sign-in in all")
 
 
+def server_silent(uid):
+    """The server stops for longer than dead peer detection takes, with its connections open."""
+    pid = the_helper(uid, "silent server")
+    peer.send_signal(signal.SIGSTOP)
+    began = time.monotonic()
+    try:
+        state = wait_for(lambda: settled(("reconnecting", "failed")), "the silent server to be noticed", SILENCE_LIMIT)
+        waited = time.monotonic() - began
+    finally:
+        peer.send_signal(signal.SIGCONT)
+    require(state["phase"] == "reconnecting" and state["protection"] == "enforcing" and state["retryCount"] == 0,
+            f"silent server: {state['phase']} failure={state.get('failure')} protection={state['protection']} retry={state['retryCount']}")
+    connected("silent server")
+    require(pings(1), "silent server: no answer to a ping after it went on.")
+    require(the_helper(uid, "silent server") == pid, "silent server: another helper process carries the session.")
+    given = sign_ins()
+    require(not given, f"silent server: the server was sent {len(given)} more sign-ins.")
+    note("silent server", f"reconnecting after {waited:.0f} s; process {pid} came back with its cookie")
+
+
 def sends(user, kind, address, port):
     """Whether a program of `user`'s, or of ours, connects, or hands its datagram to the system."""
     program = ["/usr/bin/perl", "-e", PROBE, kind, address, str(port)]
@@ -524,6 +546,7 @@ def main():
     session = connected("connect")["session"]["id"]
     checks("connect", uid, local, leak_before)
     server_restart(uid)
+    server_silent(uid)
     disconnect(session, baseline_state, "connect", uid)
     require("the client said goodbye" in peer_log(), "connect: the server saw no logout.")
     note("logout", "the server saw it")

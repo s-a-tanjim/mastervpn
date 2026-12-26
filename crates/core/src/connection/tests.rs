@@ -239,6 +239,12 @@ fn the_interface_is_named_only_while_connected() {
             .manager
             .report(attempt, Event::Observed(counters(1, 1)), network.now);
         assert_eq!(named(&network), Some(luid.to_string()));
+        network.manager.report(
+            attempt,
+            Event::EngineReconnecting(counters(1, 1)),
+            network.now,
+        );
+        assert_eq!(named(&network), Some(luid.to_string()));
         // Gone before the interface is, however the connection ends.
         effect = if luid == 7 {
             network
@@ -1048,6 +1054,47 @@ fn protection_off_skips_guard_and_stable_connections_reset_retry_budget() {
         .manager
         .report(attempt, Event::Failed(FailureCode::Transport), network.now);
     assert_eq!(network.manager.snapshot().retry_count, 1);
+}
+
+#[test]
+fn an_engine_that_reconnects_by_itself_keeps_its_attempt_and_guard() {
+    let mut network = FakeNetwork::new();
+    let prepare = network.begin(ProtectionMode::WhileActive);
+    let attempt = network.finish_setup(prepare);
+    for (event, phase) in [
+        (
+            Event::EngineReconnecting(counters(1, 1)),
+            ConnectionPhase::Reconnecting,
+        ),
+        (Event::StatisticsUnavailable, ConnectionPhase::Reconnecting),
+        (Event::Observed(counters(2, 2)), ConnectionPhase::Connected),
+        (
+            Event::EngineReconnecting(counters(2, 2)),
+            ConnectionPhase::Reconnecting,
+        ),
+    ] {
+        // Nothing is undone or signed in again.
+        assert_eq!(network.manager.report(attempt, event, network.now), None);
+        let snapshot = network.manager.snapshot();
+        assert_eq!(snapshot.phase, phase);
+        assert_eq!(snapshot.protection, ProtectionState::Enforcing);
+        assert_eq!((snapshot.retry_count, snapshot.failure), (0, None));
+    }
+    // Giving up is the failure it is for a connected session.
+    let cleanup = network
+        .manager
+        .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+        .unwrap();
+    assert_eq!(
+        cleanup.action,
+        Action::CancelAndReconcile {
+            release_protection: false
+        }
+    );
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.phase, ConnectionPhase::Reconnecting);
+    assert_eq!(snapshot.protection, ProtectionState::Degraded);
+    assert_eq!(snapshot.retry_count, 1);
 }
 
 #[test]

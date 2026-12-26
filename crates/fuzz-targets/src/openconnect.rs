@@ -101,6 +101,8 @@ fn check_message(message: &Message, bytes: &[u8]) {
             assert_eq!(Report::parse(body), Ok(Report::Tunnel(tunnel.clone())));
             17
         }
+        Message::Reconnecting => 19,
+        Message::Reconnected => 20,
         Message::Ended { status, .. } => {
             assert_eq!(body, (*status as u16).to_be_bytes());
             18
@@ -110,12 +112,13 @@ fn check_message(message: &Message, bytes: &[u8]) {
     assert_eq!(header[4..], (body.len() as u32).to_be_bytes());
 }
 
-/// REACHED, a page if the browser was chosen, the tunnel, and the end, which
-/// may come at any time.
+/// REACHED, a page if the browser was chosen, the tunnel, any number of lost
+/// and new connections, and the end, which may come at any time.
 fn check_order(browser: bool, messages: &[Message]) {
     let ended = matches!(messages.last(), Some(Message::Ended { .. }));
     let (before, end) = messages.split_at(messages.len() - usize::from(ended));
     let mut rest = before;
+    let mut carried = false;
     if let [Message::Reached, more @ ..] = rest {
         rest = more;
         if let [Message::SignIn(_), more @ ..] = rest {
@@ -123,12 +126,16 @@ fn check_order(browser: bool, messages: &[Message]) {
             rest = more;
         }
         if let [Message::Tunnel(_), more @ ..] = rest {
-            rest = more;
+            carried = true;
+            let reconnects = |message: &&Message| {
+                matches!(message, Message::Reconnecting | Message::Reconnected)
+            };
+            rest = &more[more.iter().take_while(reconnects).count()..];
         }
     }
     assert!(rest.is_empty(), "out of turn: {rest:?}");
     // The end of a tunnel is a lost connection, whatever the helper says.
-    if let (Some(Message::Tunnel(_)), [Message::Ended { status, failure }]) = (before.last(), end) {
+    if carried && let [Message::Ended { status, failure }] = end {
         let expected = match status {
             Status::CompressionForced => FailureCode::UnsupportedConfiguration,
             _ => FailureCode::Transport,

@@ -85,6 +85,11 @@ pub(super) trait Engine {
     fn too_late(&self) -> FailureCode {
         FailureCode::PeerUnreachable
     }
+    /// Whether, as of the last `poll`, it lost its server and reconnects by
+    /// itself.
+    fn reconnecting(&self) -> bool {
+        false
+    }
 }
 
 /// Whether the engine moves packets between its server and a TUN of ours.
@@ -1048,6 +1053,13 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
 
     fn sign_in(config: &Configuration) -> Option<&SignIn> {
         config.sign_in.as_deref()
+    }
+
+    fn reconnecting(&self) -> bool {
+        let State::Active(host) = &self.state else {
+            return false;
+        };
+        host.engine.as_ref().is_some_and(Engine::reconnecting)
     }
 
     async fn execute(

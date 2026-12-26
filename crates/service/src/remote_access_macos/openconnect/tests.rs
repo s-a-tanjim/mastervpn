@@ -259,6 +259,16 @@ async fn a_session_carries_its_packets_until_it_is_stopped() {
         .until(|client| (client.counters() == (60, 100)).then_some(()))
         .await;
 
+    assert!(!session.client.reconnecting());
+    session.tell(&["reconnecting"]);
+    session
+        .until(|client| client.reconnecting().then_some(()))
+        .await;
+    session.tell(&["reconnected"]);
+    session
+        .until(|client| (!client.reconnecting()).then_some(()))
+        .await;
+
     session.client.ask_to_stop();
     session.hears(&STOP);
     // Nothing crosses while the helper logs out.

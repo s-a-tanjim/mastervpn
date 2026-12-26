@@ -367,6 +367,57 @@ fn a_connection_whose_terms_were_not_shown_is_not_taken() {
 }
 
 #[test]
+fn a_lost_server_is_known_until_openconnect_is_back() {
+    const UP: &str = "CSTP connected. DPD 30, Keepalive 0\n";
+    const TLS: &str = "Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.3)\n";
+    const REFUSED: &str = "Failed to reconnect to host vpn.example.com: Connection timed out\n";
+    let dead = |name: &str| format!("{name}etected dead peer!\n");
+    for (protocol, dead, back) in [
+        (
+            RemoteProtocol::AnyConnect,
+            dead("CSTP Dead Peer Detection d"),
+            UP,
+        ),
+        (
+            RemoteProtocol::GlobalProtect,
+            dead("GPST Dead Peer Detection d"),
+            TLS,
+        ),
+        (RemoteProtocol::Fortinet, dead("D"), TLS),
+    ] {
+        let (stdout, mut progress) = io::pipe().unwrap();
+        let (stderr, mut errors) = io::pipe().unwrap();
+        let mut output = output(stdout, stderr, protocol);
+        let mut after = |says: &str, complains: &str| {
+            progress.write_all(says.as_bytes()).unwrap();
+            errors.write_all(complains.as_bytes()).unwrap();
+            output.drain(false);
+            output.reconnecting
+        };
+        // An idle tunnel's probes are answered; DTLS gives way to TLS.
+        assert!(!after(&format!("{TLS}{UP}"), ""));
+        assert!(!after("Send CSTP DPD\nGot CSTP DPD response\n", ""));
+        assert!(!after("", "DTLS Dead Peer Detection detected dead peer!\n"));
+        // Either way of losing it, also when the other follows.
+        for lost in [dead.as_str(), REFUSED] {
+            assert!(after("", lost));
+            assert!(after("sleep 10s, remaining timeout 30s\n", REFUSED));
+            assert!(!after(back, ""));
+        }
+        // Lost and back between two looks.
+        assert!(!after(back, &dead));
+        assert!(!after("", ""));
+        // TLS alone is no AnyConnect tunnel.
+        assert!(after("", &dead));
+        assert_eq!(
+            after(TLS, ""),
+            protocol == RemoteProtocol::AnyConnect,
+            "{protocol:?}"
+        );
+    }
+}
+
+#[test]
 fn any_bytes_are_accepted_and_a_long_line_stays_one() {
     let mut long = vec![0xff; 600];
     long.extend_from_slice(b"No SSO handler\n");

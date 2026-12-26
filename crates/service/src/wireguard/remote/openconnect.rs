@@ -456,6 +456,17 @@ const COMPRESSED: [&str; 6] = [
     "DTLS connection compression using ",
 ];
 
+/// How openconnect says that its server is lost: its dead peer detection found
+/// it silent (AnyConnect, GlobalProtect, Fortinet), or a new connection to it
+/// failed. It then reconnects by itself, with the session's cookie. DTLS alone
+/// going dead is none of these: the data goes on over TLS.
+const LOST: [&str; 4] = [
+    "CSTP Dead Peer Detection detected dead peer!",
+    "GPST Dead Peer Detection detected dead peer!",
+    "Detected dead peer!",
+    "Failed to reconnect to host ",
+];
+
 /// Whether openconnect has shown what an AnyConnect server set, without which
 /// [`COMPRESSED`] would miss a server that breaks the terms: one that says
 /// nothing of them any more is not trusted to have kept them.
@@ -567,6 +578,8 @@ struct Output {
     compressed: bool,
     /// For AnyConnect; the others' data is never compressed.
     terms: Option<Terms>,
+    /// openconnect lost its server and has not said that it is back.
+    reconnecting: bool,
     /// The first of each stands: what follows it is its consequence.
     refusal: Option<Cause>,
     unreached: Option<Cause>,
@@ -604,12 +617,19 @@ impl Output {
             reached: false,
             compressed: false,
             terms: (protocol == RemoteProtocol::AnyConnect).then(Terms::default),
+            reconnecting: false,
             refusal: None,
             unreached: None,
         })
     }
 
     fn drain(&mut self, last: bool) {
+        // The others do not say when their tunnel is back, only that TLS is.
+        let back = match self.terms {
+            Some(_) => "CSTP connected.",
+            None => "Connected to HTTPS on ",
+        };
+        let (mut returned, mut lost) = (false, false);
         self.progress.drain(last, |line| {
             self.reached |= !line.starts_with(&self.connected)
                 && !Self::BEFORE.iter().any(|known| line.starts_with(known));
@@ -617,11 +637,16 @@ impl Output {
             if let Some(terms) = &mut self.terms {
                 terms.see(line);
             }
+            returned |= line.starts_with(back);
         });
         self.errors.drain(last, |line| {
             self.refusal = self.refusal.or_else(|| find(&REFUSALS, line));
             self.unreached = self.unreached.or_else(|| find(&UNREACHED, line));
+            lost |= LOST.iter().any(|start| line.starts_with(start));
         });
+        // The outputs have no common order, but openconnect says that it is
+        // back only after the loss, which has then been read here or before.
+        self.reconnecting = !returned && (self.reconnecting || lost);
     }
 
     /// What is wrong with the terms of the connection, `up` once its tunnel is
@@ -810,6 +835,12 @@ impl OpenConnect {
             Some(running) if running.output.reached => ENDED.0,
             _ => FailureCode::PeerUnreachable,
         }
+    }
+
+    pub fn reconnecting(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.output.reconnecting)
     }
 
     pub fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {

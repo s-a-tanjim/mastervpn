@@ -456,6 +456,8 @@ struct Told {
     reached: bool,
     page: Option<Result<SignInPage, PageRefusal>>,
     tunnel: Option<TunnelReport>,
+    /// The helper lost the server and is not back.
+    reconnecting: bool,
     /// Why there is no more to come.
     failed: Option<FailureCode>,
 }
@@ -486,6 +488,8 @@ fn listen(pipe: &Pipe, halt: &Event, told: &Mutex<Told>, browser: bool) {
                     Ok(Some(Message::Reached)) => lock(told).reached = true,
                     Ok(Some(Message::SignIn(page))) => lock(told).page = Some(page),
                     Ok(Some(Message::Tunnel(tunnel))) => lock(told).tunnel = Some(tunnel),
+                    Ok(Some(Message::Reconnecting)) => lock(told).reconnecting = true,
+                    Ok(Some(Message::Reconnected)) => lock(told).reconnecting = false,
                     Ok(Some(Message::Ended { status, failure })) => {
                         crate::log_info!(
                             "engine",
@@ -984,6 +988,10 @@ impl Connection {
     pub fn settled(&self, code: FailureCode) -> FailureCode {
         let told = lock(&self.told);
         openconnect_session::settled(code, told.reached, told.tunnel.is_some())
+    }
+
+    pub fn reconnecting(&self) -> bool {
+        lock(&self.told).reconnecting
     }
 
     pub fn page(&self) -> Option<Result<SignInPage, PageRefusal>> {

@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1485,6 +1486,23 @@ ChildProcess.DisallowChildProcessCreation=OFF
 
 
 class AnyConnect(unittest.TestCase):
+    def test_how_long_a_silent_server_is_shown_as_connected(self):
+        def lab(*phases, protection="enforcing", retries=0):
+            shown = [{"phase": phase, "failure": None, "protection": protection, "retryCount": retries} for phase in phases]
+            return mock.Mock(status=mock.Mock(side_effect=shown), expect=expect)
+
+        def expect(condition, message):
+            if not condition:
+                raise AssertionError(message)
+
+        with mock.patch.object(anyconnect.time, "monotonic", mock.Mock(side_effect=itertools.count(step=10))), \
+                mock.patch.object(anyconnect.time, "sleep"):
+            self.assertEqual(anyconnect.reconnecting_after(lab("connected", "connected", "reconnecting"), 75), 30)
+            self.assertIsNone(anyconnect.reconnecting_after(lab(*["connected"] * 7), 75))
+            for wrong in (lab("failed"), lab("reconnecting", protection="blocking"), lab("reconnecting", retries=1)):
+                with self.assertRaises(AssertionError):
+                    anyconnect.reconnecting_after(wrong, 75)
+
     def test_the_lab_agrees(self):
         script = (HERE.parent / "linux/remote-access-peer.sh").read_text()
         numbers = dict(re.findall(r"^  ocserv_config (\S+) (\d+) ", script, re.MULTILINE))

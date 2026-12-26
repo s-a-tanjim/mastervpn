@@ -43,6 +43,9 @@ BLOCK, PERMIT = "MasterVPN block all else of a VPN helper's account", "MasterVPN
 LAYERS = {f"FWPM_LAYER_ALE_AUTH_{kind}_{family}" for kind in ("CONNECT", "RECV_ACCEPT") for family in ("V4", "V6")}
 LOG = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "service.log")
 MOST_MTU, LEAST_MTU, IP_AND_ICMP = 1400, 1280, 28
+# The helper finds a server dead 60 to 75 s after its last packet; or Windows gives the silent connection up first, some
+# 20 s after a probe, and a new one 21 s later. With some room.
+SILENCE_LIMIT = 90
 # A port of the server where a program sends every datagram back.
 ECHO_PORT = 5399
 ECHO = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
@@ -403,6 +406,43 @@ def case_refused_once(lab, case):
     expect_one(lab, "silent after TLS")
 
 
+def reconnecting_after(lab, limit):
+    """Seconds until the session is shown to reconnect, None if it is `connected` all the time. The helper does that
+    by itself: the guard stays as it is and no attempt is counted."""
+    began = time.monotonic()
+    while (waited := time.monotonic() - began) <= limit:
+        current = lab.status()
+        lab.expect(current["protection"] == "enforcing" and current["retryCount"] == 0 and current["phase"] in ("connected", "reconnecting"),
+                   f"after {waited:.0f} s: phase {current['phase']} failure {current['failure']} protection {current['protection']} "
+                   f"retry {current['retryCount']}")
+        if current["phase"] == "reconnecting":
+            return waited
+        time.sleep(1)
+    return None
+
+
+def case_server_silent(lab, case):
+    """An idle session stays connected. Once its server is silent it is shown to reconnect in time, with the guard in
+    force, and the same helper process comes back without a sign-in."""
+    lab.connected(case, lab.everything_but_lan(), allow_lan=True)
+    own = lab.TUNNEL_PREFIX[case]
+    lab.expect(lab.fetch(lab.INTERNET).startswith(own), "not through the tunnel before the outage")
+    pid = running_helper(lab)
+    lab.expect(reconnecting_after(lab, SILENCE_LIMIT) is None, "an idle session was taken for a lost one")
+    lab.outage(SILENCE_LIMIT)
+    waited = reconnecting_after(lab, SILENCE_LIMIT)
+    lab.expect(waited is not None, f"still connected {SILENCE_LIMIT} s after the server fell silent")
+    print(f"    reconnecting {waited:.0f} s after the server fell silent")
+    leak = lab.fetch(lab.INTERNET, 3)
+    lab.expect(not leak.startswith("exit=") or leak.startswith(own), f"traffic left outside the tunnel: {leak}")
+    current = lab.wait({"connected", "failed"}, 180)
+    lab.expect(current["phase"] == "connected" and current["retryCount"] == 0,
+               f"no reconnect: {current['phase']} {current['failure']} retry {current['retryCount']}")
+    lab.expect(running_helper(lab) == pid, "another helper process carries the session")
+    lab.expect(lab.fetch(lab.INTERNET).startswith(own), "not through the tunnel after the outage")
+    done(lab)
+
+
 def case_server_restart(lab, case):
     """The server closes the connection and takes the old cookie: the same helper process comes back without a sign-in.
     ocserv starts again and has forgotten the cookie: nothing leaks, and the password signs in again."""
@@ -582,5 +622,5 @@ def run(case, lab, protocol):
 CASES = {name: functools.partial(run, case) for name, case in {
     "helper": case_helper, "confinement": case_confinement, "mtu": case_mtu, "group": case_group, "tls-only": case_tls_only,
     "hostile-pushes": case_hostile_pushes, "system-trust": case_system_trust, "refused-once": case_refused_once,
-    "server-restart": case_server_restart, "compression-forced": case_compression_forced, "helper-crash": case_helper_crash,
+    "server-silent": case_server_silent, "server-restart": case_server_restart, "compression-forced": case_compression_forced, "helper-crash": case_helper_crash,
     "altered-install": case_altered_install, "browser-sign-in": case_browser_sign_in}.items()}

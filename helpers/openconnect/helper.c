@@ -44,6 +44,9 @@ static bool connection_checked;
 /* certificate_callback() accepted the current connection's certificate. */
 static bool certificate_accepted;
 static bool page_reported;
+static bool tunnel_reported;
+/* The service was told that the server is lost, and not yet that it is back. */
+static bool reconnecting;
 
 /* Sends one message. A service that is gone ends the helper. */
 static void send_message(enum message_type type, const void *body, size_t length)
@@ -134,6 +137,29 @@ static void refuse_known_failure(const char *format)
 	}
 }
 
+/* Tells the service that the server is lost, which the library also says only by
+ * a message; it reconnects by itself then. */
+static void report_loss(const char *format)
+{
+	static const char *const LOSSES[] = {
+		/* AnyConnect, GlobalProtect, Fortinet. */
+		"CSTP Dead Peer Detection detected dead peer!",
+		"GPST Dead Peer Detection detected dead peer!",
+		"Detected dead peer!",
+		"Failed to reconnect to host ",
+	};
+
+	if (!tunnel_reported || reconnecting)
+		return;
+	for (size_t at = 0; at < sizeof(LOSSES) / sizeof(LOSSES[0]); at++) {
+		if (strncmp(format, LOSSES[at], strlen(LOSSES[at])) == 0) {
+			reconnecting = true;
+			send_message(MESSAGE_RECONNECTING, NULL, 0);
+			return;
+		}
+	}
+}
+
 /* Every message of the library's; none is kept. The one after a completed TLS
  * handshake comes before anything is sent over the connection. */
 static void progress_callback(void *context, int level, const char *format, ...)
@@ -141,6 +167,7 @@ static void progress_callback(void *context, int level, const char *format, ...)
 	(void)context;
 	(void)level;
 	refuse_known_failure(format);
+	report_loss(format);
 	if (connection_checked || !vpn || !openconnect_get_cstp_cipher(vpn))
 		return;
 	connection_checked = true;
@@ -415,8 +442,19 @@ static void tunnel_callback(void *context)
 		finish(STATUS_INTERNAL);
 	report_settings(settings, options);
 	send_message(MESSAGE_REPORT, report.text, report.length);
+	tunnel_reported = true;
 	if (openconnect_setup_tun_fd(vpn, packet_channel()) != 0)
 		finish(STATUS_INTERNAL);
+}
+
+/* Called after each reconnect of a tunnel. */
+static void reconnected_callback(void *context)
+{
+	(void)context;
+	if (!reconnecting)
+		return;
+	reconnecting = false;
+	send_message(MESSAGE_RECONNECTED, NULL, 0);
 }
 
 static bool set_trust(void)
@@ -472,6 +510,7 @@ static bool configure(void)
 	openconnect_override_getaddrinfo(vpn, lookup_callback);
 	openconnect_set_external_browser_callback(vpn, browser_callback);
 	openconnect_set_setup_tun_handler(vpn, tunnel_callback);
+	openconnect_set_reconnected_handler(vpn, reconnected_callback);
 	return true;
 }
 
