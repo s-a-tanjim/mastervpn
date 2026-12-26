@@ -13,6 +13,9 @@ import sys
 import time
 
 here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+from ipc_client import request_connect  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("controller_smoke", here / "network-controller-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
@@ -25,7 +28,11 @@ HOSTILE = "hostile.mastervpn.test"
 DEEP = "deep.ruled.mastervpn.test"
 DEEP4, DEEP6 = "203.0.113.10", "2001:db8:200::10"
 RULED4, RULED6, OTHER4 = "203.0.113.9", "2001:db8:200::9", "198.51.100.9"
+PROBE = "probe.mastervpn.test"
 TUNNEL_DNS = ["10.200.0.2/32", "fdc0:200::2/128"]
+# Resolvers of the map: asked on the uplink, through the tunnel, and on the
+# uplink where nobody answers.
+HOME, OFFICE, DOWN = "192.0.2.53", "203.0.113.53", "192.0.2.54"
 
 
 def output_device(address):
@@ -74,9 +81,12 @@ def start_logged(binary):
     raise RuntimeError("Lab controller did not listen.")
 
 
-def connect(base, destinations, domains, label):
+def connect(base, destinations, domains, label, dns=None):
     command = {**base, "destinations": destinations, "domains": domains}
-    accepted(command)
+    if dns is not None:
+        command["dns"] = dns
+    reply = request_connect(smoke.OWNER, command)
+    require("Ok" in reply.get("response", {}), f"{label}: Connect was refused: {reply}")
     try:
         connected = wait_phase(PROCESS, "connected")
     except RuntimeError:
@@ -241,6 +251,159 @@ def direct_names(base):
         require(not owned_routes(address), f"Recovery left a route for {address}.")
 
 
+def observe_lookups(interface):
+    """Count DNS after the guard, on both links, per server and exit.
+
+    The controller's latency probe is no lookup: `. NS` over UDP to the VPN's
+    server through the tunnel. The question follows 8 bytes of UDP and 12 of
+    DNS header: the root's empty name, then type 2."""
+    ways = {"home": ("lan0", [HOME]), "office": (interface, [OFFICE]), "down": ("lan0", [DOWN]),
+            "vpn": (interface, ["10.200.0.2", "fdc0:200::2"])}
+    counters = "\n".join(f" counter {name} {{}}" for name in [*ways, "astray"])
+    probe = "\n".join(
+        f'  oifname "{interface}" {"ip6" if ":" in server else "ip"} daddr {server} udp dport 53 @th,160,24 0x2 accept'
+        for server in ways["vpn"][1])
+    rules = "\n".join(
+        f'  oifname "{device}" {"ip6" if ":" in server else "ip"} daddr {server} meta l4proto {{ tcp, udp }}'
+        f" th dport 53 counter name {name} accept"
+        for name, (device, servers) in ways.items() for server in servers)
+    subprocess.run(["nft", "-f", "-"], check=True, timeout=5, text=True, input=f"""
+table inet lookup_observer {{
+{counters}
+ chain egress {{
+  type filter hook postrouting priority 400; policy accept;
+{probe}
+{rules}
+  oifname != "lo" meta l4proto {{ tcp, udp }} th dport 53 counter name astray
+ }}
+}}""")
+
+
+def forget_lookups():
+    subprocess.run(["nft", "delete", "table", "inet", "lookup_observer"], check=True, timeout=5)
+
+
+def asked(name):
+    """What resolving `name` returned, and the servers that were asked for it."""
+    subprocess.run(["nft", "reset", "counters", "table", "inet", "lookup_observer"], check=True, timeout=5,
+                   stdout=subprocess.DEVNULL)
+    found = resolve(name)
+    document = json.loads(subprocess.check_output(
+        ["nft", "-j", "list", "counters", "table", "inet", "lookup_observer"], timeout=5))
+    return found, {item["counter"]["name"] for item in document["nftables"]
+                   if "counter" in item and item["counter"]["packets"] > 0}
+
+
+def expect_asked(name, servers, addresses):
+    found, seen = asked(name)
+    require(seen == servers, f"{name} was asked at {sorted(seen)}, not {sorted(servers)}.")
+    if addresses is None:
+        require(isinstance(found, socket.gaierror), f"{name} resolved: {found}")
+    else:
+        require(not isinstance(found, socket.gaierror) and addresses <= found, f"{name} resolved to {found}.")
+
+
+def forge(server, mark):
+    """An unprivileged program that sets the forwarder's mark itself."""
+    code = ("import socket,sys\n"
+            "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+            "s.setsockopt(socket.SOL_SOCKET,36,int(sys.argv[2]))\n"
+            "s.settimeout(1)\n"
+            "try: s.connect((sys.argv[1],53)); s.send(b'x'*20)\n"
+            "except PermissionError: pass\n")
+    subprocess.run(["setpriv", "--reuid", str(smoke.OWNER), "--clear-groups", "--inh-caps", "+net_raw",
+                    "--ambient-caps", "+net_raw", sys.executable, "-c", code, server, str(mark)],
+                   check=True, timeout=10)
+
+
+def lookup_count(key):
+    document = json.loads(subprocess.check_output(
+        ["nft", "-j", "list", "counter", "inet", "lookup_observer", key], timeout=5))
+    return next(item["counter"]["packets"] for item in document["nftables"] if "counter" in item)
+
+
+def added_resolvers(base):
+    # Traffic: one name through the tunnel, all else direct. Lookups: a tunnel
+    # name at a direct resolver, a direct name at a tunnel one, a blocked
+    # subdomain, and a name whose resolver never answers.
+    def dns(fallback):
+        return {"split": True, "blockAppDns": True, "servers": [],
+                "resolvers": [{"id": "home", "addresses": [HOME], "exit": "direct"},
+                              {"id": "office", "addresses": [OFFICE], "exit": "tunnel"},
+                              {"id": "down", "addresses": [DOWN], "exit": "direct"}],
+                "assignments": [{"resolver": "home", "patterns": [RULED]},
+                                {"resolver": "office", "patterns": [OTHER]},
+                                {"resolver": "blocked", "patterns": [DEEP]},
+                                {"resolver": "down", "patterns": [HOSTILE]}],
+                "fallback": fallback}
+
+    domains = {"tunnel": [RULED], "direct": [OTHER], "fixed": TUNNEL_DNS}
+    connected, record, interface, table = connect(base, TUNNEL_DNS, domains, "added resolvers", dns(None))
+    require({HOME, DOWN} <= set(owned_sets(table)["direct_dns4"]), "Direct resolvers missing from the guard.")
+    require(output_device(OFFICE)[0] == interface, "The tunnel resolver has no route into the tunnel.")
+    observe_lookups(interface)
+    expect_asked(RULED, {"home"}, {RULED4, RULED6})
+    # The answer came from outside the tunnel; its traffic still goes inside.
+    for address in (RULED4, RULED6):
+        require(output_device(address)[0] == interface and reachable(address), f"{address} was not tunneled.")
+        require(not reachable(address, "lan0"), f"{address} leaked through the uplink.")
+    expect_asked(OTHER, {"office"}, {OTHER4})
+    require(OTHER4 not in owned_sets(table)["domain_tunnel4"], "The resolver's exit moved its answer.")
+    expect_asked(DEEP, set(), None)
+    # Nobody answers, and nobody else is asked.
+    expect_asked(HOSTILE, {"down"}, None)
+    # Follows its traffic: this network has no resolver, so the VPN's is asked.
+    expect_asked(PROBE, {"vpn"}, {"10.200.0.2"})
+    activity = accepted({"type": "status"})["routing"]["dns"]
+    counts = {entry["id"]: entry for entry in activity["added"]}
+    require(counts["home"]["answered"] > 0 and counts["office"]["answered"] > 0 and counts["down"]["failed"] > 0
+            and activity["blocked"] > 0, f"Lookups were not counted: {activity}")
+    require("mastervpn.test" not in json.dumps(activity), "Status names a lookup.")
+    # The passes are the forwarder's alone: neither root nor a program that
+    # sets the same mark gets through.
+    mark = int(owned_routes(OFFICE)[0]["table"])
+    before = lookup_count("home")
+    fixture = str(here / "dns-fixture.py")
+    for extra in ([], ["--tcp"]):
+        subprocess.run([sys.executable, fixture, "query", HOME, "--blocked", *extra], check=True, timeout=10)
+    forge(HOME, mark)
+    require(lookup_count("home") == before, "A program reached the direct resolver.")
+    # Tunnel loss: the retry rebuilds routes and passes from the journal.
+    forget_lookups()
+    subprocess.run(["ip", "link", "del", interface], check=True, timeout=5)
+    require(not reachable(OFFICE, "lan0"), "The tunnel resolver was reachable on the uplink.")
+    wait_phase(PROCESS, "connected", 1)
+    interface = interface_of(json.loads(smoke.JOURNAL.read_text()))
+    observe_lookups(interface)
+    expect_asked(RULED, {"home"}, {RULED4, RULED6})
+    expect_asked(OTHER, {"office"}, {OTHER4})
+    forget_lookups()
+    disconnect(connected, table)
+    require(not owned_routes(OFFICE), "The tunnel resolver's route survived disconnect.")
+
+    # Everything else, at a resolver of its own and then at none.
+    for fallback, servers, addresses in (("office", {"office"}, {"10.200.0.2"}), ("blocked", set(), None)):
+        connected, record, interface, table = connect(base, TUNNEL_DNS, domains, f"fallback {fallback}", dns(fallback))
+        observe_lookups(interface)
+        expect_asked(PROBE, servers, addresses)
+        expect_asked(RULED, {"home"}, {RULED4, RULED6})
+        forget_lookups()
+        disconnect(connected, table)
+
+    # A resolver on the wrong side of the tunnel is refused, not repaired.
+    for exit, address in (("direct", "10.200.0.2"), ("tunnel", "127.0.0.53")):
+        choice = dns("home")
+        choice["resolvers"][0] = {"id": "home", "addresses": [address], "exit": exit}
+        refused = request_connect(smoke.OWNER,
+                                  {**base, "destinations": TUNNEL_DNS, "domains": domains, "dns": choice})
+        require(refused.get("response") != {"Err": "rateLimited"}, "The controller never took the request.")
+        if "Ok" in refused.get("response", {}):
+            failed = wait_phase(PROCESS, "failed")
+            require(failed["protection"] != "enforcing", f"{address} was accepted as a {exit} resolver.")
+            accepted({"type": "disconnect", "sessionId": failed["session"]["id"]})
+            wait_phase(PROCESS, "disconnected")
+
+
 def exclude_networks(base):
     # The desktop compiles "everything except 203.0.113.9" into these prefixes.
     carved = [str(net) for net in ipaddress.ip_network("0.0.0.0/0").address_exclude(
@@ -267,7 +430,7 @@ def main(binary, profile_path):
     base = {"type": "connect", "profileId": smoke.PROFILE, "profileRevision": 1, "source": source}
     PROCESS = start_logged(binary)
     try:
-        for scenario in (tunnel_names, direct_names, exclude_networks):
+        for scenario in (tunnel_names, direct_names, added_resolvers, exclude_networks):
             try:
                 scenario(base)
             except BaseException:
@@ -277,7 +440,7 @@ def main(binary, profile_path):
             print(f"ok: {scenario.__name__}", flush=True)
         stop(PROCESS)
         PROCESS = None
-        print("PASS: domain rules (tunnel and direct names, guard sets, canary, DNS blocking) and exclude mode.")
+        print("PASS: domain rules (tunnel and direct names, guard sets, canary, DNS blocking), added resolvers and exclude mode.")
     finally:
         if PROCESS is not None and PROCESS.poll() is None:
             PROCESS.terminate()

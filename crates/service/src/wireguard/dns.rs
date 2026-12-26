@@ -1,10 +1,15 @@
 //! Per-link resolved settings only; ordinary-link and global settings are read-only.
 pub(crate) mod changes;
-use super::EngineError;
-use mastervpn_core::policy::DnsPlan;
+pub(super) mod current;
+use super::{EngineError, domains::LinkDomains};
+use mastervpn_core::{
+    other_vpn::{self, Conflict, named_program},
+    policy::DnsPlan,
+};
 use std::{
     fs,
     future::Future,
+    io::ErrorKind,
     net::IpAddr,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
@@ -37,11 +42,13 @@ impl LinkDns {
     fn belongs_to(&self, plan: &DnsPlan) -> bool {
         (self.servers.is_empty() || self.servers == plan.servers()) && self.owned_domains()
     }
-    /// Only route-only domains, the root among them, as `routing_domains` sets.
+    /// The root, route-only, and any others, as `link_domains` sets.
     fn owned_domains(&self) -> bool {
         self.domains.is_empty()
-            || (self.domains.iter().all(|(_, route_only)| *route_only)
-                && self.domains.iter().any(|(name, _)| name == "."))
+            || self
+                .domains
+                .iter()
+                .any(|(name, route_only)| name == "." && *route_only)
     }
     fn settings_match(&self, plan: &DnsPlan) -> bool {
         self.servers == plan.servers()
@@ -50,57 +57,73 @@ impl LinkDns {
             && self.mdns == "no"
             && self.tls == "no"
     }
-    fn domains_match(&self, extra: &[String]) -> bool {
-        let mut actual: Vec<&str> = self.domains.iter().map(|(name, _)| name.as_str()).collect();
-        actual.sort_unstable();
-        let mut expected = routing_domains(extra);
-        expected.sort_unstable();
-        self.domains.iter().all(|(_, route_only)| *route_only) && actual == expected
-    }
-    fn matches(&self, plan: &DnsPlan, extra: &[String]) -> bool {
-        self.settings_match(plan) && self.domains_match(extra)
+    fn matches(&self, plan: &DnsPlan, domains: &[(String, bool)]) -> bool {
+        let sorted = |domains: &[(String, bool)]| {
+            let mut domains = domains.to_vec();
+            domains.sort_unstable();
+            domains
+        };
+        self.settings_match(plan) && sorted(&self.domains) == sorted(domains)
     }
 }
 
-/// The tunnel link's route-only domains: every name, and under split DNS
-/// this computer's own search domains too. resolved sends a name to every
-/// link whose longest matching domain ties, so those names also reach the
-/// forwarder instead of only the network's server, which the guard refuses.
-fn routing_domains(extra: &[String]) -> Vec<&str> {
-    let mut names = vec!["."];
-    for name in extra {
-        if name != "." && !names.contains(&name.as_str()) {
-            names.push(name);
+/// What systemd-resolved takes for one link (`LINK_SEARCH_DOMAINS_MAX`).
+const MAX_LINK_DOMAINS: usize = 256;
+
+/// The tunnel link's domains, each with whether it is route-only: every name,
+/// those of `extra`, and those the local networks' links claim. resolved sends
+/// a name to every link whose longest matching domain ties, so those names also
+/// reach the tunnel's server or the forwarder instead of only the network's
+/// server, which the guard refuses. It completes a single word with search
+/// domains alone, link by link: a local network's stays one here only when that
+/// network answers its names, or it would decide what single words mean to the
+/// VPN's resolver.
+fn link_domains(extra: &LinkDomains, lan: &[(String, bool)]) -> Vec<(String, bool)> {
+    let mut domains = vec![(".".to_owned(), true)];
+    let names = extra.names.iter().map(|name| (name, true));
+    let lan = lan
+        .iter()
+        .map(|(name, route_only)| (name, *route_only || !extra.completing.contains(name)));
+    for (name, route_only) in names.chain(lan) {
+        // resolved keeps one of two names that differ in case.
+        match domains
+            .iter_mut()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        {
+            Some((known, known_route_only)) => *known_route_only &= route_only || known == ".",
+            None => domains.push((name.clone(), route_only)),
         }
     }
-    names
+    domains.truncate(MAX_LINK_DOMAINS);
+    domains
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Change {
     Servers(Vec<IpAddr>),
-    /// The root and these route-only domains (see `routing_domains`).
-    Domains(Vec<String>),
-    DefaultRoute,
+    /// Each with whether it is route-only.
+    Domains(Vec<(String, bool)>),
+    DefaultRoute(bool),
     Llmnr,
     Mdns,
     Revert,
 }
 
 pub(super) trait Resolver {
-    async fn context(&self, index: u32) -> Result<(), EngineError>;
+    /// Checks everything but the tunnel's own link, `index` (see
+    /// [`check_context`]), and returns the domains the `lan` links claim, each
+    /// with whether it is route-only.
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<(String, bool)>, EngineError>;
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError>;
     async fn change(&self, index: u32, change: Change) -> Result<(), EngineError>;
 }
 
-pub(super) async fn apply(
+/// Waits until the resolver knows a new link, which must have no settings yet.
+async fn pristine(
     resolver: &impl Resolver,
     index: u32,
-    plan: &DnsPlan,
-    extra: &[String],
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    resolver.context(index).await?;
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let state = loop {
         if *cancellation.borrow() {
@@ -117,12 +140,27 @@ pub(super) async fn apply(
     if !state.pristine() || state.tls != "no" {
         return Err(EngineError::DnsConflict);
     }
+    Ok(())
+}
+
+/// `lan`: the links to local networks. Their domains go on the tunnel's link
+/// after those of `extra`.
+async fn apply(
+    resolver: &impl Resolver,
+    index: u32,
+    lan: &[u32],
+    plan: &DnsPlan,
+    extra: &LinkDomains,
+    cancellation: &watch::Receiver<bool>,
+) -> Result<(), EngineError> {
+    let domains = link_domains(extra, &resolver.context(index, lan).await?);
+    pristine(resolver, index, cancellation).await?;
     for change in [
         Change::Llmnr,
         Change::Mdns,
         Change::Servers(plan.servers().to_vec()),
-        Change::DefaultRoute,
-        Change::Domains(extra.to_vec()),
+        Change::DefaultRoute(true),
+        Change::Domains(domains),
     ] {
         // A cancellation never abandons a sent mutation while its reply is pending.
         if *cancellation.borrow() {
@@ -130,34 +168,60 @@ pub(super) async fn apply(
         }
         resolver.change(index, change).await?;
     }
-    verify(resolver, index, plan, extra).await
+    verify(resolver, index, lan, plan, extra).await
+}
+
+/// Sends lookups under `names`, and no others, to `server` through a link made
+/// for that; the settings go with the link.
+async fn apply_names(
+    resolver: &impl Resolver,
+    index: u32,
+    server: IpAddr,
+    mut names: Vec<String>,
+    cancellation: &watch::Receiver<bool>,
+) -> Result<(), EngineError> {
+    names.truncate(MAX_LINK_DOMAINS);
+    pristine(resolver, index, cancellation).await?;
+    for change in [
+        Change::Llmnr,
+        Change::Mdns,
+        Change::DefaultRoute(false),
+        Change::Domains(names.into_iter().map(|name| (name, true)).collect()),
+        Change::Servers(vec![server]),
+    ] {
+        resolver.change(index, change).await?;
+    }
+    Ok(())
 }
 
 /// Checks the link. When only its routing domains differ, because this
 /// computer's search domains changed, they are set again and checked once more.
-pub(super) async fn verify(
+async fn verify(
     resolver: &impl Resolver,
     index: u32,
+    lan: &[u32],
     plan: &DnsPlan,
-    extra: &[String],
+    extra: &LinkDomains,
 ) -> Result<(), EngineError> {
-    resolver.context(index).await?;
+    let domains = link_domains(extra, &resolver.context(index, lan).await?);
     let Some(state) = resolver.read(index).await? else {
         return Err(EngineError::DnsVerification);
     };
-    if state.matches(plan, extra) {
+    if state.matches(plan, &domains) {
         return Ok(());
     }
     if !state.settings_match(plan) || !state.owned_domains() || state.domains.is_empty() {
         return Err(EngineError::DnsVerification);
     }
-    resolver
-        .change(index, Change::Domains(extra.to_vec()))
-        .await?;
+    // resolved counts the old domains against its limit until the new ones are
+    // all in, so they go first.
+    for change in [link_domains(&LinkDomains::default(), &[]), domains.clone()] {
+        resolver.change(index, Change::Domains(change)).await?;
+    }
     if resolver
         .read(index)
         .await?
-        .is_some_and(|state| state.matches(plan, extra))
+        .is_some_and(|state| state.matches(plan, &domains))
     {
         Ok(())
     } else {
@@ -165,11 +229,25 @@ pub(super) async fn verify(
     }
 }
 
-pub(super) async fn clear(
+/// After a restart of the resolver: what it still has of the link's settings
+/// is kept if it is all there, else set anew.
+async fn restore(
     resolver: &impl Resolver,
     index: u32,
+    lan: &[u32],
     plan: &DnsPlan,
+    extra: &LinkDomains,
+    cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
+    match verify(resolver, index, lan, plan, extra).await {
+        Err(EngineError::DnsVerification) => {}
+        result => return result,
+    }
+    clear(resolver, index, plan).await?;
+    apply(resolver, index, lan, plan, extra, cancellation).await
+}
+
+async fn clear(resolver: &impl Resolver, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
     let Some(state) = resolver.read(index).await? else {
         return Ok(());
     };
@@ -188,7 +266,7 @@ pub(super) async fn clear(
     }
 }
 
-pub(super) async fn removed(resolver: &impl Resolver, index: u32) -> Result<(), EngineError> {
+async fn removed(resolver: &impl Resolver, index: u32) -> Result<(), EngineError> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
         if resolver.read(index).await?.is_none() {
@@ -205,6 +283,26 @@ pub(super) struct Resolved {
     connection: Connection,
     owner: String,
     pid: u32,
+    user: u32,
+}
+
+/// The real resolver, on the system bus.
+pub(super) struct Bus;
+
+impl current::Source for Bus {
+    type Found = Resolved;
+    async fn find(&self) -> Result<Option<Resolved>, EngineError> {
+        Resolved::find().await
+    }
+}
+
+impl current::Running for Resolved {
+    async fn is_current(&self) -> bool {
+        self.stable_owner().await.is_ok()
+    }
+    fn user(&self) -> u32 {
+        self.user
+    }
 }
 
 impl Resolved {
@@ -225,20 +323,31 @@ impl Resolved {
     }
 
     /// This computer's own DNS servers and search domains (see
-    /// [`ordinary_from`]), every link but `tunnel`'s.
+    /// [`ordinary_from`]), every link but `excluded`.
     pub(super) async fn ordinary(
         &self,
-        tunnel: u32,
+        excluded: &[u32],
     ) -> Result<(Vec<super::domains::DirectServer>, Vec<String>), EngineError> {
-        self.stable_owner().await?;
-        let manager: OrdinaryProperties = self.properties(PATH, MANAGER).await?;
-        self.stable_owner().await?;
+        let manager = self.link_settings().await?;
         Ok(ordinary_from(
             manager.servers,
             manager.domains,
-            tunnel,
+            excluded,
             interface_name,
         ))
+    }
+
+    /// The DNS servers and domains of every link that has any.
+    pub(super) async fn links(&self) -> Result<Vec<crate::other_vpns::LinkNames>, EngineError> {
+        let manager = self.link_settings().await?;
+        Ok(links_from(manager.servers, manager.domains))
+    }
+
+    async fn link_settings(&self) -> Result<OrdinaryProperties, EngineError> {
+        self.stable_owner().await?;
+        let manager = self.properties(PATH, MANAGER).await?;
+        self.stable_owner().await?;
+        Ok(manager)
     }
 
     /// Drops cached answers, so names looked up before a session started are
@@ -250,27 +359,40 @@ impl Resolved {
     }
 
     pub async fn connect() -> Result<Self, EngineError> {
+        Self::find().await?.ok_or(EngineError::DnsUnavailable)
+    }
+
+    /// `None` when no resolver is on the bus, or there is no bus.
+    async fn find() -> Result<Option<Self>, EngineError> {
         tokio::time::timeout(DEADLINE, async {
-            let connection = system_bus().await?;
-            let owner = current_owner(&connection).await?;
+            let Some(connection) = open_bus(Path::new(BUS)).await? else {
+                return Ok(None);
+            };
+            let Some(owner) = current_owner(&connection).await? else {
+                return Ok(None);
+            };
             let bus = zbus::fdo::DBusProxy::new(&connection)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
+            let name: zbus::names::BusName = owner
+                .as_str()
+                .try_into()
+                .map_err(|_| EngineError::DnsUnavailable)?;
             let pid = bus
-                .get_connection_unix_process_id(
-                    owner
-                        .as_str()
-                        .try_into()
-                        .map_err(|_| EngineError::DnsUnavailable)?,
-                )
+                .get_connection_unix_process_id(name.clone())
+                .await
+                .map_err(|_| EngineError::DnsUnavailable)?;
+            let user = bus
+                .get_connection_unix_user(name)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
             same_namespace(pid, "net")?;
-            Ok(Self {
+            Ok(Some(Self {
                 connection,
                 owner,
                 pid,
-            })
+                user,
+            }))
         })
         .await
         .map_err(|_| EngineError::DnsUnavailable)?
@@ -302,7 +424,7 @@ impl Resolved {
     }
 
     async fn stable_owner(&self) -> Result<(), EngineError> {
-        if current_owner(&self.connection).await? == self.owner {
+        if current_owner(&self.connection).await?.as_ref() == Some(&self.owner) {
             same_namespace(self.pid, "net")
         } else {
             Err(EngineError::DnsUnavailable)
@@ -339,22 +461,41 @@ fn decode_lookup(
 
 /// The system bus, only if its socket and every parent are root-owned and not
 /// writable by others, the listening peer is root, and it shares our PID
-/// namespace. Shared by resolver control and polkit authorization.
+/// namespace. Shared by resolver control, polkit authorization and edits of
+/// this computer's connections.
 pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
-    let metadata = fs::symlink_metadata(BUS).map_err(|_| EngineError::DnsUnavailable)?;
+    open_bus(Path::new(BUS))
+        .await?
+        .ok_or(EngineError::DnsUnavailable)
+}
+
+/// `None` when nothing listens there.
+async fn open_bus(socket: &Path) -> Result<Option<Connection>, EngineError> {
+    let metadata = match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        metadata => metadata.map_err(|_| EngineError::DnsUnavailable)?,
+    };
     if !metadata.file_type().is_socket() || metadata.uid() != 0 {
         return Err(EngineError::DnsUnavailable);
     }
-    for parent in Path::new(BUS).ancestors().skip(1) {
+    for parent in socket.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(parent).map_err(|_| EngineError::DnsUnavailable)?;
         if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
             return Err(EngineError::DnsUnavailable);
         }
     }
     tokio::time::timeout(DEADLINE, async {
-        let stream = tokio::net::UnixStream::connect(BUS)
-            .await
-            .map_err(|_| EngineError::DnsUnavailable)?;
+        let stream = match tokio::net::UnixStream::connect(socket).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            stream => stream.map_err(|_| EngineError::DnsUnavailable)?,
+        };
         let peer = stream
             .peer_cred()
             .map_err(|_| EngineError::DnsUnavailable)?;
@@ -370,13 +511,14 @@ pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
             .max_queued(16)
             .build()
             .await
+            .map(Some)
             .map_err(|_| EngineError::DnsUnavailable)
     })
     .await
     .map_err(|_| EngineError::DnsUnavailable)?
 }
 
-fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
+pub(crate) fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
     let ours = fs::metadata(format!("/proc/self/ns/{namespace}"))
         .map_err(|_| EngineError::DnsUnavailable)?;
     let theirs = fs::metadata(format!("/proc/{pid}/ns/{namespace}"))
@@ -392,15 +534,16 @@ fn namespace_identity(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-async fn current_owner(connection: &Connection) -> Result<String, EngineError> {
+/// The resolver's unique bus name; `None` when none is running.
+async fn current_owner(connection: &Connection) -> Result<Option<String>, EngineError> {
     let bus = zbus::fdo::DBusProxy::new(connection)
         .await
         .map_err(|_| EngineError::DnsUnavailable)?;
-    tokio::time::timeout(DEADLINE, bus.get_name_owner(SERVICE.try_into().unwrap()))
-        .await
-        .map_err(|_| EngineError::DnsUnavailable)?
-        .map(|name| name.to_string())
-        .map_err(|_| EngineError::DnsUnavailable)
+    match tokio::time::timeout(DEADLINE, bus.get_name_owner(SERVICE.try_into().unwrap())).await {
+        Ok(Ok(name)) => Ok(Some(name.to_string())),
+        Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => Ok(None),
+        _ => Err(EngineError::DnsUnavailable),
+    }
 }
 
 /// The resolver-wide settings a session depends on.
@@ -427,41 +570,74 @@ struct OrdinaryProperties {
     domains: Vec<(i32, String, bool)>,
 }
 
+/// One DNS server the resolver lists: (link, address), for plain DNS on port
+/// 53 at an address a query can be sent to.
+fn plain_server(
+    (link, family, bytes, port, name): (i32, i32, Vec<u8>, u16, String),
+) -> Option<(u32, IpAddr)> {
+    let link = u32::try_from(link).ok().filter(|link| *link > 0)?;
+    if !matches!(port, 0 | 53) || !name.is_empty() {
+        return None;
+    }
+    let address = match family {
+        libc::AF_INET => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+        libc::AF_INET6 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        _ => return None,
+    };
+    (!address.is_loopback() && !address.is_unspecified() && !address.is_multicast())
+        .then_some((link, address))
+}
+
+fn links_from(
+    servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
+    domains: Vec<(i32, String, bool)>,
+) -> Vec<crate::other_vpns::LinkNames> {
+    let mut links = std::collections::BTreeMap::<u32, crate::other_vpns::LinkNames>::new();
+    for (link, address) in servers.into_iter().filter_map(plain_server) {
+        links.entry(link).or_default().servers.push(address);
+    }
+    for (link, domain, _) in domains {
+        if let Ok(link) = u32::try_from(link)
+            && link > 0
+            && domain != "."
+            && domain.len() <= 253
+        {
+            links.entry(link).or_default().domains.push(domain);
+        }
+    }
+    links
+        .into_iter()
+        .map(|(index, link)| crate::other_vpns::LinkNames { index, ..link })
+        .collect()
+}
+
 /// This computer's own DNS servers and search domains: those of every link
-/// but the tunnel's. Global servers (resolved.conf `DNS=`) belong to no link,
+/// but the tunnel's and other VPNs', whose servers answer for them alone
+/// (`excluded`). Global servers (resolved.conf `DNS=`) belong to no link,
 /// so the forwarder could not bind to one; they are left out.
 pub(super) fn ordinary_from(
     servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
     domains: Vec<(i32, String, bool)>,
-    tunnel: u32,
+    excluded: &[u32],
     interface: impl Fn(u32) -> Option<String>,
 ) -> (Vec<super::domains::DirectServer>, Vec<String>) {
-    let other = |link: i32| link > 0 && link as u32 != tunnel;
+    // By name too, for one started since the last look.
+    let other = |link: u32| {
+        link > 0
+            && !excluded.contains(&link)
+            && interface(link).is_none_or(|name| named_program(&name).is_none())
+    };
     let mut found = Vec::new();
-    for (link, family, bytes, port, name) in servers {
-        if !other(link) || !matches!(port, 0 | 53) || !name.is_empty() {
+    for (link, address) in servers.into_iter().filter_map(plain_server) {
+        if !other(link) {
             continue;
         }
-        let address = match family {
-            libc::AF_INET => <[u8; 4]>::try_from(bytes)
-                .ok()
-                .map(|b| IpAddr::V4(b.into())),
-            libc::AF_INET6 => <[u8; 16]>::try_from(bytes)
-                .ok()
-                .map(|b| IpAddr::V6(b.into())),
-            _ => None,
-        };
-        let Some(address) = address.filter(|address| {
-            !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
-        }) else {
-            continue;
-        };
-        let Some(interface) = interface(link as u32) else {
+        let Some(interface) = interface(link) else {
             continue;
         };
         let server = super::domains::DirectServer {
             address,
-            index: link as u32,
+            index: link,
             interface,
         };
         if !found.contains(&server) && found.len() < 16 {
@@ -470,7 +646,9 @@ pub(super) fn ordinary_from(
     }
     let mut names: Vec<String> = domains
         .into_iter()
-        .filter(|(link, domain, _)| other(*link) && domain != "." && domain.len() <= 253)
+        .filter(|(link, domain, _)| {
+            u32::try_from(*link).is_ok_and(other) && domain != "." && domain.len() <= 253
+        })
         .map(|(_, domain, _)| domain)
         .collect();
     names.sort();
@@ -487,10 +665,8 @@ pub(super) fn interface_name(index: u32) -> Option<String> {
         return None;
     }
     // SAFETY: on success the buffer holds a NUL-terminated name.
-    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
+    let name = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// One link's resolver settings.
@@ -519,7 +695,7 @@ async fn read_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, 
 }
 
 impl Resolver for Resolved {
-    async fn context(&self, index: u32) -> Result<(), EngineError> {
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<(String, bool)>, EngineError> {
         self.stable_owner().await?;
         let manager: ManagerProperties = self.properties(PATH, MANAGER).await?;
         check_context(
@@ -528,8 +704,11 @@ impl Resolver for Resolved {
             &manager.tls,
             &manager.domains,
             index,
+            lan,
+            interface_name,
         )?;
-        self.stable_owner().await
+        self.stable_owner().await?;
+        Ok(lan_domains(&manager.domains, index, lan))
     }
 
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError> {
@@ -585,14 +764,8 @@ impl Resolver for Resolved {
                         .call::<_, _, ()>("SetLinkDNS", &(index, addresses))
                         .await
                 }
-                Change::Domains(extra) => {
-                    let domains: Vec<(&str, bool)> = routing_domains(&extra)
-                        .into_iter()
-                        .map(|name| (name, true))
-                        .collect();
-                    manager.call("SetLinkDomains", &(index, domains)).await
-                }
-                Change::DefaultRoute => manager.call("SetLinkDefaultRoute", &(index, true)).await,
+                Change::Domains(domains) => manager.call("SetLinkDomains", &(index, domains)).await,
+                Change::DefaultRoute(on) => manager.call("SetLinkDefaultRoute", &(index, on)).await,
                 Change::Llmnr => manager.call("SetLinkLLMNR", &(index, "no")).await,
                 Change::Mdns => manager.call("SetLinkMulticastDNS", &(index, "no")).await,
                 Change::Revert => manager.call("RevertLink", &(index,)).await,
@@ -634,29 +807,65 @@ fn checked_index(index: u32) -> Result<i32, EngineError> {
         .ok_or(EngineError::InvalidConfiguration)
 }
 
+/// The domains the `lan` links claim, as the tunnel's link takes them. Names
+/// resolved could store in another spelling are left out.
+fn lan_domains(domains: &[(i32, String, bool)], index: u32, lan: &[u32]) -> Vec<(String, bool)> {
+    domains
+        .iter()
+        .filter(|(link, name, _)| {
+            let link = *link as u32;
+            link != index
+                && lan.contains(&link)
+                && name != "."
+                && name.len() <= 253
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
+        .map(|(_, name, route_only)| (name.to_ascii_lowercase(), *route_only))
+        .collect()
+}
+
 fn check_context(
     mode: &str,
     stub: &str,
     tls: &str,
     domains: &[(i32, String, bool)],
     index: u32,
+    lan: &[u32],
+    interface: impl Fn(u32) -> Option<String>,
 ) -> Result<(), EngineError> {
     if !matches!(mode, "stub" | "static")
         || stub != "yes"
         || tls != "no"
         || domains.len() > 1024
-        // A catch-all on another link or globally would compete with the tunnel
-        // for every name. More specific search or routing domains elsewhere, as
-        // DHCP and NetworkManager set on ordinary networks, cannot leak: the guard
-        // drops off-tunnel DNS ports, so their names only fail while connected.
-        || domains.iter().any(|(link, domain, route_only)| {
-            *link < 0 || (domain == "." && (*link as u32 != index || !route_only))
-        })
+        || domains.iter().any(|(link, _, _)| *link < 0)
     {
-        Err(EngineError::DnsConflict)
-    } else {
-        Ok(())
+        return Err(EngineError::DnsConflict);
     }
+    // A catch-all globally or on another VPN's link would compete with the
+    // tunnel for every name. One on a local network's link is only what that
+    // network advertised: resolved then asks both links, and the guard refuses
+    // the network's. Nor can more specific search or routing domains leak:
+    // the guard drops off-tunnel DNS ports, so another VPN's names fail while
+    // connected unless the forwarder may ask that VPN's own server.
+    for (link, _, route_only) in domains.iter().filter(|(_, domain, _)| domain == ".") {
+        let link = *link as u32;
+        if link == 0 || (link == index && !route_only) {
+            return Err(EngineError::DnsConflict);
+        }
+        if link == index || lan.contains(&link) {
+            continue;
+        }
+        // Without a name the link is gone.
+        if let Some(name) = interface(link) {
+            return Err(match other_vpn::answers_all(&name) {
+                Conflict::TailscaleDns => EngineError::TailscaleDns,
+                _ => EngineError::OtherDns,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn decode_servers(servers: Vec<(i32, Vec<u8>, u16, String)>) -> Result<Vec<IpAddr>, EngineError> {

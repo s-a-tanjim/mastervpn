@@ -2,7 +2,10 @@
 //! Callers supply a trusted local directory, never a path from IPC or a profile.
 use super::EngineError;
 use super::firewall::GuardPolicy;
-use mastervpn_core::connection::{ConnectionManager, ProfileRef};
+use mastervpn_core::{
+    connection::{ConnectionManager, ProfileRef},
+    policy::RoutePlan,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CStr,
@@ -70,8 +73,8 @@ pub(super) struct Record {
 
 /// What recovery needs to remove an IKEv2, L2TP or PPTP session's own
 /// objects: the link, the IPsec state of its request id, and its helper
-/// processes, each identified by PID and start time so a reused PID is
-/// never signalled.
+/// processes, each identified by PID, start time and program so a reused PID
+/// is never signalled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RemoteRecord {
@@ -88,6 +91,10 @@ pub(super) struct ChildRecord {
     pub pid: u32,
     /// Clock ticks after boot, from /proc/<pid>/stat field 22.
     pub start_time: u64,
+    /// The program's file, which keeps its number while it runs, also after
+    /// a package replaced it.
+    pub program_device: u64,
+    pub program_inode: u64,
 }
 
 impl RemoteRecord {
@@ -407,6 +414,8 @@ impl Journal {
     pub fn prepare_link(
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
+        addresses: &[ipnet::IpNet],
+        routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::Remote || record.version != 9 {
@@ -416,7 +425,9 @@ impl Journal {
             .guard
             .clone()
             .ok_or(EngineError::JournalInvalid)?
-            .with_dns(dns)?;
+            .with_dns(dns)?
+            .with_tunnel_addresses(addresses)?
+            .with_uncarried(routes)?;
         record.version = 10;
         record.routing = Some(true);
         record.guard = Some(guard.clone());
@@ -450,10 +461,13 @@ impl Journal {
     }
 
     /// Durably authorize one nonpersistent TUN and its DNS/routes before creation.
-    /// Adding DNS does not change the already-armed OpenVPN firewall objects.
+    /// Adding DNS, the addresses and what the tunnel does not carry leaves the
+    /// already-armed OpenVPN firewall objects as they are.
     pub fn prepare_tun(
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
+        addresses: &[ipnet::IpNet],
+        routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::OpenVpn || record.version != 7 {
@@ -463,7 +477,9 @@ impl Journal {
             .guard
             .clone()
             .ok_or(EngineError::JournalInvalid)?
-            .with_dns(dns)?;
+            .with_dns(dns)?
+            .with_tunnel_addresses(addresses)?
+            .with_uncarried(routes)?;
         record.version = 8;
         record.routing = Some(true);
         record.guard = Some(guard.clone());

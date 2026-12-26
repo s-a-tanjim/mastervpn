@@ -35,6 +35,7 @@ function runtime(
     supportedProtocols: ["OpenVPN"],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     checks: [],
     lockdown: null,
     message: "Lab",

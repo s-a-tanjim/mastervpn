@@ -3,12 +3,13 @@
 //! adapter or a test transport build. See build.rs.
 use crate::{
     openvpn::{self, ObservedEngine, TransportEngine, TunnelEngine},
+    openvpn_server::Pin,
     wireguard::EngineError,
 };
 use mastervpn_core::openvpn::{
     abi::{
-        ABI_VERSION, AuthOffer, FAILURE_REASON_SIZE, Snapshot, TransportOffer, TransportTarget,
-        TunOffer,
+        AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, Proxy, SignInOffer, Snapshot,
+        TransportOffer, TransportTarget, TunOffer,
     },
     profile::OpenVpnProfile,
 };
@@ -33,6 +34,7 @@ unsafe extern "C" {
     fn mvp_ovpn_create(
         profile: *const u8,
         length: usize,
+        flags: u32,
         info: *mut Info,
         out: *mut *mut c_void,
     ) -> i32;
@@ -51,6 +53,7 @@ unsafe extern "C" {
         remote: u32,
         target: *const TransportTarget,
     ) -> i32;
+    fn mvp_ovpn_transport_pin_proxy(handle: *mut c_void, proxy: *const Proxy<'_>) -> i32;
     fn mvp_ovpn_start(handle: *mut c_void) -> i32;
     fn mvp_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
     fn mvp_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
@@ -59,6 +62,7 @@ unsafe extern "C" {
     fn mvp_ovpn_snapshot(handle: *mut c_void, out: *mut Snapshot) -> i32;
     fn mvp_ovpn_failure_reason(handle: *mut c_void, out: *mut u8, size: usize) -> i32;
     fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
+    fn mvp_ovpn_sign_in_read(handle: *mut c_void, out: *mut SignInOffer) -> i32;
     fn mvp_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
     fn mvp_ovpn_auth_reply(
         source: *mut c_void,
@@ -76,6 +80,11 @@ pub struct Native {
     reason_logged: bool,
     _serialized: PhantomData<Rc<()>>,
 }
+/// The ABI version of the linked library.
+pub(crate) fn abi_version() -> u32 {
+    // SAFETY: no arguments and no state.
+    unsafe { mvp_ovpn_abi_version() }
+}
 fn checked(result: i32) -> Result<(), EngineError> {
     if result == 0 {
         Ok(())
@@ -92,7 +101,7 @@ impl Native {
         response: &str,
         allow_challenge: bool,
     ) -> Result<Self, EngineError> {
-        let (session, info) = Self::create(profile, target, None)?;
+        let (session, info) = Self::create(profile, &Pin::Numeric(*target))?;
         session.credentials(info, username, password, response, allow_challenge)?;
         Ok(session)
     }
@@ -122,35 +131,38 @@ impl Native {
         }
         Ok(())
     }
-    fn create(
-        profile: &OpenVpnProfile,
-        target: &TransportTarget,
-        resolved_remote: Option<u32>,
-    ) -> Result<(Self, Info), EngineError> {
+    fn create(profile: &OpenVpnProfile, pin: &Pin<'_>) -> Result<(Self, Info), EngineError> {
         // ABI is checked before any record/handle is exchanged.
-        if unsafe { mvp_ovpn_abi_version() } != ABI_VERSION {
+        if !super::engine_fits(abi_version()) {
             return Err(EngineError::OpenVpn);
         }
+        let source = profile.engine_source();
         let mut handle = std::ptr::null_mut();
         let mut info = Info::default();
+        let flags = if profile.advanced().web_sign_in.is_some() {
+            CREATE_WEB_SIGN_IN
+        } else {
+            0
+        };
         checked(unsafe {
-            mvp_ovpn_create(
-                profile.source().as_ptr(),
-                profile.source().len(),
-                &mut info,
-                &mut handle,
-            )
+            mvp_ovpn_create(source.as_ptr(), source.len(), flags, &mut info, &mut handle)
         })?;
         let session = Self {
             handle: Some(NonNull::new(handle).ok_or(EngineError::OpenVpn)?),
-            target: *target,
+            target: match pin {
+                Pin::Numeric(target) | Pin::Resolved(_, target) => *target,
+                Pin::Proxy(proxy) => proxy.target,
+            },
             reason_logged: false,
             _serialized: PhantomData,
         };
         checked(unsafe {
-            match resolved_remote {
-                Some(remote) => mvp_ovpn_transport_pin_resolved(session.ptr()?, remote, target),
-                None => mvp_ovpn_transport_pin(session.ptr()?, target),
+            match pin {
+                Pin::Numeric(target) => mvp_ovpn_transport_pin(session.ptr()?, target),
+                Pin::Resolved(remote, target) => {
+                    mvp_ovpn_transport_pin_resolved(session.ptr()?, *remote, target)
+                }
+                Pin::Proxy(proxy) => mvp_ovpn_transport_pin_proxy(session.ptr()?, proxy),
             }
         })?;
         Ok((session, info))
@@ -172,20 +184,13 @@ impl Native {
             .profile()
             .validate_at(SystemTime::now())
             .map_err(|_| EngineError::OpenVpn)?;
-        let remote = config.remote_index();
-        let resolved_remote = config.profile().remotes()[remote as usize]
-            .numeric_target()
-            .is_none()
-            .then_some(remote);
-        Self::create(
-            config.profile(),
-            &config.target()?.to_abi(),
-            resolved_remote,
-        )
+        Self::create(config.profile(), &config.pin()?)
     }
     /// Why the engine failed: a Core error label such as `AUTH_FAILED`, or
-    /// `CLIENT_HALT (server push refused: <option>)`. The adapter admits only
-    /// printable ASCII labels and option names, never engine or server text.
+    /// `CLIENT_HALT (server push refused: <option>)`, where the option's name is
+    /// the server's: at most two short words of letters, digits, `-`, `_` and
+    /// `!`. The adapter passes on no other engine or server text; what a server
+    /// says when it ends the session is dropped.
     pub fn failure_reason(&self) -> Result<String, EngineError> {
         let mut text = [0u8; FAILURE_REASON_SIZE];
         checked(unsafe { mvp_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
@@ -218,6 +223,11 @@ impl TransportEngine for Native {
         let mut auth = AuthOffer::default();
         checked(unsafe { mvp_ovpn_auth_read(self.ptr()?, &mut auth) })?;
         Ok(auth)
+    }
+    fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
+        let mut offer = SignInOffer::default();
+        checked(unsafe { mvp_ovpn_sign_in_read(self.ptr()?, &mut offer) })?;
+        Ok(offer)
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         let mut offer = TransportOffer::default();

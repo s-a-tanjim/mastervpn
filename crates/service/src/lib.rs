@@ -7,12 +7,34 @@ use mastervpn_ipc::{
 pub mod logging;
 
 mod bootstrap;
+#[cfg(any(windows, test))]
+mod bounded;
 #[cfg(networked)]
 mod changes;
 #[cfg(networked)]
 mod clock;
+/// What a record becomes in the Windows Event Log, tested on every host.
+#[cfg(any(windows, test))]
+mod event_log;
 #[cfg(networked)]
 mod executor;
+/// The macOS guard's pure parts, tested on every host.
+#[cfg(any(target_os = "macos", test))]
+mod guard_macos;
+/// How the Windows and macOS engines carry out a web sign-in.
+#[cfg(any(windows, target_os = "macos", test))]
+mod held_sign_in;
+#[cfg(target_os = "linux")]
+mod host_network;
+#[cfg(any(windows, test))]
+mod hosts_windows;
+#[cfg(any(windows, test))]
+mod interface_end;
+/// Tunnel latency, on the platforms that report it.
+#[cfg(any(target_os = "linux", windows))]
+mod latency;
+#[cfg(any(windows, test))]
+mod left_permits;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(networked)]
@@ -23,8 +45,27 @@ pub mod lockdown;
 mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
+#[cfg(target_os = "linux")]
+pub mod openconnect_report;
+/// What the Windows and macOS OpenConnect engines decide alike.
+#[cfg(any(windows, target_os = "macos", test))]
+mod openconnect_session;
+#[cfg(any(networked, test))]
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "openvpn-native")),
+    allow(dead_code, reason = "only the engine binding reads the pin")
+)]
+mod openvpn_server;
 #[cfg(any(windows, target_os = "macos", test))]
 mod openvpn_session_config;
+#[cfg(any(networked, test))]
+mod other_vpns;
+/// How the Windows pipe takes connections, tested on every host.
+#[cfg(any(windows, test))]
+mod pipe_windows;
+#[cfg(unix)]
+mod private_file;
+mod refusals;
 #[cfg(any(networked, test))]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
@@ -33,20 +74,37 @@ mod remote_access_macos;
 /// The Windows remote-access engine's pure parts, tested on every host.
 #[cfg(any(windows, test))]
 mod remote_access_windows;
+#[cfg(any(windows, test))]
+mod restore_windows;
+#[cfg(any(windows, test))]
+mod routes_windows;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
+#[cfg(networked)]
+mod sign_in;
+/// Decisions of `windows/sign_in.rs`, compiled on every host for its tests.
+#[cfg(any(windows, test))]
+mod sign_in_windows;
 mod slots;
+/// The SSTP engine of the Linux and macOS controllers.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sstp;
+#[cfg(any(windows, test))]
+mod store_windows;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_socket;
+/// What the Windows and macOS engines do next in a web sign-in.
+#[cfg(any(windows, target_os = "macos", test))]
+mod web_sign_in_step;
 #[cfg(target_os = "linux")]
 pub mod wireguard;
 #[cfg(target_os = "linux")]
 pub use wireguard::openvpn;
-/// Windows service. UNVERIFIED: never run on Windows; see docs/windows.md.
+/// Windows service; see docs/windows.md.
 #[cfg(windows)]
 pub mod windows;
 
@@ -67,21 +125,109 @@ type OpenVpnConfiguration = openvpn::Configuration;
 type OpenVpnConfiguration = windows::OpenVpnConfiguration;
 #[cfg(target_os = "macos")]
 type OpenVpnConfiguration = macos::OpenVpnConfiguration;
-/// IKEv2, L2TP and PPTP share one executor per platform.
+/// IKEv2, L2TP, PPTP and SSTP share one executor per platform.
 #[cfg(networked)]
 type RemoteAccessConfiguration = remote_access::Request;
 
 /// Identity from the transport's peer credentials, never from a request field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
+    /// Names the caller in logs, and on Unix is who they are. On Windows it is
+    /// only the last part of the user's SID.
     pub uid: u32,
+    /// Who the caller is, where [`Self::uid`] does not say.
+    #[cfg(windows)]
+    pub account: Account,
     /// Absent when the transport cannot name the process; shared access then
     /// refuses every command that changes networking.
     pub pid: Option<u32>,
 }
 
+impl Peer {
+    /// Who the caller is, for what only one user may do.
+    fn account(&self) -> Account {
+        #[cfg(windows)]
+        return self.account;
+        #[cfg(not(windows))]
+        Account::Uid(self.uid)
+    }
+}
+
+/// Who a caller is, whole, to tell callers apart by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Account {
+    Uid(u32),
+    Sid(Sid),
+}
+
+/// On Windows a number names no account: two domains can use the same.
+#[cfg(any(not(windows), test))]
+impl From<u32> for Account {
+    fn from(uid: u32) -> Self {
+        Self::Uid(uid)
+    }
+}
+
+/// The bytes of a Windows security identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sid {
+    bytes: [u8; Sid::MAX_BYTES],
+    length: usize,
+}
+
+impl Sid {
+    /// `SECURITY_MAX_SID_SIZE`.
+    pub const MAX_BYTES: usize = 68;
+
+    pub fn new(sid: &[u8]) -> Option<Self> {
+        let mut bytes = [0; Self::MAX_BYTES];
+        bytes.get_mut(..sid.len())?.copy_from_slice(sid);
+        (!sid.is_empty()).then_some(Self {
+            bytes,
+            length: sid.len(),
+        })
+    }
+}
+
 /// Decides whether a peer may change networking. Status needs no decision.
 pub type Authorize = fn(Peer) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// How log lines name a caller, and what decides under [`Access::Shared`].
+struct Callers {
+    authority: &'static str,
+    /// What [`Peer::uid`] is here.
+    label: &'static str,
+}
+
+const LINUX_CALLERS: Callers = Callers {
+    authority: "polkit",
+    label: "UID",
+};
+/// `windows::authorization`. The label is the last part of the user's SID.
+const WINDOWS_CALLERS: Callers = Callers {
+    authority: "The rule for the console user and LocalSystem",
+    label: "RID",
+};
+/// `macos::authorization`.
+const MACOS_CALLERS: Callers = Callers {
+    authority: "The rule for the console user and root",
+    label: "UID",
+};
+const CALLERS: Callers = if cfg!(windows) {
+    WINDOWS_CALLERS
+} else if cfg!(target_os = "macos") {
+    MACOS_CALLERS
+} else {
+    LINUX_CALLERS
+};
+
+impl Callers {
+    fn decision(&self, authorized: bool, command: &str, caller: u32) -> String {
+        let Self { authority, label } = self;
+        let decision = if authorized { "authorized" } else { "refused" };
+        format!("{authority} {decision} {command} for {label} {caller}.")
+    }
+}
 
 /// Sessions under shared access belong to this principal rather than to the
 /// requesting user, so any authorized user can disconnect them, as with
@@ -99,10 +245,28 @@ enum Access {
 
 pub struct Controller {
     access: Access,
+    refusals: std::sync::Mutex<refusals::Refusals>,
     #[cfg(networked)]
     networks: Networks,
     #[cfg(networked)]
     last_connect: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Every way of stopping ends here, once no request is left.
+impl Drop for Controller {
+    fn drop(&mut self) {
+        let left = self.refusals().end();
+        log_counts(left);
+    }
+}
+
+fn log_counts(counts: Vec<refusals::Count>) {
+    for refusals::Count { caller, more } in counts {
+        let caller = caller.map_or("other callers".into(), |caller| {
+            format!("{} {caller}", CALLERS.label)
+        });
+        log_warn!("request", "{more} more refused or failed from {caller}.");
+    }
 }
 
 /// The engines one controller offers. At most one of them holds a session that
@@ -112,13 +276,19 @@ pub struct Controller {
 struct Networks {
     wireguard: Option<executor::Handle<WireGuardConfiguration>>,
     openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
-    /// IKEv2, L2TP and PPTP, with the protocols this host can run.
+    /// The remote-access protocols, with those this host can run.
     remote: Option<executor::Handle<RemoteAccessConfiguration>>,
     remote_protocols: RemoteProtocols,
-    /// Protocols whose bundled engine did not load, so they have no executor.
+    /// Protocols whose bundled engine did not load or was refused. An executor
+    /// they still have only recovers a saved session.
     unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
+    /// Absent in tests and on the read-only controller.
+    changes: Option<changes::NetworkCounter>,
     // Serializes the idle check of one engine with the other's connect acceptance.
-    connect: tokio::sync::Mutex<()>,
+    connect: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Edits of this computer's own connections, on the system controller.
+    #[cfg(target_os = "linux")]
+    host: Option<host_network::HostNetwork>,
     // Shown while all are idle, so the last outcome (such as a failure) stays visible.
     last: std::sync::Mutex<Option<Engine>>,
 }
@@ -158,7 +328,7 @@ impl RemoteProtocols {
     }
 }
 
-/// One executor; the remote-access one serves three protocols.
+/// One executor; the remote-access one serves several protocols.
 #[cfg(networked)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Engine {
@@ -176,6 +346,14 @@ fn engaged(snapshot: &ConnectionSnapshot) -> bool {
             snapshot.phase,
             ConnectionPhase::Disconnected | ConnectionPhase::Failed
         )
+}
+
+/// Whether an executor's session is the one named.
+#[cfg(networked)]
+fn holds(snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>, session: &str) -> bool {
+    let snapshot = snapshots.borrow();
+    let identity = snapshot.session.as_ref();
+    identity.is_some_and(|identity| identity.id == session)
 }
 
 #[cfg(networked)]
@@ -198,8 +376,26 @@ impl Networks {
         wireguard.into_iter().chain(openvpn).chain(remote)
     }
 
+    /// Whether a session holds networking or its guard, readable from outside
+    /// the controller. An executor that stopped keeps its last answer.
+    #[cfg(target_os = "linux")]
+    fn engagement(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let snapshots: Vec<_> = self
+            .snapshots()
+            .map(|(_, snapshots)| snapshots.clone())
+            .collect();
+        move || snapshots.iter().any(|snapshot| engaged(&snapshot.borrow()))
+    }
+
     fn any(&self) -> bool {
         self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
+    }
+
+    /// Whether the bundled engine of `protocol` did not load or was refused.
+    fn lacks_engine(&self, protocol: &mastervpn_core::model::Protocol) -> bool {
+        self.unavailable
+            .iter()
+            .any(|unavailable| unavailable.protocol == *protocol)
     }
 
     fn protocols(&self) -> Availability {
@@ -211,6 +407,7 @@ impl Networks {
         for (engine, _) in self.snapshots() {
             match engine {
                 Engine::WireGuard => result.available.push(Protocol::WireGuard),
+                Engine::OpenVpn if self.lacks_engine(&Protocol::OpenVPN) => {}
                 Engine::OpenVpn => result.available.push(Protocol::OpenVPN),
                 Engine::RemoteAccess => {
                     let remote = self.remote_protocols.current();
@@ -250,6 +447,14 @@ impl Networks {
         engine: Engine,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, ErrorCode> {
         let guard = self.connect.lock().await;
+        #[cfg(target_os = "linux")]
+        if self
+            .host
+            .as_ref()
+            .is_some_and(host_network::HostNetwork::blocks_connect)
+        {
+            return Err(ErrorCode::HostChangePending);
+        }
         for (other, snapshots) in self.snapshots() {
             if other != engine && engaged(&snapshots.borrow()) {
                 return Err(ErrorCode::Busy);
@@ -267,20 +472,13 @@ impl Networks {
         owner: u32,
         session: String,
     ) -> Result<ConnectionSnapshot, executor::Error> {
-        let owns = |snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>| {
-            snapshots
-                .borrow()
-                .session
-                .as_ref()
-                .is_some_and(|identity| identity.id == session)
-        };
         if let Some(handle) = &self.openvpn
-            && owns(&handle.snapshots)
+            && holds(&handle.snapshots, &session)
         {
             return handle.disconnect(owner, session).await;
         }
         if let Some(handle) = &self.remote
-            && owns(&handle.snapshots)
+            && holds(&handle.snapshots, &session)
         {
             return handle.disconnect(owner, session).await;
         }
@@ -291,6 +489,29 @@ impl Networks {
             handle.disconnect(owner, session).await
         } else if let Some(handle) = &self.remote {
             handle.disconnect(owner, session).await
+        } else {
+            Err(executor::Error::Unavailable)
+        }
+    }
+
+    async fn open_sign_in(
+        &self,
+        owner: u32,
+        caller: Account,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<mastervpn_core::openvpn::web_sign_in::SignInPage, executor::Error> {
+        if let Some(handle) = &self.remote
+            && holds(&handle.snapshots, &session)
+        {
+            handle
+                .open_sign_in(owner, caller, session, host, approve)
+                .await
+        } else if let Some(handle) = &self.openvpn {
+            handle
+                .open_sign_in(owner, caller, session, host, approve)
+                .await
         } else {
             Err(executor::Error::Unavailable)
         }
@@ -321,6 +542,7 @@ impl Controller {
     fn with_access(access: Access) -> Self {
         Self {
             access,
+            refusals: Default::default(),
             #[cfg(networked)]
             networks: Networks::default(),
             #[cfg(networked)]
@@ -340,6 +562,8 @@ impl Controller {
         self.handle_peer(
             Peer {
                 uid: peer_uid,
+                #[cfg(windows)]
+                account: Account::Uid(peer_uid),
                 pid: None,
             },
             request,
@@ -347,48 +571,74 @@ impl Controller {
         .await
     }
 
+    /// Logs why a request of `peer` was not carried out. Callers decide how
+    /// often that happens, so each has only so many lines and then a count.
+    fn log_refusal(&self, peer: Peer, reason: std::fmt::Arguments<'_>) {
+        self.log_refusal_of(Some(peer), reason);
+    }
+
+    /// Without a `peer`, for a connection whose caller is not yet identified:
+    /// all of those share their lines.
+    fn log_refusal_of(&self, peer: Option<Peer>, reason: std::fmt::Arguments<'_>) {
+        self.log_refusal_counts();
+        let caller = peer.map(|peer| (peer.account(), peer.uid));
+        if self.refusals().admit(caller, std::time::Instant::now()) {
+            log_warn!("request", "{reason}");
+        }
+    }
+
+    /// Logs the counts that are due. Every request asks, so no timer has to;
+    /// what is not due when the controller stops, its drop logs.
+    fn log_refusal_counts(&self) {
+        let due = self.refusals().due(std::time::Instant::now());
+        log_counts(due);
+    }
+
+    fn refusals(&self) -> std::sync::MutexGuard<'_, refusals::Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub async fn handle_peer(&self, peer: Peer, request: Request) -> Response {
         let name = command_name(&request.command);
+        self.log_refusal_counts();
         let result = if !self.permits(peer.uid) {
-            log_warn!(
-                "request",
-                "Refused a request from UID {}: not the allowed user.",
-                peer.uid
+            self.log_refusal(
+                peer,
+                format_args!(
+                    "Refused a request from {} {}: not the allowed user.",
+                    CALLERS.label, peer.uid
+                ),
             );
             Err(ErrorCode::PermissionDenied)
         } else if request.protocol_version != PROTOCOL_VERSION {
-            log_warn!(
-                "request",
-                "Refused a request from UID {}: protocol version {}, this controller speaks {}.",
-                peer.uid,
-                request.protocol_version,
-                PROTOCOL_VERSION
+            self.log_refusal(
+                peer,
+                format_args!(
+                    "Refused a request from {} {}: protocol version {}, this controller speaks {}.",
+                    CALLERS.label, peer.uid, request.protocol_version, PROTOCOL_VERSION
+                ),
             );
             Err(ErrorCode::UnsupportedVersion)
+        } else if let Command::HostNetwork { request } = request.command {
+            // Authorized on its own: connecting needs no administrator.
+            self.host_network(peer, request).await
         } else {
             match self.access {
-                Access::User(uid) => self.command(uid, request.command).await,
+                Access::User(uid) => self.command(uid, peer, request.command).await,
                 Access::Shared(authorize) => {
                     if matches!(request.command, Command::Status {}) {
-                        self.command(SHARED_OWNER, request.command).await
+                        self.command(SHARED_OWNER, peer, request.command).await
                     } else if authorize(peer).await {
                         // Log reads repeat every second while someone watches.
                         if !matches!(request.command, Command::Logs { .. }) {
-                            log_debug!(
-                                "request",
-                                "polkit authorized {} for UID {}.",
-                                command_name(&request.command),
-                                peer.uid
-                            );
+                            log_debug!("request", "{}", CALLERS.decision(true, name, peer.uid));
                         }
-                        self.command(SHARED_OWNER, request.command).await
+                        self.command(SHARED_OWNER, peer, request.command).await
                     } else {
-                        log_warn!(
-                            "request",
-                            "polkit refused {} for UID {}.",
-                            command_name(&request.command),
-                            peer.uid
-                        );
+                        let refused = CALLERS.decision(false, name, peer.uid);
+                        self.log_refusal(peer, format_args!("{refused}"));
                         Err(ErrorCode::PermissionDenied)
                     }
                 }
@@ -398,10 +648,18 @@ impl Controller {
         if let Err(code) = &result
             && !matches!(
                 code,
-                ErrorCode::PermissionDenied | ErrorCode::UnsupportedVersion
+                ErrorCode::PermissionDenied
+                    | ErrorCode::UnsupportedVersion
+                    // How the desktop learns that editing is locked.
+                    | ErrorCode::Locked
             )
         {
-            log_warn!("request", "The {name} request failed: {code:?}.");
+            if *code == ErrorCode::AdministratorRequired {
+                let refused = CALLERS.decision(false, name, peer.uid);
+                self.log_refusal(peer, format_args!("{refused}"));
+            } else {
+                self.log_refusal(peer, format_args!("The {name} request failed: {code:?}."));
+            }
         }
         Response {
             protocol_version: PROTOCOL_VERSION,
@@ -410,7 +668,44 @@ impl Controller {
         }
     }
 
-    async fn command(&self, peer_uid: u32, command: Command) -> Result<Reply, ErrorCode> {
+    #[cfg(target_os = "linux")]
+    async fn host_network(
+        &self,
+        peer: Peer,
+        request: mastervpn_ipc::HostNetworkRequest,
+    ) -> Result<Reply, ErrorCode> {
+        match &self.networks.host {
+            Some(host) => host.handle(peer, request).await,
+            None => Err(ErrorCode::NetworkingUnavailable),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn host_network(
+        &self,
+        _peer: Peer,
+        _request: mastervpn_ipc::HostNetworkRequest,
+    ) -> Result<Reply, ErrorCode> {
+        Err(ErrorCode::NetworkingUnavailable)
+    }
+
+    /// Whether this computer's connections can be edited now.
+    #[cfg(networked)]
+    async fn edits_host_network(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &self.networks.host {
+            return host.available().await;
+        }
+        false
+    }
+
+    /// `owner` is whose session it is, `caller` who asks.
+    async fn command(
+        &self,
+        owner: u32,
+        caller: Peer,
+        command: Command,
+    ) -> Result<Reply, ErrorCode> {
         if let Command::Logs { after } = command {
             return Ok(Reply::Logs(logging::read(after)));
         }
@@ -427,6 +722,8 @@ impl Controller {
                     allow_bootstrap_dns,
                     destinations,
                     allow_lan,
+                    other_vpns,
+                    app_rules,
                     domains,
                     dns,
                 } => {
@@ -441,9 +738,12 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
+                    let app_rules = app_rules
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
+                        .transpose()?;
                     log_info!(
                         "request",
-                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} name rules.",
+                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} other VPNs, {} name rules.",
                         destinations
                             .as_ref()
                             .map_or("profile routes".into(), |d| format!(
@@ -451,6 +751,7 @@ impl Controller {
                                 d.len()
                             )),
                         if allow_lan { "direct" } else { "tunneled" },
+                        other_vpns.len(),
                         domains
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
@@ -462,14 +763,19 @@ impl Controller {
                         &local,
                         domains,
                         dns,
+                        other_vpns,
                     )
                     .map_err(|error| {
                         log_warn!("request", "Refused the WireGuard profile: {error}");
                         ErrorCode::InvalidProfile
                     })?;
+                    #[cfg(target_os = "linux")]
+                    let config = config.with_app_rules(app_rules);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = app_rules;
                     let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
+                        .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
                         .map_err(control_error)?
                 }
@@ -481,6 +787,10 @@ impl Controller {
                     let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
+                    if networks.lacks_engine(&mastervpn_core::model::Protocol::OpenVPN) {
+                        log_warn!("request", "Refused OpenVPN: this controller cannot run it.");
+                        return Err(ErrorCode::NetworkingUnavailable);
+                    }
                     self.throttle()?;
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
@@ -489,28 +799,36 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
+                    let app_rules = configuration
+                        .app_rules
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
+                        .transpose()?;
                     log_info!(
                         "request",
-                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} name rules.",
-                        configuration.remote,
+                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
+                        configuration
+                            .remote
+                            .map_or("random".into(), |index| index.to_string()),
                         configuration.destinations.len(),
                         if configuration.allow_lan {
                             "direct"
                         } else {
                             "tunneled"
                         },
+                        configuration.other_vpns.len(),
                         configuration
                             .domains
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
                     );
-                    let config = parse_openvpn(configuration, &local).map_err(|error| {
-                        log_warn!("request", "Refused the OpenVPN profile: {error}");
-                        ErrorCode::InvalidProfile
-                    })?;
+                    let config = parse_openvpn(configuration, &local, caller.account(), app_rules)
+                        .map_err(|error| {
+                            log_warn!("request", "Refused the OpenVPN profile: {error}");
+                            ErrorCode::InvalidProfile
+                        })?;
                     let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
+                        .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
                         .map_err(control_error)?
                 }
@@ -530,15 +848,16 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
-                    let request = remote_access::Request::parse(
-                        configuration,
-                        &local,
-                        mastervpn_core::remote_access::Platform::current(),
-                    )
-                    .map_err(|error| {
-                        log_warn!("request", "Refused the remote-access profile: {error}");
-                        ErrorCode::InvalidProfile
-                    })?;
+                    let app_rules = configuration
+                        .app_rules
+                        .map(|mode| request_app_rules(mode, caller.uid, &local))
+                        .transpose()?;
+                    let request =
+                        parse_remote_access(configuration, &local, caller.account(), app_rules)
+                            .map_err(|error| {
+                                log_warn!("request", "Refused the remote-access profile: {error}");
+                                ErrorCode::InvalidProfile
+                            })?;
                     let protocol = request.protocol().model();
                     if !networks
                         .remote_protocols
@@ -555,7 +874,7 @@ impl Controller {
                     }
                     log_info!(
                         "request",
-                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}.",
+                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, {} other VPNs.",
                         request.protocol().label(),
                         request.routes.destinations().len(),
                         if request.local.is_empty() {
@@ -563,17 +882,18 @@ impl Controller {
                         } else {
                             "direct"
                         },
+                        request.other_vpns.allowed().len(),
                     );
                     let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, request)
+                        .connect(owner, profile, ProtectionMode::WhileActive, request)
                         .await
                         .map_err(control_error)?
                 }
                 Command::Disconnect { session_id } => {
                     log_info!("request", "Disconnect session {session_id}.");
                     networks
-                        .disconnect(peer_uid, session_id)
+                        .disconnect(owner, session_id)
                         .await
                         .map_err(control_error)?
                 }
@@ -582,7 +902,7 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     let offer = handle
-                        .authentication(peer_uid, session_id.clone())
+                        .authentication(owner, session_id.clone())
                         .await
                         .map_err(control_error)?;
                     return Ok(Reply::Authentication(
@@ -610,9 +930,22 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     handle
-                        .answer_authentication(peer_uid, session_id, challenge_id, response)
+                        .answer_authentication(owner, session_id, challenge_id, response)
                         .await
                         .map_err(control_error)?
+                }
+                Command::OpenSignIn {
+                    session_id,
+                    host,
+                    approve,
+                } => {
+                    let page = networks
+                        .open_sign_in(owner, caller.account(), session_id, host, approve)
+                        .await
+                        .map_err(control_error)?;
+                    return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
+                        url: page.url().to_owned().into(),
+                    }));
                 }
                 Command::Logs { after } => return Ok(Reply::Logs(logging::read(after))),
                 Command::SetLockdown { enabled, allow_lan } => {
@@ -623,17 +956,29 @@ impl Controller {
                     pause_lockdown(seconds).await?;
                     networks.current()?
                 }
+                Command::EnsureAppRules {} => {
+                    ensure_app_rules(caller.uid)?;
+                    networks.current()?
+                }
+                Command::HostNetwork { .. } => return Err(ErrorCode::NetworkingUnavailable),
             };
             return Ok(Reply::Status(Box::new(status(
                 snapshot,
                 networks.protocols(),
+                networks
+                    .changes
+                    .as_ref()
+                    .map_or(0, changes::NetworkCounter::value),
+                self.edits_host_network().await,
             ))));
         }
-        let _ = peer_uid;
+        let _ = (owner, caller);
         match command {
             Command::Status {} => Ok(Reply::Status(Box::new(status(
                 ConnectionSnapshot::default(),
                 Availability::default(),
+                0,
+                false,
             )))),
             _ => Err(ErrorCode::NetworkingUnavailable),
         }
@@ -673,9 +1018,12 @@ fn command_name(command: &Command) -> &'static str {
         Command::Disconnect { .. } => "disconnect",
         Command::Authentication { .. } => "authentication",
         Command::AnswerAuthentication { .. } => "answer-authentication",
+        Command::OpenSignIn { .. } => "open-sign-in",
         Command::Logs { .. } => "logs",
         Command::SetLockdown { .. } => "set-lockdown",
         Command::PauseLockdown { .. } => "pause-lockdown",
+        Command::EnsureAppRules {} => "ensure-app-rules",
+        Command::HostNetwork { .. } => "host-network",
     }
 }
 
@@ -703,15 +1051,30 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
 
 #[cfg(windows)]
 async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
-    windows::lockdown::set(enabled, allow_lan).map_err(|error| {
-        log_warn!("lockdown", "The setting could not be changed: {error}");
-        ErrorCode::NetworkingUnavailable
-    })
+    change_lockdown(move || windows::lockdown::set(enabled, allow_lan))
+        .await
+        .map_err(|error| {
+            log_warn!("lockdown", "The setting could not be changed: {error}");
+            ErrorCode::NetworkingUnavailable
+        })
 }
 
 #[cfg(windows)]
 async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
-    windows::lockdown::pause(seconds).map_err(|_| ErrorCode::NetworkingUnavailable)
+    change_lockdown(move || windows::lockdown::pause(seconds))
+        .await
+        .map_err(|_| ErrorCode::NetworkingUnavailable)
+}
+
+/// Off the pipe's thread, which everybody's requests share: a change may wait
+/// for the filtering engine. Once begun it ends, also if the request does not.
+#[cfg(windows)]
+async fn change_lockdown(
+    change: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(change)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 #[cfg(windows)]
@@ -741,32 +1104,109 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
     macos::lockdown::status()
 }
 
+/// What each platform's engine takes for the apps of a connection.
+#[cfg(target_os = "linux")]
+type SessionApps = mastervpn_core::app_rules::AppRules;
+#[cfg(any(windows, target_os = "macos"))]
+enum SessionApps {}
+
+/// The apps `mode` sets apart for `user`, whose slice is looked up here.
+#[cfg(target_os = "linux")]
+fn request_app_rules(
+    mode: mastervpn_ipc::AppMode,
+    user: u32,
+    local: &[ipnet::IpNet],
+) -> Result<SessionApps, ErrorCode> {
+    wireguard::app_rules::request(mode, user, local).map_err(app_rules_error)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_app_rules(user: u32) -> Result<(), ErrorCode> {
+    wireguard::app_rules::ensure(user).map_err(app_rules_error)
+}
+
+#[cfg(target_os = "linux")]
+fn app_rules_error(refused: wireguard::app_rules::Refused) -> ErrorCode {
+    use wireguard::app_rules::Refused;
+    match refused {
+        Refused::Unsupported => ErrorCode::AppRulesUnavailable,
+        Refused::SliceMissing => ErrorCode::AppSliceMissing,
+        Refused::OtherUser => ErrorCode::AppRulesOtherUser,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+    wireguard::app_rules::status()
+}
+
+#[cfg(target_os = "linux")]
+fn sets_apps_apart() -> bool {
+    wireguard::app_rules::supported()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn request_app_rules(
+    _: mastervpn_ipc::AppMode,
+    _: u32,
+    _: &[ipnet::IpNet],
+) -> Result<SessionApps, ErrorCode> {
+    Err(ErrorCode::AppRulesUnavailable)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn ensure_app_rules(_: u32) -> Result<(), ErrorCode> {
+    Err(ErrorCode::AppRulesUnavailable)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn sets_apps_apart() -> bool {
+    false
+}
+
 /// Linux builds every feature; the Windows and macOS controllers report and
-/// enforce the list in `session_config` (one constant for both).
+/// enforce the lists in `session_config`.
 #[cfg(target_os = "linux")]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
     mastervpn_ipc::ControllerFeature::ALL;
 #[cfg(any(windows, target_os = "macos"))]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
 
-fn status(connection: ConnectionSnapshot, protocols: Availability) -> ControllerStatus {
+fn status(
+    connection: ConnectionSnapshot,
+    protocols: Availability,
+    network_changes: u32,
+    edits_host_network: bool,
+) -> ControllerStatus {
     let lockdown = lockdown_status();
     ControllerStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         tunnel_available: !protocols.available.is_empty(),
         supported_protocols: protocols.available,
         unavailable_protocols: protocols.unavailable,
-        // Lockdown only where this controller enforces it (not in labs).
+        // Lockdown only where this controller enforces it (not in labs), edits
+        // only while NetworkManager runs, and app rules only where the kernel
+        // took the program.
         supported_features: SUPPORTED_FEATURES
             .iter()
             .copied()
-            .filter(|feature| {
-                *feature != mastervpn_ipc::ControllerFeature::Lockdown || lockdown.is_some()
+            .filter(|feature| match feature {
+                mastervpn_ipc::ControllerFeature::Lockdown => lockdown.is_some(),
+                mastervpn_ipc::ControllerFeature::HostNetwork => edits_host_network,
+                mastervpn_ipc::ControllerFeature::AppRules => sets_apps_apart(),
+                _ => true,
             })
             .collect(),
         checks: host_checks(),
         connection,
         lockdown,
+        app_rules: app_rules_status(),
+        network_changes,
     }
 }
 
@@ -789,16 +1229,30 @@ fn local_networks() -> Vec<ipnet::IpNet> {
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    caller: Account,
+    app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    Ok(openvpn::Configuration::parse_excluding(input, local)?)
+    let mut config = openvpn::Configuration::parse_excluding(input, local)?;
+    config.app_rules = app_rules;
+    if let Some(sign_in) = config.sign_in() {
+        sign_in.started_by(caller);
+    }
+    Ok(config)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    caller: Account,
+    app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    OpenVpnConfiguration::parse_excluding(input, local)
+    let _ = app_rules;
+    let config = OpenVpnConfiguration::parse_excluding(input, local)?;
+    if let Some(sign_in) = config.sign_in() {
+        sign_in.started_by(caller);
+    }
+    Ok(config)
 }
 
 #[cfg(target_os = "linux")]
@@ -809,6 +1263,7 @@ fn parse_wireguard(
     local: &[ipnet::IpNet],
     domains: Option<mastervpn_ipc::DomainSelection>,
     dns: Option<mastervpn_core::model::DnsChoice>,
+    other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
     wireguard::Configuration::parse_excluding(
         source,
@@ -818,6 +1273,7 @@ fn parse_wireguard(
         domains,
     )
     .and_then(|config| config.with_dns_choice(dns))
+    .and_then(|config| config.with_other_vpns(other_vpns))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -828,6 +1284,7 @@ fn parse_wireguard(
     local: &[ipnet::IpNet],
     domains: Option<mastervpn_ipc::DomainSelection>,
     dns: Option<mastervpn_core::model::DnsChoice>,
+    other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
     WireGuardConfiguration::parse_excluding(
         source,
@@ -837,6 +1294,32 @@ fn parse_wireguard(
         domains,
         dns,
     )
+    .and_then(|config| config.with_other_vpns(other_vpns))
+}
+
+#[cfg(networked)]
+fn parse_remote_access(
+    input: mastervpn_ipc::RemoteAccessInput,
+    local: &[ipnet::IpNet],
+    caller: Account,
+    app_rules: Option<SessionApps>,
+) -> Result<RemoteAccessConfiguration, remote_access::RequestError> {
+    let request = remote_access::Request::parse(
+        input,
+        local,
+        mastervpn_core::remote_access::Platform::current(),
+    )?;
+    if let Some(sign_in) = &request.sign_in {
+        sign_in.started_by(caller);
+    }
+    #[cfg(target_os = "linux")]
+    let request = remote_access::Request {
+        app_rules,
+        ..request
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = app_rules;
+    Ok(request)
 }
 
 #[cfg(networked)]
@@ -854,6 +1337,7 @@ fn control_error(error: executor::Error) -> ErrorCode {
             ControlError::InvalidProfile => ErrorCode::InvalidProfile,
             ControlError::InvalidResponse => ErrorCode::InvalidAuthenticationResponse,
         },
+        executor::Error::SignInNotApproved => ErrorCode::SignInNotApproved,
     }
 }
 
@@ -872,6 +1356,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_log_names_what_decides_on_each_platform() {
+        for (callers, authorized, line) in [
+            (LINUX_CALLERS, true, "polkit authorized connect for UID 7."),
+            (LINUX_CALLERS, false, "polkit refused connect for UID 7."),
+            (
+                WINDOWS_CALLERS,
+                true,
+                "The rule for the console user and LocalSystem authorized connect for RID 7.",
+            ),
+            (
+                MACOS_CALLERS,
+                false,
+                "The rule for the console user and root refused connect for UID 7.",
+            ),
+        ] {
+            assert_eq!(callers.decision(authorized, "connect", 7), line);
+        }
+    }
+
     #[tokio::test]
     async fn the_log_is_read_by_authorized_users_only() {
         let controller = Controller::new(1000).unwrap();
@@ -883,7 +1387,7 @@ mod tests {
         };
         assert!(batch.records.iter().any(|record| record.source == "request"
             && record.level == mastervpn_core::logs::LogLevel::Warn
-            && record.message.contains("UID 1001")));
+            && record.message.contains(&format!("{} 1001", CALLERS.label))));
         let next: u64 = batch.next.parse().unwrap();
         let Ok(Reply::Logs(later)) = controller.handle(1000, logs(Some(next))).await.result else {
             panic!("expected log records");
@@ -900,6 +1404,8 @@ mod tests {
         let allow: Authorize = |_| Box::pin(async { true });
         let peer = Peer {
             uid: 1000,
+            #[cfg(windows)]
+            account: Account::Uid(1000),
             pid: Some(1),
         };
         assert!(matches!(
@@ -960,6 +1466,8 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
                 domains: None,
             },
             Command::Disconnect {

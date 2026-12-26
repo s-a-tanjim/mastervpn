@@ -28,10 +28,15 @@ except OSError:
     INTERNET_PROBE = "192.0.2.1"
 # Only looked up in the routing table, never sent to.
 ROUTE_PROBE = "203.0.113.7"
+# The client addresses in the test peer's profile (crates/service/examples).
+CLIENT_V4, CLIENT_V6 = "198.51.100.2", "2001:db8::2"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 # The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
 FORWARDER = "127.77.77.53"
 PEER_ANSWER = "198.18.77.1"
+# Routed by the test itself, as another program would.
+FOREIGN_HOST = "198.18.77.9"
+STATE = "/Library/Application Support/MasterVPN"
 DNS_LOG = None
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
 report = []
@@ -118,6 +123,91 @@ def anchor_rules(anchor=ANCHOR):
     done = subprocess.run(["sudo", "-n", "pfctl", "-a", anchor, "-sr"],
                           capture_output=True, text=True, timeout=30)
     return done.stdout.strip()
+
+
+def guards_address(rules, tunnel, address):
+    """Packets for the tunnel's address are dropped on every other link, and
+    the tunnel's states are bound to it, so none lets such a packet past."""
+    lines = [" ".join(line.split()) for line in rules.splitlines()]
+    return (any(line.startswith(f"block drop in quick on ! {tunnel} ") and line.endswith(f" to {address}")
+                for line in lines)
+            and any(line.startswith(f"pass out quick on {tunnel} all ") and "if-bound" in line for line in lines))
+
+
+def dropped_for(tunnel, address):
+    """Packets the anchor's rule for the tunnel's address has dropped."""
+    lines = sudo("pfctl", "-a", ANCHOR, "-vsr", check=False).splitlines()
+    for rule, counters in zip(lines, lines[1:]):
+        if f"block drop in quick on ! {tunnel} " in rule and rule.rstrip().endswith(f" to {address}"):
+            words = counters.split()
+            return int(words[words.index("Packets:") + 1])
+    raise RuntimeError(f"No counters for {address}:\n" + "\n".join(lines))
+
+
+def connects(family, address):
+    """Whether a TCP connection to a listener of ours on the address is made."""
+    with socket.socket(family) as listener, socket.socket(family) as probe:
+        listener.bind((address, 0))
+        listener.listen()
+        probe.settimeout(4)
+        try:
+            probe.connect(listener.getsockname()[:2])
+            return True
+        except OSError:
+            return False
+
+
+def datagrams_into(tunnel, family, address, count):
+    """How many packets went into the tunnel while `count` datagrams were sent
+    to the address, and the first error of sending. `count` is to be far above
+    what else this Mac sends meanwhile."""
+    before, error = tunnel_packets_out(tunnel), None
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        for _ in range(count):
+            try:
+                probe.sendto(b"mastervpn-ci", (address, 9))
+            except OSError as refused:
+                error = error or refused
+    deadline = time.time() + 3
+    while (sent := tunnel_packets_out(tunnel) - before) < count and time.time() < deadline:
+        time.sleep(0.2)
+    return sent, error
+
+
+def print_address_facts(cycle, tunnel, flag, address):
+    """What decides why the Mac's own packets to the address went nowhere."""
+    states = [line for line in sudo("pfctl", "-ss", check=False).splitlines() if address in line]
+    for what, text in ((f"route to {address}", sh("route", "-n", "get", flag, address, check=False)),
+                       (f"ifconfig {tunnel}", sh("ifconfig", tunnel, check=False)),
+                       (f"packets of {tunnel}", sh("netstat", "-I", tunnel, "-b", "-n", check=False)),
+                       ("guard counters", sudo("pfctl", "-a", ANCHOR, "-vsr", check=False)),
+                       (f"pf states of {address}", "\n".join(states) or "none")):
+        print(f"--- {cycle}: {what} ---\n{text}", flush=True)
+
+
+def own_address(cycle, tunnel, rules):
+    """The guard keeps other links from the tunnel's addresses and leaves the
+    Mac's own traffic to them alone. XNU hands that traffic to the utun, IPv6
+    too although its route names lo0 (nd6_output_list sends on the address's
+    interface), and only the peer could return it. So it must arrive or go
+    into the tunnel, and the address's rule must not have dropped any."""
+    datagrams = 50
+    for address, family, flag in ((CLIENT_V4, socket.AF_INET, "-inet"), (CLIENT_V6, socket.AF_INET6, "-inet6")):
+        require(guards_address(rules, tunnel, address), f"{cycle}: no rule keeps other links from {address}:\n{rules}")
+        route = sh("route", "-n", "get", flag, address, check=False)
+        via = next((l.split(":")[1].strip() for l in route.splitlines() if l.strip().startswith("interface:")), None)
+        reached = connects(family, address)
+        sent, error = (0, None) if reached else datagrams_into(tunnel, family, address, datagrams)
+        outcome = "reached" if reached else f"NOT reached; {sent} packets went into {tunnel} for {datagrams} datagrams"
+        if error:
+            outcome += f"; sending failed: {error}"
+        dropped = dropped_for(tunnel, address)
+        if dropped or not (reached or sent >= datagrams):
+            print_address_facts(cycle, tunnel, flag, address)
+        require(dropped == 0, f"{cycle}: the guard dropped {dropped} of this Mac's own packets to {address} (route via {via}): {outcome}.")
+        require(reached or sent >= datagrams, f"{cycle}: this Mac's own packets to {address} are lost (route via {via}): {outcome}.")
+        held = next((line.strip() for line in sh("ifconfig", tunnel).splitlines() if address in line.split()), "not listed")
+        note(f"{cycle}: own address", f"{address}, route via {via}: {outcome}; the guard dropped none; ifconfig: {held}")
 
 
 def pf_state():
@@ -314,6 +404,14 @@ def names_cycle(profile_id, profile, local, leak_before):
     direct_cycle(profile_id, profile)
 
 
+def lay_foreign_route():
+    """Another program's route to a host that the controller's record names with
+    another way: the controller must leave it."""
+    sudo("route", "-n", "add", "-host", FOREIGN_HOST, "127.0.0.1")
+    require(host_route(FOREIGN_HOST) == "lo0", f"{FOREIGN_HOST} leaves by {host_route(FOREIGN_HOST)}")
+    sudo("tee", "-a", f"{STATE}/learned-routes", stdin=f"{FOREIGN_HOST} 192.0.2.1 en0\n")
+
+
 def direct_cycle(profile_id, profile):
     """A direct rule over a full tunnel: the answer's address passes outside
     the tunnel by a recorded host route, which outlives a killed controller
@@ -331,14 +429,35 @@ def direct_cycle(profile_id, profile):
     note("direct: rule", f"direct.example -> {PEER_ANSWER}, in mvpn_direct, routed via {via}")
     stop_daemon(daemon_pid, "KILL")
     require(host_route(PEER_ANSWER) == via, "The direct route went with the killed controller.")
-    start_daemon()
-    cli("disconnect", "--session", session)
-    state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+    lay_foreign_route()
+    try:
+        start_daemon()
+        cli("disconnect", "--session", session)
+        state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+        require(host_route(FOREIGN_HOST) == "lo0", "Another program's route went with the recorded ones.")
+    finally:
+        sudo("route", "-n", "delete", "-host", FOREIGN_HOST, check=False)
     require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
     require(host_route(PEER_ANSWER) is None, "The recorded direct route remains after Disconnect.")
     require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The forwarder's lo0 alias remains.")
     require(not anchor_rules(), "The pf anchor still holds rules.")
-    note("direct: sigkill and disconnect", "the recorded route survives the kill and goes with Disconnect")
+    note("direct: sigkill and disconnect",
+         "the recorded route survives the kill and goes with Disconnect; another program's stays")
+
+
+def restore_beside_a_bad_record():
+    """With no daemon, one step that fails does not keep the network blocked."""
+    record = f"{STATE}/remote-access.json"
+    sudo("tee", record, stdin="not a record")
+    try:
+        done = subprocess.run(["sudo", "-n", str(SERVICE), "macos-restore-networking"],
+                              capture_output=True, text=True, timeout=60)
+    finally:
+        sudo("rm", "-f", record)
+    require(done.returncode != 0 and "remote-access.json" in done.stderr, f"Restore beside a bad record: {done}")
+    require(not anchor_rules() and not anchor_rules(LOCKDOWN_ANCHOR), "Restore left rules in pf.")
+    require("No such file" in sudo("ls", f"{STATE}/lockdown.json", check=False), "Restore left the lockdown setting.")
+    note("restore", "network free and lockdown off although a record could not be read, and the command says so")
 
 
 def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
@@ -363,7 +482,12 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
         require("pass out quick all" in anchor_rules(LOCKDOWN_ANCHOR), "A pause did not open the standing anchor.")
         if leak_before:
             require(reachable(INTERNET_PROBE, 80, bind=local), "Traffic did not pass during a pause.")
-        wait_for(lambda: "pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "the pause to end", 20)
+        # Nothing can be written there, as on a full disk: the pause still ends.
+        sudo("chflags", "uchg", STATE)
+        try:
+            wait_for(lambda: "pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "the pause to end", 20)
+        finally:
+            sudo("chflags", "nouchg", STATE)
         if leak_before:
             require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic passed after the pause ended.")
         cli("lockdown", "pause", "400", check=False)
@@ -397,6 +521,13 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
         start_daemon()
         require(cli("status").get("lockdown", {}).get("enforced"), "The restarted daemon does not enforce lockdown.")
         note("lockdown: sigkill", "still blocked while down; enforced again after restart")
+
+        stop_daemon(daemon_pid, "KILL")
+        restore_beside_a_bad_record()
+        start_daemon()
+        require(not anchor_rules(LOCKDOWN_ANCHOR), "Lockdown came back after restore.")
+        cli("lockdown", "on", "--allow-lan")
+        require(anchor_rules(LOCKDOWN_ANCHOR), "Lockdown did not turn on again.")
     finally:
         # Never leave the runner cut off.
         cli("lockdown", "off", check=False)
@@ -405,6 +536,31 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
     if leak_before:
         require(reachable(INTERNET_PROBE, 80, bind=local), "Connectivity did not return after lockdown off.")
     note("lockdown: off", "anchor empty, pf restored")
+
+
+def start_beside_a_bad_record():
+    """With no guard left, one record that cannot be read neither ends the start
+    nor keeps the rest of a dead session on this Mac."""
+    routes = f"{STATE}/endpoint-routes"
+    stale = [f"{STATE}/guard.rules", f"{STATE}/sign-in.rules"]
+    # Not UTF-8.
+    sudo("sh", "-c", 'printf "\\377" > "$1"', "sh", routes)
+    for path in stale:
+        sudo("tee", path, stdin="block drop out quick all\n")
+    sudo("ifconfig", "lo0", "alias", FORWARDER, "255.255.255.255")
+    sudo("scutil", stdin=f"d.init\nd.add ServerAddresses * {FORWARDER}\nset {DNS_KEY}\nquit\n")
+    try:
+        start_daemon()
+        state = snapshot()
+        require(state["phase"] == "disconnected" and state["protection"] == "off", f"Start beside a bad record: {state}")
+        require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The dead session's DNS entry remains.")
+        require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The dead session's lo0 alias remains.")
+        for path in stale:
+            require("No such file" in sudo("ls", path, check=False), f"{path} outlived its anchor.")
+        stop_daemon(daemon_pid, "TERM")
+    finally:
+        sudo("rm", "-f", routes)
+    note("start", "a dead session's DNS entry, lo0 alias and guard records go although its routes cannot be read")
 
 
 def main():
@@ -424,6 +580,9 @@ def main():
     require(peer.stdout.readline().strip() == "ready", "The test peer did not start.")
     note("peer", "WireGuard peer listening on 127.0.0.1:51820")
 
+    # The controller tells an anchor that does not exist from a failed listing.
+    missing = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-sr"], capture_output=True, text=True, timeout=30)
+    note("missing anchor", f"pfctl exits with {missing.returncode}: {' '.join(missing.stderr.split())}")
     pid = start_daemon()
     state = snapshot()
     require(state["phase"] == "disconnected" and state["protection"] == "off", f"Initial state: {state}")
@@ -458,6 +617,7 @@ def main():
         require("block drop out quick all" in rules and f"on {tunnel}" in rules, f"Guard rules:\n{rules}")
         note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules; {pf_status()}")
         print(f"--- {cycle}: guard rules ---\n{rules}", flush=True)
+        own_address(cycle, tunnel, rules)
         # With no local networks passed, pfctl's optimizer drops the off-tunnel
         # DNS block as a subset of the final block; the leak check covers it.
         require(session_active() == 1, "The installer check does not see the connected session.")
@@ -494,7 +654,16 @@ def main():
                 require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic leaked after the daemon was killed.")
             require(session_active() == 1, "The installer check does not see the retained guard.")
             note("sigkill", "the guard survives and still blocks")
+            # Rules that pf only lists block nothing. Not where another program
+            # had pf on: this also ends its reference.
+            if baseline_state == "Disabled":
+                sudo("pfctl", "-d", check=False)
+                require(pf_state() == "Disabled", f"pf did not turn off: {pf_status()}")
             pid = start_daemon()
+            require(pf_state() == "Enabled", f"The restarted daemon left pf as it was: {pf_status()}")
+            require("block drop out quick all" in anchor_rules(), "The restarted daemon lost the guard.")
+            if leak_before:
+                require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic leaked after the restart.")
             state = snapshot()
             require(state["cleanupRequired"] and state["phase"] == "failed" and state["protection"] == "degraded"
                     and state.get("failure") == "cleanupIncomplete", f"After restart: {state}")
@@ -522,6 +691,7 @@ def main():
     stop_daemon(daemon_pid, "TERM")
     require(not SOCKET.exists(), "The socket was left behind.")
     note("shutdown", "SIGTERM removes the socket")
+    start_beside_a_bad_record()
 
 
 try:

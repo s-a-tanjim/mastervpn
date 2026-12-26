@@ -1,13 +1,24 @@
 //! Helper processes, the session directory and the hook's reports.
-use super::{Configuration, Engine, EngineError, FailureCode, Session, ppp, strongswan};
-use crate::wireguard::journal::ChildRecord;
-use mastervpn_core::remote_access::RemoteProtocol;
+use super::{
+    Configuration, Engine, EngineError, FailureCode, Session, openconnect, ppp, sstp, strongswan,
+};
+use crate::wireguard::{
+    journal::ChildRecord,
+    process::{self, Role},
+};
+use mastervpn_core::{
+    openvpn::web_sign_in::{PageRefusal, SignInPage},
+    remote_access::RemoteProtocol,
+};
 use std::{
     ffi::OsStr,
     fs,
     io::Read,
     net::IpAddr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -31,6 +42,10 @@ pub(in crate::wireguard) struct Report {
     pub link: Option<String>,
     pub addresses: Vec<IpAddr>,
     pub dns: Vec<IpAddr>,
+    /// The largest packet the link takes, when the engine agreed on it.
+    pub mtu: Option<u16>,
+    /// Domains the server names as its own, unchecked.
+    pub domains: Vec<String>,
 }
 
 impl Report {
@@ -184,59 +199,135 @@ pub(super) struct Helper {
     status: Option<ExitStatus>,
 }
 
-/// Starts `program` with a clean environment. `unconfined` asks AppArmor to
-/// run it without the package's profile, whose paths exclude the session
-/// directory; a system without AppArmor ignores the request.
+/// How a helper differs from an ordinary one, which has nothing on its
+/// standard descriptors.
+pub(super) struct Launch {
+    /// What it may do. One that runs as another user dies with this service.
+    pub role: Role,
+    /// Asks AppArmor to run it without the package's profile, whose paths
+    /// exclude the session directory; a system without AppArmor ignores the
+    /// request.
+    pub unconfined: bool,
+    pub stdin: Option<OwnedFd>,
+    pub stdout: Option<OwnedFd>,
+    pub stderr: Option<OwnedFd>,
+    /// Further descriptors it keeps, under the numbers they have here.
+    pub inherited: Vec<OwnedFd>,
+}
+
+impl Launch {
+    pub fn new(role: Role) -> Self {
+        Self {
+            role,
+            unconfined: false,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            inherited: Vec::new(),
+        }
+    }
+}
+
+fn stdio(fd: Option<OwnedFd>) -> Stdio {
+    fd.map_or_else(Stdio::null, Stdio::from)
+}
+
+/// `process::command` with what `launch` names. The death signal is armed after
+/// the change of user, which clears it.
+pub(super) fn command(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    launch: Launch,
+) -> Command {
+    let mut command = process::command(program, launch.role);
+    command
+        .args(args)
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .stdin(stdio(launch.stdin))
+        .stdout(stdio(launch.stdout))
+        .stderr(stdio(launch.stderr));
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let (unconfined, inherited) = (launch.unconfined, launch.inherited);
+    let drops = matches!(launch.role, Role::User(..));
+    // SAFETY: getpid has no arguments.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure makes only syscalls, on constant buffers and
+    // descriptors opened before the fork, without allocation or locks.
+    unsafe {
+        command.pre_exec(move || {
+            if unconfined {
+                leave_confinement();
+            }
+            for fd in &inherited {
+                if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if drops {
+                let kill = libc::SIGKILL as libc::c_ulong;
+                if libc::prctl(libc::PR_SET_PDEATHSIG, kill) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+/// Asks AppArmor to run the next program without a profile. For use between
+/// fork and exec.
+fn leave_confinement() {
+    for path in [
+        c"/proc/thread-self/attr/apparmor/exec",
+        c"/proc/thread-self/attr/exec",
+    ] {
+        // SAFETY: constant, terminated path.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        let request = b"exec unconfined";
+        // SAFETY: a constant buffer, and the descriptor just opened.
+        let written = unsafe {
+            let written = libc::write(fd, request.as_ptr().cast(), request.len());
+            libc::close(fd);
+            written
+        };
+        if written == request.len() as isize {
+            break;
+        }
+    }
+}
+
+/// Starts `program` as a helper.
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
     env: &[(&str, &OsStr)],
-    unconfined: bool,
+    launch: Launch,
 ) -> Result<Helper, EngineError> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    if unconfined {
-        // SAFETY: the closure makes only open/write/close syscalls on
-        // constant buffers after fork, without allocation or locks.
-        unsafe {
-            command.pre_exec(|| {
-                for path in [
-                    c"/proc/thread-self/attr/apparmor/exec",
-                    c"/proc/thread-self/attr/exec",
-                ] {
-                    let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    if fd < 0 {
-                        continue;
-                    }
-                    let request = b"exec unconfined";
-                    let written = libc::write(fd, request.as_ptr().cast(), request.len());
-                    libc::close(fd);
-                    if written == request.len() as isize {
-                        break;
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
+    let mut command = command(program, args, env, launch);
+    command.kill_on_drop(true);
     let child = command
         .spawn()
         .map_err(|_| EngineError::HelperUnavailable)?;
     let pid = child.id().ok_or(EngineError::NotRunning)?;
+    // One that has already ended has no program to look at.
+    let file = running_program(pid)
+        .or_else(|_| fs::metadata(program))
+        .map_err(|_| EngineError::NotRunning)?;
     let record = ChildRecord {
         pid,
         start_time: start_time(pid).ok_or(EngineError::NotRunning)?,
+        program_device: file.dev(),
+        program_inode: file.ino(),
     };
     Ok(Helper {
         child,
@@ -274,27 +365,50 @@ impl Helper {
     }
 }
 
+/// The file a process runs. Another user's needs CAP_SYS_PTRACE.
+fn running_program(pid: u32) -> std::io::Result<fs::Metadata> {
+    fs::metadata(format!("/proc/{pid}/exe"))
+}
+
+/// Whether the recorded helper still runs. A process that cannot be told
+/// apart from it is an error, not a helper that is gone.
+fn runs(record: &ChildRecord) -> Result<bool, EngineError> {
+    if start_time(record.pid) != Some(record.start_time) {
+        return Ok(false);
+    }
+    match running_program(record.pid) {
+        Ok(file) => Ok((file.dev(), file.ino()) == (record.program_device, record.program_inode)),
+        // It ended: a process that nobody has reaped yet runs no program.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(EngineError::CleanupIncomplete),
+    }
+}
+
 /// Ends a recorded helper of an earlier service run, if it still runs with
-/// the recorded start time; a reused PID is left alone.
+/// the recorded start time and program; a reused PID is left alone.
 pub(super) async fn terminate(record: ChildRecord) -> Result<(), EngineError> {
     let Ok(pid) = i32::try_from(record.pid) else {
         return Err(EngineError::JournalInvalid);
     };
-    let alive = || start_time(record.pid) == Some(record.start_time);
     for (signal, wait) in [(libc::SIGTERM, 50), (libc::SIGKILL, 20)] {
-        if !alive() {
+        if !runs(&record)? {
             return Ok(());
         }
-        // SAFETY: kill has no pointer arguments; the start time was checked.
+        // SAFETY: kill has no pointer arguments; identity was checked above.
         unsafe { libc::kill(pid, signal) };
         for _ in 0..wait {
-            if !alive() {
+            if !runs(&record)? {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    if alive() {
+    if runs(&record)? {
         Err(EngineError::CleanupIncomplete)
     } else {
         Ok(())
@@ -306,6 +420,8 @@ pub(in crate::wireguard) enum Any {
     Ikev2(Box<strongswan::Ikev2>),
     L2tp(Box<ppp::L2tp>),
     Pptp(Box<ppp::Pptp>),
+    Sstp(Box<sstp::Sstp>),
+    OpenConnect(Box<openconnect::OpenConnect>),
 }
 
 impl Any {
@@ -314,6 +430,12 @@ impl Any {
             RemoteProtocol::Ikev2 => Self::Ikev2(Box::new(strongswan::Ikev2::new(config)?)),
             RemoteProtocol::L2tp => Self::L2tp(Box::new(ppp::L2tp::new(config)?)),
             RemoteProtocol::Pptp => Self::Pptp(Box::new(ppp::Pptp::new(config)?)),
+            RemoteProtocol::Sstp => Self::Sstp(Box::new(sstp::Sstp::new(config)?)),
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => {
+                Self::OpenConnect(Box::new(openconnect::OpenConnect::new(config)?))
+            }
         })
     }
 }
@@ -324,6 +446,8 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.start(session).await,
             Self::L2tp(engine) => engine.start(session).await,
             Self::Pptp(engine) => engine.start(session).await,
+            Self::Sstp(engine) => engine.start(session).await,
+            Self::OpenConnect(engine) => engine.start(session).await,
         }
     }
     async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
@@ -331,6 +455,8 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.poll().await,
             Self::L2tp(engine) => engine.poll().await,
             Self::Pptp(engine) => engine.poll().await,
+            Self::Sstp(engine) => engine.poll().await,
+            Self::OpenConnect(engine) => engine.poll().await,
         }
     }
     async fn stop(&mut self) {
@@ -338,6 +464,26 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.stop().await,
             Self::L2tp(engine) => engine.stop().await,
             Self::Pptp(engine) => engine.stop().await,
+            Self::Sstp(engine) => engine.stop().await,
+            Self::OpenConnect(engine) => engine.stop().await,
+        }
+    }
+    fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {
+        match self {
+            Self::OpenConnect(engine) => engine.page(),
+            _ => None,
+        }
+    }
+    fn too_late(&self) -> FailureCode {
+        match self {
+            Self::OpenConnect(engine) => engine.too_late(),
+            _ => FailureCode::PeerUnreachable,
+        }
+    }
+    fn reconnecting(&self) -> bool {
+        match self {
+            Self::OpenConnect(engine) => engine.reconnecting(),
+            _ => false,
         }
     }
 }

@@ -25,7 +25,7 @@ import {
   FormWarning,
 } from "@/components/app/form-field";
 import { Detail } from "./views/ProfileDetails";
-import { Endpoints } from "@/components/app/endpoints";
+import { Endpoint, Endpoints } from "@/components/app/endpoints";
 import { cn } from "@/lib/utils";
 import {
   nameFromFile,
@@ -46,6 +46,7 @@ export function ImportDialog({
   onSave,
   openVpnAvailable = false,
   unavailable,
+  dtls,
 }: {
   onClose: () => void;
   onSave: (profile: ProfileRecord) => void;
@@ -53,6 +54,8 @@ export function ImportDialog({
   openVpnAvailable?: boolean;
   /** Protocols the connected controller cannot run, and why. */
   unavailable?: UnavailableProtocol[];
+  /** Whether this system can use DTLS. */
+  dtls: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
@@ -72,7 +75,7 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
-  // Typing an IKEv2, L2TP or PPTP server instead of choosing a file.
+  // Typing a server instead of choosing a file.
   const [manual, setManual] = useState(false);
 
   useEffect(() => {
@@ -252,6 +255,7 @@ export function ImportDialog({
       }
       onClose={onClose}
       busy={busy}
+      className={preview ? "max-w-xl" : undefined}
     >
       {legacy ? (
         <form
@@ -310,7 +314,7 @@ export function ImportDialog({
         />
       ) : preview ? (
         <form
-          className="grid gap-4"
+          className="flex flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
             void save();
@@ -352,10 +356,23 @@ export function ImportDialog({
               />
             )}
           </FormField>
-          <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2">
-            <Detail label="Endpoint">
+          <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-[5fr_6fr]">
+            <Detail
+              label="Endpoint"
+              className={preview.summary.proxy ? "sm:col-span-2" : undefined}
+            >
               <Endpoints values={preview.summary.endpoints} />
             </Detail>
+            {preview.summary.proxy && (
+              <Detail label="Proxy" className="sm:col-span-2">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Endpoint value={preview.summary.proxy.endpoint} />
+                  {preview.proxySignIn === "digest" && (
+                    <Badge variant="outline">Digest sign-in</Badge>
+                  )}
+                </span>
+              </Detail>
+            )}
             <Detail label="Traffic routing">
               {routingLabel[preview.summary.routing]}
             </Detail>
@@ -371,16 +388,31 @@ export function ImportDialog({
                   ? "Proposed by the server"
                   : "Not specified")}
             </Detail>
-            {(preview.serverChecks ?? []).length > 0 && (
+            {preview.serverChecks.length > 0 && (
               <Detail label="Server check">
                 <ul className="grid gap-1">
                   {preview.serverChecks.map((check) => (
-                    <li
-                      key={check.option}
-                      className="flex flex-wrap items-center gap-2"
-                    >
+                    <li key={check.option} className="flex items-center gap-2">
                       <span className="network-value">{check.option}</span>
                       {check.added && <Badge variant="secondary">Added</Badge>}
+                    </li>
+                  ))}
+                </ul>
+              </Detail>
+            )}
+            {preview.ignored.length > 0 && (
+              <Detail label="Ignored options" className="sm:col-span-2">
+                <ul className="flex flex-wrap gap-1.5">
+                  {preview.ignored.map(({ option, reason }) => (
+                    <li key={option} className="flex">
+                      <Badge
+                        variant="secondary"
+                        className="font-mono text-[11px] font-normal"
+                        title={reason}
+                      >
+                        {option}
+                        <span className="sr-only">: {reason}</span>
+                      </Badge>
                     </li>
                   ))}
                 </ul>
@@ -422,6 +454,7 @@ export function ImportDialog({
         <RemoteAccessForm
           busy={busy}
           unavailable={unavailable}
+          dtls={dtls}
           error={error}
           onBack={() => {
             setManual(false);
@@ -493,7 +526,7 @@ export function ImportDialog({
                 }}
                 disabled={busy || !isDesktop()}
               >
-                Add IKEv2, L2TP or PPTP
+                Add server
               </Button>
             </div>
           </div>

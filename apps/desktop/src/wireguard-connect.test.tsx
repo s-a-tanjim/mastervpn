@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WireGuardConnect } from "./WireGuardConnect";
@@ -30,7 +31,8 @@ describe("WireGuard bootstrap DNS review", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={{ ...options, requiresBootstrapDns: false }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -57,7 +59,8 @@ describe("WireGuard bootstrap DNS review", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -76,7 +79,8 @@ describe("WireGuard bootstrap DNS review", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}

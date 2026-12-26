@@ -1,0 +1,1 @@
+[true,["2001:db8:1::20/64"],{"values":{"routes":[],"neverDefault":false,"metric":null,"dnsServers":[],"ignoreAutoDns":false,"searchDomains":[]},"fixedRoutes":[],"fixedGateway":false},{"routes":[],"neverDefault":false,"metric":null,"dnsServers":["::ffff:192.0.2.53"],"ignoreAutoDns":false,"searchDomains":[]}]

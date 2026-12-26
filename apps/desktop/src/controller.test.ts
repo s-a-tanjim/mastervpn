@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import type { ConnectionSnapshot, RuntimeStatus } from "./bindings/models";
 import {
   ACTIVE_POLL_MILLIS,
@@ -17,6 +18,7 @@ function runtime(
     supportedProtocols: ["WireGuard"],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     controllerReachable: true,
     checks: [],
     lockdown: null,
@@ -93,9 +95,16 @@ describe("controller snapshot ownership", () => {
       expectedRevision: 3,
       allowBootstrapDns: true,
       allowLan: false,
+      otherVpns: [],
+      appRules: null,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
-      dns: { split: true, blockAppDns: true, servers: [] as string[] },
+      dns: {
+        split: true,
+        blockAppDns: true,
+        servers: [] as string[],
+        ...NO_DNS_ROUTES,
+      },
     };
     const command = controller.connect("profile", input);
     input.allowBootstrapDns = false;
@@ -108,9 +117,11 @@ describe("controller snapshot ownership", () => {
       expectedRevision: 3,
       allowBootstrapDns: true,
       allowLan: false,
+      otherVpns: [],
+      appRules: null,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
-      dns: { split: true, blockAppDns: true, servers: [] },
+      dns: { split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES },
     });
     reply.reject(new Error("Lost acknowledgement"));
     await command;
@@ -153,9 +164,16 @@ describe("controller snapshot ownership", () => {
       remote: 0,
       allowBootstrapDns: true,
       allowLan: false,
+      otherVpns: [],
+      appRules: null,
       destinations: ["0.0.0.0/0", "::/0"],
       domains: null,
-      dns: { split: true, blockAppDns: false, servers: ["10.8.0.1"] },
+      dns: {
+        split: true,
+        blockAppDns: false,
+        servers: ["10.8.0.1"],
+        ...NO_DNS_ROUTES,
+      },
       username: "synthetic-user",
       password: "synthetic-password",
       response: "synthetic-code",
@@ -181,6 +199,7 @@ describe("controller snapshot ownership", () => {
       split: true,
       blockAppDns: false,
       servers: ["10.8.0.1"],
+      ...NO_DNS_ROUTES,
     });
     expect(sent && "remote" in sent ? sent.response : undefined).toBe("");
     expect(
@@ -361,6 +380,33 @@ describe("controller snapshot ownership", () => {
     await controller.refresh();
     expect(controller.getSnapshot().status).toBeNull();
     expect(controller.getSnapshot().loading).toBe(false);
+  });
+
+  it("keeps the session's ID while the status is unreadable, until a report says otherwise", async () => {
+    const unreachable: RuntimeStatus = {
+      ...runtime("disconnected"),
+      controllerReachable: false,
+      connection: null,
+    };
+    const transport = transportFor(() => runtime("connected"));
+    const controller = new ControllerState(transport);
+    const session = () => controller.getSnapshot().session?.id;
+    transport.status.mockResolvedValue(unreachable);
+    await controller.refresh();
+    expect(session()).toBeUndefined();
+    await controller.connect("profile");
+    expect(controller.getSnapshot().status?.connection).toBeNull();
+    expect(session()).toBe("session");
+    transport.status.mockRejectedValue(new Error("Timed out"));
+    transport.disconnect.mockRejectedValueOnce(new Error("Timed out"));
+    await controller.disconnect(session()!);
+    expect(controller.getSnapshot().error).toBe("Timed out");
+    expect(session()).toBe("session");
+    transport.disconnect.mockResolvedValueOnce(runtime("disconnected"));
+    await controller.disconnect(session()!);
+    expect(transport.disconnect).toHaveBeenLastCalledWith("session");
+    expect(controller.getSnapshot().status).toBeNull();
+    expect(session()).toBeUndefined();
   });
 
   it("can refresh again when the desktop bridge throws before returning a promise", async () => {

@@ -1,0 +1,4 @@
+default            198.51.100.1       UGScg                 ppp0
+198.51.100.1       198.51.100.7       UH                    ppp0
+203.0.113          ppp1               USc                   ppp1
+10.64/10           ipsec0             USc                   ipsec0

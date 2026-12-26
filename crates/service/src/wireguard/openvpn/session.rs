@@ -2,17 +2,25 @@
 //! The native factory stays on the owning thread; it must return fresh, unstarted
 //! handles, and must reject credentials that cannot safely be used for a retry.
 use super::*;
-use crate::executor::{Depth, Executor, HEARTBEAT, Platform};
+use crate::{
+    executor::{Depth, Executor, HEARTBEAT, Platform},
+    openvpn_server::attempt_limit,
+    sign_in::SignIn,
+};
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
 };
 use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
-use std::{error::Error, time::Duration};
-use tokio::signal::unix::{SignalKind, signal};
+use std::{error::Error, sync::Arc, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 mod authentication;
+mod web_sign_in;
 use authentication::Pending;
 
 enum Progress {
@@ -27,6 +35,9 @@ pub(super) struct Session<S: ObservedEngine, B: TunBackend, F> {
     profile: Option<ProfileRef>,
     pending: Option<Pending<S>>,
     authentication_seen: bool,
+    sign_in: Option<Arc<SignIn>>,
+    /// When the server first held this attempt for a web sign-in.
+    signing_in: Option<Instant>,
 }
 
 impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, EngineError>>
@@ -40,6 +51,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             profile: None,
             pending: None,
             authentication_seen: false,
+            sign_in: None,
+            signing_in: None,
         }
     }
 
@@ -102,6 +115,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     }
 
     async fn progress_inner(&mut self) -> Result<EngineObservation, EngineError> {
+        self.in_time()?;
         let raw = self
             .host
             .engine
@@ -117,7 +131,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         let auth = self.auth_status()?;
         match auth.state() {
             AuthState::Dynamic => return Err(EngineError::OpenVpnAuthenticationPending),
-            AuthState::Static | AuthState::Waiting => {
+            AuthState::Waiting => return self.await_sign_in().await,
+            AuthState::Static => {
                 return Err(EngineError::OpenVpnFailure(
                     FailureCode::UnsupportedConfiguration,
                 ));
@@ -129,8 +144,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             }
             _ => {}
         }
+        self.close_sign_in().await?;
         match raw.event {
-            2 => {
+            // The latest event can still be the request the user has met.
+            2 if self.signing_in.is_none() => {
                 return Err(EngineError::OpenVpnFailure(
                     FailureCode::UnsupportedConfiguration,
                 ));
@@ -174,14 +191,13 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(crate::wireguard::domains::DomainState::session_routing(
-            &config.routes,
-            config.domains.as_deref(),
-            &config.dns_servers,
-        ))
+        Some(config.session_routing())
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
+    }
+    fn sign_in(config: &Configuration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
     }
 
     async fn execute(
@@ -197,6 +213,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
                     config.profile().validate_at(std::time::SystemTime::now())
                         .map_err(|_| FailureCode::CertificateRejected)?;
+                    self.host.backend.set_other_vpns(config.other_vpns.clone());
+                    self.host.backend.set_app_rules(config.app_rules.clone());
+                    self.host.backend.pin_other_vpns().await.map_err(failure)?;
                     let target = config.prepare_target(
                         self.host.journal.record().is_none() && !self.host.guard_armed
                             && !self.host.retry_ready && self.host.engine.is_none() && self.host.tunnel.is_none(),
@@ -211,7 +230,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         self.host.dns_servers = config.dns_servers.clone();
                         self.host.policy = config.guard_policy(&target).map_err(failure)?;
                         self.host.backend.set_domains(config.domains.clone());
-                        self.host.id = Uuid::new_v4();
+                        self.host.id = routing::session_id();
                         if self.host.engine.is_none() {
                             self.host.engine = Some((self.create)(config).map_err(failure)?);
                         }
@@ -221,6 +240,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     if self.host.engine.is_none() {
                         self.host.engine = Some((self.create)(config).map_err(failure)?);
                     }
+                    self.sign_in = config.sign_in().cloned();
                     self.profile = Some(profile.clone());
                     Ok(Event::Prepared)
                 }
@@ -233,7 +253,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     Ok(Event::TunnelStarted)
                 }
                 Action::VerifyPolicy => {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
+                    let limit = attempt_limit(config.profile());
+                    let mut deadline = Instant::now() + limit;
                     // The engine is polled every 20 ms; the host check need not be.
                     self.host.freshness.max_age = Duration::from_secs(1);
                     loop {
@@ -244,6 +266,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         if observation.connected() {
                             // Report Connected only after a fresh host check.
                             self.host.verify().await.map_err(failure)?;
+                            self.host.backend.dns_settled();
                             let mut statistics = observation.statistics();
                             if let Some(sample) = &mut statistics {
                                 sample.direct = self.host.backend.direct_counters(self.host.id).await;
@@ -253,9 +276,14 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                                 dns_verified: true, ipv6_verified: true,
                                 protection: ProtectionState::Enforcing,
                                 statistics,
+                                interface_luid: None,
                             }));
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        if self.sign_in.as_ref().is_some_and(|sign_in| sign_in.waiting()) {
+                            // It has its own limit; what follows starts anew.
+                            deadline = Instant::now() + limit;
+                        }
+                        if Instant::now() >= deadline {
                             return Err(FailureCode::PeerUnreachable);
                         }
                         tokio::select! {
@@ -267,7 +295,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 Action::CancelAndReconcile { release_protection } => {
                     self.pending = None;
                     self.host.reconcile(*release_protection).await
-                        .map_err(|_| FailureCode::CleanupIncomplete)?;
+                        .map_err(super::super::session::cleanup_failure)?;
                     Ok(Event::Reconciled {
                         resources_removed: true,
                         protection: if self.host.retry_ready { ProtectionState::Blocking } else { ProtectionState::Off },
@@ -276,6 +304,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 Action::WaitRetry { .. } | Action::WaitAuthentication { .. } | Action::AnswerAuthentication { .. } => unreachable!("the executor owns timers and response dispatch"),
             }
         }.await;
+        let result = if matches!(effect.action, Action::VerifyPolicy) {
+            self.end_sign_in(result).await
+        } else {
+            result
+        };
         // Authentication is discovered only while verifying or observing.
         result.unwrap_or_else(|code| {
             if matches!(effect.action, Action::VerifyPolicy) {
@@ -388,7 +421,7 @@ pub async fn run_session_lab<
         engine: Some(create(&config)?),
         backend,
         journal,
-        id: Uuid::new_v4(),
+        id: routing::session_id(),
         target,
         routes: config.routes.clone(),
         dns_servers: config.dns_servers.clone(),

@@ -13,18 +13,23 @@
 //! nothing else. Only the strongest variant is negotiated: MS-CHAPv2 with the
 //! server's proof checked, and stateless 128-bit MPPE; a server that offers
 //! less is refused.
+//!
+//! [`link::Ppp`] is PPP without PPTP's transport; `mastervpn-sstp` runs it over
+//! TLS.
 pub mod control;
 mod fsm;
 pub mod gre;
+pub mod link;
 pub mod mppe;
 pub mod mschapv2;
 mod options;
 pub mod ppp;
 mod session;
 
+pub use link::Link;
 #[cfg(any(test, feature = "test-peer"))]
-pub use session::ServerConfig;
-pub use session::{Config, Link, Output, Session};
+pub use link::ServerConfig;
+pub use session::{Config, Output, Session};
 
 /// Why the session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

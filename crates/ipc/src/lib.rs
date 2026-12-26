@@ -1,15 +1,22 @@
 pub mod client;
+pub mod crash;
 pub mod frame;
+#[cfg(windows)]
+pub mod network_devices;
+#[cfg(windows)]
+pub mod ras_connections;
 
+pub use mastervpn_core::app_rules::{AppMode, AppRulesStatus};
 use mastervpn_core::connection::model::ConnectionSnapshot;
+use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 pub use mastervpn_core::model::ControllerFeature;
 pub use mastervpn_core::model::DnsChoice;
 pub use mastervpn_core::model::LockdownStatus;
-use mastervpn_core::model::ReadinessCheck;
+use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 37;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -61,6 +68,13 @@ pub enum Command {
         /// Leave the networks this computer is attached to off the tunnel.
         #[serde(default)]
         allow_lan: bool,
+        /// Interfaces of other VPN software to keep reachable.
+        #[serde(default)]
+        other_vpns: Vec<String>,
+        /// Set the caller's apps apart (`mastervpn_core::app_rules`). Whose
+        /// apps, and where they run, is the controller's to find out.
+        #[serde(default)]
+        app_rules: Option<AppMode>,
         /// Hostname rules, bound to this request's profile revision.
         #[serde(default)]
         domains: Option<DomainSelection>,
@@ -72,7 +86,7 @@ pub enum Command {
         profile_revision: u32,
         configuration: OpenVpnInput,
     },
-    /// IKEv2, L2TP or PPTP; the protocol is the profile's.
+    /// Every protocol but WireGuard and OpenVPN; the profile names it.
     ConnectRemoteAccess {
         profile_id: String,
         profile_revision: u32,
@@ -89,6 +103,19 @@ pub enum Command {
         challenge_id: String,
         response: Zeroizing<String>,
     },
+    /// The user asks to open the web sign-in page the server waits for, on the
+    /// host Status names. Its sites become reachable outside the tunnel until
+    /// the sign-in ends.
+    OpenSignIn {
+        session_id: String,
+        host: String,
+        /// The user approved this host, which the profile's sites do not cover.
+        approve: bool,
+    },
+    /// Finds the caller's slice of apps again if it was made anew. The
+    /// desktop asks before it starts an app there; the reply is a status
+    /// whose app rules are attached, or an error.
+    EnsureAppRules {},
     /// The controller's log records after the cursor `after`, or from the
     /// oldest one kept. Authorized like a networking command: records may
     /// name servers and destinations.
@@ -109,6 +136,46 @@ pub enum Command {
     PauseLockdown {
         seconds: u32,
     },
+    /// Edit this computer's own connections. Authorized apart from every
+    /// other command: an administrator unlocks editing for one process.
+    HostNetwork {
+        request: HostNetworkRequest,
+    },
+}
+
+/// Everything but `Unlock` and `Lock` needs the calling process to have
+/// unlocked editing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum HostNetworkRequest {
+    State {},
+    /// The desktop asked for an administrator before; the controller never
+    /// prompts.
+    Unlock {},
+    Lock {},
+    /// What these settings would change. Its reply carries the review that
+    /// `Apply` needs.
+    Preview {
+        connections: Vec<HostConnectionChange>,
+    },
+    /// Applies a reviewed change, which reverts by itself unless kept.
+    Apply {
+        review: String,
+    },
+    /// Keeps the applied change with this ID.
+    Keep {
+        change: String,
+    },
+    Revert {
+        change: String,
+    },
+    /// Puts back the settings from before the first edit, as a change to keep.
+    RestoreOriginal {},
 }
 
 /// Domain rules for one connection. The controller validates them again
@@ -138,15 +205,28 @@ impl DomainSelection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenVpnInput {
     pub source: Zeroizing<String>,
-    pub remote: u32,
+    /// Index of the server; `None` where the profile asks for a random one.
+    pub remote: Option<u32>,
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
     /// The user's stored per-profile consent to AES-CBC/SHA1 data channels.
     #[serde(default)]
     pub allow_legacy_crypto: bool,
+    /// The user's stored per-profile consent to Basic sign-in at its proxy.
+    #[serde(default)]
+    pub allow_proxy_basic: bool,
+    /// The user's stored per-profile consent to sign in at a web page.
+    #[serde(default)]
+    pub web_sign_in: Option<OpenVpnWebSignIn>,
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
+    /// Set the caller's apps apart, as in `Connect`.
+    #[serde(default)]
+    pub app_rules: Option<AppMode>,
     pub destinations: Vec<String>,
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]
@@ -159,6 +239,11 @@ pub struct OpenVpnInput {
     pub password: Zeroizing<String>,
     #[serde(default)]
     pub response: Zeroizing<String>,
+    /// For the profile's HTTP proxy only.
+    #[serde(default)]
+    pub proxy_username: Zeroizing<String>,
+    #[serde(default)]
+    pub proxy_password: Zeroizing<String>,
 }
 
 /// Secret input only; never derive Debug or echo this in a response or log.
@@ -175,6 +260,12 @@ pub struct RemoteAccessInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
+    /// Set the caller's apps apart, as in `Connect`.
+    #[serde(default)]
+    pub app_rules: Option<AppMode>,
     pub destinations: Vec<String>,
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]
@@ -185,6 +276,9 @@ pub struct RemoteAccessInput {
     pub username: Zeroizing<String>,
     #[serde(default)]
     pub password: Zeroizing<String>,
+    /// The one-time code; sent to the server at most once.
+    #[serde(default)]
+    pub code: Zeroizing<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,14 +300,28 @@ pub struct Response {
 pub enum Reply {
     Status(Box<ControllerStatus>),
     Authentication(mastervpn_core::model::AuthenticationPrompt),
+    /// The web sign-in page, which can carry a one-time code.
+    SignIn(SignInUrl),
     Logs(mastervpn_core::logs::LogBatch),
+    HostNetwork(Box<HostEditState>),
+    HostPreview(Box<HostEditPreview>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInUrl {
+    pub url: Zeroizing<String>,
 }
 
 impl Reply {
     pub fn into_status(self) -> Option<ControllerStatus> {
         match self {
             Self::Status(status) => Some(*status),
-            Self::Authentication(_) | Self::Logs(_) => None,
+            Self::Authentication(_)
+            | Self::SignIn(_)
+            | Self::Logs(_)
+            | Self::HostNetwork(_)
+            | Self::HostPreview(_) => None,
         }
     }
 }
@@ -234,15 +342,36 @@ pub struct ControllerStatus {
     /// Present when `supported_features` lists lockdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<LockdownStatus>,
+    /// Present while a session has app rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_rules: Option<AppRulesStatus>,
+    /// Link, address and route changes seen since the controller started,
+    /// a session's own included. Only a change of the number means anything:
+    /// the desktop then reads again which network this computer is on.
+    pub network_changes: u32,
 }
 
 /// The features a connect request needs: name rules only when it lists names,
-/// and each DNS option only when it is turned on.
+/// each DNS option only when it is turned on, other VPNs only when it keeps
+/// any reachable, web sign-in only when the profile allows it, and app rules
+/// only when it sets apps apart.
 pub fn required_features(
     domains: Option<&DomainSelection>,
     dns: Option<&DnsChoice>,
+    other_vpns: &[String],
+    web_sign_in: bool,
+    app_rules: Option<AppMode>,
 ) -> Vec<ControllerFeature> {
     let mut needed = Vec::new();
+    if web_sign_in {
+        needed.push(ControllerFeature::WebSignIn);
+    }
+    if app_rules.is_some() {
+        needed.push(ControllerFeature::AppRules);
+    }
+    if !other_vpns.is_empty() {
+        needed.push(ControllerFeature::OtherVpns);
+    }
     if domains.is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty()) {
         needed.push(ControllerFeature::NameRules);
     }
@@ -255,6 +384,12 @@ pub fn required_features(
         }
         if !choice.servers.is_empty() {
             needed.push(ControllerFeature::DnsServers);
+        }
+        if !choice.resolvers.is_empty()
+            || !choice.assignments.is_empty()
+            || choice.fallback.is_some()
+        {
+            needed.push(ControllerFeature::DnsRoutes);
         }
     }
     needed
@@ -272,8 +407,28 @@ pub enum ErrorCode {
     StaleChallenge,
     ChallengeExpired,
     InvalidAuthenticationResponse,
+    /// The profile's sites do not cover the sign-in page's host, and the user
+    /// has not approved it.
+    SignInNotApproved,
     RecoveryRequired,
     RateLimited,
+    /// Editing this computer's connections needs an administrator who sits
+    /// at it.
+    AdministratorRequired,
+    /// This process has not unlocked editing, or its unlock ended.
+    Locked,
+    /// The reviewed settings changed since, or the review was used.
+    StaleReview,
+    InvalidHostChange,
+    /// An applied change waits to be kept or reverted.
+    HostChangePending,
+    HostChangeFailed,
+    /// This controller, or this system, cannot set apps apart.
+    AppRulesUnavailable,
+    /// The caller has no slice for the apps in question.
+    AppSliceMissing,
+    /// The session's app rules are another user's.
+    AppRulesOtherUser,
 }
 
 #[cfg(test)]
@@ -287,31 +442,87 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(Some(&names), None),
+            required_features(Some(&names), None, &[], false, None),
             [ControllerFeature::NameRules]
         );
         let choice = |split, block_app_dns, servers: &[&str]| DnsChoice {
             split,
             block_app_dns,
             servers: servers.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
         };
         assert_eq!(
-            required_features(None, Some(&choice(true, false, &[]))),
+            required_features(None, Some(&choice(true, false, &[])), &[], false, None),
             [ControllerFeature::SplitDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, true, &[]))),
+            required_features(None, Some(&choice(false, true, &[])), &[], false, None),
             [ControllerFeature::BlockAppDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, false, &["192.0.2.53"]))),
+            required_features(
+                None,
+                Some(&choice(false, false, &["192.0.2.53"])),
+                &[],
+                false,
+                None
+            ),
             [ControllerFeature::DnsServers]
         );
+        let resolver = mastervpn_core::model::DnsResolver {
+            id: "office".into(),
+            addresses: vec!["192.0.2.53".into()],
+            exit: mastervpn_core::domain::DomainExit::Tunnel,
+        };
+        let assignment = mastervpn_core::model::DnsAssignment {
+            resolver: "blocked".into(),
+            patterns: vec!["example.com".into()],
+        };
+        for routes in [
+            DnsChoice {
+                resolvers: vec![resolver],
+                ..Default::default()
+            },
+            DnsChoice {
+                assignments: vec![assignment],
+                ..Default::default()
+            },
+            DnsChoice {
+                fallback: Some("tunnel".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                required_features(None, Some(&routes), &[], false, None),
+                [ControllerFeature::DnsRoutes]
+            );
+        }
         let fixed = DomainSelection {
             fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()
         };
-        assert!(required_features(Some(&fixed), Some(&choice(false, false, &[]))).is_empty());
-        assert!(required_features(None, None).is_empty());
+        assert!(
+            required_features(
+                Some(&fixed),
+                Some(&choice(false, false, &[])),
+                &[],
+                false,
+                None
+            )
+            .is_empty()
+        );
+        assert!(required_features(None, None, &[], false, None).is_empty());
+        assert_eq!(
+            required_features(None, None, &["wg0".into()], false, None),
+            [ControllerFeature::OtherVpns]
+        );
+        assert_eq!(
+            required_features(None, None, &[], true, None),
+            [ControllerFeature::WebSignIn]
+        );
+        assert_eq!(
+            required_features(None, None, &[], false, Some(AppMode::Direct)),
+            [ControllerFeature::AppRules]
+        );
     }
 }

@@ -5,6 +5,7 @@ import type {
   FailureCode,
   ProtectionState,
   RuntimeStatus,
+  SessionIdentity,
   Protocol,
   UnavailableReason,
 } from "./bindings/models";
@@ -59,6 +60,17 @@ const failures: Record<FailureCode, string> = {
   authenticationRejected: "The VPN server rejected authentication.",
   authenticationExpired:
     "The authentication prompt expired. Clear this session and connect again.",
+  signInDisabled:
+    "The server asks for a web sign-in. Turn on Web sign-in for this profile.",
+  signInUnsupported:
+    "The server asks for a kind of sign-in that is not supported.",
+  signInPageRefused: "The server's sign-in page has an unsafe address.",
+  signInTimedOut: "The web sign-in was not finished in time.",
+  signInRejected: "The server rejected the web sign-in.",
+  proxyUnreachable: "The HTTP proxy did not answer.",
+  proxyAuthenticationRejected: "The HTTP proxy rejected the sign-in.",
+  proxyRefused: "The HTTP proxy refused to connect to the VPN server.",
+  serverSettingsChanged: "The VPN server changed its settings.",
   certificateRejected: "Certificate verification failed.",
   engineFailed:
     "The VPN engine failed. Disconnect, then try again or export diagnostics.",
@@ -68,6 +80,14 @@ const failures: Record<FailureCode, string> = {
     "Routing, DNS, IPv6, or traffic protection could not be verified.",
   dnsMissing:
     "The server assigned no DNS server. Add DNS servers for this profile.",
+  tailscaleExitNode: "Tailscale exit node is on. Turn it off to connect.",
+  tailscaleDns: "Tailscale answers all DNS. Turn off its DNS to connect.",
+  otherDns: "Another program answers all DNS. Turn off its DNS to connect.",
+  otherVpnInternet:
+    "Another VPN carries your Internet traffic. Turn it off to connect.",
+  otherVpnChanged: "The other VPN changed. Connect again.",
+  otherVpnTooWide:
+    "The other VPN is too wide to stay reachable. Connect again to block it.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",
@@ -75,17 +95,28 @@ const failures: Record<FailureCode, string> = {
     "The connection controller stopped. Check networking recovery.",
 };
 
+/** `session` is the one last reported, known even while the status is not. */
 export function connectionLabel(
-  snapshot?: Pick<ConnectionSnapshot, "phase"> | null,
+  snapshot?: Pick<ConnectionSnapshot, "phase" | "webSignIn"> | null,
+  session?: SessionIdentity | null,
 ): string {
-  return snapshot ? phases[snapshot.phase] : "Controller unavailable";
+  if (snapshot?.webSignIn) return "Signing in";
+  if (snapshot) return phases[snapshot.phase];
+  return session ? "Status unreadable" : "Controller unavailable";
 }
+
+/** "4:05". */
+export const signInTime = (seconds: number): string =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
 export const ALL_FEATURES: ControllerFeature[] = [
   "nameRules",
   "splitDns",
   "blockAppDns",
   "dnsServers",
+  "otherVpns",
+  "dnsRoutes",
+  "appRules",
 ];
 
 /**
@@ -95,8 +126,17 @@ export const ALL_FEATURES: ControllerFeature[] = [
 export function supportedFeatures(
   status: RuntimeStatus | null,
 ): ControllerFeature[] {
-  return status?.controllerReachable ? status.supportedFeatures : ALL_FEATURES;
+  if (status?.controllerReachable) return status.supportedFeatures;
+  // Only Linux can tell apps apart.
+  return ALL_FEATURES.filter(
+    (feature) =>
+      feature !== "appRules" || !status || status.platform === "linux",
+  );
 }
+
+/** DTLS is Linux's: elsewhere a profile that allows it connects over TLS alone. */
+export const offersDtls = (status: RuntimeStatus | null): boolean =>
+  status?.platform !== "windows" && status?.platform !== "macos";
 
 export function authenticationSession(
   status: RuntimeStatus | null,
@@ -187,6 +227,11 @@ export function connectionDescription(status: RuntimeStatus | null): string {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
   const connection = status?.connection;
+  const signIn = connection?.webSignIn;
+  if (signIn)
+    return signIn.needsApproval
+      ? `While you sign in, every program can reach ${signIn.host} outside the VPN.`
+      : "";
   // A failure that left only the traffic guard: the Blocking traffic tag and
   // the Restore networking button already say it, and no cleanup is pending.
   if (
@@ -226,6 +271,10 @@ export function unavailableTag(reason: UnavailableReason | undefined): string {
       return "Engine not loaded";
     case "untrustedHelper":
       return "Unsafe permissions";
+    case "unsuitableHelper":
+      return "Unsuitable version";
+    case "missingCapabilities":
+      return "Missing privileges";
     default:
       return "Unavailable";
   }
@@ -241,6 +290,10 @@ export function unavailableText(
       return `${protocol} needs ${reason.packages.join(", ")}.`;
     case "untrustedHelper":
       return untrustedText(reason.path);
+    case "unsuitableHelper":
+      return unsuitableText(reason.path);
+    case "missingCapabilities":
+      return `${protocol} needs ${reason.capabilities.join(", ")}.`;
     case "notInBuild":
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
@@ -250,6 +303,9 @@ export function unavailableText(
 
 const untrustedText = (path: string) =>
   `${path} must be owned by root and not writable by others.`;
+
+const unsuitableText = (path: string) =>
+  `${path} must be version 9.1 or newer, built with GnuTLS.`;
 
 /**
  * What to do, beside a tag that already names the state: nothing for missing
@@ -261,6 +317,10 @@ export function unavailableRemedy(
   switch (reason?.kind) {
     case "untrustedHelper":
       return untrustedText(reason.path);
+    case "unsuitableHelper":
+      return unsuitableText(reason.path);
+    case "missingCapabilities":
+      return reason.capabilities.join(", ");
     case "engineNotLoaded":
       return "Reinstall MasterVPN.";
     default:
@@ -324,8 +384,17 @@ export function connectionControl(
   hasProfile: boolean,
   pending: boolean,
   protocol: Protocol = "WireGuard",
+  session: SessionIdentity | null = null,
 ) {
   const snapshot = status?.connection;
+  // The session may have ended; the controller then refuses its ID.
+  if (!snapshot && session)
+    return {
+      label: pending ? "Sending request…" : "Disconnect",
+      action: "disconnect" as const,
+      disabled: pending,
+      reason: "",
+    };
   const active = Boolean(snapshot?.session);
   const label = cleanFailedAttempt(snapshot)
     ? "Clear failed attempt"

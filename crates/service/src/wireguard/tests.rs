@@ -1,5 +1,9 @@
 use super::journal::tests::Directory;
 use super::*;
+use crate::wireguard::{
+    dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine},
+    routing::HelperRoute,
+};
 use mastervpn_core::config::parse_profile;
 use std::{fs, path::PathBuf};
 
@@ -16,6 +20,8 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
         .await
         .unwrap();
     assert!(!device.verify(&config, &routes).await.unwrap().established());
+    let guard = serde_json::to_value(&device.guard).unwrap();
+    assert_eq!(guard["resolverUser"], 989);
     for stage in [
         "verify_addresses",
         "verify_routes",
@@ -28,14 +34,25 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
     // The link vanishing mid-check is tunnel loss, not a policy fault.
     device.backend.fail_at = None;
     for stage in ["verify_routes", "verify_dns", "verify_guard"] {
-        let link = device.backend.link.clone();
+        let (link, dns) = (device.backend.link.clone(), device.backend.dns.clone());
         device.backend.lose_link_at = Some(stage);
         assert_eq!(
             device.verify(&config, &routes).await,
             Err(EngineError::NotRunning)
         );
-        device.backend.link = link;
+        (device.backend.link, device.backend.dns) = (link, dns);
+        device.backend.owned_routes = true;
     }
+    // A changed guard is one, whatever became of the link.
+    let link = device.backend.link.clone();
+    device.backend.link_going = true;
+    let permitted = device.backend.guard_state.replace(None);
+    assert_eq!(
+        device.verify(&config, &routes).await,
+        Err(EngineError::FirewallVerification)
+    );
+    device.backend.guard_state = permitted;
+    device.backend.link = link;
     device.backend.link.as_mut().unwrap().up = false;
     assert_eq!(
         device.verify(&config, &routes).await,
@@ -54,18 +71,53 @@ pub(super) struct FakeBackend {
     configured: bool,
     block_journal_commit: Option<PathBuf>,
     owned_routes: bool,
-    owned_rules: bool,
+    pub(super) owned_rules: bool,
+    pub(super) helper_route: Option<HelperRoute>,
     pub(super) guard_state: Option<Option<u32>>,
-    dns: Option<DnsPlan>,
+    pub(super) dns: Option<DnsPlan>,
     uncertain_dns: bool,
+    /// The real following of a resolver that comes and goes; without it `dns`
+    /// alone stands for the link's settings.
+    pub(super) resolver: Option<CurrentResolver<Machine>>,
     pub(super) guard_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Destinations and blocked prefixes of the last applied route plan.
     pub(super) applied_routes: Option<(Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)>,
-    /// Delete the link when this step runs, then fail it, as a concurrent
+    /// Delete the link, its routes and DNS when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
-    lose_link_at: Option<&'static str>,
+    pub(super) lose_link_at: Option<&'static str>,
+    /// The link goes during the next check of the guard, which finds nothing
+    /// wrong with it.
+    pub(super) link_going: bool,
+    pub(super) mtu: Option<u16>,
     /// The request id of the last IPsec flush.
     pub(super) flushed: Option<u32>,
+    /// The names of the open sign-in window.
+    pub(super) sign_in: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// Another VPN answers every name.
+    pub(super) other_dns: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Follows a session until its controller has stopped. Once Status says that
+/// an attempt is over, or connected, no sign-in window is open.
+pub(super) async fn no_window_outlives_its_attempt(
+    mut snapshots: tokio::sync::watch::Receiver<
+        mastervpn_core::connection::model::ConnectionSnapshot,
+    >,
+    window: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+) {
+    use mastervpn_core::connection::model::ConnectionPhase;
+    loop {
+        let phase = snapshots.borrow_and_update().phase;
+        if matches!(
+            phase,
+            ConnectionPhase::Connected | ConnectionPhase::Failed | ConnectionPhase::Disconnected
+        ) {
+            assert_eq!(*window.lock().unwrap(), None, "{phase:?} with a window");
+        }
+        if snapshots.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 impl FakeBackend {
@@ -79,6 +131,15 @@ impl FakeBackend {
             wireguard: false,
             up: true,
         });
+    }
+    /// Whether a window was open. Whoever watches the session's state sees it
+    /// once more before the window is gone.
+    async fn end_window(&mut self) -> bool {
+        if self.sign_in.lock().unwrap().is_none() {
+            return false;
+        }
+        tokio::task::yield_now().await;
+        self.sign_in.lock().unwrap().take().is_some()
     }
     pub(super) fn has_link(&self) -> bool {
         self.link.is_some()
@@ -97,6 +158,22 @@ impl super::remote::LinkBackend for FakeBackend {
         self.link.as_mut().unwrap().up = false;
         Ok(42)
     }
+    async fn create_device(
+        &mut self,
+        name: &str,
+        _: u16,
+    ) -> Result<std::os::fd::OwnedFd, EngineError> {
+        self.step("create_device")?;
+        self.configured = true;
+        self.add_link(name);
+        self.link.as_mut().unwrap().up = false;
+        Ok(fs::File::open("/dev/null").unwrap().into())
+    }
+    async fn limit_mtu(&mut self, index: u32, mtu: u16) -> Result<(), EngineError> {
+        assert_eq!(index, 42);
+        self.mtu = Some(mtu);
+        self.step("limit_mtu")
+    }
     async fn inspect_link(
         &mut self,
         name: &str,
@@ -113,6 +190,34 @@ impl super::remote::LinkBackend for FakeBackend {
             _ => Ok(None),
         }
     }
+    async fn route_helper(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        self.step("route_helper")?;
+        self.owned_rules = true;
+        self.helper_route = Some(route);
+        Ok(())
+    }
+    async fn verify_helper_route(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        if self.helper_route == Some(route) {
+            Ok(())
+        } else {
+            Err(EngineError::RoutingVerification)
+        }
+    }
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: crate::sign_in::Sites,
+        ends: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        super::openvpn::tun::TunBackend::open_sign_in(self, id, policy, sites, ends).await
+    }
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        super::openvpn::tun::TunBackend::close_sign_in(self, id, policy).await
+    }
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        super::openvpn::tun::TunBackend::end_left_sign_in(self, id, policy).await
+    }
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
         self.flushed = Some(reqid);
         self.step("flush_ipsec")
@@ -125,6 +230,8 @@ impl FakeBackend {
         if self.lose_link_at == Some(name) {
             self.lose_link_at = None;
             self.link = None;
+            self.dns = None;
+            self.owned_routes = false;
             return Err(EngineError::RoutingVerification);
         }
         if self.fail_at == Some(name) {
@@ -137,11 +244,34 @@ impl FakeBackend {
 
 impl super::openvpn::tun::TunBackend for FakeBackend {
     fn set_cancellation(&mut self, _: tokio::sync::watch::Receiver<bool>) {}
+    async fn open_sign_in(
+        &mut self,
+        _: Uuid,
+        _: &GuardPolicy,
+        sites: crate::sign_in::Sites,
+        _: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        assert_eq!(self.guard_state, Some(None), "the guard blocks first");
+        *self.sign_in.lock().unwrap() = Some(sites.domains(&[]));
+        self.step("open_sign_in")
+    }
+    async fn close_sign_in(&mut self, _: Uuid, _: &GuardPolicy) -> Result<(), EngineError> {
+        if self.end_window().await {
+            self.step("close_sign_in")?;
+        }
+        Ok(())
+    }
+    async fn end_left_sign_in(&mut self, _: Uuid, _: &GuardPolicy) {
+        if self.end_window().await {
+            self.guard_state = Some(None);
+        }
+    }
     async fn create_tun(
         &mut self,
         id: Uuid,
         _: u16,
     ) -> Result<super::openvpn::tun::TunDevice, EngineError> {
+        assert!(self.sign_in.lock().unwrap().is_none(), "the window ended");
         self.step("create_tun")?;
         self.configured = true;
         self.link = Some(LinkIdentity {
@@ -187,6 +317,18 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
+        if self.fail_at == Some("pin_other_vpns") {
+            return Err(EngineError::TailscaleExitNode);
+        }
+        Ok(Vec::new())
+    }
+    async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
+        match &mut self.resolver {
+            Some(resolver) => resolver.user().await.map(Some),
+            None => Ok(Some(989)),
+        }
+    }
     async fn verify_addresses(
         &mut self,
         _index: u32,
@@ -195,12 +337,22 @@ impl Backend for FakeBackend {
         self.step("verify_addresses")
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
-        self.step("dns_available")
+        self.step("dns_available")?;
+        if self.other_dns.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::OtherDns);
+        }
+        Ok(())
     }
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
         assert_eq!(index, 42);
         self.dns = Some(plan.clone());
         self.step("apply_dns")?;
+        if let Some(resolver) = &mut self.resolver {
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            return resolver
+                .apply(index, &[], plan, &Default::default(), &cancelled)
+                .await;
+        }
         if self.uncertain_dns {
             Err(EngineError::DnsUncertain)
         } else {
@@ -210,28 +362,39 @@ impl Backend for FakeBackend {
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
         assert_eq!(index, 42);
         self.step("verify_dns")?;
+        if let Some(resolver) = &mut self.resolver {
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            return resolver
+                .verify(index, &[], plan, &Default::default(), &cancelled)
+                .await;
+        }
         if self.dns.as_ref() == Some(plan) {
             Ok(())
         } else {
             Err(EngineError::DnsVerification)
         }
     }
-    async fn clear_dns(&mut self, index: u32, _: &DnsPlan) -> Result<(), EngineError> {
-        assert_eq!(index, 42);
-        self.step("clear_dns")?;
-        self.dns = None;
-        if self.fail_at == Some("uncertain_clear_dns") {
-            return Err(EngineError::DnsUncertain);
+    fn dns_settled(&mut self) {
+        self.history.push("dns_settled");
+        if let Some(resolver) = &mut self.resolver {
+            resolver.settled();
         }
-        Ok(())
     }
-    async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError> {
+    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) {
         assert_eq!(index, 42);
-        self.step("dns_removed")?;
-        if self.dns.is_none() {
-            Ok(())
-        } else {
-            Err(EngineError::DnsVerification)
+        self.history.push("clear_dns");
+        self.dns = None;
+        if let Some(resolver) = &mut self.resolver {
+            resolver.clear(index, plan).await;
+        }
+    }
+    async fn dns_removed(&mut self, index: u32) {
+        assert_eq!(index, 42);
+        assert!(self.link.is_none(), "the link goes first");
+        self.history.push("dns_removed");
+        if let Some(resolver) = &mut self.resolver {
+            resolver.source().link_deleted();
+            resolver.removed(index).await;
         }
     }
     async fn guard_available(&mut self, _: Uuid) -> Result<(), EngineError> {
@@ -260,6 +423,9 @@ impl Backend for FakeBackend {
             gate.notified().await;
         }
         self.step("verify_guard")?;
+        if std::mem::take(&mut self.link_going) {
+            self.link = None;
+        }
         if self.guard_state == Some(index) {
             Ok(())
         } else {
@@ -273,6 +439,7 @@ impl Backend for FakeBackend {
         _: Option<u32>,
     ) -> Result<(), EngineError> {
         self.step("block_guard")?;
+        self.end_window().await;
         self.guard_state = Some(None);
         Ok(())
     }
@@ -378,11 +545,12 @@ impl Backend for FakeBackend {
     async fn remove_rules(&mut self, _table: u32) -> Result<(), EngineError> {
         self.step("remove_rules")?;
         self.owned_rules = false;
+        self.helper_route = None;
         Ok(())
     }
     async fn verify_routes(
         &mut self,
-        _index: u32,
+        index: Option<u32>,
         _table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
@@ -394,7 +562,7 @@ impl Backend for FakeBackend {
                 (&destinations[..], &blocked[..])
             );
         }
-        if self.owned_routes && self.owned_rules {
+        if (self.owned_routes || index.is_none()) && self.owned_rules {
             Ok(())
         } else {
             Err(EngineError::RoutingVerification)
@@ -682,27 +850,36 @@ async fn uncertain_dns_mutations_preserve_the_interface_and_blocking_guard_for_r
     assert!(device.journal.record().is_none());
 }
 
-#[tokio::test]
-async fn dns_cleanup_failure_keeps_protection_and_prevents_reuse() {
-    let directory = Directory::new();
-    let mut device = Device::new(FakeBackend::default(), directory.open());
-    let config = config();
-    let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
-    device
-        .start(&config, &endpoints(), Some(&routes))
-        .await
-        .unwrap();
-    device.backend.fail_at = Some("clear_dns");
-    assert!(device.stop().await.is_err());
-    assert!(device.backend.link.is_some());
-    assert_eq!(device.backend.guard_state, Some(None));
-    device.backend.fail_at = Some("dns_removed");
-    assert!(device.stop().await.is_err());
-    assert!(device.backend.link.is_none());
-    assert_eq!(device.backend.guard_state, Some(None));
-    assert!(device.journal.record().is_some());
-    device.backend.fail_at = None;
-    device.stop().await.unwrap();
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let backend = FakeBackend {
+            resolver: Some(CurrentResolver::new(machine.clone())),
+            ..Default::default()
+        };
+        let mut device = Device::new(backend, directory.open());
+        let config = config();
+        let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
+        device
+            .start(&config, &endpoints(), Some(&routes))
+            .await
+            .unwrap();
+        obstruct(&machine);
+        // A session never goes on with settings it could not read back.
+        assert!(device.verify(&config, &routes).await.is_err());
+        // The link is what must be gone before the guard is.
+        device.backend.fail_delete = true;
+        assert!(device.stop().await.is_err());
+        assert_eq!(device.backend.guard_state, Some(None));
+        assert!(device.journal.record().is_some());
+        device.backend.fail_delete = false;
+        device.stop().await.unwrap();
+        assert!(device.backend.link.is_none());
+        assert_eq!(device.backend.guard_state, None);
+        assert!(device.journal.record().is_none());
+    }
 }
 
 #[tokio::test]
@@ -995,4 +1172,73 @@ async fn cannot_report_clean_stop_until_journal_removal_succeeds() {
     fs::remove_dir(record).unwrap();
     device.stop().await.unwrap();
     assert!(!device.creation_attempted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let backend = FakeBackend {
+        resolver: Some(CurrentResolver::new(machine.clone())),
+        ..Default::default()
+    };
+    let mut device = Device::new(backend, directory.open());
+    let config = config();
+    let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
+    device
+        .start(&config, &endpoints(), Some(&routes))
+        .await
+        .unwrap();
+    device.verify(&config, &routes).await.unwrap();
+    let servers = machine.servers();
+    assert!(!servers.is_empty());
+    device.backend.dns_settled();
+    machine.restart();
+    device.verify(&config, &routes).await.unwrap();
+    assert_eq!(machine.servers(), servers);
+    machine.stop();
+    device.verify(&config, &routes).await.unwrap();
+    assert_eq!(device.backend.guard_state, Some(Some(42)));
+    tokio::time::advance(RESTART_GRACE).await;
+    assert_eq!(
+        device.verify(&config, &routes).await,
+        Err(EngineError::DnsUnavailable)
+    );
+    // As after any failed check: blocked first, then released by the user.
+    device.reconcile(false).await.unwrap();
+    assert_eq!(device.backend.guard_state, Some(None));
+    device.stop().await.unwrap();
+    assert!(device.backend.link.is_none());
+    assert_eq!(device.backend.guard_state, None);
+    assert!(device.journal.record().is_none());
+}
+
+#[tokio::test]
+async fn disconnect_completes_after_a_resolver_restart_also_in_a_new_controller() {
+    for new_controller in [false, true] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let backend = FakeBackend {
+            resolver: Some(CurrentResolver::new(machine.clone())),
+            ..Default::default()
+        };
+        let mut device = Device::new(backend, directory.open());
+        let config = config();
+        let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
+        device
+            .start(&config, &endpoints(), Some(&routes))
+            .await
+            .unwrap();
+        machine.restart_keeping();
+        if new_controller {
+            let mut backend = std::mem::take(&mut device.backend);
+            backend.resolver = Some(CurrentResolver::new(machine.clone()));
+            drop(device);
+            device = Device::new(backend, directory.open());
+        }
+        device.stop().await.unwrap();
+        assert!(device.backend.link.is_none());
+        assert_eq!(device.backend.guard_state, None);
+        assert!(device.journal.record().is_none());
+    }
 }

@@ -153,6 +153,7 @@ fn verified() -> Event {
         ipv6_verified: true,
         protection: ProtectionState::Enforcing,
         statistics: None,
+        interface_luid: None,
     })
 }
 fn reconcile(manager: &mut ConnectionManager, effect: Effect, now: Time, release: bool) {

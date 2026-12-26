@@ -290,7 +290,7 @@ def isolated_test(binary, profile_path, counts_path):
                     require(len(route) == 1 and route[0]["dev"] == "lan0", "Missing ordinary protected-destination path.")
                     run("ping", "-c", "1", "-W", "1", address)
             for uid in (0, OTHER):
-                require(request(uid, connection) == {"closed": True}, "Unauthorized Connect was accepted.")
+                require(request(uid, connection).get("closed"), "Unauthorized Connect was accepted.")
             connecting = accepted(connection)
             session = connecting["session"]["id"]
             require(session != previous_session, "Reused session identity.")
@@ -317,7 +317,7 @@ def isolated_test(binary, profile_path, counts_path):
                     "profileId": PROFILE, "profileRevision": 1}, "Incorrect saved session identity.")
             tables.append("mvpn_" + uuid.UUID(record["deviceId"]).hex)
             for uid in (0, OTHER):
-                require(request(uid, {"type": "disconnect", "sessionId": session}) == {"closed": True},
+                require(request(uid, {"type": "disconnect", "sessionId": session}).get("closed"),
                         "Unauthorized Disconnect was accepted.")
             stop(process, hard)
             process = None

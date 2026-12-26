@@ -88,7 +88,7 @@ export function Connections({
         </div>
       )}
       <Card className="gap-0 overflow-hidden py-0">
-        <ul className="divide-y">
+        <ul className="divide-y @2xl/main:grid @2xl/main:grid-cols-[minmax(0,auto)_minmax(0,auto)_fit-content(50%)_max-content] @2xl/main:gap-x-4">
           {filtered.map((profile) => (
             <Row
               key={profile.id}
@@ -122,8 +122,9 @@ export function Connections({
 }
 
 /**
- * In a wide window the cells share one line and line up down the list; in
- * a narrow one the server and tags drop under the name.
+ * In a wide window the cells share one line and line up down the list: the
+ * tags take what they need, the name and server the rest. In a narrow one the
+ * server and tags drop under the name.
  */
 function Row({
   profile,
@@ -148,7 +149,7 @@ function Row({
   const nameId = useId();
   const { summary } = profile;
   return (
-    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2 pr-2 pl-4 @2xl/main:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2 pr-2 pl-4 @2xl/main:col-span-full @2xl/main:grid-cols-subgrid">
       <span className="flex min-w-0 items-center gap-2">
         {active && <StatusDot phase={phase} />}
         <span
@@ -159,8 +160,8 @@ function Row({
           {profile.name}
         </span>
       </span>
-      <Server endpoints={summary.endpoints} />
-      <span className="col-start-1 flex flex-wrap items-center gap-1.5 @2xl/main:col-start-3">
+      <Server endpoints={summary.endpoints} proxy={summary.proxy?.endpoint} />
+      <span className="col-span-full flex flex-wrap items-center gap-1.5 @2xl/main:col-span-1 @2xl/main:col-start-3">
         <Badge variant="outline">{summary.protocol}</Badge>
         {protocolTags(summary).map((tag) => (
           <Badge key={tag} variant="secondary">
@@ -181,7 +182,7 @@ function Row({
           </TriangleAlert>
         )}
       </span>
-      <span className="col-start-2 row-span-3 row-start-1 flex self-start @2xl/main:col-start-4 @2xl/main:row-span-1 @2xl/main:self-center">
+      <span className="col-start-2 row-span-2 row-start-1 flex self-start @2xl/main:col-start-4 @2xl/main:row-span-1 @2xl/main:self-center">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -219,26 +220,33 @@ function Row({
   );
 }
 
-/** The first server on one line; the tooltip lists them all. */
-function Server({ endpoints }: { endpoints: string[] }) {
+/** The first server on one line, over its proxy; the tooltip lists them all. */
+function Server({ endpoints, proxy }: { endpoints: string[]; proxy?: string }) {
   if (endpoints.length === 0)
     return <span className="hidden @2xl/main:block" />;
   const { address, transport } = readEndpoint(endpoints[0]);
   return (
-    <span
-      className="col-start-1 flex min-w-0 items-center gap-1.5 text-muted-foreground @2xl/main:col-start-2"
-      title={endpoints.join("\n")}
-    >
-      <span className="network-value truncate">{address}</span>
-      {transport && (
-        <Badge variant="outline" className="shrink-0">
-          {transport}
-        </Badge>
-      )}
-      {endpoints.length > 1 && (
-        <Badge variant="secondary" className="shrink-0">
-          +{endpoints.length - 1}
-        </Badge>
+    <span className="col-start-1 grid min-w-0 text-muted-foreground @2xl/main:col-start-2">
+      <span
+        className="flex min-w-0 items-center gap-1.5"
+        title={endpoints.join("\n")}
+      >
+        <span className="network-value truncate">{address}</span>
+        {transport && (
+          <Badge variant="outline" className="shrink-0">
+            {transport}
+          </Badge>
+        )}
+        {endpoints.length > 1 && (
+          <Badge variant="secondary" className="shrink-0">
+            +{endpoints.length - 1}
+          </Badge>
+        )}
+      </span>
+      {proxy && (
+        <span className="truncate text-xs" title={proxy}>
+          Proxy <span className="network-value ml-0.5">{proxy}</span>
+        </span>
       )}
     </span>
   );
@@ -255,8 +263,7 @@ function EmptyState({ onImport }: { onImport: () => void }) {
           <h2>No connections yet</h2>
         </EmptyTitle>
         <EmptyDescription>
-          Import a WireGuard, OpenVPN or strongSwan profile, or add an IKEv2,
-          L2TP or PPTP server.
+          Import a WireGuard, OpenVPN or strongSwan profile, or add a server.
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>

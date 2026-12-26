@@ -12,11 +12,14 @@ pub(super) mod authentication;
 pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
+pub(super) mod web_sign_in;
 
 pub(super) const ENABLED: bool = cfg!(all(
     any(target_os = "linux", target_os = "macos", windows),
     feature = "network"
 ));
+
+const DISABLED: &str = "VPN controls are disabled in this build.";
 
 trait ControllerClient: Sync {
     fn request(
@@ -28,6 +31,15 @@ trait ControllerClient: Sync {
         _: String,
     ) -> impl Future<Output = Result<mastervpn_core::model::AuthenticationPrompt, ClientError>> + Send
     {
+        async { Err(ClientError::NetworkingUnavailable) }
+    }
+    /// Lets the browser reach a waiting sign-in, and returns its address.
+    fn open_sign_in(
+        &self,
+        _session: String,
+        _host: String,
+        _approve: bool,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<String>, ClientError>> + Send {
         async { Err(ClientError::NetworkingUnavailable) }
     }
 }
@@ -43,11 +55,19 @@ impl ControllerClient for SystemController {
     ) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
         mastervpn_ipc::client::authentication(session).await
     }
+    async fn open_sign_in(
+        &self,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<zeroize::Zeroizing<String>, ClientError> {
+        mastervpn_ipc::client::open_sign_in(session, host, approve).await
+    }
 }
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
     if !ENABLED {
-        return Err("VPN controls are disabled in this build.".into());
+        return Err(DISABLED.into());
     }
     let status = client
         .request(Command::Status {})
@@ -155,8 +175,16 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
-    let (destinations, domains, dns) = input
-        .map(|input| (input.destinations, input.domains, input.dns))
+    let (destinations, domains, dns, other_vpns, app_rules) = input
+        .map(|input| {
+            (
+                input.destinations,
+                input.domains,
+                input.dns,
+                input.other_vpns,
+                input.app_rules,
+            )
+        })
         .unwrap_or_default();
     if domains.is_some() && destinations.is_none() {
         return Err("Domain rules need the destinations of the same routing map.".into());
@@ -193,6 +221,8 @@ async fn connect_with_input(
             allow_bootstrap_dns,
             destinations,
             allow_lan,
+            other_vpns,
+            app_rules,
             domains,
             dns,
         })
@@ -237,24 +267,30 @@ async fn disconnect_using(
     session_id: String,
     client: &impl ControllerClient,
 ) -> Result<RuntimeStatus, String> {
-    let status = available(client).await?;
+    if !ENABLED {
+        return Err(DISABLED.into());
+    }
     let id = Uuid::parse_str(&session_id)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or("The session identity is invalid. Refresh controller status.")?
         .to_string();
-    let Some(session) = &status.connection.session else {
-        return Ok(controller_status(Ok(status)));
-    };
-    if session.id != id {
-        return Err(ClientError::StaleSession.to_string());
-    }
     // Recovery needs only the controller-owned identity, even if a local profile was deleted.
-    let result = client
-        .request(Command::Disconnect { session_id: id })
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(controller_status(Ok(result)))
+    // Nothing is read first: an unreadable status must not keep a session up.
+    let result = match client.request(Command::Disconnect { session_id: id }).await {
+        Err(ClientError::StaleSession) => {
+            let status = available(client).await?;
+            if status.connection.session.is_some() {
+                return Err(ClientError::StaleSession.to_string());
+            }
+            // It had already ended.
+            Ok(status)
+        }
+        result => result,
+    };
+    result
+        .map(|status| controller_status(Ok(status)))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

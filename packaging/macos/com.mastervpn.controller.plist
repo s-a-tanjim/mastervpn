@@ -15,9 +15,18 @@
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <!-- Records go to /Library/Logs/MasterVPN/service.log; this file only
-       catches what happens before that opens, such as a panic. -->
-  <key>StandardErrorPath</key>
-  <string>/Library/Logs/MasterVPN/service.stderr.log</string>
+  <!-- No core dumps: the controller and its helpers hold keys. -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <!-- No StandardErrorPath: launchd would never rotate that file. Records,
+       panics and start errors go to /Library/Logs/MasterVPN/service.log. -->
 </dict>
 </plist>

@@ -2,17 +2,19 @@
 //! route-based xfrm link, and L2TP's IKEv1 transport-mode SA.
 use super::{
     Configuration, EngineError, FailureCode, Report, Session,
-    helpers::{self, HOOK, Helper},
+    helpers::{self, HOOK, Helper, Launch},
 };
-pub(super) use crate::strongswan_vici::classify;
-use crate::strongswan_vici::{Vici, ViciFailure};
-use crate::wireguard::{backend::trusted_program, journal::ChildRecord};
+use crate::strongswan_vici::{Vici, ViciFailure, initiate};
+use crate::wireguard::{backend::trusted_program, journal::ChildRecord, process::Role};
 use mastervpn_core::remote_access::{
-    Ikev2Auth, RemoteAccessProfile, RemoteProtocol, pem::KeyKind, vici::Message,
+    Ikev2Auth, RemoteAccessProfile, RemoteProtocol,
+    pem::{self, KeyKind},
+    vici::Message,
 };
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -50,6 +52,14 @@ pub(super) fn charon() -> Result<PathBuf, EngineError> {
 /// strongswan.conf for one session: its own VICI socket, no routes or
 /// virtual addresses of its own, random local ports so a system strongSwan
 /// can run alongside, and its sockets marked to leave the tunnel.
+///
+/// `roam_events = no`: charon looks routes up without its sockets' mark, so
+/// once ours are in place it finds the way to the server through the tunnel,
+/// and answers any network event by ending the session from the tunnel's own
+/// address. A path that really is gone fails dead peer detection instead.
+///
+/// `journal`: charon's own messages, which quote the server, are not written
+/// to the system journal.
 pub(super) fn configuration(dir: &Path, mark: u32) -> String {
     let dir = dir.display();
     format!(
@@ -63,6 +73,9 @@ pub(super) fn configuration(dir: &Path, mark: u32) -> String {
   retransmit_tries = 3
   retransmit_timeout = 2.0
   close_ike_on_child_failure = yes
+  journal {{
+    default = -1
+  }}
   plugins {{
     vici {{
       socket = unix://{dir}/charon.vici
@@ -71,7 +84,7 @@ pub(super) fn configuration(dir: &Path, mark: u32) -> String {
       fwmark = {mark}
     }}
     kernel-netlink {{
-      fwmark = !{mark}
+      roam_events = no
     }}
     updown {{
       dns_handler = yes
@@ -183,7 +196,8 @@ pub(super) fn connection(
                 .section("remote-1", remote)
                 .section("children", children)
         }
-        RemoteProtocol::L2tp | RemoteProtocol::Pptp => {
+        // The others have no IPsec; `credentials` refuses them.
+        _ => {
             let children = Message::new().section(
                 CONNECTION,
                 child(
@@ -270,34 +284,17 @@ fn credentials(
                 .ok_or(EngineError::InvalidConfiguration)?;
             requests.push(("load-shared", shared("IKE", psk, None)));
         }
-        RemoteProtocol::Pptp => return Err(EngineError::InvalidConfiguration),
+        _ => {
+            return Err(EngineError::InvalidConfiguration);
+        }
     }
     Ok(requests)
 }
 
-/// The DER of every certificate in the system's bundle.
-fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
-    use base64::Engine as _;
+/// The trusted authorities when a profile names none.
+pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
     let text = std::fs::read_to_string(SYSTEM_CAS).map_err(|_| EngineError::HelperUnavailable)?;
-    let mut authorities = Vec::new();
-    let mut body: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line == "-----BEGIN CERTIFICATE-----" {
-            body = Some(String::new());
-        } else if line == "-----END CERTIFICATE-----" {
-            if let Some(encoded) = body.take()
-                && let Ok(der) = base64::engine::general_purpose::STANDARD.decode(encoded)
-            {
-                authorities.push(der);
-            }
-        } else if let Some(encoded) = &mut body {
-            encoded.push_str(line);
-        }
-        if authorities.len() > 1024 {
-            break;
-        }
-    }
+    let authorities = pem::bundle(&text);
     if authorities.is_empty() {
         return Err(EngineError::HelperUnavailable);
     }
@@ -307,7 +304,7 @@ fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
 /// charon for one session, with its connection loaded and initiated in the
 /// background.
 pub(super) struct Charon {
-    profile: RemoteAccessProfile,
+    profile: Arc<RemoteAccessProfile>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     helper: Option<Helper>,
@@ -322,11 +319,7 @@ impl Charon {
             trusted_program(&[HOOK])?;
         }
         Ok(Self {
-            profile: RemoteAccessProfile::parse_with(
-                config.profile.source().clone(),
-                !config.profile.legacy_algorithms().is_empty(),
-            )
-            .map_err(|_| EngineError::InvalidConfiguration)?,
+            profile: config.profile.clone(),
             username: config.username.clone(),
             password: config.password.clone(),
             helper: None,
@@ -345,7 +338,10 @@ impl Charon {
             &charon()?,
             &[],
             &[("STRONGSWAN_CONF", conf.as_os_str())],
-            true,
+            Launch {
+                unconfined: true,
+                ..Launch::new(Role::Daemon)
+            },
         )?;
         let record = helper.record;
         self.helper = Some(helper);
@@ -369,11 +365,7 @@ impl Charon {
             )
             .await?;
         if !answer.succeeded() {
-            crate::log_error!(
-                "engine",
-                "charon refused the connection: {}",
-                answer.str("errmsg").unwrap_or_default()
-            );
+            crate::log_error!("engine", "charon refused the connection's settings.");
             return Err(EngineError::RemoteFailure(
                 FailureCode::UnsupportedConfiguration,
             ));
@@ -382,33 +374,7 @@ impl Charon {
         let (sender, receiver) = oneshot::channel();
         self.initiated = Some(receiver);
         tokio::spawn(async move {
-            let mut log = Vec::new();
-            let request = Message::new()
-                .text("child", CONNECTION)
-                .text("ike", CONNECTION)
-                .text("timeout", "40000")
-                .text("loglevel", "1");
-            let answer = vici
-                .request("initiate", &request, |name, event| {
-                    if name == "control-log"
-                        && let Some(line) = event.str("msg")
-                        && log.len() < 256
-                    {
-                        log.push(line.to_owned());
-                    }
-                })
-                .await;
-            let result = match answer {
-                Ok(answer) if answer.succeeded() => Ok(()),
-                Ok(_) => {
-                    for line in log.iter().rev().take(4) {
-                        crate::log_warn!("engine", "charon: {line}");
-                    }
-                    Err(classify(&log))
-                }
-                Err(_) => Err(FailureCode::EngineFailed),
-            };
-            let _ = sender.send(result);
+            let _ = sender.send(initiate(vici, CONNECTION).await);
         });
         Ok(record)
     }

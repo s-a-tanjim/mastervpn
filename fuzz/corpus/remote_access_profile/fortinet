@@ -1,0 +1,1 @@
+{"format":"mastervpn-remote-access","version":1,"protocol":"Fortinet","server":"vpn.example.com","openconnect":{"port":10443,"signIn":"passwordAndCode"}}

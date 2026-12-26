@@ -5,36 +5,46 @@
 //!
 //! Order is what keeps traffic blocked: the standing guard lets everything
 //! through only after a session's own guard is armed ([`arm_session`]), and
-//! blocks again before that guard is released ([`release_session`]). The
-//! standing guard's persistent filters survive a reboot on their own, so
-//! Windows needs no boot step.
+//! blocks again before that guard is released ([`release_session`]). What lets
+//! everything through ends with the service's process, so a session or a pause
+//! that this process did not begin opens nothing. The standing guard's
+//! persistent filters survive a reboot on their own, so Windows needs no boot
+//! step.
 use super::{
     names,
+    record::{self, Fact},
     wfp::{
         self, Guard, GuardError, Persistence, Policy,
         standing::{StandingGuard, StandingPolicy},
     },
 };
-use crate::lockdown::{self as setting, Settings};
+use crate::{
+    clock::boot_time,
+    lockdown::{
+        self as setting, AtStart, Held, Pause, Publish, Published, Settings, Shared, next_check,
+    },
+};
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::LazyLock,
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::sync::Notify;
 
 /// How often the standing guard is checked and local networks and DNS
 /// servers read again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// WFP calls are short and synchronous, so a plain mutex; it is never held
-/// across an await.
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
-/// Wakes the maintenance task when a pause starts or ends early.
+/// WFP calls are synchronous, so a plain mutex; it is never held across an
+/// await. A change may wait 5 s for another program's transaction, so Status
+/// reads the copy.
+static STATE: LazyLock<Shared<State>> = LazyLock::new(Shared::default);
+/// Wakes the maintenance task when a pause starts or ends early, and on resume
+/// from sleep.
 static WAKE: Notify = Notify::const_new();
 
 #[derive(Default)]
@@ -46,45 +56,66 @@ struct State {
     settings: Option<Settings>,
     /// A session's own guard is armed and decides.
     session: bool,
-    paused_until: Option<Instant>,
+    pause: Option<Pause>,
     enforced: bool,
+    /// Lockdown is on although its saved setting is gone.
+    setting_lost: bool,
 }
 
-fn state() -> MutexGuard<'static, State> {
-    // A panic while holding the lock leaves the guard as it was: blocking or
-    // open exactly as the last change put it, so carry on.
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+impl Publish for State {
+    fn published(&self) -> Option<Published> {
+        self.directory.as_ref()?;
+        Some(Published {
+            settings: self.settings,
+            pause: self.pause,
+            enforced: self.enforced,
+            setting_lost: self.setting_lost,
+        })
+    }
 }
 
-/// The saved setting. Only a missing file means lockdown was never turned
-/// on; a setting that cannot be read blocks.
-fn saved_settings(directory: &Path) -> Option<Settings> {
-    match setting::load(directory) {
-        Ok(settings) => settings,
-        Err(error) => {
+fn state() -> Held<'static, State> {
+    STATE.lock()
+}
+
+/// The saved setting and whether it was lost. A setting that is on and
+/// missing or unreadable blocks.
+fn saved_settings(directory: &Path) -> (Option<Settings>, bool) {
+    match setting::at_start(record::holds(Fact::Lockdown), || setting::load(directory)) {
+        AtStart::Off => (None, false),
+        AtStart::On(settings) => (Some(settings), false),
+        AtStart::Unreadable(error) => {
             crate::log_warn!(
                 "lockdown",
                 "The saved setting could not be read ({error}); blocking traffic without VPN."
             );
-            Some(Settings::FAIL_CLOSED)
+            (Some(Settings::FAIL_CLOSED), false)
+        }
+        AtStart::Lost => {
+            crate::log_warn!(
+                "lockdown",
+                "Lockdown is on, but its saved setting was replaced or removed; blocking traffic without VPN, local networks too. To clear this, turn it off or on anew (\"mastervpn-service lockdown off\"), or run \"mastervpn-service windows-restore-networking\" as an administrator with the service stopped."
+            );
+            (Some(Settings::FAIL_CLOSED), true)
         }
     }
 }
 
 impl State {
     fn paused(&self) -> bool {
-        self.paused_until.is_some_and(|end| Instant::now() < end)
+        self.pause.is_some_and(|pause| !pause.over(boot_time()))
     }
 
     fn guard(&mut self) -> io::Result<&mut StandingGuard> {
         if self.guard.is_none() {
-            self.guard = Some(StandingGuard::open(names::application_id()?)?);
+            self.guard = Some(StandingGuard::open()?);
         }
         Ok(self.guard.as_mut().expect("just opened"))
     }
 
     /// Puts the guard the setting asks for in place, or takes it away.
-    /// Returns whether the filters had to be added or replaced.
+    /// Returns whether the filters had to be added or replaced. An error may
+    /// leave a guard that blocks more than it should, server names' lookups too.
     fn apply(&mut self) -> io::Result<bool> {
         let result = match self.settings {
             None => self.guard().and_then(StandingGuard::remove).map(|()| false),
@@ -98,9 +129,10 @@ impl State {
                         Vec::new()
                     },
                     resolvers: server_addresses(),
-                    open: self.session || self.paused(),
                 };
-                self.guard().and_then(|guard| guard.install(&policy))
+                let open = self.session || self.paused();
+                self.guard()
+                    .and_then(|guard| guard.install(&policy, open, names::application_id))
             }
         };
         self.enforced = result.is_ok();
@@ -125,7 +157,7 @@ fn server_addresses() -> Vec<IpAddr> {
 /// after it has opened its data directory and before it serves requests.
 pub(super) fn start(directory: PathBuf) {
     let mut state = state();
-    state.settings = saved_settings(&directory);
+    (state.settings, state.setting_lost) = saved_settings(&directory);
     state.directory = Some(directory);
     match state.apply() {
         Err(error) => crate::log_error!(
@@ -143,6 +175,7 @@ pub(super) fn start(directory: PathBuf) {
                         "blocked"
                     }
                 );
+                log_forwarding();
             }
         }
     }
@@ -150,22 +183,24 @@ pub(super) fn start(directory: PathBuf) {
     tokio::spawn(maintain());
 }
 
+/// Checks the standing guard now rather than at the next interval.
+pub(super) fn check_now() {
+    WAKE.notify_one();
+}
+
 /// Ends pauses on time, re-reads local networks and DNS servers, and puts
 /// the guard back if anything changed it.
 async fn maintain() {
     loop {
-        let wait = state().paused_until.map_or(CHECK_INTERVAL, |end| {
-            end.saturating_duration_since(Instant::now())
-                .min(CHECK_INTERVAL)
-        });
+        let pause = state().pause;
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = next_check(pause, CHECK_INTERVAL, boot_time) => {}
             () = WAKE.notified() => {}
         }
         let mut state = state();
-        let pause_ended = state.paused_until.is_some() && !state.paused();
+        let pause_ended = state.pause.is_some() && !state.paused();
         if pause_ended {
-            state.paused_until = None;
+            state.pause = None;
             crate::log_info!(
                 "lockdown",
                 "The pause ended; blocking traffic without VPN again."
@@ -199,21 +234,10 @@ async fn maintain() {
     }
 }
 
-/// The current setting and guard, `None` when this process does not enforce
-/// lockdown (tests, command-line use).
+/// The setting and guard as of the last change, `None` when this process does
+/// not enforce lockdown (tests, command-line use). Waits for no change.
 pub(crate) fn status() -> Option<LockdownStatus> {
-    let state = state();
-    state.directory.as_ref()?;
-    let paused_seconds = state.settings.and(state.paused_until).and_then(|end| {
-        let left = end.saturating_duration_since(Instant::now());
-        (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u32)
-    });
-    Some(LockdownStatus {
-        enabled: state.settings.is_some(),
-        allow_lan: state.settings.is_some_and(|settings| settings.allow_lan),
-        paused_seconds,
-        enforced: state.enforced,
-    })
+    Some(STATE.read()?.status(boot_time()))
 }
 
 /// Whether the setting is on: server names are then looked up by the
@@ -242,15 +266,22 @@ pub(crate) fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
         .directory
         .clone()
         .ok_or_else(|| io::Error::other("The service has not started lockdown."))?;
+    // The record decides, so it is written last and removed first: whatever
+    // fails or is cut off in between, a restart blocks or finds the old choice.
     if enabled {
         let settings = Settings { allow_lan };
         setting::save(&directory, settings)?;
+        record::set(Fact::Lockdown, true)?;
         state.settings = Some(settings);
     } else {
-        setting::clear(&directory)?;
+        record::set(Fact::Lockdown, false)?;
+        if let Err(error) = setting::clear(&directory) {
+            crate::log_warn!("lockdown", "The setting's file stays, unused: {error}");
+        }
         state.settings = None;
-        state.paused_until = None;
+        state.pause = None;
     }
+    state.setting_lost = false;
     crate::log_info!(
         "lockdown",
         "Blocking traffic without VPN {}{}.",
@@ -262,6 +293,9 @@ pub(crate) fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
         }
     );
     apply_change(&mut state);
+    if enabled && state.enforced {
+        log_forwarding();
+    }
     Ok(())
 }
 
@@ -275,64 +309,70 @@ pub(crate) fn pause(seconds: u32) -> io::Result<()> {
     if state.settings.is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    state.paused_until =
-        (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
     if seconds > 0 {
+        let pause = Pause::begin(seconds, boot_time());
+        state.pause = Some(pause.ok_or(io::ErrorKind::TimedOut)?);
         crate::log_info!("lockdown", "Traffic without VPN allowed for {seconds} s.");
     } else {
+        state.pause = None;
         crate::log_info!("lockdown", "The pause was ended early.");
     }
     apply_change(&mut state);
     Ok(())
 }
 
-/// Arms a session's guard, then lets it decide alone. If the standing guard
-/// cannot step aside, traffic stays blocked and the error says so; the
-/// caller keeps the armed guard either way, for its cleanup.
+/// Says why devices that use this computer as their gateway lose the network,
+/// once for each guard.
+fn log_forwarding() {
+    crate::log_info!(
+        "guard",
+        "Traffic this computer forwards for other devices is blocked."
+    );
+}
+
+/// Arms a session's guard and, once it reads back whole, lets it decide alone.
+/// If the standing guard cannot step aside, traffic stays blocked and the error
+/// says so; the caller keeps the armed guard either way, for its cleanup.
 pub(super) fn arm_session(
     policy: &Policy,
     persistence: Persistence,
     armed: &mut Option<Guard>,
 ) -> Result<(), GuardError> {
-    *armed = Some(Guard::arm(policy, persistence)?);
+    let guard = armed.insert(Guard::arm(policy, persistence)?);
+    if !guard.whole()? {
+        return Err(io::Error::other("the armed guard is not whole").into());
+    }
+    log_forwarding();
     let mut state = state();
     state.session = true;
     if state.settings.is_some() {
-        state.apply()?;
+        state.apply().map_err(|error| {
+            io::Error::other(format!(
+                "the standing guard could not let the session's guard decide: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
 
 /// Releases a session's protection: the standing guard blocks again first.
-/// On error the session's guard stays. `guard` is `None` for a restarted
-/// service, which has only the filters left.
+/// On error the session's guard stays, and the standing guard lets nothing
+/// through for it any more. `guard` is `None` for a restarted service, which has
+/// only the filters left.
 pub(super) fn release_session(guard: Option<Guard>) -> io::Result<()> {
     {
         let mut state = state();
+        state.session = false;
         // Whenever lockdown is on, even for a session this process never
-        // armed: a crashed run may have left its pass in place.
-        let was_open = std::mem::take(&mut state.session);
-        if state.settings.is_some()
-            && let Err(error) = state.apply()
-        {
-            state.session = was_open;
-            return Err(error);
+        // armed: an older service may have left its pass in place.
+        if state.settings.is_some() {
+            state.apply()?;
         }
     }
     match guard {
         Some(guard) => guard.release(),
         None => wfp::remove_owned(),
     }
-}
-
-/// For the uninstaller and administrators with the service stopped: forgets
-/// the setting, when the data directory can be trusted, and removes the
-/// standing guard.
-pub(super) fn turn_off(directory: Option<&Path>) -> io::Result<()> {
-    if let Some(directory) = directory {
-        setting::clear(directory)?;
-    }
-    wfp::standing::remove_standing()
 }
 
 /// Under lockdown, the service's own lookup of a server's name: the hosts
@@ -344,12 +384,14 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     }
     // A name the hosts file gives is answered there alone, as the system
     // resolver would; a stale pin of our own is never an answer.
+    let hosts = super::ras::hosts_path()
+        .map_err(|error| io::Error::other(format!("the hosts file was not found: {error}")))?;
     let mut addresses = crate::bootstrap::hosts_file_addresses(
-        super::ras::hosts_path(),
+        move || super::ras::read_hosts(&hosts, crate::bootstrap::MAX_FILE_BYTES + 1),
         host,
         Some(crate::remote_access_windows::HOSTS_MARKER),
     )
-    .await;
+    .await?;
     if addresses.is_empty() {
         addresses =
             crate::bootstrap::ask_servers(&names::host_servers()?, host, |socket, server, ipv6| {

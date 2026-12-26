@@ -1,0 +1,71 @@
+#!/bin/sh
+# Runs as root after the OpenConnect component's payload is copied, ahead of the
+# controller's own postinstall. Creates the user the helper runs as, and secures
+# the helper's files. $3 is the volume that is installed to.
+#
+# The user is _mastervpnoc with a group of the same name and nothing else: no
+# password, shell or home, hidden from the login window and System Settings. It
+# owns no file. Running this again keeps its numbers.
+set -eu
+NAME=_mastervpnoc
+DIRECTORY="${3%/}/Library/PrivilegedHelperTools/mastervpn-openconnect"
+
+fail() { echo "MasterVPN: $*" >&2; exit 1; }
+
+# A number in a record of the local directory; nothing when either is missing.
+number() { dscl . -read "$1" "$2" 2>/dev/null | awk -v key="$2:" '$1 == key { print $2 }'; }
+
+# Whether a user or group here, or in a directory this Mac is bound to, has it.
+taken() {
+  { dscl . -list /Users UniqueID; dscl . -list /Groups PrimaryGroupID; } | awk -v id="$1" '$2 == id { found = 1 } END { exit !found }' ||
+    id -u "$1" >/dev/null 2>&1
+}
+
+# The first number free for both, from 499 down: macOS hides users below 500,
+# and Apple's own take their numbers from the low end.
+free_number() {
+  candidate=499
+  while [ "$candidate" -gt 400 ]; do
+    if ! taken "$candidate"; then
+      echo "$candidate"
+      return
+    fi
+    candidate=$((candidate - 1))
+  done
+  return 1
+}
+
+group="$(number "/Groups/$NAME" PrimaryGroupID)"
+user="$(number "/Users/$NAME" UniqueID)"
+if [ -z "$group" ]; then
+  # With an interrupted install's user, its number: nothing else has it.
+  group="${user:-$(free_number)}" || fail "no free user number between 401 and 499"
+  dscl . -create "/Groups/$NAME"
+  dscl . -create "/Groups/$NAME" PrimaryGroupID "$group"
+fi
+if [ -z "$user" ]; then
+  user="$group"
+  # Never two users with one number, whoever made the group.
+  if dscl . -list /Users UniqueID | awk -v id="$user" '$2 == id { found = 1 } END { exit !found }'; then
+    user="$(free_number)" || fail "no free user number between 401 and 499"
+  fi
+  dscl . -create "/Users/$NAME"
+  dscl . -create "/Users/$NAME" UniqueID "$user"
+fi
+# Root, an administrator's group or an ordinary user under this name is not ours.
+for id in "$user" "$group"; do
+  case "$id" in *[!0-9]*) fail "$NAME has the number $id" ;; esac
+  [ "$id" -gt 400 ] && [ "$id" -lt 500 ] || fail "$NAME exists with the number $id; remove it and install again"
+done
+dscl . -create "/Groups/$NAME" RealName "MasterVPN OpenConnect"
+dscl . -create "/Groups/$NAME" Password '*'
+dscl . -create "/Users/$NAME" PrimaryGroupID "$group"
+dscl . -create "/Users/$NAME" RealName "MasterVPN OpenConnect"
+dscl . -create "/Users/$NAME" Password '*'
+dscl . -create "/Users/$NAME" UserShell /usr/bin/false
+dscl . -create "/Users/$NAME" NFSHomeDirectory /var/empty
+dscl . -create "/Users/$NAME" IsHidden 1
+
+chown -R root:wheel "$DIRECTORY"
+chmod 755 "$DIRECTORY" "$DIRECTORY/openconnect-helper" "$DIRECTORY/libopenconnect.5.dylib"
+chmod 644 "$DIRECTORY"/*.txt

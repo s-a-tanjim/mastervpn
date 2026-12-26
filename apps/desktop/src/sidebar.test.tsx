@@ -30,7 +30,7 @@ describe("quit placement", () => {
 
   it("is no longer a setting", () => {
     const html = renderToStaticMarkup(
-      <Settings theme="system" setTheme={() => {}} onBlockAppDns={() => {}} />,
+      <Settings theme="system" setTheme={() => {}} />,
     );
     expect(html).not.toContain("Quit");
   });

@@ -1,0 +1,1 @@
+{"format": "mastervpn-remote-access", "version": 1, "protocol": "L2TP", "server": "vpn.example.com", "l2tp": {"psk": "a\u0000b"}}

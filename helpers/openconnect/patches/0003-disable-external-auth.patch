@@ -1,0 +1,56 @@
+Subject: A public call for the program's --no-external-auth
+
+What: openconnect_disable_external_auth() sets the field that the program's
+option sets.
+Why: without it the library tells every server that this client can sign in with
+a browser, also when the user chose a password, and a server that offers both
+may then ask for the browser.
+---
+ libopenconnect.map.in | 1 +
+ library.c             | 5 +++++
+ openconnect.h         | 4 ++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index c8aed2b..b58d87e 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -134,6 +134,7 @@ OPENCONNECT_5_9 {
+ 
+ OPENCONNECT_MASTERVPN {
+  global:
++	openconnect_disable_external_auth;
+ 	openconnect_require_modern_tls;
+ } OPENCONNECT_5_9;
+ 
+diff --git a/library.c b/library.c
+index 668a184..154839f 100644
+--- a/library.c
++++ b/library.c
+@@ -1301,6 +1301,11 @@ int openconnect_set_key_password(struct openconnect_info *vpninfo, const char *p
+ 	return 0;
+ }
+ 
++void openconnect_disable_external_auth(struct openconnect_info *vpninfo)
++{
++	vpninfo->no_external_auth = 1;
++}
++
+ void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val)
+ {
+ 	vpninfo->pfs = val;
+diff --git a/openconnect.h b/openconnect.h
+index 814adb6..ade0422 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -679,6 +679,10 @@ void openconnect_set_cert_expiry_warning(struct openconnect_info *vpninfo,
+ void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
+ int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
+ 
++/* MasterVPN: what --no-external-auth does: servers are not told that this
++   client can sign in with a browser. */
++void openconnect_disable_external_auth(struct openconnect_info *vpninfo);
++
+ /* MasterVPN: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
+    signature over SHA-1. Also keeps OpenSSL from reading its configuration file,
+    so call this before anything else that uses OpenSSL. OpenSSL builds only. */

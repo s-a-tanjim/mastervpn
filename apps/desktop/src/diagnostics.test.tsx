@@ -11,6 +11,7 @@ const runtime: RuntimeStatus = {
   supportedProtocols: ["WireGuard"],
   unavailableProtocols: [],
   supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+  appRules: null,
   controllerReachable: true,
   checks: [],
   lockdown: null,
@@ -165,6 +166,7 @@ describe("diagnostic presentation", () => {
             split: true,
             vpnNames: [],
             networkNames: [],
+            blocked: 0,
           },
         },
       },
@@ -174,7 +176,7 @@ describe("diagnostic presentation", () => {
     );
     expect(html).toContain('aria-label="DNS lookups"');
     expect(html).toContain(
-      '<span class="network-value text-foreground">10.8.0.1</span> 40 answered, 2 failed',
+      '<span class="network-value text-foreground">10.8.0.1</span> <span class="whitespace-nowrap">40 answered, 2 failed',
     );
     expect(html).not.toContain(">Direct</p>");
     const quiet = renderToStaticMarkup(

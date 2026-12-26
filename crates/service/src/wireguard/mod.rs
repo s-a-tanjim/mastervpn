@@ -1,6 +1,7 @@
 //! Linux networking adapters and lifecycle execution, exposed only through
 //! isolated labs until native qualification and production IPC integration.
-mod backend;
+pub(crate) mod app_rules;
+pub(crate) mod backend;
 mod bootstrap;
 mod deployment;
 pub(crate) mod dns;
@@ -9,14 +10,14 @@ pub(crate) use crate::names::state as domains;
 mod firewall;
 mod journal;
 mod lab;
-mod latency;
 pub mod lockdown;
 mod names_host;
 pub mod openvpn;
-mod process;
+pub(crate) mod process;
 pub(crate) mod remote;
 mod routing;
 mod session;
+mod sign_in;
 mod stats;
 pub use deployment::Deployment;
 pub(crate) use dns::changes::Monitor as ResolverMonitor;
@@ -25,9 +26,11 @@ pub use lab::{recover_lab, run_lab};
 pub use session::run_session_lab;
 pub(crate) use session::{Configuration, controller};
 
+use crate::other_vpns::{OtherVpn, OtherVpns};
 use firewall::GuardPolicy;
 use journal::Journal;
 use mastervpn_core::{
+    app_rules::AppRules,
     policy::{DnsPlan, RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
@@ -52,7 +55,7 @@ pub enum EngineError {
     OpenVpnFailure(mastervpn_core::connection::model::FailureCode),
     #[error("The OpenVPN engine closed its established tunnel; the connection ended.")]
     OpenVpnTunnelClosed,
-    #[error("The IKEv2, L2TP or PPTP helpers reported a connection failure.")]
+    #[error("The IKEv2, L2TP, PPTP or SSTP engine reported a connection failure.")]
     RemoteFailure(mastervpn_core::connection::model::FailureCode),
     #[error("The WireGuard helper is missing or fails ownership/permissions checks.")]
     HelperUnavailable,
@@ -102,8 +105,24 @@ pub enum EngineError {
         "Strict reverse-path filtering is not supported by the current routing adapter. Host settings were not changed."
     )]
     ReversePathFiltering,
+    #[error("A Tailscale exit node takes everything else.")]
+    TailscaleExitNode,
+    #[error("Tailscale's DNS server answers every name.")]
+    TailscaleDns,
+    #[error("Another interface's DNS servers answer every name.")]
+    OtherDns,
+    #[error("A VPN to keep reachable has no tunnel this session can pin.")]
+    OtherVpnChanged,
+    #[error("A VPN to keep reachable takes too many networks or too much of the Internet.")]
+    OtherVpnTooWide,
+    #[error("The sockets of the apps set apart could not be marked.")]
+    AppRules,
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
+    #[error(
+        "The traffic guard needs the arp family and the fib and ct matches of nftables, which this kernel or nft lacks. Check its modules nf_tables, nft_ct, nft_fib_inet, nft_fib_ipv4 and nft_fib_ipv6."
+    )]
+    FirewallUnsupported,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
     FirewallConflict,
     #[error("The traffic guard could not be verified. Protection must be treated as uncertain.")]
@@ -128,6 +147,25 @@ pub enum EngineError {
         "Networking commands require root and isolated mount/network namespaces in this experimental build."
     )]
     IsolationRequired,
+}
+
+/// Whether a check found the guard itself missing or changed.
+fn guard_failed(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::FirewallHelperUnavailable
+            | EngineError::FirewallConflict
+            | EngineError::FirewallVerification
+    )
+}
+
+impl From<crate::other_vpns::Refused> for EngineError {
+    fn from(refused: crate::other_vpns::Refused) -> Self {
+        match refused {
+            crate::other_vpns::Refused::Changed => Self::OtherVpnChanged,
+            crate::other_vpns::Refused::TooWide => Self::OtherVpnTooWide,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -166,9 +204,10 @@ trait Backend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
     async fn remove_rules(&mut self, table: u32) -> Result<(), EngineError>;
+    /// Without an `index`, once the link is gone: what does not go with it.
     async fn verify_routes(
         &mut self,
-        index: u32,
+        index: Option<u32>,
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
@@ -211,11 +250,42 @@ trait Backend {
     async fn dns_available(&mut self) -> Result<(), EngineError>;
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
-    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
-    async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError>;
+    /// Reverts the link's settings, as far as the resolver lets it. The link is
+    /// deleted next, and they go with it.
+    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan);
+    /// The session is reported connected: `verify_dns` read the settings back.
+    /// From now on it waits for a resolver that restarts or does not answer.
+    fn dns_settled(&mut self) {}
+    /// Waits, for a bounded time, until the resolver knows the deleted link no
+    /// more.
+    async fn dns_removed(&mut self, index: u32);
     /// Domain rules: the session state the Linux backend's route and guard
     /// operations include. Test backends ignore it.
     fn set_domains(&mut self, _state: Option<std::sync::Arc<domains::DomainState>>) {}
+    /// The other VPNs the next connection keeps reachable. Test backends
+    /// ignore them.
+    fn set_other_vpns(&mut self, _others: std::sync::Arc<OtherVpns>) {}
+    /// The apps the next connection sets apart; `None` for none. Test
+    /// backends ignore them.
+    fn set_app_rules(&mut self, _rules: Option<AppRules>) {}
+    /// Those apps, for the session's guard.
+    fn app_rules(&self) -> Option<AppRules> {
+        None
+    }
+    /// The tunnel's own addresses, before its routes: a tunnel-only app can
+    /// use no other family.
+    fn app_families(&mut self, _addresses: &[ipnet::IpNet]) {}
+    /// Finds other VPN software and pins what the session's guard says about
+    /// each; the same answer for every retry of a connection. Every engine
+    /// calls it before it looks up the server's name, which other software
+    /// that takes all traffic or all DNS would otherwise see.
+    async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The user the system's resolver runs as, for the session's guard.
+    async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
+        Ok(None)
+    }
     /// Serves the domain-rule forwarder on the tunnel at `index`.
     async fn start_forwarder(
         &mut self,
@@ -225,7 +295,8 @@ trait Backend {
     ) -> Result<(), EngineError> {
         Ok(())
     }
-    fn stop_forwarder(&mut self) {}
+    /// Returns once its address is free again.
+    async fn stop_forwarder(&mut self) {}
     /// After the link's DNS points at the forwarder: refresh cached answers.
     fn prime_domains(&mut self) {}
     /// Measures latency through the tunnel at `index` until stopped.
@@ -271,18 +342,21 @@ struct Prepared {
 impl<B: Backend> Device<B> {
     fn new(backend: B, journal: Journal) -> Self {
         let record = journal.record();
-        let id = record.map_or_else(Uuid::new_v4, |record| record.device_id);
+        let id = record.map_or_else(routing::session_id, |record| record.device_id);
         let interface_id = record.and_then(|record| record.interface_id).unwrap_or(id);
         let index = record.and_then(|record| record.interface_index.map(NonZeroU32::get));
         let creation_attempted = record.is_some();
         let routing = record.is_some_and(|record| record.routing.unwrap_or(false));
-        let guard = record.and_then(|record| record.guard.clone());
+        let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
+        let guard = record
+            .and_then(|record| record.guard.clone())
+            .map(|guard| guard.on_wireguard_link(&name));
         let guard_committed = guard.is_some();
         Self {
             backend,
             journal,
             id,
-            name: format!("mvpn{}", &interface_id.simple().to_string()[..11]),
+            name,
             alias: format!("mastervpn:{interface_id}"),
             index,
             creation_attempted,
@@ -370,11 +444,13 @@ impl<B: Backend> Device<B> {
             .map(|plan| {
                 let dns = DnsPlan::compile(config, plan)
                     .map_err(|_| EngineError::InvalidConfiguration)?;
-                let guard = GuardPolicy::compile(plan, endpoints)?.with_dns(dns)?;
+                let guard = GuardPolicy::compile(plan, endpoints)?
+                    .with_dns(dns)?
+                    .with_tunnel_addresses(config.addresses())?;
                 match &self.domains {
                     Some(state) => guard
                         .with_domains(state.rules().clone(), listen)?
-                        .with_split_dns(state.lookup().split),
+                        .with_split_dns(state.lookup().asks_direct()),
                     None => Ok(guard),
                 }
             })
@@ -382,9 +458,6 @@ impl<B: Backend> Device<B> {
         let payload = config
             .device_config(endpoints, routes.map(|_| table))
             .map_err(|_| EngineError::InvalidConfiguration)?;
-        if retry && (guard.is_none() || guard != self.guard) {
-            return Err(EngineError::InvalidConfiguration);
-        }
         let interface_id = if retry { Uuid::new_v4() } else { self.id };
         let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
         if self.backend.find(&name, None).await?.is_some() {
@@ -392,6 +465,20 @@ impl<B: Backend> Device<B> {
         }
         if let Some(plan) = routes {
             self.backend.routes_available(table.get(), plan).await?;
+        }
+        let guard = match guard {
+            Some(guard) => Some(
+                guard
+                    .with_other_vpns(self.backend.pin_other_vpns().await?)?
+                    .with_app_rules(self.backend.app_rules())?
+                    .with_resolver_user(self.backend.resolver_user().await?)?
+                    // Until it is compared with the retained guard.
+                    .on_wireguard_link(&self.name),
+            ),
+            None => None,
+        };
+        if retry && (guard.is_none() || guard != self.guard) {
+            return Err(EngineError::InvalidConfiguration);
         }
         if let Some(guard) = &guard {
             self.backend.dns_available().await?;
@@ -411,7 +498,7 @@ impl<B: Backend> Device<B> {
         self.name = name;
         self.alias = format!("mastervpn:{interface_id}");
         self.routing = routes.is_some();
-        self.guard = guard;
+        self.guard = guard.map(|guard| guard.on_wireguard_link(&self.name));
         if retry {
             self.journal.prepare_retry(interface_id)?;
         } else if let Some(guard) = &self.guard {
@@ -469,6 +556,7 @@ impl<B: Backend> Device<B> {
             self.index = Some(identity.index);
             self.journal.record_index(identity.index)?;
             self.backend.configure(&self.name, payload).await?;
+            self.backend.app_families(&addresses);
             // Every later mutation addresses the checked kernel index, not an
             // interface name that another network manager could have replaced.
             for address in addresses {
@@ -541,7 +629,7 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::DnsUncertain);
         }
         // No more answers are placed once cleanup starts.
-        self.backend.stop_forwarder();
+        self.backend.stop_forwarder().await;
         self.backend.stop_latency();
         if !self.creation_attempted {
             return Ok(());
@@ -555,9 +643,7 @@ impl<B: Backend> Device<B> {
         if let Some(identity) = &identity
             && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
         {
-            let result = self.backend.clear_dns(identity.index, &dns).await;
-            self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
-            result?;
+            self.backend.clear_dns(identity.index, &dns).await;
         }
         if self.routing {
             self.backend
@@ -581,7 +667,7 @@ impl<B: Backend> Device<B> {
         if self.guard.as_ref().and_then(GuardPolicy::dns).is_some()
             && let Some(index) = self.index
         {
-            self.backend.dns_removed(index).await?;
+            self.backend.dns_removed(index).await;
         }
         if let Some(guard) = &self.guard
             && self.guard_committed
@@ -604,7 +690,7 @@ impl<B: Backend> Device<B> {
         self.peers.clear();
         // Never reuse a recovered device's name: a helper orphaned by a hard
         // process crash must not be able to address the next connection.
-        self.id = Uuid::new_v4();
+        self.id = routing::session_id();
         self.name = format!("mvpn{}", &self.id.simple().to_string()[..11]);
         self.alias = format!("mastervpn:{}", self.id);
         Ok(())
@@ -637,14 +723,16 @@ impl<B: Backend> Device<B> {
 
     /// A link deleted while it is being checked takes its routes and DNS with
     /// it; report that as tunnel loss, which the guarded retry handles, rather
-    /// than as a policy fault that ends the session.
+    /// than as a policy fault that ends the session. A changed guard stays one:
+    /// its own check allows for the link.
     async fn verify(
         &mut self,
         config: &WireGuardConfig,
         routes: &RoutePlan,
     ) -> Result<DeviceStats, EngineError> {
         let result = self.verify_policy(config, routes).await;
-        if matches!(&result, Err(error) if !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
+        if matches!(&result, Err(error) if !guard_failed(error)
+            && !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
             && !matches!(self.owned().await, Ok(Some(identity)) if identity.up)
         {
             return Err(EngineError::NotRunning);
@@ -665,7 +753,11 @@ impl<B: Backend> Device<B> {
             .verify_addresses(identity.index, config.addresses())
             .await?;
         self.backend
-            .verify_routes(identity.index, routing::table_id(self.id).get(), routes)
+            .verify_routes(
+                Some(identity.index),
+                routing::table_id(self.id).get(),
+                routes,
+            )
             .await?;
         self.statistics().await
     }

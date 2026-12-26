@@ -3,6 +3,11 @@ use std::error::Error;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    mastervpn_ipc::crash::disable_dumps();
+    #[cfg(target_os = "linux")]
+    if mastervpn_service::openconnect_report::is_requested() {
+        return mastervpn_service::openconnect_report::main();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -70,6 +75,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     allow_bootstrap_dns: false,
                     destinations,
                     allow_lan: false,
+                    other_vpns: Vec::new(),
+                    app_rules: None,
                     domains,
                 },
             ))?;
@@ -258,15 +265,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("The isolated controller experiment requires Linux.".into());
             }
         }
-        // UNVERIFIED Windows entry point; see docs/windows.md. Started by the
-        // Service Control Manager, never interactively.
+        // Windows entry point; see docs/windows.md. Started by the Service
+        // Control Manager, never interactively.
         #[cfg(windows)]
         ["windows-service"] => mastervpn_service::windows::service::run_dispatcher()?,
-        // UNVERIFIED: releases MasterVPN's retained traffic filters. For the
-        // installer and administrators; needs an elevated prompt.
+        // Releases MasterVPN's retained traffic filters. For the
+        // uninstaller, which adds the option, and administrators; needs an
+        // elevated prompt.
         #[cfg(windows)]
-        ["windows-restore-networking"] => {
-            mastervpn_service::windows::restore_networking()?;
+        ["windows-restore-networking", options @ ..] if matches!(options, [] | ["--uninstall"]) => {
+            use mastervpn_service::windows::{Reason, restore_networking};
+            restore_networking(if options.is_empty() {
+                Reason::Recovery
+            } else {
+                Reason::Uninstall
+            })?;
             println!("MasterVPN traffic protection was released.");
         }
         // UNVERIFIED macOS entry points; see docs/macos.md. The daemon is
@@ -310,6 +323,34 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Err(error) => return Err(error.into()),
             }
         }
+        // For an administrator at a root terminal.
+        #[cfg(target_os = "linux")]
+        ["restore-host-network"] => {
+            use mastervpn_ipc::{HostNetworkRequest, client};
+            mastervpn_service::linux::require_root()?;
+            let request = HostNetworkRequest::RestoreOriginal {};
+            let missing = match runtime()?.block_on(client::host_network(request)) {
+                Ok(state) => state.not_restored,
+                Err(client::ClientError::NotRunning) => {
+                    runtime()?.block_on(mastervpn_service::linux::restore_host_network())?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if missing.is_empty() {
+                println!("The connections' original settings were restored.");
+            } else {
+                println!("The original settings were restored except for the connections below.");
+                for name in missing {
+                    println!("Not restored: {name}");
+                }
+            }
+        }
+        // For package removal.
+        #[cfg(target_os = "linux")]
+        ["restore-host-network", "--unkept"] => {
+            runtime()?.block_on(mastervpn_service::linux::revert_unkept_host_change())?;
+            println!("The network change that was not kept was reverted.");
+        }
         ["lockdown", "pause", seconds] => {
             let seconds: u32 = seconds
                 .parse()
@@ -338,7 +379,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ))?;
         }
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service lockdown on [--allow-lan]\nmastervpn-service lockdown off\nmastervpn-service lockdown pause <seconds>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection. lockdown blocks all traffic outside a connected session until turned off, across restarts; pause lets traffic through for at most 300 seconds (0 blocks again); with no controller running, lockdown off run as root removes it directly on Linux."
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service lockdown on [--allow-lan]\nmastervpn-service lockdown off\nmastervpn-service lockdown pause <seconds>\nmastervpn-service restore-host-network\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection. lockdown blocks all traffic outside a connected session until turned off, across restarts; pause lets traffic through for at most 300 seconds (0 blocks again); with no controller running, lockdown off run as root removes it directly on Linux. restore-host-network, run as root on Linux, puts back the connection settings from before the first edit."
         ),
         _ => {
             return Err(

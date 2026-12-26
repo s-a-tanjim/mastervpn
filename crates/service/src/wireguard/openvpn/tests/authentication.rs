@@ -49,6 +49,7 @@ async fn initial_and_connected_challenges_join_clean_resume_and_reverify() {
                     .expect("continuation must not call the initial factory again"))
             },
         )
+        .await
         .unwrap();
         let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
         let controls = async {

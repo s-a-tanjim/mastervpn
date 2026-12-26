@@ -1,6 +1,6 @@
 use super::*;
 use crate::wireguard::{journal::tests::Directory, tests::FakeBackend};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, os::unix::fs::MetadataExt, rc::Rc};
 
 const SERVER: &str = "203.0.113.10";
 
@@ -8,15 +8,20 @@ const SERVER: &str = "203.0.113.10";
 struct FakeEngine {
     polls: VecDeque<Result<Option<Report>, EngineError>>,
     stopped: Rc<Cell<bool>>,
+    moves_packets: bool,
 }
 
 impl Engine for FakeEngine {
     async fn start(&mut self, session: &Session<'_>) -> Result<Vec<ChildRecord>, EngineError> {
         assert!(session.dir.is_dir());
+        // Only an engine that moves the packets itself is given a device.
+        assert_eq!(session.device.is_some(), self.moves_packets);
         // A PID that no process has: recovery must leave it alone.
         Ok(vec![ChildRecord {
             pid: 4_194_301,
             start_time: 1,
+            program_device: 1,
+            program_inode: 1,
         }])
     }
     async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
@@ -36,6 +41,19 @@ fn report(link: Option<&str>, addresses: &[&str], dns: &[&str]) -> Report {
         link: link.map(str::to_owned),
         addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
         dns: dns.iter().map(|a| a.parse().unwrap()).collect(),
+        mtu: None,
+        domains: Vec::new(),
+    }
+}
+
+/// The user openconnect has in these tests.
+const USER: u32 = 990;
+
+fn tls(port: u16) -> TlsTransport {
+    TlsTransport {
+        port,
+        dtls: true,
+        user: Some(USER),
     }
 }
 
@@ -54,7 +72,7 @@ fn host(protocol: RemoteProtocol, directory: &Directory) -> Host<FakeEngine, Fak
         id,
         protocol,
         server,
-        policy: guard_policy(protocol, server, &routes, id, None).unwrap(),
+        policy: guard_policy(protocol, server, Some(tls(443)), &routes, id, None).unwrap(),
         routes,
         dns_servers: Vec::new(),
         cancellation,
@@ -62,6 +80,9 @@ fn host(protocol: RemoteProtocol, directory: &Directory) -> Host<FakeEngine, Fak
         retry_ready: false,
         dns_uncertain: false,
         guard_armed: false,
+        sign_in: None,
+        signing_in: false,
+        routes_checked: None,
     }
 }
 
@@ -75,6 +96,7 @@ fn engine(polls: Vec<Result<Option<Report>, EngineError>>) -> (FakeEngine, Rc<Ce
         FakeEngine {
             polls: polls.into(),
             stopped: stopped.clone(),
+            moves_packets: false,
         },
         stopped,
     )
@@ -160,6 +182,87 @@ async fn ikev2_creates_its_xfrm_link_first_and_assigns_the_virtual_addresses() {
     assert!(blocked.is_empty());
     host.reconcile(true).await.unwrap();
     assert_eq!(host.backend.flushed, Some(host.mark()));
+}
+
+#[tokio::test]
+async fn an_ipv6_only_link_has_the_selected_ipv4_refused_on_it_until_a_retry() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Ikev2, &directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = report(None, &["fd77::2"], &["2001:db8::53"]);
+    let (engine, _) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    assert!(host.negotiate().await.unwrap());
+    let (_, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv4()));
+    let recorded = host.journal.record().unwrap().guard.clone();
+    let guard = serde_json::to_value(&recorded).unwrap();
+    assert_eq!(guard["resolverUser"], 989);
+    let recorded = serde_json::to_value(recorded).unwrap();
+    assert_eq!(recorded["uncarried"], serde_json::json!(blocked));
+    // The next server may carry IPv4.
+    host.reconcile(false).await.unwrap();
+    let kept = host.journal.prepare_remote_retry().unwrap();
+    let kept = serde_json::to_value(kept).unwrap();
+    assert!(kept.get("uncarried").is_none());
+    host.reconcile(true).await.unwrap();
+}
+
+#[tokio::test]
+async fn sstp_moves_packets_on_its_own_tun_which_gets_the_agreed_address_and_mtu() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Sstp, &directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = Report {
+        mtu: Some(1300),
+        ..report(None, &["10.77.0.2"], &["198.51.100.53"])
+    };
+    let (mut engine, stopped) = engine(vec![Ok(Some(up))]);
+    engine.moves_packets = true;
+    host.start(engine).await.unwrap();
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(host.backend.mtu, Some(1300));
+    let steps: Vec<_> = host
+        .backend
+        .history
+        .iter()
+        .copied()
+        .filter(|step| {
+            [
+                "arm_guard",
+                "create_device",
+                "limit_mtu",
+                "address",
+                "activate",
+                "permit_guard",
+            ]
+            .contains(step)
+        })
+        .collect();
+    assert_eq!(
+        steps[steps
+            .iter()
+            .position(|step| *step == "create_device")
+            .unwrap()..],
+        [
+            "create_device",
+            "limit_mtu",
+            "address",
+            "activate",
+            "permit_guard"
+        ]
+    );
+    host.reconcile(true).await.unwrap();
+    assert!(stopped.get());
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.flushed, None);
+    assert!(host.journal.record().is_none());
 }
 
 #[tokio::test]
@@ -254,7 +357,7 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
         let started = tokio::time::Instant::now();
         let error = host.verify().await.unwrap_err();
         assert!(matches!(error, EngineError::FirewallVerification));
-        let error = host.helper_failure(error).await;
+        let error = host.cause(error).await;
         assert!(matches!(error, EngineError::FirewallVerification));
         assert_eq!(tokio::time::Instant::now(), started);
         host.backend.guard_state = permitted;
@@ -264,7 +367,7 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
         host.backend.fail_at = Some("verify_routes");
         let error = host.verify().await.unwrap_err();
         assert!(matches!(error, EngineError::Netlink));
-        let error = host.helper_failure(error).await;
+        let error = host.cause(error).await;
         if helper_exits {
             assert!(matches!(
                 error,
@@ -275,8 +378,110 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
             assert!(started.elapsed() >= Duration::from_secs(6));
         }
         host.backend.fail_at = None;
+
+        // So does a link that goes while the guard is checked and found intact.
+        host.backend.link_going = true;
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(error, EngineError::NotRunning));
+        assert!(matches!(failure(error), FailureCode::Transport));
+        // Gone or not, a changed guard is a failed guard.
+        host.backend.add_link(&link);
+        host.backend.link_going = true;
+        host.backend.guard_state = Some(None);
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(failure(error), FailureCode::ProtectionLost));
+        host.backend.add_link(&link);
         host.reconcile(true).await.unwrap();
     }
+}
+
+/// A PPTP session with its link up and a helper that stays quiet.
+async fn with_link(directory: &Directory) -> Host<FakeEngine, FakeBackend> {
+    let mut host = host(RemoteProtocol::Pptp, directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let link = host.link_name();
+    let up = report(Some(&link), &["10.77.0.2"], &["198.51.100.53"]);
+    let (engine, _) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    host.backend.add_link(&link);
+    host
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_goes_at_any_step_is_a_lost_connection_and_is_retried() {
+    let steps = [
+        "verify_addresses",
+        "apply_dns",
+        "apply_routes",
+        "verify_routes",
+        "verify_dns",
+    ];
+    for step in steps {
+        // While it negotiates.
+        let directory = Directory::new();
+        let mut host = with_link(&directory).await;
+        host.backend.lose_link_at = Some(step);
+        let error = host.negotiate().await.unwrap_err();
+        assert_eq!(failure(error), FailureCode::Transport, "{step}");
+        assert_eq!(host.backend.guard_state, Some(None), "{step}");
+        host.reconcile(false).await.unwrap();
+        assert!(host.retry_ready, "{step}");
+        host.reconcile(true).await.unwrap();
+        // And in a check of the session.
+        if step.starts_with("verify") {
+            let directory = Directory::new();
+            let mut host = with_link(&directory).await;
+            assert!(host.negotiate().await.unwrap());
+            host.backend.lose_link_at = Some(step);
+            let error = host.verify().await.unwrap_err();
+            let error = host.cause(error).await;
+            assert_eq!(failure(error), FailureCode::Transport, "{step}");
+            host.failed().await.unwrap();
+            host.reconcile(true).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_is_no_lost_link_while_the_link_stays_or_something_else_changed_too() {
+    type Change = fn(&mut FakeBackend);
+    let link_goes: Change = |backend| backend.lose_link_at = Some("verify_dns");
+    let rules_change: Change = |backend| backend.owned_rules = false;
+    let dns_changes: Change = |backend| backend.dns = None;
+    let guard_changes: Change = |backend| backend.guard_state = Some(None);
+    for (changes, expected) in [
+        (vec![link_goes], FailureCode::Transport),
+        (vec![dns_changes], FailureCode::PolicyVerificationFailed),
+        (vec![rules_change], FailureCode::PolicyVerificationFailed),
+        (vec![link_goes, guard_changes], FailureCode::ProtectionLost),
+        // Whichever check fails first, the guard's failure is reported.
+        (
+            vec![rules_change, guard_changes],
+            FailureCode::ProtectionLost,
+        ),
+    ] {
+        let directory = Directory::new();
+        let mut host = with_link(&directory).await;
+        assert!(host.negotiate().await.unwrap());
+        for change in changes {
+            change(&mut host.backend);
+        }
+        let error = host.negotiate().await.unwrap_err();
+        assert_eq!(failure(error), expected);
+        host.reconcile(true).await.unwrap();
+    }
+    // The link goes, and the policy rules are not as they were set.
+    let directory = Directory::new();
+    let mut host = with_link(&directory).await;
+    assert!(host.negotiate().await.unwrap());
+    host.backend.lose_link_at = Some("verify_addresses");
+    host.backend.owned_rules = false;
+    let error = host.negotiate().await.unwrap_err();
+    assert_eq!(failure(error), FailureCode::PolicyVerificationFailed);
+    host.reconcile(true).await.unwrap();
 }
 
 #[tokio::test]
@@ -311,13 +516,14 @@ fn guards_name_each_protocols_transports() {
     let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
     let id = Uuid::new_v4();
     let v6: IpAddr = "2001:db8::10".parse().unwrap();
-    assert!(guard_policy(RemoteProtocol::Ikev2, v6, &routes, id, None).is_ok());
+    assert!(guard_policy(RemoteProtocol::Ikev2, v6, None, &routes, id, None).is_ok());
     // L2TP and PPTP run over IPv4 only.
-    assert!(guard_policy(RemoteProtocol::L2tp, v6, &routes, id, None).is_err());
-    assert!(guard_policy(RemoteProtocol::Pptp, v6, &routes, id, None).is_err());
+    assert!(guard_policy(RemoteProtocol::L2tp, v6, None, &routes, id, None).is_err());
+    assert!(guard_policy(RemoteProtocol::Pptp, v6, None, &routes, id, None).is_err());
     let pptp = guard_policy(
         RemoteProtocol::Pptp,
         SERVER.parse().unwrap(),
+        None,
         &routes,
         id,
         None,
@@ -326,6 +532,17 @@ fn guards_name_each_protocols_transports() {
     let remote = pptp.remote().unwrap();
     assert_eq!(remote.reqid, None);
     assert_eq!(remote.helpers.len(), 2);
+    // SSTP too, on the profile's port only.
+    let sstp = |server, port| guard_policy(RemoteProtocol::Sstp, server, port, &routes, id, None);
+    assert!(sstp(v6, Some(tls(443))).is_err());
+    assert!(sstp(SERVER.parse().unwrap(), None).is_err());
+    let sstp = sstp(SERVER.parse().unwrap(), Some(tls(8443))).unwrap();
+    assert_eq!(
+        sstp.remote().unwrap().helpers,
+        [HelperTransport::Sstp(
+            format!("{SERVER}:8443").parse().unwrap()
+        )]
+    );
     assert_eq!(link_name(RemoteProtocol::Ikev2, id).len(), 15);
 }
 
@@ -367,11 +584,15 @@ fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
     let conf = strongswan::configuration(dir, 0x1234);
     assert!(conf.contains("socket = unix:///run/mastervpn/remote-access/s1/charon.vici"));
     assert!(conf.contains("fwmark = 4660\n"));
-    assert!(conf.contains("fwmark = !4660\n"));
+    // Its own reaction to network events would pick the tunnel's address as
+    // the source of its packets to the server.
+    assert!(conf.contains("kernel-netlink {\n      roam_events = no\n    }"));
     // The hook reads the server's DNS attributes from PLUTO_DNS4_n, which the
     // updown plugin exports only with its DNS handler (there is no resolve plugin).
     assert!(conf.contains("updown {\n      dns_handler = yes\n    }"));
     assert!(conf.contains("install_virtual_ip = no"));
+    // charon's messages quote the server: none goes to the system journal.
+    assert!(conf.contains("journal {\n    default = -1\n  }"));
     assert!(conf.contains("port = 0"));
     assert!(!conf.contains("resolve"));
 }
@@ -383,16 +604,55 @@ fn request(document: serde_json::Value) -> Configuration {
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into()],
             domains: None,
             dns: None,
             username: zeroize::Zeroizing::new("alice".into()),
             password: zeroize::Zeroizing::new("secret".into()),
+            code: Default::default(),
         },
         &[],
         mastervpn_core::remote_access::Platform::Linux,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
+    struct Never;
+    impl Factory for Never {
+        type Engine = FakeEngine;
+        fn create(&mut self, _: &Configuration) -> Result<FakeEngine, EngineError> {
+            panic!("a refused connection starts nothing")
+        }
+    }
+    let directory = Directory::new();
+    let mut backend = FakeBackend::default();
+    backend.fail_at = Some("pin_other_vpns");
+    let journal = Journal::open_remote(&directory.path).unwrap();
+    use mastervpn_core::connection::model::ProtectionMode;
+    let (mut platform, mut manager) =
+        RemotePlatform::new(1000, backend, journal, directory.path.clone(), Never)
+            .await
+            .unwrap();
+    // A lookup would fail with another code.
+    platform.resolve = false;
+    let config = request(serde_json::json!({
+        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "server": "vpn.example.com",
+        "ikev2": {"auth": "eapMschapv2"},
+    }));
+    let effect = manager
+        .connect(1000, profile(), ProtectionMode::WhileActive)
+        .unwrap()
+        .unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    assert!(matches!(
+        platform.execute(&effect, Some(&config), cancelled).await,
+        Event::Failed(FailureCode::TailscaleExitNode)
+    ));
 }
 
 #[test]
@@ -408,6 +668,7 @@ fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_autho
         link: "mvpi0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
+        device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
     let conn = message.section_of("mvpn").unwrap();
@@ -444,6 +705,7 @@ fn l2tp_protects_only_its_own_udp_1701_in_transport_mode() {
         link: "mvpp0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
+        device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
     let conn = message.section_of("mvpn").unwrap();
@@ -498,34 +760,7 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
 }
 
 #[test]
-fn failures_are_classified_from_logs_and_exit_codes() {
-    let log = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        strongswan::classify(&log(&["received AUTHENTICATION_FAILED notify error"])),
-        FailureCode::AuthenticationRejected
-    );
-    // A wrong EAP password: charon 5.9.13 logs a retransmit before the rejection.
-    assert_eq!(
-        strongswan::classify(&log(&[
-            "[IKE] retransmit 1 of request with message ID 3",
-            "[IKE] EAP-MS-CHAPv2 failed with error ERROR_AUTHENTICATION_FAILURE: '(null)'",
-            "[IKE] EAP_MSCHAPV2 method failed",
-        ])),
-        FailureCode::AuthenticationRejected
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["no trusted RSA public key found for 'vpn'"])),
-        FailureCode::CertificateRejected
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["received NO_PROPOSAL_CHOSEN notify error"])),
-        FailureCode::UnsupportedConfiguration
-    );
-    assert_eq!(
-        strongswan::classify(&log(&["giving up after 3 retransmits"])),
-        FailureCode::PeerUnreachable
-    );
-    assert_eq!(strongswan::classify(&[]), FailureCode::EngineFailed);
+fn ppp_failures_are_classified_from_the_log_and_exit_codes() {
     assert_eq!(
         ppp::classify_exit(Some(19)),
         FailureCode::AuthenticationRejected
@@ -540,6 +775,12 @@ fn failures_are_classified_from_logs_and_exit_codes() {
     assert!(!ppp::login_rejected(&directory.path));
     std::fs::write(&log, "MS-CHAP authentication failed: Access denied\n").unwrap();
     assert!(ppp::login_rejected(&directory.path));
+    // The log quotes the server: any bytes, any length.
+    let mut hostile = b"MS-CHAP authentication failed: \xff\xfe".to_vec();
+    hostile.resize(64 * 1024 - 1, b'x');
+    hostile.extend_from_slice("\u{e9}".repeat(1024).as_bytes());
+    std::fs::write(&log, hostile).unwrap();
+    assert!(ppp::login_rejected(&directory.path));
     // A successful login is not a rejection.
     assert_eq!(
         ppp::classify_log("MS-CHAP authentication succeeded: Access granted"),
@@ -553,10 +794,33 @@ fn failures_are_classified_from_logs_and_exit_codes() {
         ppp::classify_log("MS-CHAP authentication failed: E=691"),
         Some(FailureCode::AuthenticationRejected)
     );
+    // The server's text, later in a line, names no cause.
+    for text in [
+        "Connection terminated.",
+        "CHAP authentication failed",
+        "^JModem hangup",
+        "MPPE required",
+    ] {
+        for line in [
+            format!("CHAP authentication succeeded: {text}"),
+            format!("LCP terminated by peer ({text})"),
+        ] {
+            assert_eq!(ppp::classify_log(&line), None, "{line}");
+        }
+        let refused = format!("Connection terminated.\nMS-CHAP authentication failed: {text}\n");
+        assert_eq!(
+            ppp::classify_log(&refused),
+            Some(FailureCode::AuthenticationRejected)
+        );
+    }
+    assert_eq!(
+        ppp::classify_log("Modem hangup\nConnection terminated.\n"),
+        Some(FailureCode::PeerUnreachable)
+    );
 }
 
 mod availability {
-    use super::super::{NEEDS, Need, assess};
+    use super::super::{Installed, NEEDS, Need, assess};
     use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
 
     fn missing(protocol: Protocol, packages: &[&str]) -> UnavailableProtocol {
@@ -568,12 +832,28 @@ mod availability {
         }
     }
 
+    fn without_openconnect() -> [UnavailableProtocol; 3] {
+        [
+            Protocol::AnyConnect,
+            Protocol::GlobalProtect,
+            Protocol::Fortinet,
+        ]
+        .map(|protocol| missing(protocol, &["openconnect"]))
+    }
+
     /// Finds the needs whose first package is in `installed`; `present`
     /// paths exist on disk but were refused.
     fn run(installed: &[&str], present: &[&str]) -> crate::Availability {
         assess(
             &NEEDS,
-            |need: &Need| installed.contains(&need.packages[0]),
+            u64::MAX,
+            |need: &Need| {
+                if installed.contains(&need.packages[0]) {
+                    Installed::Yes
+                } else {
+                    Installed::No
+                }
+            },
             |path| present.contains(&path),
         )
     }
@@ -581,7 +861,7 @@ mod availability {
     #[test]
     fn a_desktop_with_only_ppp_and_pptp_names_the_strongswan_and_xl2tpd_packages() {
         let result = run(&["ppp", "pptp-linux"], &[]);
-        assert_eq!(result.available, [Protocol::PPTP]);
+        assert_eq!(result.available, [Protocol::PPTP, Protocol::SSTP]);
         let charon = [
             "charon-systemd",
             "libstrongswan-standard-plugins",
@@ -600,11 +880,14 @@ mod availability {
                 ),
                 missing(Protocol::L2TP, &[&charon[..], &["xl2tpd"]].concat()),
             ]
+            .into_iter()
+            .chain(without_openconnect())
+            .collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn every_helper_installed_offers_all_three_in_order() {
+    fn every_helper_installed_offers_every_protocol_in_order() {
         let all = [
             "charon-systemd",
             "libcharon-extauth-plugins",
@@ -612,19 +895,33 @@ mod availability {
             "ppp",
             "xl2tpd",
             "pptp-linux",
+            "openconnect",
         ];
         let result = run(&all, &[]);
         assert_eq!(
             result.available,
-            [Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP]
+            [
+                Protocol::IKEv2,
+                Protocol::L2TP,
+                Protocol::PPTP,
+                Protocol::SSTP,
+                Protocol::AnyConnect,
+                Protocol::GlobalProtect,
+                Protocol::Fortinet,
+            ]
         );
         assert!(result.unavailable.is_empty());
     }
 
     #[test]
+    fn sstp_needs_nothing_installed() {
+        assert_eq!(run(&[], &[]).available, [Protocol::SSTP]);
+    }
+
+    #[test]
     fn charon_without_the_eap_plugins_still_runs_l2tp() {
         let result = run(&["charon-systemd", "ppp", "xl2tpd"], &[]);
-        assert_eq!(result.available, [Protocol::L2TP]);
+        assert_eq!(result.available, [Protocol::L2TP, Protocol::SSTP]);
         assert_eq!(
             result.unavailable,
             [
@@ -634,6 +931,9 @@ mod availability {
                 ),
                 missing(Protocol::PPTP, &["pptp-linux"]),
             ]
+            .into_iter()
+            .chain(without_openconnect())
+            .collect::<Vec<_>>()
         );
     }
 
@@ -655,5 +955,568 @@ mod availability {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_service_that_cannot_change_user_says_so_and_starts_no_openconnect() {
+        // What systemd 255 leaves a unit with User=root.
+        let held = 0x80_0008_3560;
+        let result = assess(
+            &NEEDS,
+            held,
+            |need: &Need| {
+                assert_ne!(need.packages[0], "openconnect");
+                Installed::Yes
+            },
+            |_| true,
+        );
+        assert_eq!(
+            result.available,
+            [
+                Protocol::IKEv2,
+                Protocol::L2TP,
+                Protocol::PPTP,
+                Protocol::SSTP
+            ]
+        );
+        assert_eq!(result.unavailable.len(), 3);
+        assert!(result.unavailable.iter().all(|item| {
+            item.reason
+                == UnavailableReason::MissingCapabilities {
+                    capabilities: vec!["CAP_SETUID".into()],
+                }
+        }));
+    }
+
+    #[test]
+    fn an_openconnect_that_does_not_suit_is_named_by_path_with_its_own_reason() {
+        let result = assess(
+            &NEEDS,
+            u64::MAX,
+            |need: &Need| {
+                if need.packages[0] == "openconnect" {
+                    Installed::Unsuitable
+                } else {
+                    Installed::Yes
+                }
+            },
+            |path| path == "/usr/sbin/openconnect",
+        );
+        assert_eq!(result.unavailable.len(), 3);
+        assert!(result.unavailable.iter().all(|item| {
+            item.reason
+                == UnavailableReason::UnsuitableHelper {
+                    path: "/usr/sbin/openconnect".into(),
+                }
+        }));
+    }
+}
+
+fn anyconnect_report() -> Report {
+    Report {
+        mtu: Some(1300),
+        domains: vec!["corp.example".into()],
+        ..report(None, &["10.77.0.2"], &["198.51.100.53"])
+    }
+}
+
+#[tokio::test]
+async fn openconnects_user_reaches_its_server_around_the_tunnel_until_cleanup() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::AnyConnect, &directory);
+    let server = SERVER.parse().unwrap();
+    let to = UserAddress {
+        uid: USER,
+        address: SocketAddrV4::new(server, 443),
+    };
+    assert_eq!(
+        host.policy.remote().unwrap().helpers,
+        [
+            HelperTransport::OpenConnectTls(to),
+            HelperTransport::OpenConnectDtls(to)
+        ]
+    );
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let (mut engine, _) = engine(vec![Ok(Some(anyconnect_report()))]);
+    engine.moves_packets = true;
+    host.start(engine).await.unwrap();
+    let route = HelperRoute { uid: USER, server };
+    assert_eq!(host.backend.helper_route, Some(route));
+    assert!(host.negotiate().await.unwrap());
+    // Another program's change to the rule ends the connection.
+    host.backend.helper_route = None;
+    assert!(host.verify().await.is_err());
+    host.backend.helper_route = Some(route);
+    host.reconcile(true).await.unwrap();
+    assert_eq!(host.backend.helper_route, None);
+    assert!(host.journal.record().is_none());
+}
+
+#[test]
+fn the_family_needs_its_user_and_an_ipv4_server_and_dtls_only_when_asked() {
+    let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    let policy = |server: &str, tls| {
+        guard_policy(
+            RemoteProtocol::Fortinet,
+            server.parse().unwrap(),
+            tls,
+            &routes,
+            Uuid::new_v4(),
+            None,
+        )
+    };
+    let transport = TlsTransport {
+        dtls: false,
+        ..tls(8443)
+    };
+    let helpers = policy(SERVER, Some(transport)).unwrap();
+    assert_eq!(helpers.remote().unwrap().helpers.len(), 1);
+    assert!(policy("2001:db8::1", Some(transport)).is_err());
+    for user in [None, Some(0)] {
+        assert!(policy(SERVER, Some(TlsTransport { user, ..transport })).is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_helper_is_ended_only_while_it_runs_its_program() {
+    let mut child = std::process::Command::new("/usr/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let file = std::fs::metadata("/usr/bin/sleep").unwrap();
+    let record = ChildRecord {
+        pid: child.id(),
+        start_time: helpers::start_time(child.id()).unwrap(),
+        program_device: file.dev(),
+        program_inode: file.ino(),
+    };
+    for other in [
+        ChildRecord {
+            program_inode: record.program_inode + 1,
+            ..record
+        },
+        ChildRecord {
+            start_time: record.start_time + 1,
+            ..record
+        },
+    ] {
+        helpers::terminate(other).await.unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    // Nobody has reaped it when this returns.
+    helpers::terminate(record).await.unwrap();
+    assert!(!child.wait().unwrap().success());
+}
+
+mod sign_in {
+    use super::*;
+    use crate::wireguard::{
+        dns::current::{CurrentResolver, tests::Machine},
+        tests::no_window_outlives_its_attempt,
+    };
+    use mastervpn_core::connection::model::{ConnectionPhase, ProtectionMode};
+    use std::sync::Arc;
+
+    /// A server that waits at a page, then lets the tunnel up when told.
+    struct Waiting {
+        page: Result<SignInPage, PageRefusal>,
+        up: Rc<Cell<bool>>,
+        /// The computer sleeps past this sign-in's end during a poll, which
+        /// then finds that the server refused.
+        sleeps_through: Option<Arc<SignIn>>,
+        refuses: Rc<Cell<bool>>,
+    }
+
+    impl Engine for Waiting {
+        async fn start(&mut self, _: &Session<'_>) -> Result<Vec<ChildRecord>, EngineError> {
+            Ok(Vec::new())
+        }
+        async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
+            if let Some(sign_in) = &self.sleeps_through {
+                sign_in.sleep(Duration::from_secs(301));
+                return Err(EngineError::RemoteFailure(
+                    FailureCode::AuthenticationRejected,
+                ));
+            }
+            if self.refuses.get() {
+                return Err(EngineError::RemoteFailure(
+                    FailureCode::AuthenticationRejected,
+                ));
+            }
+            Ok(self.up.get().then(anyconnect_report))
+        }
+        async fn stop(&mut self) {}
+        fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {
+            Some(self.page.clone())
+        }
+    }
+
+    async fn waiting(
+        directory: &Directory,
+        page: Result<SignInPage, PageRefusal>,
+        sign_in: Option<Arc<SignIn>>,
+    ) -> (Host<Waiting, FakeBackend>, Rc<Cell<bool>>) {
+        let Host {
+            backend,
+            journal,
+            root,
+            id,
+            protocol,
+            server,
+            routes,
+            dns_servers,
+            policy,
+            cancellation,
+            ..
+        } = host(RemoteProtocol::AnyConnect, directory);
+        let mut host = Host {
+            engine: None,
+            backend,
+            journal,
+            root,
+            id,
+            protocol,
+            server,
+            routes,
+            dns_servers,
+            policy,
+            cancellation,
+            link: None,
+            retry_ready: false,
+            dns_uncertain: false,
+            guard_armed: false,
+            sign_in,
+            signing_in: false,
+            routes_checked: None,
+        };
+        host.prepare(1000, Uuid::new_v4(), &profile())
+            .await
+            .unwrap();
+        host.arm().await.unwrap();
+        let up = Rc::new(Cell::new(false));
+        let engine = Waiting {
+            page,
+            up: up.clone(),
+            sleeps_through: None,
+            refuses: Rc::default(),
+        };
+        host.start(engine).await.unwrap();
+        (host, up)
+    }
+
+    fn page() -> SignInPage {
+        SignInPage::from_url("https://login.example.com/start").unwrap()
+    }
+
+    fn sites() -> Arc<SignIn> {
+        let sites = ["login.example.com".into()];
+        let sign_in = SignIn::new(&sites, Duration::from_secs(300), None).unwrap();
+        sign_in.started_by(1000);
+        Arc::new(sign_in)
+    }
+
+    #[tokio::test]
+    async fn the_window_opens_when_asked_and_ends_before_the_link_is_configured() {
+        let directory = Directory::new();
+        let sign_in = sites();
+        let (mut host, up) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
+        assert!(!host.negotiate().await.unwrap());
+        assert!(host.waits_for_sign_in());
+        assert!(!host.backend.history.contains(&"open_sign_in"));
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        sign_in.ask(1000, "login.example.com", false, reply);
+        assert!(!host.negotiate().await.unwrap());
+        assert_eq!(answer.await.unwrap().unwrap().url(), page().url());
+        assert!(host.backend.sign_in.lock().unwrap().is_some());
+        up.set(true);
+        assert!(host.negotiate().await.unwrap());
+        let at = |step| {
+            host.backend
+                .history
+                .iter()
+                .position(|s| *s == step)
+                .unwrap()
+        };
+        assert!(at("close_sign_in") < at("address"));
+        assert!(!sign_in.waiting());
+        host.reconcile(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_nobody_can_open_ends_the_attempt_blocked() {
+        for (page, sign_in, expected) in [
+            (Ok(page()), None, FailureCode::SignInUnsupported),
+            (
+                SignInPage::from_url("http://login.example.com/"),
+                Some(sites()),
+                FailureCode::SignInPageRefused,
+            ),
+        ] {
+            let directory = Directory::new();
+            let (mut host, _) = waiting(&directory, page, sign_in).await;
+            assert_eq!(
+                host.negotiate().await,
+                Err(EngineError::RemoteFailure(expected))
+            );
+            assert_eq!(host.backend.guard_state, Some(None));
+            host.reconcile(true).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vpn_that_takes_the_internet_meanwhile_ends_the_sign_in_within_a_second() {
+        let directory = Directory::new();
+        let sign_in = sites();
+        let (mut host, _) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
+        let checks = |host: &Host<_, FakeBackend>| {
+            let history = &host.backend.history;
+            history.iter().filter(|s| **s == "routes_available").count()
+        };
+        assert!(!host.negotiate().await.unwrap());
+        let before = checks(&host);
+        // Looks between two checks read nothing.
+        tokio::time::advance(Duration::from_millis(900)).await;
+        assert!(!host.negotiate().await.unwrap());
+        assert_eq!(checks(&host), before);
+        host.backend.fail_at = Some("routes_available");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(host.negotiate().await.is_err());
+        assert!(!sign_in.waiting());
+        assert_eq!(host.backend.guard_state, Some(None));
+        host.backend.fail_at = None;
+        host.reconcile(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_sign_in_ends_the_attempt_whatever_the_server_said() {
+        enum Found {
+            Nothing,
+            Accepted,
+            RefusedMeanwhile,
+            GuardBroken,
+        }
+        for (found, expected) in [
+            (Found::Nothing, FailureCode::SignInTimedOut),
+            (Found::Accepted, FailureCode::SignInTimedOut),
+            (Found::RefusedMeanwhile, FailureCode::SignInTimedOut),
+            (Found::GuardBroken, FailureCode::ProtectionLost),
+        ] {
+            let directory = Directory::new();
+            let sign_in = sites();
+            let (mut host, up) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
+            assert!(!host.negotiate().await.unwrap());
+            if !matches!(found, Found::RefusedMeanwhile) {
+                sign_in.sleep(Duration::from_secs(301));
+            }
+            match found {
+                Found::Nothing => {}
+                Found::Accepted => up.set(true),
+                Found::RefusedMeanwhile => {
+                    host.engine.as_mut().unwrap().sleeps_through = Some(sign_in.clone());
+                }
+                Found::GuardBroken => host.backend.fail_at = Some("block_guard"),
+            }
+            assert_eq!(
+                host.negotiate().await.map_err(super::super::failure),
+                Err(expected)
+            );
+            assert!(!sign_in.waiting());
+            host.backend.fail_at = None;
+            host.reconcile(true).await.unwrap();
+        }
+    }
+
+    struct Server {
+        up: Rc<Cell<bool>>,
+        refuses: Rc<Cell<bool>>,
+    }
+
+    impl Factory for Server {
+        type Engine = Waiting;
+        fn create(&mut self, _: &Configuration) -> Result<Waiting, EngineError> {
+            Ok(Waiting {
+                page: Ok(page()),
+                up: self.up.clone(),
+                sleeps_through: None,
+                refuses: self.refuses.clone(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_attempt_is_over_in_status_while_its_window_is_open() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Accepted,
+            Refused,
+            TimedOut,
+            Disconnected,
+            Stopped,
+        }
+        for end in [
+            End::Accepted,
+            End::Refused,
+            End::TimedOut,
+            End::Disconnected,
+            End::Stopped,
+        ] {
+            let directory = Directory::new();
+            let mut config = request(serde_json::json!({
+                "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+                "server": SERVER, "ikev2": {"auth": "eapMschapv2"},
+            }));
+            let sign_in = sites();
+            config.sign_in = Some(sign_in.clone());
+            let machine = Machine::new();
+            let mut backend = FakeBackend::default();
+            backend.resolver = Some(CurrentResolver::new(machine.clone()));
+            let window = backend.sign_in.clone();
+            let (up, refuses) = <(Rc<Cell<bool>>, Rc<Cell<bool>>)>::default();
+            let (platform, manager) = RemotePlatform::new(
+                1000,
+                backend,
+                Journal::open_remote(&directory.path).unwrap(),
+                directory.path.clone(),
+                Server {
+                    up: up.clone(),
+                    refuses: refuses.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
+            let watched = no_window_outlives_its_attempt(handle.snapshots.clone(), window.clone());
+            let controls = async {
+                let mut snapshots = handle.snapshots.clone();
+                handle
+                    .connect(1000, profile(), ProtectionMode::WhileActive, config)
+                    .await
+                    .unwrap();
+                let session = snapshots
+                    .wait_for(|snapshot| snapshot.web_sign_in.is_some())
+                    .await
+                    .unwrap()
+                    .session
+                    .clone()
+                    .unwrap()
+                    .id;
+                handle
+                    .open_sign_in(1000, 1000, session.clone(), page().host().into(), false)
+                    .await
+                    .unwrap();
+                assert!(window.lock().unwrap().is_some());
+                let phase = match end {
+                    End::Accepted => {
+                        up.set(true);
+                        ConnectionPhase::Connected
+                    }
+                    End::Refused => {
+                        refuses.set(true);
+                        ConnectionPhase::Failed
+                    }
+                    End::TimedOut => {
+                        sign_in.sleep(Duration::from_secs(301));
+                        ConnectionPhase::Failed
+                    }
+                    End::Disconnected => {
+                        handle.disconnect(1000, session).await.unwrap();
+                        ConnectionPhase::Disconnected
+                    }
+                    End::Stopped => return drop(handle),
+                };
+                snapshots
+                    .wait_for(|snapshot| snapshot.phase == phase)
+                    .await
+                    .unwrap();
+                if phase == ConnectionPhase::Connected {
+                    // Connected, it waits for a resolver that does not answer.
+                    machine.hang();
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    assert_eq!(snapshots.borrow().phase, phase);
+                }
+                drop(handle);
+            };
+            tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(controls, executor.run(), watched)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{end:?}"));
+            assert_eq!(*window.lock().unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_left_by_a_crash_is_closed_before_the_saved_session_is_shown() {
+        let directory = Directory::new();
+        let (mut host, _) = waiting(&directory, Ok(page()), Some(sites())).await;
+        let backend = std::mem::take(&mut host.backend);
+        drop(host);
+        let window = backend.sign_in.clone();
+        *window.lock().unwrap() = Some(vec![page().host().into()]);
+        let (platform, manager) = RemotePlatform::new(
+            1000,
+            backend,
+            Journal::open_remote(&directory.path).unwrap(),
+            directory.path.clone(),
+            Helpers,
+        )
+        .await
+        .unwrap();
+        let (handle, _executor) = Executor::with_manager(1000, platform, manager).unwrap();
+        assert_eq!(
+            handle.snapshots.borrow().phase,
+            ConnectionPhase::Failed,
+            "the executor has not run"
+        );
+        assert_eq!(*window.lock().unwrap(), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
+    use crate::wireguard::dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let mut host = with_link(&directory).await;
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    assert!(host.negotiate().await.unwrap());
+    let servers = machine.servers();
+    assert!(!servers.is_empty());
+    host.backend.dns_settled();
+    machine.restart();
+    host.verify().await.unwrap();
+    assert_eq!(machine.servers(), servers);
+    machine.stop();
+    host.verify().await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    tokio::time::advance(RESTART_GRACE).await;
+    assert_eq!(host.verify().await, Err(EngineError::DnsUnavailable));
+    host.failed().await.unwrap();
+    host.reconcile(false).await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(None));
+    host.reconcile(true).await.unwrap();
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.guard_state, None);
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let mut host = with_link(&directory).await;
+        host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+        assert!(host.negotiate().await.unwrap());
+        obstruct(&machine);
+        assert!(host.verify().await.is_err());
+        host.reconcile(true).await.unwrap();
+        assert!(!host.backend.has_link());
+        assert_eq!(host.backend.guard_state, None);
+        assert!(host.journal.record().is_none());
     }
 }

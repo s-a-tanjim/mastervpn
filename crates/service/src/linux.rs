@@ -24,7 +24,10 @@ mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
 pub use crate::unix_socket::require_root;
-use crate::{slots::Slots, unix_socket::validate_directory};
+use crate::{
+    slots::{Rank, Slots},
+    unix_socket::validate_directory,
+};
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
     Runtime::new()?.serve(controller).await
@@ -89,7 +92,7 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
+                let Some(slot) = slots.take(peer.uid, Rank::of_user(peer.uid)) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
@@ -102,11 +105,11 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     ).await {
                         Ok(Ok(request)) => request,
                         Ok(Err(error)) => {
-                            crate::log_warn!("request", "A request from UID {} was not answered: {error}", peer.uid);
+                            controller.log_refusal(peer, format_args!("A request from UID {} was not answered: {error}", peer.uid));
                             return;
                         }
                         Err(_) => {
-                            crate::log_warn!("request", "A request from UID {} did not arrive within 1 s.", peer.uid);
+                            controller.log_refusal(peer, format_args!("A request from UID {} did not arrive within 1 s.", peer.uid));
                             return;
                         }
                     };
@@ -115,10 +118,10 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     })).await;
                     match outcome {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => crate::log_warn!(
-                            "request", "A request from UID {} was not answered: {error}", peer.uid),
-                        Err(_) => crate::log_warn!(
-                            "request", "A request from UID {} timed out after 5 s.", peer.uid),
+                        Ok(Err(error)) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} was not answered: {error}", peer.uid)),
+                        Err(_) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} timed out after 5 s.", peer.uid)),
                     }
                 });
             }
@@ -136,6 +139,7 @@ pub async fn serve_lab(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new()?;
     let (handle, worker) = crate::wireguard::controller(uid, crate::wireguard::Deployment::Lab)?;
     controller.networks.wireguard = Some(handle);
+    controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     let result = runtime.serve(controller).await;
     // All transport handles have dropped. Join cancellation/reconciliation even
     // after a listener failure; never abandon an in-flight network operation.
@@ -170,11 +174,14 @@ pub async fn serve_network(
     if deployment == crate::wireguard::Deployment::System {
         crate::wireguard::lockdown::start(crate::lockdown::STATE_DIRECTORY.into()).await;
     }
+    crate::wireguard::process::check_capabilities();
+    crate::wireguard::app_rules::probe();
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
+    controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     // Always attached, so a saved session is recovered even when its
     // helpers have been uninstalled since.
-    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;
+    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment).await?;
     controller.networks.remote = Some(handle);
     controller.networks.remote_protocols =
         crate::RemoteProtocols::Detected(crate::wireguard::remote::availability);
@@ -196,16 +203,28 @@ pub async fn serve_network(
         }
     );
     // Native OpenVPN objects are not Send: that executor runs on this task.
+    // It is attached even when its engine is refused, to recover a saved session.
     #[cfg(feature = "openvpn-native")]
     let (result, openvpn_retained) = {
+        controller
+            .networks
+            .unavailable
+            .extend(crate::openvpn::unavailable(
+                crate::openvpn::native::abi_version(),
+            ));
         let (handle, executor) =
-            crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)?;
+            crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)
+                .await?;
         controller.networks.openvpn = Some(handle);
-        let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
+        let (result, stopped) =
+            tokio::join!(serve_with_edits(&runtime, controller, deployment), executor);
         (result, stopped.cleanup_required)
     };
     #[cfg(not(feature = "openvpn-native"))]
-    let (result, openvpn_retained) = (runtime.serve(controller).await, false);
+    let (result, openvpn_retained) = (
+        serve_with_edits(&runtime, controller, deployment).await,
+        false,
+    );
     // Join cancellation/reconciliation even after a listener failure.
     let stopped = worker
         .await
@@ -222,6 +241,66 @@ pub async fn serve_network(
     Ok(())
 }
 
+/// Serves `controller`, with edits of this computer's own connections where
+/// polkit can ask for an administrator and the connections are the host's.
+async fn serve_with_edits(
+    runtime: &Runtime,
+    mut controller: Controller,
+    deployment: crate::wireguard::Deployment,
+) -> io::Result<()> {
+    if matches!(controller.access, crate::Access::User(_))
+        || deployment != crate::wireguard::Deployment::System
+    {
+        return runtime.serve(controller).await;
+    }
+    let host = crate::host_network::HostNetwork::start(
+        Path::new(crate::lockdown::STATE_DIRECTORY),
+        controller.networks.connect.clone(),
+        controller.networks.engagement(),
+    );
+    controller.networks.host = Some(host.clone());
+    let result = runtime.serve(controller).await;
+    host.stop().await;
+    result
+}
+
+/// `mastervpn-service restore-host-network` while the controller is stopped:
+/// puts back the connection settings from before the first edit. Returns the
+/// connections it could not restore.
+pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let _runtime = Runtime::new()?;
+    require_no_saved_session()?;
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    Ok(crate::host_network::restore_directly(state).await?)
+}
+
+/// `mastervpn-service restore-host-network --unkept` while the controller is
+/// stopped: reverts only the change that nobody kept.
+pub async fn revert_unkept_host_change() -> Result<(), Box<dyn std::error::Error>> {
+    let _runtime = Runtime::new()?;
+    require_no_saved_session()?;
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    Ok(crate::host_network::revert_directly(state).await?)
+}
+
+fn require_no_saved_session() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::wireguard::Deployment;
+    let system = Deployment::System;
+    for journal in [
+        system.wireguard_journal(),
+        system.openvpn_journal(),
+        system.remote_journal(),
+    ] {
+        if journal.join("device.json").try_exists()? {
+            return Err(
+                "A saved session holds networking. Start mastervpn.service and disconnect first."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,10 +312,40 @@ mod tests {
     }
 }
 
-/// Addresses (with prefix lengths) on this computer's interfaces, other than
-/// MasterVPN's own tunnels, for "allow local network access". Read when a
-/// connection is requested; later network changes do not widen the exemption.
+/// The links that attach this computer to a local network, by index.
+fn local_links() -> Vec<u32> {
+    links_or_none(crate::wireguard::lockdown::lan_links)
+}
+
+/// What `read` finds; no link when it finds out nothing. The callers are inside
+/// a runtime and cannot wait on it.
+fn links_or_none<F>(read: impl FnOnce() -> F + Send) -> Vec<u32>
+where
+    F: Future<Output = Option<Vec<u32>>>,
+{
+    std::thread::scope(|scope| {
+        let links = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime.block_on(read())
+        });
+        links.join().ok().flatten()
+    })
+    .unwrap_or_default()
+}
+
+/// Addresses (with prefix lengths) on this computer's own local networks, for
+/// "allow local network access": those of links that attach it to one. A
+/// tunnel's address was assigned by a VPN's server, which could name any
+/// network. Read when a connection is requested; later network changes do not
+/// widen the exemption.
 pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    addresses_on(&local_links())
+}
+
+fn addresses_on(links: &[u32]) -> Vec<(std::net::IpAddr, u8)> {
     use std::{ffi::CStr, net::IpAddr};
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -252,14 +361,10 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
         if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_name.is_null() {
             continue;
         }
-        // SAFETY: ifa_name is a NUL-terminated interface name.
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*, IKEv2
-        // links mvpi* and PPP links mvpp*.
-        if ["mvpn", "mvpt", "mvpi", "mvpp"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
+        // SAFETY: ifa_name is a NUL-terminated interface name; an interface that
+        // is gone has index 0, which is no link's.
+        let index = unsafe { libc::if_nametoindex(CStr::from_ptr(entry.ifa_name).as_ptr()) };
+        if !links.contains(&index) {
             continue;
         }
         // SAFETY: the address and netmask share the family in sa_family.
@@ -293,12 +398,30 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 
 #[cfg(test)]
 mod interface_tests {
+    const LOOPBACK: u32 = 1;
+
     #[test]
-    fn reads_loopback_with_its_prefix() {
+    fn reads_the_addresses_of_the_named_links_with_their_prefixes() {
+        let loopback = ("127.0.0.1".parse().unwrap(), 8);
+        let addresses = super::addresses_on(&[LOOPBACK]);
+        assert!(addresses.contains(&loopback), "{addresses:?}");
+        assert!(super::addresses_on(&[]).is_empty());
+    }
+
+    #[test]
+    fn links_that_cannot_be_read_make_no_network_local() {
+        let found = super::links_or_none(|| async { Some(vec![LOOPBACK]) });
+        assert_eq!(found, [LOOPBACK]);
+        let unread = super::links_or_none(|| async { None });
+        assert!(super::addresses_on(&unread).is_empty());
+        let crashed = super::links_or_none(|| async { panic!("the reading failed") });
+        assert!(super::addresses_on(&crashed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn loopback_is_no_local_network_and_a_runtime_does_not_stop_the_reading() {
+        assert!(!super::local_links().contains(&LOOPBACK));
         let addresses = super::interface_addresses();
-        assert!(
-            addresses.contains(&("127.0.0.1".parse().unwrap(), 8)),
-            "{addresses:?}"
-        );
+        assert!(addresses.iter().all(|(address, _)| !address.is_loopback()));
     }
 }

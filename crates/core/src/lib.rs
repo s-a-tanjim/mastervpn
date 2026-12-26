@@ -1,13 +1,17 @@
+pub mod app_rules;
 pub mod authentication;
 pub mod config;
 pub mod connection;
 pub mod domain;
+pub mod host_edit;
 pub mod import;
 pub mod logs;
 pub mod model;
 pub mod openvpn;
+pub mod other_vpn;
 pub mod policy;
 pub mod readiness;
 pub mod remote_access;
 mod settings;
+pub mod text;
 pub mod wireguard;

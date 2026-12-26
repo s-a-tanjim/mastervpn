@@ -141,7 +141,12 @@ fn schema_eight_records_tun_intent_before_index_and_requires_valid_dns_and_owner
     let dns: mastervpn_core::policy::DnsPlan =
         serde_json::from_value(serde_json::json!({"servers": ["10.8.0.1"]})).unwrap();
     let mut journal = Journal::open_transport(&directory.path).unwrap();
-    assert!(journal.prepare_tun(dns.clone()).is_err());
+    let addresses = ["10.8.0.2/24".parse().unwrap()];
+    assert!(
+        journal
+            .prepare_tun(dns.clone(), &addresses, &routes)
+            .is_err()
+    );
     journal
         .session(
             SessionOwner::new(
@@ -153,8 +158,10 @@ fn schema_eight_records_tun_intent_before_index_and_requires_valid_dns_and_owner
         )
         .unwrap();
     journal.prepare_transport(Uuid::new_v4(), guard).unwrap();
-    journal.prepare_tun(dns.clone()).unwrap();
-    assert!(journal.prepare_tun(dns).is_err());
+    journal
+        .prepare_tun(dns.clone(), &addresses, &routes)
+        .unwrap();
+    assert!(journal.prepare_tun(dns, &addresses, &routes).is_err());
     let intent = journal.record().unwrap().clone();
     assert_eq!(intent.version, 8);
     assert_eq!(intent.interface_index, None);
@@ -716,6 +723,8 @@ fn schemas_nine_and_ten_track_remote_access_links_helpers_and_dns() {
     let child = ChildRecord {
         pid: 4242,
         start_time: 99,
+        program_device: 1,
+        program_inode: 2,
     };
     journal.record_child(child).unwrap();
     drop(journal);
@@ -733,7 +742,9 @@ fn schemas_nine_and_ten_track_remote_access_links_helpers_and_dns() {
         Err(EngineError::JournalInvalid)
     );
     let dns = serde_json::from_value(serde_json::json!({"servers": ["198.51.100.53"]})).unwrap();
-    let linked = journal.prepare_link(dns).unwrap();
+    let linked = journal
+        .prepare_link(dns, &["10.8.0.2/32".parse().unwrap()], &routes)
+        .unwrap();
     assert!(linked.dns().is_some());
     journal.record_index(7).unwrap();
     let saved = fs::read(directory.path.join("device.json")).unwrap();

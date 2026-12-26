@@ -24,6 +24,47 @@ pub(super) async fn phase(handle: &Handle<Configuration>, desired: ConnectionPha
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_connected_session_waits_for_its_resolver() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    observed.borrow_mut().connect_on_tun = true;
+    let platform = super::super::session::Session::new(host, 1000, |_: &Configuration| {
+        panic!("the session must not need another engine")
+    });
+    let (handle, executor) = Executor::new(1000, platform).unwrap();
+    let controls = async {
+        handle
+            .connect(
+                1000,
+                profile_ref(),
+                ProtectionMode::WhileActive,
+                configuration(),
+            )
+            .await
+            .unwrap();
+        phase(&handle, ConnectionPhase::Connected).await;
+        machine.hang();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(handle.snapshots.borrow().phase, ConnectionPhase::Connected);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let ended = handle.snapshots.borrow().clone();
+        assert_eq!(ended.phase, ConnectionPhase::Failed);
+        assert_eq!(ended.protection, ProtectionState::Blocking);
+        handle
+            .disconnect(1000, ended.session.unwrap().id)
+            .await
+            .unwrap();
+        phase(&handle, ConnectionPhase::Disconnected).await;
+        drop(handle);
+    };
+    tokio::join!(controls, executor.run());
+}
+
 #[tokio::test]
 async fn shared_executor_reconnects_with_fresh_engine_under_retained_guard() {
     for reported_first in [true, false] {
@@ -215,14 +256,20 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
                 configuration().profile().source().as_str()
             )
             .into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: "synthetic-code".to_owned().into(),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         })
         .unwrap();
         let controls = async {
@@ -270,7 +317,7 @@ async fn authentication_events_never_retry_or_replay_credentials() {
     for (event, auth_state, failure) in [
         (2, 0, FailureCode::UnsupportedConfiguration),
         (3, 0, FailureCode::AuthenticationRejected),
-        (1, 3, FailureCode::UnsupportedConfiguration),
+        (1, 3, FailureCode::SignInDisabled),
         (1, 4, FailureCode::PolicyVerificationFailed),
     ] {
         let directory = Directory::new();
@@ -326,10 +373,7 @@ async fn retained_cleanup_failure_cannot_authorize_retry_or_discard_recovery_met
     for stage in [
         "block_guard",
         "inspect_tun",
-        "clear_dns",
-        "uncertain_clear_dns",
         "remove_rules",
-        "dns_removed",
         "verify_routes_removed",
         "verify_guard",
     ] {
@@ -350,9 +394,6 @@ async fn retained_cleanup_failure_cannot_authorize_retry_or_discard_recovery_met
         );
         assert!(!host.backend.history.contains(&"release_guard"));
         host.backend.fail_at = None;
-        if stage == "uncertain_clear_dns" {
-            assert_eq!(host.reconcile(false).await, Err(EngineError::DnsUncertain));
-        }
         host.finish().await.unwrap();
         assert!(host.journal.record().is_none());
     }

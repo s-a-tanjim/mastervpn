@@ -418,9 +418,12 @@ async fn authentication_timer_reports_expiry_without_restarting_its_deadline() {
         guard: true,
         ..Log::default()
     }));
-    let mut platform = Fake {
-        log: log.clone(),
-        gate: None,
+    let mut engine = Engine {
+        platform: Fake {
+            log: log.clone(),
+            gate: None,
+        },
+        permits_left: false,
     };
     let mut manager = ConnectionManager::default();
     let effect = manager
@@ -431,7 +434,7 @@ async fn authentication_timer_reports_expiry_without_restarting_its_deadline() {
     let action = Action::WaitAuthentication { deadline };
     let (_cancel, cancel) = watch::channel(false);
     let event = perform(
-        &mut platform,
+        &mut engine,
         Some(&Effect {
             attempt: effect.attempt,
             action,
@@ -453,7 +456,7 @@ async fn authentication_timer_reports_expiry_without_restarting_its_deadline() {
     assert!(crate::clock::boot_time().unwrap() >= deadline);
     let (_cancel, cancel) = watch::channel(false);
     let event = perform(
-        &mut platform,
+        &mut engine,
         Some(&Effect {
             attempt: effect.attempt,
             action: Action::WaitAuthentication { deadline },

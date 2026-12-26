@@ -1,6 +1,8 @@
-use crate::{Command, ControllerStatus, Reply};
+use crate::{Command, ControllerStatus, HostNetworkRequest, Reply};
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{ErrorCode, PROTOCOL_VERSION, Response};
+use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -39,10 +41,44 @@ pub enum ClientError {
     ChallengeExpired,
     #[error("The authentication response is missing or exceeds its allowed format or length.")]
     InvalidAuthenticationResponse,
+    #[error("Approve the sign-in page's site first.")]
+    SignInNotApproved,
     #[error("Restore the saved session before connecting.")]
     RecoveryRequired,
     #[error("Too many connection requests. Wait briefly before retrying.")]
     RateLimited,
+    #[error("Only an administrator at this computer can edit its connections.")]
+    AdministratorRequired,
+    #[error("Editing is locked.")]
+    Locked,
+    #[error("The connection changed. Review again.")]
+    StaleReview,
+    #[error("The network change is invalid.")]
+    InvalidHostChange,
+    #[error("Keep or revert the last network change first.")]
+    HostChangePending,
+    #[error("The network change failed.")]
+    HostChangeFailed,
+    #[error("Apps cannot have their own exit on this system.")]
+    AppRulesUnavailable,
+    #[error("Your systemd user session is missing. Sign out and in again.")]
+    AppSliceMissing,
+    #[error("Another user's connection sets apps apart.")]
+    AppRulesOtherUser,
+}
+
+/// Reads the controller's answer to request `request_id`: one frame of at most
+/// `limit` bytes, in this protocol version.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+pub async fn read_reply(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
+    request_id: u64,
+) -> Result<Reply, ClientError> {
+    let response = crate::frame::read_bounded(stream, limit)
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    validate_response(response, request_id)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
@@ -63,8 +99,18 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
         ErrorCode::StaleChallenge => ClientError::StaleChallenge,
         ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
         ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
+        ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
         ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
         ErrorCode::RateLimited => ClientError::RateLimited,
+        ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
+        ErrorCode::Locked => ClientError::Locked,
+        ErrorCode::StaleReview => ClientError::StaleReview,
+        ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
+        ErrorCode::HostChangePending => ClientError::HostChangePending,
+        ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
+        ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
+        ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
+        ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
     })
 }
 
@@ -76,7 +122,10 @@ pub async fn request(command: Command) -> Result<ControllerStatus, ClientError> 
     // Reject an accidental private query through the status/diagnostics interface.
     if matches!(
         command,
-        Command::Authentication { .. } | Command::Logs { .. }
+        Command::Authentication { .. }
+            | Command::OpenSignIn { .. }
+            | Command::Logs { .. }
+            | Command::HostNetwork { .. }
     ) {
         return Err(ClientError::InvalidResponse);
     }
@@ -96,10 +145,46 @@ pub async fn authentication(
     validate_authentication(reply, &session_id)
 }
 
+/// The address of the sign-in page on `host`, once the controller has let its
+/// sites through.
+pub async fn open_sign_in(
+    session_id: String,
+    host: String,
+    approve: bool,
+) -> Result<zeroize::Zeroizing<String>, ClientError> {
+    let command = Command::OpenSignIn {
+        session_id,
+        host,
+        approve,
+    };
+    match exchange(command).await? {
+        Reply::SignIn(page) => Ok(page.url),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
 /// The controller's log records after `after`.
 pub async fn logs(after: Option<u64>) -> Result<mastervpn_core::logs::LogBatch, ClientError> {
     match exchange(Command::Logs { after }).await? {
         Reply::Logs(batch) => Ok(batch),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
+/// Every host-network request but a preview.
+pub async fn host_network(request: HostNetworkRequest) -> Result<HostEditState, ClientError> {
+    match exchange(Command::HostNetwork { request }).await? {
+        Reply::HostNetwork(state) => Ok(*state),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
+pub async fn preview_host_network(
+    connections: Vec<HostConnectionChange>,
+) -> Result<HostEditPreview, ClientError> {
+    let request = HostNetworkRequest::Preview { connections };
+    match exchange(Command::HostNetwork { request }).await? {
+        Reply::HostPreview(preview) => Ok(*preview),
         _ => Err(ClientError::InvalidResponse),
     }
 }
@@ -115,7 +200,18 @@ fn validate_authentication(
                 .map_err(|_| ClientError::InvalidResponse)?;
             Ok(prompt)
         }
-        Reply::Status(_) | Reply::Logs(_) => Err(ClientError::InvalidResponse),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
+/// How long to wait for the reply. NetworkManager answers before a change of
+/// this computer's connections is, and a sign-in page is let through the guard
+/// first, so those outlast the controller's own limit for a request.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn deadline(command: &Command) -> Duration {
+    match command {
+        Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
+        _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }
 }
 
@@ -127,9 +223,9 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
         let limit = if matches!(command, Command::Logs { .. }) {
             frame::MAX_LOG_BYTES
         } else {
-            frame::MAX_STATUS_BYTES
+            frame::MAX_REPLY_BYTES
         };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(deadline(&command), async {
             let mut stream =
                 UnixStream::connect(SOCKET_PATH)
                     .await
@@ -156,10 +252,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
             frame::write(&mut stream, &request)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
-            let response = frame::read_bounded(&mut stream, limit)
-                .await
-                .map_err(|_| ClientError::InvalidResponse)?;
-            validate_response(response, request.request_id)
+            read_reply(&mut stream, limit, request.request_id).await
         })
         .await
         .map_err(|_| ClientError::Timeout)?
@@ -175,8 +268,6 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     }
 }
 
-/// UNVERIFIED: never run on Windows; see docs/windows.md.
-///
 /// Opens the controller's named pipe at identification level (the server may
 /// learn who we are but cannot act as us), then checks that the server end is
 /// the process the Service Control Manager reports for the `MasterVPN` service
@@ -185,7 +276,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
 mod windows {
     use super::*;
     use crate::{PIPE_NAME, Request, SERVICE_NAME, frame};
-    use std::{os::windows::io::AsRawHandle, ptr, time::Duration};
+    use std::{os::windows::io::AsRawHandle, ptr};
     use tokio::net::windows::named_pipe::NamedPipeClient;
     use windows_sys::Win32::{
         Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE},
@@ -266,8 +357,9 @@ mod windows {
     }
 
     async fn open() -> Result<NamedPipeClient, ClientError> {
-        // Every instance can be busy for a moment while the server replaces
-        // one, or while its 16 requests are in flight.
+        // The server keeps several instances listening, but other clients can
+        // take them all in the same moment. Polled, as `WaitNamedPipeW` blocks
+        // its thread and reserves nothing.
         for _ in 0..20 {
             match open_once() {
                 Ok(client) => return Ok(client),
@@ -290,9 +382,9 @@ mod windows {
         let limit = if matches!(command, Command::Logs { .. }) {
             frame::MAX_LOG_BYTES
         } else {
-            frame::MAX_STATUS_BYTES
+            frame::MAX_REPLY_BYTES
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(deadline(&command), async {
             let mut pipe = open().await?;
             if !server_is_the_service(pipe.as_raw_handle()) {
                 return Err(ClientError::UntrustedController);
@@ -305,10 +397,7 @@ mod windows {
             frame::write(&mut pipe, &request)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
-            let response = frame::read_bounded(&mut pipe, limit)
-                .await
-                .map_err(|_| ClientError::InvalidResponse)?;
-            validate_response(response, request.request_id)
+            read_reply(&mut pipe, limit, request.request_id).await
         })
         .await
         .map_err(|_| ClientError::Timeout)?
@@ -390,6 +479,7 @@ mod tests {
                 protocol_version: version,
                 request_id: id,
                 result: Ok(crate::Reply::Status(Box::new(ControllerStatus {
+                    network_changes: 0,
                     version: "test".into(),
                     tunnel_available: true,
                     supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
@@ -398,6 +488,7 @@ mod tests {
                     checks: vec![],
                     connection: Default::default(),
                     lockdown: None,
+                    app_rules: None,
                 }))),
             };
             assert!(validate_response(response, 1).is_err());

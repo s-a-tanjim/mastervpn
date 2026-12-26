@@ -1,11 +1,19 @@
 use super::super::domains::{DomainState, LookupPolicy};
 use super::{EngineError, RoutePlan, TransportTarget};
+#[cfg(any(feature = "openvpn-native", test))]
+use crate::openvpn_server::Pin;
+use crate::openvpn_server::{Server, attempt_limit};
+use crate::other_vpns::OtherVpns;
+use crate::sign_in::SignIn;
 use mastervpn_core::connection::RetryPolicy;
 use mastervpn_core::domain::DomainRules;
-use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
+use mastervpn_core::{
+    openvpn::profile::{Consents, OpenVpnProfile},
+    policy::MAX_DESTINATIONS,
+};
 use mastervpn_ipc::{DomainSelection, OpenVpnInput};
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 use tokio::sync::watch;
@@ -15,15 +23,20 @@ use zeroize::Zeroizing;
 /// must still run for every fresh handle. Secrets have no Debug/Serialize surface.
 pub struct Configuration {
     profile: OpenVpnProfile,
-    remote: u32,
-    target: OnceLock<TransportTarget>,
+    server: Server,
     pub(super) routes: RoutePlan,
     pub(super) domains: Option<Arc<DomainState>>,
+    /// Other VPN software to keep reachable.
+    pub(super) other_vpns: Arc<OtherVpns>,
+    /// The user's apps set apart; set by the controller, which knows the user.
+    pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub(super) dns_servers: Vec<std::net::IpAddr>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     response: Mutex<Option<Zeroizing<String>>>,
+    /// Present when the profile lets the server ask for a web sign-in.
+    sign_in: Option<Arc<SignIn>>,
 }
 
 impl Configuration {
@@ -47,7 +60,12 @@ impl Configuration {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let profile = OpenVpnProfile::parse_with(input.source, input.allow_legacy_crypto)
+        let consents = Consents {
+            legacy_crypto: input.allow_legacy_crypto,
+            proxy_basic_auth: input.allow_proxy_basic,
+            web_sign_in: input.web_sign_in.clone(),
+        };
+        let profile = OpenVpnProfile::parse_with(input.source.clone(), consents)
             .map_err(|_| EngineError::InvalidConfiguration)?;
         profile
             .validate_at(SystemTime::now())
@@ -60,16 +78,7 @@ impl Configuration {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let remote = profile
-            .remotes()
-            .get(input.remote as usize)
-            .ok_or(EngineError::InvalidConfiguration)?;
-        let target = OnceLock::new();
-        if let Some(numeric) = remote.numeric_target() {
-            let _ = target.set(numeric);
-        } else if !input.allow_bootstrap_dns {
-            return Err(EngineError::InvalidConfiguration);
-        }
+        let server = Server::admit(&profile, &input).ok_or(EngineError::InvalidConfiguration)?;
         let destinations = input
             .destinations
             .iter()
@@ -99,29 +108,50 @@ impl Configuration {
         if dns_servers.len() > 16 {
             return Err(EngineError::InvalidConfiguration);
         }
-        let lookup = LookupPolicy {
-            split: choice.split,
-            block_app_dns: choice.block_app_dns,
-        };
+        let other_vpns =
+            OtherVpns::new(input.other_vpns).ok_or(EngineError::InvalidConfiguration)?;
+        let lookup =
+            LookupPolicy::from_choice(&choice).map_err(|_| EngineError::InvalidConfiguration)?;
         // What the tunnel can carry is known once the server assigns
-        // addresses. Split DNS runs the forwarder even without domain rules.
+        // addresses. Split DNS runs the forwarder even without domain rules,
+        // and so do other VPNs, whose names go to their own servers.
         let rules = match input.domains {
             Some(selection) => Some(
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
                     .map_err(|_| EngineError::InvalidConfiguration)?
                     .with_fixed(local),
             ),
-            None if lookup.split || lookup.block_app_dns => Some(DomainRules::none(local)),
+            None if lookup.needs_forwarder() || !other_vpns.allowed().is_empty() => {
+                Some(DomainRules::none(local))
+            }
             None => None,
         };
-        let domains =
-            rules.map(|rules| DomainState::with_lookup(rules, routes.clone(), None, lookup));
+        let fixed = rules.as_ref().map_or(&[][..], DomainRules::fixed);
+        let routes = lookup
+            .routes
+            .route(routes, fixed, local, &dns_servers, |_| true)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        let domains = rules.map(|rules| {
+            let state = DomainState::with_lookup(rules, routes.clone(), None, lookup);
+            state.set_other_vpns(other_vpns.clone());
+            state
+        });
+        let sign_in = profile.advanced().web_sign_in.as_ref();
+        let sign_in = sign_in
+            .map(|allowed| {
+                let renewal = profile.advanced().renegotiate_seconds;
+                SignIn::new(&allowed.sites, attempt_limit(&profile), renewal).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|_| EngineError::InvalidConfiguration)?;
         Ok(Self {
+            sign_in,
             profile,
-            remote: input.remote,
-            target,
+            server,
             routes,
             domains,
+            other_vpns,
+            app_rules: None,
             dns_servers,
             username: input.username,
             password: input.password,
@@ -141,21 +171,30 @@ impl Configuration {
                     state.rules().clone(),
                     super::super::domains::forwarder_address(),
                 )?
-                .with_split_dns(state.lookup().split),
+                .with_split_dns(state.lookup().asks_direct()),
             None => Ok(policy),
         }
+    }
+    pub(super) fn session_routing(&self) -> mastervpn_core::connection::model::SessionRouting {
+        mastervpn_core::connection::model::SessionRouting {
+            other_vpns: self.other_vpns.summary(),
+            ..DomainState::session_routing(&self.routes, self.domains.as_deref(), &self.dns_servers)
+        }
+    }
+    pub(crate) fn sign_in(&self) -> Option<&Arc<SignIn>> {
+        self.sign_in.as_ref()
     }
     pub fn profile(&self) -> &OpenVpnProfile {
         &self.profile
     }
     pub fn target(&self) -> Result<TransportTarget, EngineError> {
-        self.target
-            .get()
-            .copied()
-            .ok_or(EngineError::EndpointResolution)
+        self.server.target().ok_or(EngineError::EndpointResolution)
     }
-    pub fn remote_index(&self) -> u32 {
-        self.remote
+    #[cfg(any(feature = "openvpn-native", test))]
+    pub(crate) fn pin(&self) -> Result<Pin<'_>, EngineError> {
+        self.server
+            .pin(&self.profile)
+            .ok_or(EngineError::EndpointResolution)
     }
     pub(super) async fn prepare_target(
         &self,
@@ -167,7 +206,8 @@ impl Configuration {
                 .await
                 .map_err(|_| EngineError::EndpointResolution)?;
             super::super::bootstrap::resolve_remote(
-                &self.profile.remotes()[self.remote as usize],
+                self.server.contact(),
+                self.server.lookup_name(),
                 &resolver,
                 cancelled,
             )
@@ -191,8 +231,8 @@ impl Configuration {
         if *cancelled.borrow() {
             return Err(EngineError::Cancelled);
         }
-        if let Some(target) = self.target.get() {
-            return Ok(*target);
+        if let Some(target) = self.server.target() {
+            return Ok(target);
         }
         if !clean {
             return Err(EngineError::ProtectionRetained);
@@ -201,10 +241,7 @@ impl Configuration {
         if *cancelled.borrow() {
             return Err(EngineError::Cancelled);
         }
-        self.target
-            .set(target)
-            .map_err(|_| EngineError::InvalidConfiguration)?;
-        Ok(target)
+        Ok(self.server.set_target(target))
     }
     pub fn username(&self) -> &str {
         &self.username
@@ -245,14 +282,20 @@ mod tests {
                 include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             )
             .into(),
-            remote: 1,
+            remote: Some(1),
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         }
     }
     fn answer(config: &Configuration) -> TransportTarget {
@@ -314,7 +357,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(target.address().to_string(), "[2001:db8::42]:443");
-            assert_eq!(config.remote_index(), 1);
+            assert!(matches!(config.pin(), Ok(Pin::Resolved(1, _))));
             assert_eq!(
                 config.profile.remotes()[1].endpoint().host(),
                 "vpn.example.com"
@@ -332,7 +375,7 @@ mod tests {
             }
         }
         let mut numeric = input();
-        numeric.remote = 0;
+        numeric.remote = Some(0);
         numeric.allow_bootstrap_dns = false;
         let numeric = Configuration::parse(numeric).unwrap();
         assert!(
@@ -391,6 +434,7 @@ mod tests {
                     "2001:db8::53".into(),
                     "192.0.2.53".into(),
                 ],
+                ..Default::default()
             });
             split
         };
@@ -420,6 +464,25 @@ mod tests {
             let mut bad = split();
             bad.dns.as_mut().unwrap().servers = servers;
             assert!(Configuration::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_reach_the_guards_pass() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |exit| {
+            let mut value = input();
+            value.destinations = vec!["10.8.0.0/24".into()];
+            value.dns = Some(resolver_choice("192.0.2.53", exit));
+            Configuration::parse(value).unwrap()
+        };
+        let host: ipnet::IpNet = "192.0.2.53/32".parse().unwrap();
+        for (exit, routed) in [(Tunnel, true), (Direct, false)] {
+            let config = parse(exit);
+            assert_eq!(config.routes.destinations().contains(&host), routed);
+            let guard = config.guard_policy(&answer(&config)).unwrap();
+            assert_eq!(guard.domains().unwrap().split(), !routed);
         }
     }
 }

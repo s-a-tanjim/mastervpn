@@ -110,6 +110,15 @@ async function desktopFixture(
                 const updated = structuredClone(
                   args.settings as EditableSettings,
                 );
+                if (
+                  updated.protocol === "OpenVPN" &&
+                  updated.advanced.proxy?.endpoint.includes(" ")
+                )
+                  throw {
+                    message:
+                      "Use an HTTP proxy's address or hostname with its port.",
+                    field: "proxy",
+                  };
                 edit = {
                   id: profile.id,
                   revision: profile.revision,
@@ -185,20 +194,30 @@ async function desktopFixture(
               case "diagnostics_report":
                 supportCalls.push({ command, args });
                 return '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}';
-              case "runtime_status":
+              case "runtime_status": {
+                // A running controller built without SSTP.
+                const noSstp = Boolean(Reflect.get(window, "__NO_SSTP__"));
                 return {
                   platform: "linux",
                   version: "0.1.0",
                   controllerAvailable: false,
                   supportedProtocols: [],
-                  unavailableProtocols: [],
+                  unavailableProtocols: noSstp
+                    ? [
+                        {
+                          protocol: "SSTP",
+                          reason: { kind: "notInBuild" },
+                        },
+                      ]
+                    : [],
                   supportedFeatures: [
                     "nameRules",
                     "splitDns",
                     "blockAppDns",
                     "dnsServers",
                   ],
-                  controllerReachable: false,
+                  appRules: null,
+                  controllerReachable: noSstp,
                   connection: null,
                   checks: [
                     {
@@ -218,6 +237,7 @@ async function desktopFixture(
                   message:
                     "VPN connections are not available in this development build. You can securely prepare your profiles.",
                 };
+              }
               case "list_profiles":
                 // Keep failing until the test allows it: StrictMode repeats the
                 // mount effect, so failing only the first call is not enough.
@@ -275,7 +295,15 @@ async function desktopFixture(
                     : [];
                 return {
                   kind: "ready",
-                  preview: { token: "test-token", summary, serverChecks },
+                  preview: {
+                    token: "test-token",
+                    summary,
+                    serverChecks,
+                    ignored: String(args.content).includes("verb 3")
+                      ? [{ option: "verb", reason: "Logging only" }]
+                      : [],
+                    proxySignIn: null,
+                  },
                 };
               case "complete_import": {
                 if (!materialToken || args.token !== materialToken)
@@ -296,7 +324,13 @@ async function desktopFixture(
                 summary.routes = [];
                 summary.dnsServers = [];
                 summary.routing = "serverAssigned";
-                return { token: "test-token", summary };
+                return {
+                  token: "test-token",
+                  summary,
+                  serverChecks: [],
+                  ignored: [],
+                  proxySignIn: null,
+                };
               }
               case "complete_import_files": {
                 if (!materialToken || args.token !== materialToken)
@@ -310,7 +344,13 @@ async function desktopFixture(
                 summary.routes = [];
                 summary.dnsServers = [];
                 summary.routing = "serverAssigned";
-                return { token: "test-token", summary };
+                return {
+                  token: "test-token",
+                  summary,
+                  serverChecks: [],
+                  ignored: [],
+                  proxySignIn: null,
+                };
               }
               case "discard_import":
                 if (materialToken === args.token) materialToken = null;
@@ -334,6 +374,23 @@ async function desktopFixture(
                         remotes: [
                           { endpoint: "192.0.2.1:1194", transport: "udp" },
                         ],
+                        advanced: {
+                          remoteRandom: false,
+                          randomHostname: false,
+                          proxy: null,
+                          dataCiphers: [],
+                          cipher: null,
+                          auth: null,
+                          tlsVersionMin: "1.2",
+                          serverName: null,
+                          tunMtu: null,
+                          mssfix: null,
+                          renegotiateSeconds: null,
+                          connectTimeoutSeconds: null,
+                          silenceSeconds: null,
+                          pushPeerInfo: false,
+                          webSignIn: null,
+                        },
                       }
                     : {
                         protocol: "WireGuard",
@@ -572,6 +629,24 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   expect(errors).toEqual([]);
 });
 
+test("choosing a page closes the narrow window's sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 800 });
+  await desktopFixture(page);
+  await page.goto("/");
+  const sheet = page.getByRole("dialog", { name: "Sidebar" });
+  for (const choose of [
+    sheet.getByRole("button", { name: "Settings", exact: true }),
+    sheet.getByRole("link", { name: "MasterVPN overview" }),
+    // The page already shown closes it too.
+    sheet.getByRole("button", { name: "Overview", exact: true }),
+  ]) {
+    await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+    await expect(sheet).toBeVisible();
+    await choose.click();
+    await expect(sheet).toBeHidden();
+  }
+});
+
 test("diagnostics are copied to the clipboard for a bug report", async ({
   page,
   context,
@@ -764,13 +839,10 @@ test("separate files are selected explicitly and reviewed before saving", async 
     .getByLabel("Server endpoint")
     .fill("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Review changes" }).click();
-  const servers = editor.getByRole("listitem");
-  await expect(servers.filter({ hasText: "[2001:db8::4]:443" })).toContainText(
-    "TCP · IPv6",
-  );
-  await expect(servers.filter({ hasText: "192.0.2.12:1194" })).toContainText(
-    "UDP",
-  );
+  await expect(editor.getByRole("definition")).toHaveText([
+    /changed to\[2001:db8::4\]:443 · TCP · IPv6$/,
+    /^None.*changed to192\.0\.2\.12:1194 · UDP$/,
+  ]);
   await editor.getByRole("button", { name: "Back to settings" }).click();
   await expect(
     editor.getByRole("group", { name: "Server 1" }).getByLabel("Transport"),
@@ -796,6 +868,122 @@ test("separate files are selected explicitly and reviewed before saving", async 
   await editor.getByRole("button", { name: "Cancel", exact: true }).click();
 });
 
+test("advanced OpenVPN options are validated, reviewed and saved with the profile", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  // Allowing legacy ciphers at import is what offers them in the editor.
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Gate.ovpn",
+    mimeType: "text/plain",
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+  });
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Connections", exact: false })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  const editor = page.getByRole("dialog", { name: "Edit Gate" });
+  const proxy = editor.getByLabel("HTTP proxy", { exact: true });
+  await expect(proxy).not.toBeVisible();
+  const advanced = editor.getByText("Advanced", { exact: true });
+  await advanced.click();
+  await expect(
+    editor.getByRole("checkbox", { name: "AES-256-CBC" }),
+  ).not.toBeChecked();
+  await editor.getByRole("checkbox", { name: "AES-128-GCM" }).uncheck();
+  await editor.getByLabel("Tunnel MTU").fill("1000");
+  await editor.getByLabel("Renew keys").fill("10");
+  const review = editor.getByRole("button", { name: "Review changes" });
+  await expect(editor.getByRole("alert")).toHaveText([
+    "Use 1280 to 1500.",
+    "Use 0, or 300 to 86400.",
+  ]);
+  await expect(review).toBeDisabled();
+  // A closed section says that it holds the review back.
+  await advanced.click();
+  await expect(editor.getByText("Invalid", { exact: true })).toBeVisible();
+  await advanced.click();
+  await editor.getByLabel("Tunnel MTU").fill("1400");
+  await editor.getByLabel("Renew keys").fill("600");
+  await editor.getByRole("checkbox", { name: "Random name prefix" }).check();
+  await proxy.fill("proxy.example.com:3128");
+  await expect(
+    editor.getByRole("checkbox", { name: "Random name prefix" }),
+  ).toBeDisabled();
+  const signIn = editor.getByRole("combobox", { name: "Proxy sign-in" });
+  const basic = editor.getByRole("checkbox", {
+    name: "Allow Basic proxy auth",
+  });
+  await expect(basic).toHaveCount(0);
+  await signIn.selectOption("password");
+  await expect(basic).not.toBeChecked();
+  await basic.check();
+  // A refusal shows at the field it names, and opens the section for it.
+  await proxy.fill("bad proxy");
+  await advanced.click();
+  await review.click();
+  await expect(proxy).toBeFocused();
+  await expect(proxy).toHaveAccessibleDescription(
+    "Use an HTTP proxy's address or hostname with its port.",
+  );
+  await expect(review).toBeDisabled();
+  await proxy.fill("proxy.example.com:3128");
+  await expect(editor.getByRole("alert")).toHaveCount(0);
+  await review.click();
+  await expect(editor.getByRole("term")).toHaveText([
+    "HTTP proxy",
+    "Proxy sign-in",
+    "Data ciphers",
+    "Tunnel MTU",
+    "Renew keys",
+  ]);
+  await expect(
+    editor.getByText("Unencrypted password", { exact: true }),
+  ).toBeVisible();
+  await editor
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(editor).not.toBeVisible();
+  const saved = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: { settings?: unknown };
+      }>
+    )
+      .filter((call) => call.command === "preview_profile_edit")
+      .map((call) => call.args.settings),
+  );
+  expect(saved).toHaveLength(2);
+  expect(saved[1]).toMatchObject({
+    advanced: {
+      dataCiphers: ["AES-256-GCM", "CHACHA20-POLY1305"],
+      tunMtu: 1400,
+      renegotiateSeconds: 600,
+      randomHostname: false,
+      proxy: { endpoint: "proxy.example.com:3128", signIn: "basic" },
+      pushPeerInfo: false,
+    },
+  });
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  await advanced.click();
+  await expect(basic).toBeChecked();
+  await signIn.selectOption("none");
+  await expect(basic).toHaveCount(0);
+});
+
 test("legacy encryption needs explicit per-profile consent before review", async ({
   page,
 }) => {
@@ -805,7 +993,7 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Gate.ovpn",
     mimeType: "text/plain",
-    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\nverb 3\n"),
   });
   await expect(
     page.getByRole("heading", { name: "Allow legacy encryption?" }),
@@ -829,6 +1017,10 @@ test("legacy encryption needs explicit per-profile consent before review", async
     .getByRole("listitem")
     .filter({ hasText: "remote-cert-tls server" });
   await expect(check).toContainText("Added");
+  await expect(page.getByText("verb", { exact: false })).toHaveAttribute(
+    "title",
+    "Logging only",
+  );
   const calls = await page.evaluate(
     () =>
       (
@@ -851,6 +1043,138 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await expect(
     page.getByRole("heading", { name: "Review your connection" }),
   ).toHaveCount(0);
+});
+
+test("an SSTP server is added with its port and pinned certificate where nothing runs it", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "__NO_SSTP__", { value: true }),
+  );
+  await page.goto("/");
+  await openImport(page);
+  await page.getByRole("button", { name: "Add server" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Port", { exact: true })).toHaveCount(0);
+  await dialog.getByLabel("Type", { exact: true }).selectOption("SSTP");
+  await expect(
+    dialog.getByText("Not in this build", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.getByText("Legacy algorithms")).toHaveCount(0);
+  await dialog.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  const fingerprint = Array(32).fill("0A").join(":");
+  await dialog.getByLabel("Certificate SHA-256").fill(fingerprint);
+  await expect(dialog.getByLabel("CA certificate")).toBeDisabled();
+  await expect(dialog.getByLabel("Port", { exact: true })).toHaveValue("443");
+  await dialog.getByLabel("Port", { exact: true }).fill("8443");
+  await page.screenshot({ path: "test-results/sstp.png" });
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  const documents = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }>
+    )
+      .filter((call) => call.command === "preview_import")
+      .map((call) => JSON.parse(String(call.args.content))),
+  );
+  expect(documents).toEqual([
+    {
+      format: "mastervpn-remote-access",
+      version: 1,
+      protocol: "SSTP",
+      server: "vpn.example.com",
+      dnsServers: [],
+      legacyCrypto: false,
+      sstp: {
+        port: 8443,
+        certificateSha256: Array(32).fill("0A").join(":"),
+      },
+    },
+  ]);
+});
+
+test("an AnyConnect server is added with its group and browser sign-in", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  await page.getByRole("button", { name: "Add server" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Type", { exact: true }).selectOption("AnyConnect");
+  await dialog.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  await dialog.getByLabel("Sign in with").selectOption("browser");
+  await expect(dialog.getByText("Untested", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("Client certificate")).toHaveCount(0);
+  await dialog.getByLabel("Group", { exact: true }).fill("Staff");
+  await dialog.getByLabel("Sign-in sites").fill("idp.example, *.idp.example");
+  await dialog.getByLabel("DTLS").click();
+  // GlobalProtect has no browser sign-in, so the choice goes back.
+  const type = dialog.getByLabel("Type", { exact: true });
+  await type.selectOption("GlobalProtect");
+  await expect(dialog.getByLabel("Sign in with")).toHaveValue("password");
+  await type.selectOption("AnyConnect");
+  await dialog.getByLabel("Sign in with").selectOption("browser");
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  const [content] = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }>
+    )
+      .filter((call) => call.command === "preview_import")
+      .map((call) => String(call.args.content)),
+  );
+  expect(JSON.parse(content)).toMatchObject({
+    protocol: "AnyConnect",
+    server: "vpn.example.com",
+    openconnect: {
+      port: 443,
+      signIn: "browser",
+      authGroup: "Staff",
+      signInSites: ["idp.example", "*.idp.example"],
+      dtls: true,
+    },
+  });
+});
+
+test("the add form keeps its buttons in view in the smallest window", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  await page.getByRole("button", { name: "Add server" }).click();
+  await page.setViewportSize({ width: 760, height: 620 });
+  const dialog = page.getByRole("dialog");
+  const next = dialog.getByRole("button", { name: "Continue" });
+  for (const protocol of [
+    "IKEv2",
+    "L2TP",
+    "PPTP",
+    "SSTP",
+    "AnyConnect",
+    "GlobalProtect",
+    "Fortinet",
+  ]) {
+    await dialog.getByLabel("Type", { exact: true }).selectOption(protocol);
+    if (protocol === "IKEv2")
+      await dialog.getByLabel("Sign in with").selectOption("certificate");
+    for (const end of [0, 10_000]) {
+      await dialog.evaluate((element, top) => element.scrollTo({ top }), end);
+      await expect(next).toBeInViewport({ ratio: 1 });
+    }
+  }
 });
 
 test("invalid import reports the backend error without creating a profile", async ({

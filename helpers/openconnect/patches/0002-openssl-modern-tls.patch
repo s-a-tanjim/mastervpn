@@ -1,0 +1,136 @@
+Subject: OpenSSL: a public call for TLS 1.2 or newer with modern
+ ciphers only
+
+What: openconnect_require_modern_tls() makes the HTTPS connection offer TLS 1.2
+and 1.3, AEAD ciphers with forward secrecy, and no signature over SHA-1. It also
+initialises OpenSSL without its configuration file, whose built-in path may be
+one that users can write, and which can name a module to load. The GnuTLS
+build, which MasterVPN does not use here, refuses the call.
+Why: the library offers TLS 1.0 and CBC ciphers, and only the openconnect
+program can change that, through a field of its own.
+Without the call nothing changes. DTLS is not covered.
+---
+ gnutls.c               |  5 +++++
+ libopenconnect.map.in  |  5 +++++
+ openconnect-internal.h |  1 +
+ openconnect.h          |  5 +++++
+ openssl.c              | 32 ++++++++++++++++++++++++++++++++
+ 5 files changed, 48 insertions(+)
+
+diff --git a/gnutls.c b/gnutls.c
+index 373ab68..9051776 100644
+--- a/gnutls.c
++++ b/gnutls.c
+@@ -2576,6 +2576,11 @@ void openconnect_close_https(struct openconnect_info *vpninfo, int final)
+ 	}
+ }
+ 
++int openconnect_require_modern_tls(struct openconnect_info *vpninfo)
++{
++	return -EOPNOTSUPP;
++}
++
+ int openconnect_init_ssl(void)
+ {
+ #ifdef _WIN32
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index f036c07..c8aed2b 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -132,6 +132,11 @@ OPENCONNECT_5_9 {
+ 	openconnect_set_sni;
+ } OPENCONNECT_5_8;
+ 
++OPENCONNECT_MASTERVPN {
++ global:
++	openconnect_require_modern_tls;
++} OPENCONNECT_5_9;
++
+ OPENCONNECT_PRIVATE {
+  global: @SYMVER_TIME@ @SYMVER_GETLINE@ @SYMVER_JAVA@ @SYMVER_ASPRINTF@ @SYMVER_VASPRINTF@ @SYMVER_WIN32_STRERROR@ @SYMVER_WIN32_SETENV@
+ 	openconnect_get_tls_library_version;
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index 7a836e9..5b0256e 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -483,6 +483,7 @@ struct openconnect_info {
+ 	struct http_auth_state http_auth[MAX_AUTH_TYPES];
+ 	struct http_auth_state proxy_auth[MAX_AUTH_TYPES];
+ 	int no_external_auth;
++	int modern_tls;
+ 	const char *external_browser;
+ 
+ 	char *localname;
+diff --git a/openconnect.h b/openconnect.h
+index 136f181..814adb6 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -679,6 +679,11 @@ void openconnect_set_cert_expiry_warning(struct openconnect_info *vpninfo,
+ void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
+ int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
+ 
++/* MasterVPN: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
++   signature over SHA-1. Also keeps OpenSSL from reading its configuration file,
++   so call this before anything else that uses OpenSSL. OpenSSL builds only. */
++int openconnect_require_modern_tls(struct openconnect_info *vpninfo);
++
+ /* If this is set, then openconnect_obtain_cookie() will abort and return
+    failure if the file descriptor is readable. Typically a user may create
+    a pair of pipes with the pipe(2) system call, hand the readable one to
+diff --git a/openssl.c b/openssl.c
+index 761cb03..8462800 100644
+--- a/openssl.c
++++ b/openssl.c
+@@ -1864,6 +1864,20 @@ int openconnect_install_ctx_verify(struct openconnect_info *vpninfo, SSL_CTX *ct
+ 	return 0;
+ }
+ 
++/* The ciphers of TLS 1.3 need no choice: OpenSSL's own are all of this kind. */
++static int limit_to_modern_tls(SSL_CTX *ctx)
++{
++	return SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) &&
++		SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:"
++					"DHE+AESGCM:DHE+CHACHA20:"
++					"!aNULL:!eNULL:!PSK:!SRP:!aDSS") &&
++		SSL_CTX_set1_sigalgs_list(ctx, "ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:"
++					  "ed25519:ed448:"
++					  "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:"
++					  "rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512:"
++					  "RSA+SHA256:RSA+SHA384:RSA+SHA512");
++}
++
+ int openconnect_open_https(struct openconnect_info *vpninfo)
+ {
+ 	SSL *https_ssl;
+@@ -1977,6 +1991,16 @@ int openconnect_open_https(struct openconnect_info *vpninfo)
+ 			return -EIO;
+ 		}
+ 
++		if (vpninfo->modern_tls && !limit_to_modern_tls(vpninfo->https_ctx)) {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("Failed to set the TLS version and ciphers\n"));
++			openconnect_report_ssl_errors(vpninfo);
++			SSL_CTX_free(vpninfo->https_ctx);
++			vpninfo->https_ctx = NULL;
++			closesocket(ssl_sock);
++			return -EIO;
++		}
++
+ 		err = openconnect_install_ctx_verify(vpninfo, vpninfo->https_ctx);
+ 		if (err) {
+ 			SSL_CTX_free(vpninfo->https_ctx);
+@@ -2102,6 +2126,14 @@ void openconnect_close_https(struct openconnect_info *vpninfo, int final)
+ 	}
+ }
+ 
++int openconnect_require_modern_tls(struct openconnect_info *vpninfo)
++{
++	if (!OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL))
++		return -EIO;
++	vpninfo->modern_tls = 1;
++	return 0;
++}
++
+ int openconnect_init_ssl(void)
+ {
+ #ifdef _WIN32

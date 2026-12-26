@@ -1,4 +1,5 @@
 //! Validated OS route selection, kept separate from WireGuard peer authorization.
+use crate::domain::lookup::{MAX_RESOLVER_SERVERS, MAX_RESOLVERS};
 use crate::wireguard::WireGuardConfig;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -9,10 +10,19 @@ use thiserror::Error;
 pub const MAX_DESTINATIONS: usize = 256;
 /// Host routes a session may add for the tunnel's resolvers beyond the
 /// selection (see `RoutePlan::with_resolvers`). Kept apart from
-/// `MAX_DESTINATIONS` so a server's assignment never fails a full selection.
-pub const MAX_RESOLVER_ROUTES: usize = 16;
+/// `MAX_DESTINATIONS` so a server's assignment never fails a full selection:
+/// the VPN's own 16, and every resolver a routing map may add.
+pub const MAX_RESOLVER_ROUTES: usize = 16 + MAX_RESOLVERS * MAX_RESOLVER_SERVERS;
 /// Every prefix a session may route through the tunnel.
 pub const MAX_ROUTES: usize = MAX_DESTINATIONS + MAX_RESOLVER_ROUTES;
+/// Half of a family's Internet: what routes that much is an uplink, or a
+/// tunnel that carries the Internet. Networks sent direct by hand never take
+/// it below, and corporate or provider networks never reach it.
+const UPLINK_PART: u32 = 2;
+/// An eighth of it: too wide to stay reachable as another VPN's networks.
+/// Those of an organisation, or the published ranges of a large service,
+/// never add up to it.
+const WIDE_PART: u32 = 8;
 
 pub enum RouteSelection {
     Profile,
@@ -276,8 +286,10 @@ impl RoutePlan {
     /// A selection that carries the IPv4 Internet through the tunnel but not
     /// the IPv6 Internet, typically for a server that assigns only IPv4, would
     /// otherwise let IPv6 reach the Internet directly. Such plans block IPv6
-    /// instead: unreachable routes fail connections at once so apps fall back
-    /// to IPv4, and the guard drops anything else. Selected IPv6 destinations
+    /// instead: connections fail at once so apps fall back to IPv4, and the
+    /// guard drops anything else. How they fail is the platform's: Linux has
+    /// unreachable routes for blocked IPv6, and the guard's refusal on the
+    /// tunnel for the IPv4 that `carried_by` blocks. Selected IPv6 destinations
     /// stay routed: they are more specific. The desktop's routing map mirrors
     /// this rule (`ipv6Blocked` in routing-plan.ts).
     fn blocked_for(destinations: &[IpNet]) -> Vec<IpNet> {
@@ -476,6 +488,12 @@ impl RoutePlan {
     /// Internet, or all of it except the LAN or a few excluded hosts. A split
     /// tunnel to corporate or provider networks stays far below this.
     fn carries_ipv4_internet(destinations: &[IpNet]) -> bool {
+        Self::takes_public_ipv4(destinations, UPLINK_PART)
+    }
+
+    /// Whether aggregated `destinations` hold at least one `part`th of the
+    /// public IPv4 addresses.
+    fn takes_public_ipv4(destinations: &[IpNet], part: u32) -> bool {
         let size = |prefix: &IpNet| 1u64 << (32 - u32::from(prefix.prefix_len()));
         let local: Vec<IpNet> = LOCAL_IPV4
             .iter()
@@ -502,12 +520,17 @@ impl RoutePlan {
                         .sum::<u64>()
             })
             .sum();
-        covered * 2 >= public
+        covered * u64::from(part) >= public
     }
 
     /// At least half of global unicast IPv6 (2000::/3) goes through the
     /// tunnel. A map that tunnels IPv6 but sends a local range direct keeps it.
     fn carries_ipv6_internet(destinations: &[IpNet]) -> bool {
+        Self::takes_public_ipv6(destinations, UPLINK_PART)
+    }
+
+    /// [`takes_public_ipv4`](Self::takes_public_ipv4) for 2000::/3.
+    fn takes_public_ipv6(destinations: &[IpNet], part: u32) -> bool {
         let global: IpNet = "2000::/3".parse().expect("constant network");
         let size = |prefix: &IpNet| 1u128 << (128 - u32::from(prefix.prefix_len()));
         let covered: u128 = destinations
@@ -523,7 +546,7 @@ impl RoutePlan {
                 }
             })
             .sum();
-        covered * 2 >= size(&global)
+        covered >= size(&global) / u128::from(part)
     }
 
     pub fn destinations(&self) -> &[IpNet] {
@@ -568,9 +591,30 @@ impl RoutePlan {
         })
     }
 
-    /// Prefixes that are neither routed through the tunnel nor allowed around it.
+    /// Prefixes that are neither carried by the tunnel nor allowed around it.
     pub fn blocked(&self) -> &[IpNet] {
         &self.blocked
+    }
+
+    /// Whether aggregated `prefixes` are an uplink's: they take most of either
+    /// family's Internet ([`UPLINK_PART`]).
+    pub fn carries_internet(prefixes: &[IpNet]) -> bool {
+        Self::carries_ipv4_internet(prefixes) || Self::carries_ipv6_internet(prefixes)
+    }
+
+    /// As `carries_internet`, for destinations as a routing table lists them.
+    pub fn table_carries_internet<'a>(destinations: impl IntoIterator<Item = &'a str>) -> bool {
+        let prefixes: Vec<IpNet> = destinations
+            .into_iter()
+            .filter_map(|text| text.parse().ok())
+            .collect();
+        Self::carries_internet(&IpNet::aggregate(&prefixes))
+    }
+
+    /// Whether aggregated `prefixes` are too wide to be another VPN's own
+    /// networks ([`WIDE_PART`]).
+    pub fn takes_internet_share(prefixes: &[IpNet]) -> bool {
+        Self::takes_public_ipv4(prefixes, WIDE_PART) || Self::takes_public_ipv6(prefixes, WIDE_PART)
     }
 
     fn mode(&self) -> crate::model::RoutingMode {
@@ -599,6 +643,7 @@ impl RoutePlan {
             local_networks_excluded: self.before_local.is_some(),
             domains: None,
             dns: None,
+            other_vpns: Vec::new(),
         }
     }
 
@@ -683,7 +728,7 @@ mod tests {
         let address = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
         let local = local_networks(&[
             address("192.168.1.23", 24),
-            address("10.97.0.142", 24),
+            address("10.20.30.40", 24),
             address("fd12:3456:789a:1::5", 64),
             // Never exempted: public, loopback, too broad, single host, link-local v6.
             address("203.0.113.7", 24),
@@ -696,7 +741,7 @@ mod tests {
         let shown: Vec<_> = local.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,
-            ["10.97.0.0/24", "192.168.1.0/24", "fd12:3456:789a:1::/64"]
+            ["10.20.30.0/24", "192.168.1.0/24", "fd12:3456:789a:1::/64"]
         );
 
         // All IPv4: the LAN leaves the tunnel, IPv6 stays blocked, the rest is untouched.

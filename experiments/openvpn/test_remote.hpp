@@ -11,7 +11,7 @@ static void check_remote_selection(const char *fixture) {
     const auto make = [](const std::string &text) {
         mvp_profile_info info{};
         mvp_ovpn *client = nullptr;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), &info, &client) == MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), 0, &info, &client) == MVP_OK);
         return std::unique_ptr<mvp_ovpn, decltype(&mvp_ovpn_destroy)>(client, mvp_ovpn_destroy);
     };
     const auto replace = [&](const std::string &from, const std::string &to) {
@@ -107,18 +107,18 @@ static void check_remote_selection(const char *fixture) {
             "bad_name.example", "-bad.example", "bad-.example", "bad..example", "vpn.example..", "vpn.example/path"}) {
         const auto text = replace("198.51.100.1", remote);
         mvp_profile_info info{}; mvp_ovpn *rejected = nullptr;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), &info, &rejected) != MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), 0, &info, &rejected) != MVP_OK);
         CHECK(!rejected && !info.requires_password);
     }
     for (const auto &text : {replace("proto udp", "proto udp6"), replace("1194", "0"), replace("1194", "65536")}) {
         mvp_profile_info info{}; mvp_ovpn *rejected = nullptr;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), &info, &rejected) != MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), 0, &info, &rejected) != MVP_OK);
         CHECK(!rejected);
     }
     for (const auto &host : {std::string(64, 'a') + ".example", std::string(254, 'a'), std::string("vpn.\xc3\xa9xample")}) {
         const auto text = replace("198.51.100.1", host);
         mvp_profile_info info{}; mvp_ovpn *rejected = nullptr;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), &info, &rejected) != MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(text.data()), text.size(), 0, &info, &rejected) != MVP_OK);
         CHECK(!rejected);
     }
     // Hostnames parse without resolving; even a numeric alternative requires a

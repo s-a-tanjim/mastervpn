@@ -78,6 +78,44 @@ dialog.modal[open] {
   overflow-x: auto;
 }
 
+/* The graph's header: the lens switch and the question for both lenses. */
+.routing-lens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 26px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.routing-answer {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.routing-answer:empty {
+  position: absolute;
+}
+
+.routing-answer > span:not(.routing-tag) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.routing-answer strong {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .routing-board {
   position: relative;
   min-width: 700px;
@@ -120,6 +158,47 @@ dialog.modal[open] {
 .routing-wire-core {
   stroke: var(--well);
   stroke-width: 1.8;
+}
+
+.routing-wire[data-path="other"] {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+}
+
+/* Dashed like a wire being dragged: it carries nothing. */
+.routing-wire[data-path="blocked"] {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+  stroke-dasharray: 2 7;
+  animation: none;
+}
+
+/* In the DNS lens dashes say something else, see below. */
+.routing-board[data-lens="dns"] .routing-wire[data-path="blocked"] {
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+
+/* Not wired to a resolver itself: the lookup goes where the traffic does. */
+.routing-board[data-lens="dns"] .routing-wire[data-follows],
+.routing-wire-core[data-follows] {
+  stroke-dasharray: 9 8;
+  stroke-linecap: butt;
+  animation: none;
+}
+
+.routing-wire[data-conflict] {
+  stroke: var(--danger);
+}
+
+/* A question lights its row, its wire and where that ends. */
+.routing-board[data-asked] .routing-wires path:not([data-lit]) {
+  opacity: 0.25;
+}
+
+.routing-node[data-lit] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .routing-wire-held {
@@ -173,6 +252,93 @@ dialog.modal[open] {
   margin-top: 22px;
 }
 
+/* Resolvers are one block each, so that they fit beside the destinations. */
+.routing-board[data-lens="dns"] .routing-column-exits > * + * {
+  margin-top: 10px;
+}
+
+.routing-board[data-lens="dns"]
+  .routing-column-exits
+  > .routing-column-title
+  + * {
+  margin-top: 0;
+}
+
+.routing-board[data-lens="dns"] .routing-exit {
+  scroll-margin-block: 16px;
+}
+
+.routing-resolver {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 16px 7px;
+}
+
+.routing-resolver > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--ink-muted);
+}
+
+.routing-exit[data-path="vpn"] .routing-resolver > svg {
+  color: var(--brand);
+}
+
+.routing-resolver-text {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.routing-resolver-name {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  line-height: 20px;
+}
+
+.routing-resolver-name > :not(button),
+.routing-resolver-servers,
+.routing-resolver-names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-resolver-name strong {
+  font-size: 13.5px;
+  font-weight: 640;
+}
+
+/* Long enough for "Tunnel" beside any name. */
+.routing-resolver-name small {
+  min-width: 38px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.routing-resolver-servers {
+  color: var(--ink-secondary);
+}
+
+.routing-resolver-counts {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.routing-resolver-names {
+  padding: 0 16px 8px 42px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
 .routing-column-exits .routing-more {
   margin-top: 8px;
 }
@@ -222,6 +388,17 @@ dialog.modal[open] {
 
 button.routing-node-face:hover {
   background: var(--hover-surface);
+}
+
+/* The tags are part of the header, on a line of their own. */
+button.routing-node-face {
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 5px;
+}
+
+.routing-rule[data-open] .routing-node-face {
+  border-radius: 9px 9px 0 0;
 }
 
 .routing-node-face > svg {
@@ -274,6 +451,13 @@ button.routing-node-face:hover {
   white-space: nowrap;
 }
 
+/* A resolver or profile has a name of any length; the row's own comes first. */
+.routing-via {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .routing-tag {
   flex-shrink: 1;
   min-width: 0;
@@ -298,6 +482,23 @@ button.routing-node-face:hover {
   border-style: dashed;
 }
 
+/* No name of this row is looked up, so the DNS lens sets it back. */
+.routing-rule[data-dimmed]:not([data-open], [data-lit]) strong {
+  color: var(--ink-muted);
+}
+
+.routing-row-tags {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.routing-row-tags .routing-tag {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .routing-rule[data-open] {
   border-color: var(--brand);
   box-shadow: 0 0 0 3px var(--focus-ring);
@@ -307,14 +508,15 @@ button.routing-node-face:hover {
   background: var(--surface-subtle);
 }
 
-/* Rows the session adds: read-only, so their dots cannot be dragged. */
+/* Rows the session or another VPN adds: read-only, so their dots cannot be dragged. */
 .routing-automatic {
   border-style: dashed;
   background: var(--surface-subtle);
 }
 
 .routing-rule.routing-automatic .routing-port-out,
-.routing-rule.routing-automatic .routing-port-out:hover {
+.routing-rule.routing-automatic .routing-port-out:hover,
+.routing-rule .routing-port-out[data-fixed] {
   cursor: default;
   transform: none;
 }
@@ -384,6 +586,30 @@ button.routing-node-face:hover {
   border-color: var(--ink-muted);
 }
 
+/* A resolver nothing is wired to keeps an empty port. */
+.routing-board[data-lens="dns"] .routing-port-in:not([data-wired]) {
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+
+.routing-board[data-lens="dns"] .routing-port-in[data-wired] {
+  background: var(--ink-muted);
+  border-color: var(--ink-muted);
+}
+
+.routing-board[data-lens="dns"]
+  .routing-exit[data-path="vpn"]
+  .routing-port-in[data-wired] {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+
+.routing-board[data-lens="dns"]
+  .routing-rule[data-path="blocked"]
+  .routing-port-out {
+  border-color: var(--ink-muted);
+}
+
 .routing-board[data-dragging] {
   cursor: grabbing;
 }
@@ -413,6 +639,10 @@ button.routing-node-face:hover {
     background-color 0.12s,
     border-color 0.12s,
     color 0.12s;
+}
+
+.routing-add-button + .routing-add-button {
+  margin-top: 8px;
 }
 
 .routing-add-button svg {
@@ -458,6 +688,48 @@ button.routing-node-face:hover {
 
 .routing-issue[data-blocking] {
   color: var(--danger);
+}
+
+/* One line per app: icon, name, tags, then what can be done with it. The tags
+   go below the name only where they would leave it less than 88px. */
+.routing-app {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.routing-app-text {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.routing-app > img,
+.routing-app > svg {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+}
+
+.routing-app > svg {
+  padding: 2px;
+  color: var(--ink-muted);
+}
+
+.routing-app-name {
+  flex: 1 1 88px;
+  overflow: hidden;
+  max-width: max-content;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* A select is as wide as its longest option, a profile name here. */
@@ -518,6 +790,11 @@ button.routing-node-face:hover {
 
 /* A value with its qualifier beside it: an endpoint's transport, an
    address's interface. */
+/* As small as the tag before it, so both fit one line of the card. */
+.routing-exit-line small {
+  font-size: 11px;
+}
+
 .routing-tagged,
 .routing-tagged > span {
   display: flex;
@@ -533,6 +810,222 @@ button.routing-node-face:hover {
   font-weight: 500;
 }
 
+/* The Direct exit opens into this computer's routes, below the board. */
+.routing-host-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line-subtle);
+  border-radius: 0 0 9px 9px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.routing-host-toggle:hover {
+  background: var(--hover-surface);
+}
+
+.routing-host-toggle > svg {
+  margin-left: auto;
+  color: var(--ink-muted);
+  transition: transform 150ms;
+}
+
+.routing-host-toggle[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+
+.routing-host {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 12px 26px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.routing-host h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 640;
+}
+
+.routing-host > table {
+  justify-self: start;
+  max-width: 100%;
+}
+
+.routing-host > table td {
+  padding: 3px 28px 3px 0;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.routing-host > table td:last-child {
+  padding-right: 0;
+}
+
+.routing-host > table .routing-tag + .routing-tag {
+  margin-left: 6px;
+}
+
+.routing-host-controls,
+.routing-host-line,
+.routing-host-line label,
+.routing-host-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.routing-host-controls {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.routing-host-connection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  max-width: 720px;
+  padding-top: 8px;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
+
+.routing-host-line {
+  column-gap: 14px;
+}
+
+.routing-host-line > strong {
+  overflow-wrap: anywhere;
+}
+
+.routing-host-label {
+  width: 96px;
+}
+
+.routing-host-connection [data-slot="input"] {
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 12.5px;
+}
+
+/* Still legible while a request runs. */
+.routing-host-connection [data-slot="input"]:disabled {
+  opacity: 0.8;
+}
+
+.routing-host-line > [data-slot="input"] {
+  flex: 1 1 200px;
+  width: auto;
+  max-width: 360px;
+}
+
+.routing-host-line .routing-host-metric {
+  width: 84px;
+}
+
+.routing-host-routes {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.routing-host-routes th {
+  padding: 0 8px 0 0;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.routing-host-routes th:nth-child(3) {
+  width: 92px;
+}
+
+.routing-host-routes th:nth-child(4) {
+  width: 60px;
+}
+
+.routing-host-routes td {
+  padding: 3px 8px 3px 0;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+.routing-host-routes td > .routing-tag {
+  display: inline-block;
+  margin-top: 3px;
+  white-space: normal;
+}
+
+/* Its columns are as wide as what they hold. */
+.routing-host-review {
+  container-type: inline-size;
+}
+
+.routing-host-review > div {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.routing-host-review td {
+  overflow-wrap: anywhere;
+}
+
+.routing-host-review td:first-child {
+  white-space: nowrap;
+}
+
+.routing-host-review small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  white-space: normal;
+}
+
+.routing-host-path {
+  display: block;
+}
+
+/* Too narrow for three columns: what a line is about goes above it. */
+@container (max-width: 760px) {
+  .routing-host-review > div {
+    width: 100%;
+  }
+  .routing-host-review table,
+  .routing-host-review thead,
+  .routing-host-review tbody {
+    display: block;
+  }
+  .routing-host-review tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .routing-host-review th:first-child {
+    display: none;
+  }
+  .routing-host-review td:first-child {
+    grid-column: 1 / -1;
+    padding-bottom: 0;
+    white-space: normal;
+  }
+  .routing-host-review small {
+    display: inline;
+    margin-left: 8px;
+  }
+}
+
 .routing-misfit .routing-issue:first-child {
   border-top: 0;
 }
@@ -542,25 +1035,6 @@ button.routing-node-face:hover {
   color: var(--ink-secondary);
   font-size: 12px;
   overflow-wrap: anywhere;
-}
-
-.routing-dns dd + dd {
-  margin-top: 4px;
-}
-
-.routing-fact-action {
-  padding: 2px 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.routing-fact-action:hover {
-  background: var(--hover-surface);
-  color: var(--ink);
 }
 
 /* Groups: chips on a destination, and built-ins in the groups sheet. */
@@ -921,8 +1395,8 @@ button.routing-node-face:hover {
   font-size: 12px;
 }
 
-.routing-legend > p:first-child {
-  margin-right: auto;
+.routing-legend > p + p {
+  margin-left: auto;
 }
 
 .routing-order {
@@ -942,6 +1416,13 @@ button.routing-node-face:hover {
 }
 
 @media (max-width: 1040px) {
+  .routing-resolver {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .routing-resolver-names {
+    padding-inline: 36px 12px;
+  }
   .routing-board {
     min-width: 560px;
     padding: 16px 20px 24px;

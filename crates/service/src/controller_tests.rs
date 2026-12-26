@@ -34,6 +34,7 @@ impl<C> Platform for Fake<C> {
                 ipv6_verified: true,
                 protection: ProtectionState::Enforcing,
                 statistics: None,
+                interface_luid: None,
             }),
             Action::CancelAndReconcile { release_protection } => Event::Reconciled {
                 resources_removed: true,
@@ -83,6 +84,8 @@ fn connect() -> Request {
         allow_bootstrap_dns: false,
         destinations: None,
         allow_lan: false,
+        other_vpns: Vec::new(),
+        app_rules: None,
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -310,14 +313,20 @@ fn connect_openvpn() -> Request {
             source: include_str!("../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()
                 .into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         },
     })
 }
@@ -377,12 +386,27 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
         idle.supported_protocols,
         [Protocol::WireGuard, Protocol::OpenVPN]
     );
-    // Lockdown is enforced only by the system controller, never by a test.
-    assert_eq!(
-        idle.supported_features,
-        mastervpn_ipc::ControllerFeature::CONNECTION
-    );
+    // Lockdown is enforced only by the system controller, never by a test,
+    // and no test has the kernel take the program that marks apps' sockets.
+    let connection: Vec<_> = mastervpn_ipc::ControllerFeature::CONNECTION
+        .iter()
+        .copied()
+        .filter(|feature| *feature != mastervpn_ipc::ControllerFeature::AppRules)
+        .collect();
+    assert_eq!(idle.supported_features, connection);
     assert!(idle.lockdown.is_none());
+    assert!(idle.app_rules.is_none());
+    let mut apart = connect();
+    if let Command::Connect { app_rules, .. } = &mut apart.command {
+        *app_rules = Some(mastervpn_ipc::AppMode::Direct);
+    }
+    for request in [apart, request(Command::EnsureAppRules {})] {
+        assert!(matches!(
+            controller.handle(1000, request).await.result,
+            Err(ErrorCode::AppRulesUnavailable)
+        ));
+    }
+    *controller.last_connect.lock().unwrap() = None;
     for command in [
         Command::SetLockdown {
             enabled: true,
@@ -536,6 +560,190 @@ async fn shared_access_authorizes_each_change_and_lets_any_authorized_user_disco
     worker.await.unwrap();
 }
 
+/// An engine whose server holds every connection for a web sign-in.
+#[cfg(target_os = "linux")]
+struct HeldForSignIn;
+#[cfg(target_os = "linux")]
+impl Platform for HeldForSignIn {
+    type Configuration = openvpn::Configuration;
+    fn sign_in(config: &Self::Configuration) -> Option<&crate::sign_in::SignIn> {
+        config.sign_in().map(AsRef::as_ref)
+    }
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&Self::Configuration>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if effect.action != Action::StartTunnel {
+            return Fake::default().execute(effect, config, cancel).await;
+        }
+        let sign_in = config.and_then(Self::sign_in).unwrap();
+        let page = mastervpn_core::openvpn::web_sign_in::SignInPage::from_url(
+            "https://login.example.com/start",
+        );
+        sign_in.begin(page.unwrap(), None).unwrap();
+        let mut look = tokio::time::interval(std::time::Duration::from_millis(5));
+        loop {
+            tokio::select! {
+                _ = cancel.changed() => {
+                    sign_in.end();
+                    return Event::Failed(FailureCode::SignInTimedOut);
+                }
+                _ = look.tick() => {
+                    if let Some(request) = sign_in.requested() {
+                        sign_in.opened(request.reply);
+                    }
+                }
+            }
+        }
+    }
+    async fn inspect(
+        &mut self,
+        _: bool,
+        _: crate::executor::Depth,
+        _: Option<&Self::Configuration>,
+        _: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sign_in_page_opens_for_who_started_the_session_in_both_kinds_of_access() {
+    for shared in [false, true] {
+        let mut controller = if shared {
+            Controller::shared(local_session)
+        } else {
+            Controller::new(1000).unwrap()
+        };
+        let (handle, executor) = Executor::with_manager(
+            controller.executor_owner(),
+            HeldForSignIn,
+            ConnectionManager::default(),
+        )
+        .unwrap();
+        let worker = tokio::spawn(executor.run());
+        controller.networks.openvpn = Some(handle);
+        let peer = |uid| Peer { uid, pid: Some(7) };
+        let connect = || {
+            let mut request = connect_openvpn();
+            let Command::ConnectOpenVpn { configuration, .. } = &mut request.command else {
+                unreachable!()
+            };
+            configuration.web_sign_in =
+                Some(mastervpn_core::model::OpenVpnWebSignIn { sites: Vec::new() });
+            request
+        };
+        let started = controller.handle_peer(peer(1000), connect()).await;
+        assert!(started.result.is_ok());
+        let session = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let shown = status(&controller).await.connection;
+                if shown.web_sign_in.is_some() {
+                    break shown.session.unwrap().id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let open = |approve| {
+            request(Command::OpenSignIn {
+                session_id: session.clone(),
+                host: "login.example.com".into(),
+                approve,
+            })
+        };
+        // Connecting again keeps the session, and whose it is.
+        *controller.last_connect.lock().unwrap() = None;
+        let again = controller.handle_peer(peer(1001), connect()).await;
+        assert_eq!(again.result.is_ok(), shared);
+        for uid in [0, 1001, 2000] {
+            assert!(matches!(
+                controller.handle_peer(peer(uid), open(true)).await.result,
+                Err(ErrorCode::PermissionDenied)
+            ));
+        }
+        assert!(matches!(
+            controller.handle_peer(peer(1000), open(false)).await.result,
+            Err(ErrorCode::SignInNotApproved)
+        ));
+        let Ok(Reply::SignIn(page)) = controller.handle_peer(peer(1000), open(true)).await.result
+        else {
+            panic!("the page did not open");
+        };
+        assert_eq!(page.url.as_str(), "https://login.example.com/start");
+        // Any authorized user may still end it.
+        let ender = if shared { 1001 } else { 1000 };
+        let end = request(Command::Disconnect {
+            session_id: session,
+        });
+        assert!(
+            controller
+                .handle_peer(peer(ender), end)
+                .await
+                .result
+                .is_ok()
+        );
+        settled(&controller, ConnectionPhase::Disconnected).await;
+        drop(controller);
+        worker.await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_openvpn_engine_of_another_abi_is_reported_and_never_started() {
+    use mastervpn_core::{
+        model::{Protocol, UnavailableProtocol, UnavailableReason},
+        openvpn::abi::ABI_VERSION,
+    };
+    for (found, fits) in [
+        (ABI_VERSION - 1, false),
+        (ABI_VERSION, true),
+        (ABI_VERSION + 1, false),
+    ] {
+        let (handle, executor) = Executor::with_manager(
+            1000,
+            Fake::<openvpn::Configuration>::default(),
+            ConnectionManager::default(),
+        )
+        .unwrap();
+        let worker = tokio::spawn(executor.run());
+        let mut controller = Controller::new(1000).unwrap();
+        controller.networks.openvpn = Some(handle);
+        controller
+            .networks
+            .unavailable
+            .extend(openvpn::unavailable(found));
+
+        let idle = status(&controller).await;
+        let connected = controller.handle(1000, connect_openvpn()).await.result;
+        if fits {
+            assert_eq!(idle.supported_protocols, [Protocol::OpenVPN]);
+            assert!(idle.unavailable_protocols.is_empty());
+            assert!(connected.is_ok());
+            let session = settled(&controller, ConnectionPhase::Connected).await;
+            disconnect(&controller, session.session.unwrap().id).await;
+        } else {
+            assert!(idle.supported_protocols.is_empty());
+            assert_eq!(
+                idle.unavailable_protocols,
+                [UnavailableProtocol {
+                    protocol: Protocol::OpenVPN,
+                    reason: UnavailableReason::EngineNotLoaded,
+                }]
+            );
+            assert!(matches!(connected, Err(ErrorCode::NetworkingUnavailable)));
+            assert!(status(&controller).await.connection.session.is_none());
+        }
+        drop(controller);
+        worker.await.unwrap();
+    }
+}
+
 #[test]
 fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
     for uid in [0, SHARED_OWNER, u32::MAX] {
@@ -544,4 +752,212 @@ fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
     let controller = Controller::new(1000).unwrap();
     assert_eq!(controller.executor_owner(), 1000);
     assert!(controller.permits(1000) && !controller.permits(1001) && !controller.permits(0));
+}
+
+/// Every list at the limit its own validator sets, with the longest entries
+/// any platform reports.
+#[test]
+fn the_largest_status_fits_the_clients_reply_limit() {
+    use crate::{
+        names::state::{DirectServer, DomainState, LookupPolicy},
+        other_vpns::{MAX_DOMAINS, MAX_FOUND, OtherVpn, OtherVpns, Reachable},
+    };
+    use mastervpn_core::{
+        connection::{MAX_TRANSITIONS, model::*},
+        domain::{DomainExit, DomainRules, MAX_AUTOMATIC, lookup::MAX_RESOLVERS},
+        model::{DnsChoice, DnsResolver, Protocol, UnavailableProtocol, UnavailableReason},
+        other_vpn::{MAX_ALLOWED, MAX_INTERFACE, OtherVpnProgram},
+        policy::RoutePlan,
+    };
+    let number = || u64::MAX.to_string();
+    let long = "a".repeat(63);
+    let names = |count: usize| -> Vec<String> {
+        (0..count)
+            .map(|n| format!("*.{n:063}.{long}.{long}.{}", &long[..61]))
+            .collect()
+    };
+    let address = |n: usize| -> std::net::IpAddr {
+        format!("2001:db8:ffff:ffff:ffff:ffff:ffff:{:x}", 0xff00 + n)
+            .parse()
+            .unwrap()
+    };
+
+    let choice = DnsChoice {
+        split: true,
+        resolvers: (0..MAX_RESOLVERS)
+            .map(|n| DnsResolver {
+                id: format!("{n:064}"),
+                addresses: vec![address(n).to_string()],
+                exit: DomainExit::Tunnel,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let state = DomainState::with_lookup(
+        DomainRules::none(&[]),
+        RoutePlan::from_destinations(&["198.51.100.0/24".parse().unwrap()]).unwrap(),
+        None,
+        LookupPolicy::from_choice(&choice).unwrap(),
+    );
+    state.set_tunnel_servers(&(0..16).map(address).collect::<Vec<_>>());
+    state.set_direct_servers(
+        (0..16)
+            .map(|n| DirectServer {
+                address: address(n),
+                index: 1,
+                // Windows allows 256 characters; one JSON escapes is longest.
+                interface: "\u{1}".repeat(256),
+            })
+            .collect(),
+    );
+    state.set_vpn_names(names(2 * MAX_AUTOMATIC));
+    state.set_network_names(names(2 * MAX_AUTOMATIC));
+
+    let interface = |n: usize| format!("a-long-name-{n:03}");
+    let others = OtherVpns::new((0..MAX_ALLOWED).map(interface).collect()).unwrap();
+    let found: Vec<OtherVpn> = (0..MAX_FOUND)
+        .map(|n| OtherVpn {
+            index: 7,
+            luid: 0,
+            guid: String::new(),
+            untrusted: false,
+            generation: None,
+            interface: interface(n),
+            program: OtherVpnProgram::Tailscale,
+            reachable: (n < MAX_ALLOWED).then(|| Reachable {
+                networks: vec!["198.51.100.0/24".parse().unwrap()],
+                resolvers: Vec::new(),
+            }),
+            domains: names(MAX_DOMAINS),
+        })
+        .collect();
+    assert!(found.iter().all(OtherVpn::valid));
+    others.pin(found);
+
+    let mut routing = DomainState::session_routing(state.routes(), Some(&state), &[]);
+    routing.destination_count = u32::MAX;
+    routing.domains = Some(DomainActivity {
+        patterns: u32::MAX,
+        tunnel_addresses: u32::MAX,
+        direct_addresses: u32::MAX,
+        withheld: u32::MAX,
+    });
+    routing.other_vpns = others.summary();
+    for vpn in &mut routing.other_vpns {
+        // Windows' connection names are the longest.
+        vpn.interface = "é".repeat(MAX_INTERFACE / 2);
+    }
+    let dns = routing.dns.as_mut().unwrap();
+    assert_eq!(dns.vpn_names.len(), MAX_AUTOMATIC);
+    assert_eq!(dns.network_names.len(), MAX_AUTOMATIC);
+    assert_eq!(dns.added.len(), MAX_RESOLVERS);
+    dns.blocked = u32::MAX;
+    for server in dns.tunnel.iter_mut().chain(&mut dns.direct) {
+        (server.answered, server.failed) = (u32::MAX, u32::MAX);
+    }
+    for resolver in &mut dns.added {
+        (resolver.answered, resolver.failed) = (u32::MAX, u32::MAX);
+    }
+
+    let event = ConnectionTransition {
+        sequence: number(),
+        elapsed_millis: number(),
+        unix_millis: Some(number()),
+        phase: ConnectionPhase::AwaitingAuthentication,
+        protection: ProtectionState::Enforcing,
+        cleanup_required: false,
+        retry_count: u32::MAX,
+        // The longest name.
+        failure: Some(FailureCode::ProxyAuthenticationRejected),
+    };
+    let connection = ConnectionSnapshot {
+        session: Some(SessionIdentity {
+            id: uuid::Uuid::max().to_string(),
+            profile_id: uuid::Uuid::max().to_string(),
+            profile_revision: u32::MAX,
+        }),
+        phase: event.phase,
+        protection: event.protection,
+        sequence: number(),
+        cleanup_required: false,
+        retry_count: u32::MAX,
+        failure: event.failure,
+        statistics: Some(TrafficStatistics {
+            sequence: number(),
+            elapsed_millis: number(),
+            connected_millis: number(),
+            received_bytes: number(),
+            sent_bytes: number(),
+            download_bytes_per_second: Some(number()),
+            upload_bytes_per_second: Some(number()),
+            totals_complete: false,
+            current: false,
+            handshake: Some(HandshakeStatistics {
+                handshaken_peers: u32::MAX,
+                peer_count: u32::MAX,
+                latest_unix_seconds: Some(number()),
+            }),
+            latency: Some(LatencyStatistics {
+                round_trip_micros: Some(u32::MAX),
+            }),
+            direct: Some(DirectTrafficStatistics {
+                received_bytes: number(),
+                sent_bytes: number(),
+                download_bytes_per_second: Some(number()),
+                upload_bytes_per_second: Some(number()),
+                totals_complete: false,
+            }),
+        }),
+        history: ConnectionHistory {
+            truncated: false,
+            events: vec![event; MAX_TRANSITIONS],
+        },
+        routing: Some(routing),
+        web_sign_in: Some(mastervpn_core::connection::model::WebSignInStatus {
+            host: "a".repeat(253),
+            remaining_seconds: u32::MAX,
+            site_count: u32::MAX,
+            needs_approval: false,
+            open: false,
+        }),
+        interface_luid: Some(number()),
+    };
+    let all = [
+        Protocol::WireGuard,
+        Protocol::OpenVPN,
+        Protocol::IKEv2,
+        Protocol::L2TP,
+        Protocol::PPTP,
+        Protocol::SSTP,
+        Protocol::AnyConnect,
+        Protocol::GlobalProtect,
+        Protocol::Fortinet,
+    ];
+    let protocols = Availability {
+        available: all.to_vec(),
+        unavailable: all
+            .into_iter()
+            .map(|protocol| UnavailableProtocol {
+                protocol,
+                reason: UnavailableReason::UntrustedHelper {
+                    path: "/".repeat(256),
+                },
+            })
+            .collect(),
+    };
+    let reply = Response {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: u64::MAX,
+        result: Ok(Reply::Status(Box::new(super::status(
+            connection,
+            protocols,
+            u32::MAX,
+            true,
+        )))),
+    };
+    let size = mastervpn_ipc::frame::encode(&reply).unwrap().len();
+    assert!(
+        size <= mastervpn_ipc::frame::MAX_REPLY_BYTES * 3 / 4,
+        "{size} bytes"
+    );
 }

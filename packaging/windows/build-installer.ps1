@@ -16,7 +16,13 @@
 # same for Wintun.
 #
 # The OpenVPN engine (mastervpn_openvpn.dll) is built by build-openvpn.ps1, or
-# taken from MASTERVPN_OPENVPN_DLL when CI built it in an earlier job.
+# taken from MASTERVPN_OPENVPN_DLL when CI built it in an earlier step. Either way
+# it must report the ABI version of crates\core\src\openvpn\abi.rs, or the service
+# would refuse to load it. The script loads it to ask, so run it in a 64-bit PowerShell.
+#
+# The OpenConnect helper is optional: when build-openconnect.ps1 has left
+# target\openconnect-stage, the MSI carries it as a service of its own
+# (openconnect-fragment.wxs). This then needs Python 3 as `python`.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -58,6 +64,56 @@ function Assert-StaticCrt([string] $path) {
     }
 }
 
+# The service refuses an OpenVPN engine of another ABI version when it runs, and
+# the product would have no OpenVPN. The library is unloaded again, so that the
+# next build can replace the file.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class MasterVpnEngineLibrary
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr LoadLibraryW(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool FreeLibrary(IntPtr module);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint AbiVersion();
+
+    public static uint ReadAbiVersion(string path)
+    {
+        IntPtr module = LoadLibraryW(path);
+        if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            IntPtr function = GetProcAddress(module, "mvp_ovpn_abi_version");
+            if (function == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return ((AbiVersion)Marshal.GetDelegateForFunctionPointer(function, typeof(AbiVersion)))();
+        }
+        finally { FreeLibrary(module); }
+    }
+}
+'@
+
+function Assert-EngineAbi([string] $path) {
+    $source = Join-Path $root 'crates\core\src\openvpn\abi.rs'
+    if ((Get-Content $source -Raw) -notmatch '(?m)^pub const ABI_VERSION: u32 = (\d+);') {
+        throw "$source names no ABI_VERSION."
+    }
+    $expected = [uint32] $Matches[1]
+    try {
+        $found = [MasterVpnEngineLibrary]::ReadAbiVersion((Resolve-Path -LiteralPath $path).ProviderPath)
+    } catch {
+        throw "The ABI version of the OpenVPN engine $path cannot be read: $($_.Exception.Message)"
+    }
+    if ($found -ne $expected) {
+        throw "The OpenVPN engine $path has ABI version $found, but the service expects $expected. Build it again with build-openvpn.ps1."
+    }
+}
+
 # Verify a pinned upstream archive, then the WireGuard LLC signature of the
 # DLL inside it, and stage that DLL unchanged.
 function Stage-UpstreamDll([string] $name, [string] $local, [string] $url, [string] $sha256, [string] $inner) {
@@ -91,6 +147,7 @@ if (-not $openvpn) {
     $openvpn = (& (Join-Path $PSScriptRoot 'build-openvpn.ps1') | Select-Object -Last 1)
 }
 Assert-StaticCrt $openvpn
+Assert-EngineAbi $openvpn
 Copy-Item $openvpn (Join-Path $stage 'mastervpn_openvpn.dll')
 Sign-File (Join-Path $stage 'mastervpn_openvpn.dll')
 
@@ -104,6 +161,19 @@ Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
+# 2b. Optional: the OpenConnect helper, checked against what its build recorded.
+#     The configuration adds its fragment to the MSI.
+$tauriOptions = @()
+$openconnect = Join-Path $root 'target\openconnect-stage'
+if (Test-Path $openconnect) {
+    python (Join-Path $root 'packaging\openconnect_payload.py') verify windows $openconnect
+    if ($LASTEXITCODE -ne 0) { throw 'target\openconnect-stage cannot be packaged: build it again or delete it.' }
+    Copy-Item -Recurse $openconnect (Join-Path $stage 'openconnect')
+    Sign-File (Join-Path $stage 'openconnect\openconnect-helper.exe')
+    Sign-File (Join-Path $stage 'openconnect\libopenconnect-5.dll')
+    $tauriOptions = @('--config', (Join-Path $PSScriptRoot 'openconnect.conf.json'))
+}
+
 # 3. Desktop app + MSI through Tauri, which includes service-fragment.wxs
 #    (bundle.windows.wix in tauri.conf.json). The fragment reads the staged files
 #    from target\windows-stage, relative to itself.
@@ -111,10 +181,16 @@ Push-Location $root
 try {
     npm ci
     if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
-    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi
+    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi @tauriOptions
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
 Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
+# Tauri downloads this program, which the MSI runs where Windows has no WebView2, without a check.
+$webview = Join-Path $root 'target\release\wix\x64\MicrosoftEdgeWebview2Setup.exe'
+$signature = Get-AuthenticodeSignature $webview
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+    throw "$webview is not validly signed by Microsoft (status $($signature.Status))."
+}
 
 # 4. Name, sign and record the MSI.
 $version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version

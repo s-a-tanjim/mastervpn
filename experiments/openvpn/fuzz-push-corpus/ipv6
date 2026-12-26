@@ -1,0 +1,1 @@
+PUSH_REPLY,ifconfig-ipv6 fd00::2/64 fd00::1,route-ipv6 fd00:20::/64 vpn_gateway 5,dhcp-option DNS6 fd00::1,redirect-gateway ipv6 !ipv4

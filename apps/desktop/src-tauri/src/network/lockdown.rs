@@ -98,6 +98,7 @@ mod tests {
                         allow_lan,
                         paused_seconds: None,
                         enforced: true,
+                        setting_lost: false,
                     });
                 }
                 Command::PauseLockdown { seconds } => {
@@ -109,6 +110,7 @@ mod tests {
                 _ => panic!("unexpected command"),
             }
             Ok(ControllerStatus {
+                network_changes: 0,
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: vec![Protocol::WireGuard],
@@ -117,6 +119,7 @@ mod tests {
                 checks: Vec::new(),
                 connection: Default::default(),
                 lockdown: lockdown.clone(),
+                app_rules: None,
             })
         }
     }
@@ -127,6 +130,7 @@ mod tests {
             allow_lan: false,
             paused_seconds: None,
             enforced: true,
+            setting_lost: false,
         }
     }
 

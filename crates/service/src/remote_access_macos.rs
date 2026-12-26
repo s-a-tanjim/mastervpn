@@ -13,7 +13,6 @@ use crate::remote_access::Request;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
-    policy::RoutePlan,
     remote_access::{
         Ikev2Auth, RemoteAccessProfile, RemoteProtocol, ipv4_server, pem::KeyKind, vici::Message,
     },
@@ -27,6 +26,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+pub(crate) mod openconnect;
 
 /// The bundled charon (strongSwan, GPLv2, a separate program).
 pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";
@@ -44,11 +45,13 @@ pub(crate) const CONNECTION: &str = "mvpn";
 /// ours, so recovery finds them even without a record.
 pub(crate) const L2TP_SERVICE_NAME: &str = "MasterVPN L2TP";
 
-/// Plugins charon loads; `!` marks required ones. `resolve` and `osx-attr`
-/// are never loaded: DNS is the controller's.
+/// Plugins charon loads; `!` marks required ones. Each is one that
+/// `packaging/macos/build-strongswan.sh` builds; `openssl` has the ciphers,
+/// hashes and groups. `resolve` and `osx-attr` are never loaded: DNS is the
+/// controller's.
 const PLUGINS: &str = "random nonce openssl pem pkcs1 pkcs8 x509 revocation constraints \
-    pubkey md4 des sha1 sha2 hmac gcm aes curve25519 kdf kernel-libipsec! \
-    kernel-pfroute! socket-default! vici! updown! eap-identity eap-mschapv2";
+    pubkey md4 des kdf kernel-libipsec! kernel-pfroute! socket-default! vici! updown! \
+    eap-identity eap-mschapv2";
 
 /// What a request needs that this controller does not build. Refused, never
 /// ignored.
@@ -85,10 +88,12 @@ pub(crate) struct Transport {
     pub gre: Vec<IpAddr>,
 }
 
-/// The guard's transport to the server.
+/// The guard's transport to the server. `port` is that of a protocol over TLS;
+/// the others have fixed ones.
 pub(crate) fn transport(
     protocol: RemoteProtocol,
     server: IpAddr,
+    port: Option<u16>,
 ) -> Result<Transport, FailureCode> {
     let ike = |server: IpAddr| vec![SocketAddr::new(server, 500), SocketAddr::new(server, 4500)];
     let ipv4 = || {
@@ -120,28 +125,18 @@ pub(crate) fn transport(
                 ..Default::default()
             }
         }
+        // OpenConnect over TLS alone: the bundled helper turns DTLS and ESP off.
+        RemoteProtocol::Sstp
+        | RemoteProtocol::AnyConnect
+        | RemoteProtocol::GlobalProtect
+        | RemoteProtocol::Fortinet => Transport {
+            tcp: vec![SocketAddr::new(
+                ipv4()?,
+                port.ok_or(FailureCode::UnsupportedConfiguration)?,
+            )],
+            ..Default::default()
+        },
     })
-}
-
-/// The failure a PPTP session ended with, as the connection model reports it.
-pub(crate) fn pptp_failure(failure: mastervpn_pptp::Failure) -> FailureCode {
-    use mastervpn_pptp::Failure;
-    match failure {
-        // A server that cannot prove the password may be an impostor; to the
-        // user it is a failed sign-in either way.
-        Failure::AuthenticationRejected | Failure::ServerNotProven => {
-            FailureCode::AuthenticationRejected
-        }
-        Failure::Credentials | Failure::AuthenticationMethod | Failure::Encryption => {
-            FailureCode::UnsupportedConfiguration
-        }
-        // A busy server, or one that went quiet, may answer a retry.
-        Failure::ControlRefused(_) | Failure::CallRefused(_) | Failure::PeerUnreachable => {
-            FailureCode::PeerUnreachable
-        }
-        Failure::PeerClosed | Failure::Protocol => FailureCode::Transport,
-        Failure::Negotiation => FailureCode::EngineFailed,
-    }
 }
 
 /// strongswan.conf for one session: its own VICI socket, random local ports
@@ -149,6 +144,8 @@ pub(crate) fn pptp_failure(failure: mastervpn_pptp::Failure) -> FailureCode {
 /// kernel-libipsec reads. `install_routes = no` keeps charon's own routing
 /// table logic off; kernel-libipsec still routes the negotiated remote
 /// selectors into the utun, so those are the selection ([`remote_selectors`]).
+/// `syslog` keeps charon's own messages, which quote the server, out of the
+/// system log; without it charon would log there by default.
 pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
     let dir = dir.display();
     // kernel-pfroute's default, 1400, unless the profile sets one.
@@ -163,6 +160,11 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
   retransmit_tries = 3
   retransmit_timeout = 2.0
   close_ike_on_child_failure = yes
+  syslog {{
+    daemon {{
+      default = -1
+    }}
+  }}
   plugins {{
     vici {{
       socket = unix://{dir}/charon.vici
@@ -185,14 +187,10 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
 /// DNS servers that it does not cover. kernel-libipsec routes exactly what
 /// is negotiated, so this is the routing; unlike Linux, the whole space is
 /// proposed only when the whole space is selected.
-pub(crate) fn remote_selectors(routes: &RoutePlan, dns: &[IpAddr]) -> Vec<String> {
-    let mut selectors: Vec<String> = routes
-        .destinations()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+pub(crate) fn remote_selectors(destinations: &[IpNet], dns: &[IpAddr]) -> Vec<String> {
+    let mut selectors: Vec<String> = destinations.iter().map(ToString::to_string).collect();
     for server in dns {
-        if !covered(routes.destinations(), *server) {
+        if !covered(destinations, *server) {
             let host = IpNet::from(*server).to_string();
             if !selectors.contains(&host) {
                 selectors.push(host);
@@ -200,6 +198,14 @@ pub(crate) fn remote_selectors(routes: &RoutePlan, dns: &[IpAddr]) -> Vec<String
         }
     }
     selectors
+}
+
+/// [`remote_selectors`] for `request`, less what other VPNs it keeps
+/// reachable take.
+pub(crate) fn proposed(request: &Request) -> Vec<String> {
+    let dns = request.requested_dns();
+    let left = crate::other_vpns::Yield::to(&request.other_vpns, dns, None);
+    remote_selectors(&left.destinations(&request.routes), dns)
 }
 
 /// Whether one of `destinations` holds `address`.
@@ -365,30 +371,6 @@ pub(crate) fn credentials(
         }
     }
     Ok(requests)
-}
-
-/// The DER of every certificate in a PEM bundle, at most 1024.
-pub(crate) fn bundle_certificates(text: &str) -> Vec<Vec<u8>> {
-    use base64::Engine as _;
-    let mut found = Vec::new();
-    let mut body: Option<String> = None;
-    for line in text.lines().map(str::trim) {
-        if line == "-----BEGIN CERTIFICATE-----" {
-            body = Some(String::new());
-        } else if line == "-----END CERTIFICATE-----" {
-            if let Some(encoded) = body.take()
-                && let Ok(der) = base64::engine::general_purpose::STANDARD.decode(encoded)
-            {
-                found.push(der);
-            }
-        } else if let Some(encoded) = &mut body {
-            encoded.push_str(line);
-        }
-        if found.len() >= 1024 {
-            break;
-        }
-    }
-    found
 }
 
 /// The bytes charon has moved through the session's CHILD_SAs, from one
@@ -748,6 +730,7 @@ impl Leftovers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mastervpn_core::policy::RoutePlan;
     use mastervpn_core::{
         model::DnsChoice,
         remote_access::{Platform, vici::Value},
@@ -792,11 +775,14 @@ mod tests {
                 // PPTP is always legacy.
                 allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
                 destinations: destinations.iter().map(|value| (*value).into()).collect(),
                 domains,
                 dns,
                 username: Zeroizing::new("alice".into()),
                 password: Zeroizing::new("secret".into()),
+                code: Zeroizing::default(),
             },
             &[],
             Platform::Linux,
@@ -842,27 +828,9 @@ mod tests {
     }
 
     #[test]
-    fn pptp_failures_map_to_what_the_user_can_act_on() {
-        use mastervpn_pptp::Failure;
-        assert_eq!(
-            pptp_failure(Failure::ServerNotProven),
-            FailureCode::AuthenticationRejected
-        );
-        assert_eq!(
-            pptp_failure(Failure::Encryption),
-            FailureCode::UnsupportedConfiguration
-        );
-        assert_eq!(
-            pptp_failure(Failure::CallRefused(3)),
-            FailureCode::PeerUnreachable
-        );
-        assert_eq!(pptp_failure(Failure::PeerClosed), FailureCode::Transport);
-    }
-
-    #[test]
     fn the_guard_passes_each_protocols_own_transport() {
         let server: IpAddr = "192.0.2.1".parse().unwrap();
-        let ikev2 = transport(RemoteProtocol::Ikev2, server).unwrap();
+        let ikev2 = transport(RemoteProtocol::Ikev2, server, None).unwrap();
         assert_eq!(
             ikev2.udp,
             [
@@ -871,22 +839,72 @@ mod tests {
             ]
         );
         assert!(ikev2.esp.is_empty() && ikev2.tcp.is_empty() && ikev2.gre.is_empty());
-        let l2tp = transport(RemoteProtocol::L2tp, server).unwrap();
+        let l2tp = transport(RemoteProtocol::L2tp, server, None).unwrap();
         assert!(l2tp.udp.contains(&"192.0.2.1:1701".parse().unwrap()));
         assert_eq!(l2tp.udp.len(), 3);
         assert_eq!(l2tp.esp, [server]);
         assert_eq!(
-            transport(RemoteProtocol::Pptp, server).unwrap(),
+            transport(RemoteProtocol::Pptp, server, None).unwrap(),
             Transport {
                 tcp: vec!["192.0.2.1:1723".parse().unwrap()],
                 gre: vec![server],
                 ..Default::default()
             }
         );
-        for protocol in [RemoteProtocol::L2tp, RemoteProtocol::Pptp] {
-            assert!(transport(protocol, "2001:db8::1".parse().unwrap()).is_err());
+        for protocol in [
+            RemoteProtocol::Sstp,
+            RemoteProtocol::AnyConnect,
+            RemoteProtocol::GlobalProtect,
+            RemoteProtocol::Fortinet,
+        ] {
+            assert_eq!(
+                transport(protocol, server, Some(8443)).unwrap(),
+                Transport {
+                    tcp: vec!["192.0.2.1:8443".parse().unwrap()],
+                    ..Default::default()
+                }
+            );
+            assert!(transport(protocol, server, None).is_err());
+            assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
         }
-        assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap()).is_ok());
+        for protocol in [RemoteProtocol::L2tp, RemoteProtocol::Pptp] {
+            assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
+        }
+        assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn charon_loads_only_plugins_that_its_build_has() {
+        // What strongSwan 6.2.0 builds without being asked to.
+        const DEFAULT: [&str; 14] = [
+            "random",
+            "nonce",
+            "openssl",
+            "pem",
+            "pkcs1",
+            "pkcs8",
+            "x509",
+            "revocation",
+            "constraints",
+            "pubkey",
+            "kdf",
+            "socket-default",
+            "vici",
+            "updown",
+        ];
+        let script = include_str!("../../../packaging/macos/build-strongswan.sh");
+        assert!(script.contains("STRONGSWAN_VERSION=6.2.0\n"));
+        let (_, flags) = script.split_once("STRONGSWAN_FLAGS=\"").unwrap();
+        let (flags, _) = flags.split_once('"').unwrap();
+        let has = |flag: String| flags.split_whitespace().any(|word| word == flag);
+        for plugin in PLUGINS.split_whitespace() {
+            let plugin = plugin.trim_end_matches('!');
+            assert!(
+                DEFAULT.contains(&plugin) || has(format!("--enable-{plugin}")),
+                "{plugin}"
+            );
+            assert!(!has(format!("--disable-{plugin}")), "{plugin}");
+        }
     }
 
     #[test]
@@ -905,6 +923,8 @@ mod tests {
         assert!(text.contains("install_routes = no"));
         assert!(text.contains("install_virtual_ip = yes"));
         assert!(text.contains("updown {\n      dns_handler = yes\n    }"));
+        // charon's messages quote the server: none goes to the system log.
+        assert!(text.contains("syslog {\n    daemon {\n      default = -1\n    }\n  }"));
         assert!(text.contains("port = 0\n") && text.contains("port_nat_t = 0"));
     }
 
@@ -977,10 +997,13 @@ mod tests {
             RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
                 .unwrap();
         let dns: IpAddr = "198.51.100.53".parse().unwrap();
-        assert_eq!(remote_selectors(&whole, &[dns]), ["0.0.0.0/0", "::/0"]);
+        assert_eq!(
+            remote_selectors(whole.destinations(), &[dns]),
+            ["0.0.0.0/0", "::/0"]
+        );
         let split = RoutePlan::from_destinations(&["203.0.113.0/24".parse().unwrap()]).unwrap();
         assert_eq!(
-            remote_selectors(&split, &[dns, dns]),
+            remote_selectors(split.destinations(), &[dns, dns]),
             ["203.0.113.0/24", "198.51.100.53/32"]
         );
         assert!(covered(
@@ -1013,15 +1036,6 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1.str("type"), Some("IKE"));
         assert!(loaded[0].1.get("owners").is_none());
-    }
-
-    #[test]
-    fn a_pem_bundle_yields_each_certificate() {
-        let text = "junk\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
-                    -----BEGIN CERTIFICATE-----\nBA\nUG\n-----END CERTIFICATE-----\n\
-                    -----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n";
-        assert_eq!(bundle_certificates(text), [vec![1, 2, 3], vec![4, 5, 6]]);
-        assert!(bundle_certificates("").is_empty());
     }
 
     #[test]

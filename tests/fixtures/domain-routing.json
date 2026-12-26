@@ -1,0 +1,233 @@
+{
+  "about": "Which rule, exit and resolver a name gets. Asserted by crates/core/src/domain.rs and apps/desktop/src/where-it-goes.test.ts. A row is a rule's name, 'vpn', 'network' or null for everything else. A rule without an exit only chooses who answers its names; a resolver of null follows the traffic. A name that is no hostname (`_dmarc.example.com`) has a row for its lookup and no exit, because its answers place nothing.",
+  "maps": [
+    {
+      "rules": [
+        {
+          "name": "Work",
+          "exit": "tunnel",
+          "entries": ["example.com", "*.wild.test"]
+        },
+        {
+          "name": "Media",
+          "exit": "direct",
+          "entries": ["cdn.example.com", "Video.TEST."]
+        },
+        {
+          "name": "Deep",
+          "exit": "tunnel",
+          "entries": ["secure.cdn.example.com"]
+        },
+        {
+          "name": "Both",
+          "exit": "direct",
+          "entries": ["both.test", "*.both.test"]
+        }
+      ],
+      "vpnNames": [],
+      "networkNames": [],
+      "cases": [
+        { "name": "example.com", "row": "Work", "exit": "tunnel" },
+        { "name": "www.example.com", "row": "Work", "exit": "tunnel" },
+        { "name": "a.b.example.com", "row": "Work", "exit": "tunnel" },
+        { "name": "cdn.example.com", "row": "Media", "exit": "direct" },
+        { "name": "img.cdn.example.com", "row": "Media", "exit": "direct" },
+        { "name": "x.secure.cdn.example.com", "row": "Deep", "exit": "tunnel" },
+        { "name": "wild.test", "row": null, "exit": null },
+        { "name": "live.wild.test", "row": "Work", "exit": "tunnel" },
+        { "name": "both.test", "row": "Both", "exit": "direct" },
+        { "name": "www.both.test", "row": "Both", "exit": "direct" },
+        { "name": "badexample.com", "row": null, "exit": null },
+        { "name": "example.com.test", "row": null, "exit": null },
+        { "name": "WWW.Example.COM", "row": "Work", "exit": "tunnel" },
+        { "name": "www.example.com.", "row": "Work", "exit": "tunnel" },
+        { "name": "video.test.", "row": "Media", "exit": "direct" },
+        { "name": "com", "row": null, "exit": null },
+        { "name": "_dmarc.example.com", "row": "Work", "exit": null },
+        { "name": "other.test", "row": null, "exit": null }
+      ]
+    },
+    {
+      "rules": [
+        { "name": "Brand", "exit": "tunnel", "entries": ["microsoft"] },
+        { "name": "Wild brand", "exit": "direct", "entries": ["*.google"] },
+        {
+          "name": "Local",
+          "exit": "direct",
+          "entries": ["bücher.example", "グーグル"]
+        },
+        {
+          "name": "Encoded",
+          "exit": "tunnel",
+          "entries": ["xn--fa-hia.example"]
+        }
+      ],
+      "vpnNames": [],
+      "networkNames": [],
+      "cases": [
+        { "name": "admin.cloud.microsoft", "row": "Brand", "exit": "tunnel" },
+        { "name": "microsoft", "row": null, "exit": null },
+        { "name": "microsoft.com", "row": null, "exit": null },
+        { "name": "blog.google", "row": "Wild brand", "exit": "direct" },
+        { "name": "google", "row": null, "exit": null },
+        { "name": "BÜCHER.example", "row": "Local", "exit": "direct" },
+        { "name": "www.bücher.example", "row": "Local", "exit": "direct" },
+        { "name": "xn--bcher-kva.example", "row": "Local", "exit": "direct" },
+        { "name": "www.グーグル", "row": "Local", "exit": "direct" },
+        { "name": "faß.example", "row": "Encoded", "exit": "tunnel" }
+      ]
+    },
+    {
+      "rules": [
+        { "name": "Mine", "exit": "direct", "entries": ["wiki.corp.example"] },
+        { "name": "Broad", "exit": "tunnel", "entries": ["home.arpa"] }
+      ],
+      "vpnNames": ["corp.example", "shared.example"],
+      "networkNames": [
+        "lab.corp.example",
+        "lan",
+        "shared.example",
+        "printer.home.arpa"
+      ],
+      "cases": [
+        { "name": "wiki.corp.example", "row": "Mine", "exit": "direct" },
+        { "name": "mail.corp.example", "row": "vpn", "exit": "tunnel" },
+        { "name": "corp.example", "row": "vpn", "exit": "tunnel" },
+        { "name": "x.lab.corp.example", "row": "network", "exit": "direct" },
+        { "name": "www.shared.example", "row": "vpn", "exit": "tunnel" },
+        { "name": "nas.lan", "row": "network", "exit": "direct" },
+        { "name": "lan", "row": null, "exit": null },
+        { "name": "printer.home.arpa", "row": "Broad", "exit": "tunnel" },
+        { "name": "other.test", "row": null, "exit": null }
+      ]
+    },
+    {
+      "rules": [
+        {
+          "name": "Work",
+          "exit": "tunnel",
+          "entries": ["example.com"],
+          "resolver": "home"
+        },
+        {
+          "name": "Media",
+          "exit": "direct",
+          "entries": ["cdn.example.com"]
+        },
+        {
+          "name": "Ads",
+          "exit": null,
+          "entries": ["*.ads.test"],
+          "resolver": "blocked"
+        },
+        {
+          "name": "Office",
+          "exit": "direct",
+          "entries": ["office.test"],
+          "resolver": "tunnel"
+        },
+        {
+          "name": "Printer",
+          "exit": "tunnel",
+          "entries": ["printer.test"],
+          "resolver": "network"
+        }
+      ],
+      "resolvers": ["home", "office"],
+      "fallback": "office",
+      "vpnNames": ["corp.example"],
+      "networkNames": ["lan"],
+      "cases": [
+        {
+          "name": "www.example.com",
+          "row": "Work",
+          "exit": "tunnel",
+          "resolver": "home"
+        },
+        {
+          "name": "_ldap._tcp.example.com",
+          "row": "Work",
+          "exit": null,
+          "resolver": "home"
+        },
+        { "name": "img.cdn.example.com", "row": "Media", "exit": "direct" },
+        {
+          "name": "x.ads.test",
+          "row": "Ads",
+          "exit": null,
+          "resolver": "blocked"
+        },
+        { "name": "ads.test", "row": null, "exit": null, "resolver": "office" },
+        {
+          "name": "office.test",
+          "row": "Office",
+          "exit": "direct",
+          "resolver": "tunnel"
+        },
+        {
+          "name": "printer.test",
+          "row": "Printer",
+          "exit": "tunnel",
+          "resolver": "network"
+        },
+        { "name": "mail.corp.example", "row": "vpn", "exit": "tunnel" },
+        { "name": "nas.lan", "row": "network", "exit": "direct" },
+        {
+          "name": "other.test",
+          "row": null,
+          "exit": null,
+          "resolver": "office"
+        }
+      ]
+    }
+  ],
+  "refused": [
+    { "tunnel": "example.com", "direct": "example.com" },
+    { "tunnel": "*.example.com", "direct": "example.com" },
+    { "tunnel": "example.com", "direct": "*.example.com" },
+    { "tunnel": "Example.com.", "direct": "example.com" }
+  ],
+  "everythingElse": [
+    { "destinations": ["0.0.0.0/0", "::/0"], "tunnel": true },
+    { "destinations": ["0.0.0.0/0"], "tunnel": true },
+    { "destinations": ["2000::/3"], "tunnel": true },
+    { "destinations": ["0.0.0.0/1", "128.0.0.0/2"], "tunnel": true },
+    { "destinations": ["10.0.0.0/8", "192.0.2.0/24"], "tunnel": false },
+    { "destinations": ["2001:db8::/32"], "tunnel": false }
+  ],
+  "reverse": [
+    { "name": "7.2.0.192.in-addr.arpa", "network": "192.0.2.7/32" },
+    { "name": "2.0.192.in-addr.arpa", "network": "192.0.2.0/24" },
+    { "name": "8.b.d.0.1.0.0.2.ip6.arpa", "network": "2001:db8::/32" },
+    { "name": "07.2.0.192.in-addr.arpa", "network": null },
+    { "name": "256.2.0.192.in-addr.arpa", "network": null },
+    { "name": "in-addr.arpa", "network": null }
+  ],
+  "appDns": {
+    "hosts": [
+      "dns.google",
+      "dns.google.com",
+      "cloudflare-dns.com",
+      "one.one.one.one",
+      "dns.quad9.net",
+      "dns9.quad9.net",
+      "dns.nextdns.io",
+      "doh.opendns.com",
+      "doh.familyshield.opendns.com",
+      "dns.adguard.com",
+      "dns.adguard-dns.com",
+      "doh.cleanbrowsing.org",
+      "doh.mullvad.net",
+      "dns.mullvad.net",
+      "chrome.cloudflare-dns.com",
+      "doh.dns.sb"
+    ],
+    "cases": [
+      { "name": "dns.google", "blocked": true },
+      { "name": "mozilla.cloudflare-dns.com", "blocked": true },
+      { "name": "notcloudflare-dns.com", "blocked": false },
+      { "name": "google.com", "blocked": false }
+    ],
+    "canary": "use-application-dns.net"
+  }
+}

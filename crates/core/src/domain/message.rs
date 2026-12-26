@@ -3,7 +3,7 @@
 //! hints. Everything else is relayed untouched or, when records must be
 //! withheld, left out of a rebuilt answer. Messages come from local
 //! applications and the VPN's resolver, so every length and pointer is checked.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
 
@@ -14,10 +14,14 @@ const MAX_NAME: usize = 255;
 const MAX_POINTERS: usize = 32;
 const MAX_CHAIN: usize = 16;
 const MAX_RECORDS: usize = 512;
+/// Addresses of one answer, service hints included: an answer with more is
+/// refused, so the work one answer causes stays bounded.
+const MAX_ADDRESSES: usize = 1024;
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_AAAA: u16 = 28;
+const TYPE_DNAME: u16 = 39;
 pub const TYPE_OPT: u16 = 41;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
@@ -51,19 +55,31 @@ impl Query {
     pub fn name(&self) -> Option<String> {
         hostname(&self.labels)
     }
+
+    /// The question's name for choosing who answers it: labels no hostname
+    /// has are allowed (`_ldap._tcp.example.com`), as long as the name joined
+    /// from them reads back the same.
+    pub fn lookup_name(&self) -> Option<String> {
+        joined(&self.labels).map(|name| name.to_ascii_lowercase())
+    }
 }
 
 fn hostname(labels: &[Vec<u8>]) -> Option<String> {
+    super::normalize_query_name(&joined(labels)?)
+}
+
+fn joined(labels: &[Vec<u8>]) -> Option<String> {
     // A wire label may hold a dot; joined, it would read as another name.
     if labels.iter().any(|label| label.contains(&b'.')) {
         return None;
     }
-    let text = labels
-        .iter()
-        .map(|label| std::str::from_utf8(label).ok())
-        .collect::<Option<Vec<_>>>()?
-        .join(".");
-    super::normalize_query_name(&text)
+    Some(
+        labels
+            .iter()
+            .map(|label| std::str::from_utf8(label).ok())
+            .collect::<Option<Vec<_>>>()?
+            .join("."),
+    )
 }
 
 pub fn parse_query(message: &[u8]) -> Result<Query, MessageError> {
@@ -102,6 +118,15 @@ pub struct AnswerAddress {
     pub record: usize,
 }
 
+/// A hostname outside the question's CNAME chain that a record of the message,
+/// in any section, gives an address, a service or an alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stray {
+    pub name: String,
+    /// It has an address of the answer too, itself or through CNAMEs.
+    pub same_address: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub rcode: u8,
@@ -109,6 +134,13 @@ pub struct Answer {
     pub addresses: Vec<AnswerAddress>,
     /// The hostnames the question's CNAME chain leads to, normalized.
     pub aliases: Vec<String>,
+    pub strays: Vec<Stray>,
+    /// It holds a DNAME record, which renames every name below its owner.
+    pub renames: bool,
+    /// Whether the answer section holds a stray's record or a DNAME.
+    mixed: bool,
+    /// Where the answer section ends.
+    answers_end: usize,
     records: Vec<Record>,
     additional_opt: Option<(usize, usize)>,
 }
@@ -118,23 +150,38 @@ impl Answer {
     pub fn ttl(&self, record: usize) -> Option<u32> {
         self.records.get(record).map(|record| record.ttl)
     }
+
+    /// The longest TTL, in seconds, of the CNAME records that led to
+    /// `aliases`: how long a cache may ask for one of them by name.
+    pub fn alias_ttl(&self) -> u32 {
+        self.records
+            .iter()
+            .filter(|record| record.kind == TYPE_CNAME && record.in_chain)
+            .map(|record| record.ttl)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
-    owner: Vec<Vec<u8>>,
+    owner: Labels,
     kind: u16,
     class: u16,
     ttl: u32,
     /// Decompressed CNAME target; otherwise the raw rdata span.
-    target: Option<Vec<Vec<u8>>>,
+    target: Option<Labels>,
     rdata: (usize, usize),
     in_chain: bool,
 }
 
+/// Lowercased wire labels of a name.
+type Labels = Vec<Vec<u8>>;
+
 /// Checks that `message` answers `query` and collects the addresses of the
-/// question's CNAME chain. Records owned by other names are ignored: a
-/// resolver cannot place an unrelated name's address by appending it.
+/// question's CNAME chain. Records owned by other names add no address: a
+/// resolver cannot place an unrelated name's address by appending it. Their
+/// owners are listed as [`Answer::strays`].
 pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageError> {
     if message.len() < HEADER || message.len() > MAX_MESSAGE {
         return Err(MessageError::Malformed);
@@ -166,16 +213,21 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         records.push(record);
         offset = next;
     }
+    let answers_end = offset;
+    let mut others = Vec::new();
     let mut additional_opt = None;
     for index in 0..authority + additional {
         let start = offset;
         let (record, next) = read_record(message, offset)?;
         if index >= authority && record.kind == TYPE_OPT {
-            if additional_opt.is_some() {
+            // The root owner (RFC 6891) also lets `without_records` copy the
+            // record: a compressed owner would point elsewhere in its answer.
+            if additional_opt.is_some() || message[start] != 0 {
                 return Err(MessageError::Malformed);
             }
             additional_opt = Some((start, next));
         }
+        others.push(record);
         offset = next;
     }
     if offset != message.len() {
@@ -209,32 +261,22 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         if record.class != CLASS_IN || !chain.contains(&record.owner) {
             continue;
         }
-        let rdata = &message[record.rdata.0..record.rdata.1];
-        match record.kind {
-            TYPE_A => {
-                let octets: [u8; 4] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
-                addresses.push(AnswerAddress {
-                    address: IpAddr::V4(Ipv4Addr::from(octets)),
+        if !matches!(
+            record.kind,
+            TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB | TYPE_CNAME
+        ) {
+            continue;
+        }
+        addresses.extend(
+            record_addresses(record, message)?
+                .into_iter()
+                .map(|address| AnswerAddress {
+                    address,
                     record: index,
-                });
-            }
-            TYPE_AAAA => {
-                let octets: [u8; 16] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
-                addresses.push(AnswerAddress {
-                    address: IpAddr::V6(Ipv6Addr::from(octets)),
-                    record: index,
-                });
-            }
-            TYPE_HTTPS | TYPE_SVCB => {
-                for address in service_hints(rdata)? {
-                    addresses.push(AnswerAddress {
-                        address,
-                        record: index,
-                    });
-                }
-            }
-            TYPE_CNAME => {}
-            _ => continue,
+                }),
+        );
+        if addresses.len() > MAX_ADDRESSES {
+            return Err(MessageError::Unsupported);
         }
         record.in_chain = true;
     }
@@ -242,14 +284,123 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         .iter()
         .filter_map(|labels| hostname(labels))
         .collect();
+    let found = addresses.iter().map(|found| found.address).collect();
+    let strays = strays(message, &chain, &found, records.iter().chain(&others));
+    let renames = |record: &Record| record.kind == TYPE_DNAME;
+    let mixed = records
+        .iter()
+        .any(|record| renames(record) || names_a_host(record) && !chain.contains(&record.owner));
     Ok(Answer {
         rcode: (flags & 0xf) as u8,
         truncated: flags & 0x0200 != 0,
         addresses,
         aliases,
+        strays,
+        renames: records.iter().chain(&others).any(renames),
+        mixed,
+        answers_end,
         records,
         additional_opt,
     })
+}
+
+/// Whether `record` gives its owner an address, a service or an alias.
+fn names_a_host(record: &Record) -> bool {
+    record.class == CLASS_IN
+        && matches!(
+            record.kind,
+            TYPE_A | TYPE_AAAA | TYPE_CNAME | TYPE_HTTPS | TYPE_SVCB
+        )
+}
+
+/// The addresses an A, AAAA, HTTPS or SVCB record carries; none for others.
+fn record_addresses(record: &Record, message: &[u8]) -> Result<Vec<IpAddr>, MessageError> {
+    let rdata = &message[record.rdata.0..record.rdata.1];
+    Ok(match record.kind {
+        TYPE_A => {
+            let octets: [u8; 4] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
+            vec![IpAddr::V4(Ipv4Addr::from(octets))]
+        }
+        TYPE_AAAA => {
+            let octets: [u8; 16] = rdata.try_into().map_err(|_| MessageError::Malformed)?;
+            vec![IpAddr::V6(Ipv6Addr::from(octets))]
+        }
+        TYPE_HTTPS | TYPE_SVCB => service_hints(rdata)?,
+        _ => Vec::new(),
+    })
+}
+
+/// The hostnames outside `chain` that `records` say something about, and
+/// which of them have one of the chain's `addresses` too.
+fn strays<'a>(
+    message: &[u8],
+    chain: &'a [Labels],
+    addresses: &BTreeSet<IpAddr>,
+    records: impl Iterator<Item = &'a Record>,
+) -> Vec<Stray> {
+    let mut owners = BTreeSet::new();
+    let mut aliased: BTreeMap<&Labels, Vec<&Labels>> = BTreeMap::new();
+    // Names that lead to one of the addresses, followed back along the CNAMEs.
+    let mut leading: Vec<&Labels> = Vec::new();
+    if !addresses.is_empty() {
+        leading.extend(chain);
+    }
+    for record in records.filter(|record| names_a_host(record)) {
+        if chain.contains(&record.owner) {
+            continue;
+        }
+        owners.insert(&record.owner);
+        if let Some(target) = &record.target {
+            aliased.entry(target).or_default().push(&record.owner);
+        } else if record_addresses(record, message)
+            .is_ok_and(|own| own.iter().any(|address| addresses.contains(address)))
+        {
+            leading.push(&record.owner);
+        }
+    }
+    let mut same_address = BTreeSet::new();
+    while let Some(name) = leading.pop() {
+        if same_address.insert(name) {
+            leading.extend(aliased.get(name).into_iter().flatten().copied());
+        }
+    }
+    owners
+        .into_iter()
+        .filter_map(|owner| {
+            Some(Stray {
+                name: hostname(owner)?,
+                same_address: same_address.contains(owner),
+            })
+        })
+        .collect()
+}
+
+/// `message` without what it says about names outside the question's chain,
+/// and without DNAME records: the CNAME made from one says what the question
+/// needs. The answer section stays as it is where it holds none of these;
+/// otherwise see [`without_records`]. Of the others only an EDNS OPT record
+/// stays.
+pub fn without_strays(
+    query: &Query,
+    message: &[u8],
+    answer: &Answer,
+) -> Result<Vec<u8>, MessageError> {
+    if answer.mixed {
+        return without_records(query, message, answer, &BTreeSet::new());
+    }
+    // Names are compressed backwards only, so what is left reads the same.
+    let mut output = message[..answer.answers_end].to_vec();
+    output[8..12].fill(0);
+    append_opt(&mut output, message, answer);
+    Ok(output)
+}
+
+/// Adds the EDNS OPT record of `message`, if any, as the only additional one.
+fn append_opt(output: &mut Vec<u8>, message: &[u8], answer: &Answer) {
+    if let Some((start, end)) = answer.additional_opt {
+        output.extend_from_slice(&message[start..end]);
+        output[10..12].copy_from_slice(&1u16.to_be_bytes());
+    }
 }
 
 /// Rebuilds `message` without the answer records in `drop`. The rebuilt
@@ -296,10 +447,7 @@ pub fn without_records(
         kept += 1;
     }
     output[6..8].copy_from_slice(&kept.to_be_bytes());
-    if let Some((start, end)) = answer.additional_opt {
-        output.extend_from_slice(&message[start..end]);
-        output[10..12].copy_from_slice(&1u16.to_be_bytes());
-    }
+    append_opt(&mut output, message, answer);
     if output.len() > MAX_MESSAGE {
         return Err(MessageError::Malformed);
     }
@@ -326,6 +474,30 @@ pub fn reply_with(query: &Query, message: &[u8], rcode: u8) -> Vec<u8> {
         output.extend_from_slice(&query.qtype.to_be_bytes());
         output.extend_from_slice(&query.qclass.to_be_bytes());
     }
+    output
+}
+
+/// A successful reply that names `addresses` for the question itself, with
+/// none of the records that led to them. Those of the other family are left out.
+pub fn address_reply(query: &Query, message: &[u8], addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
+    let mut output = reply_with(query, message, 0);
+    let mut count = 0u16;
+    for address in addresses {
+        let data = match address {
+            IpAddr::V4(address) if query.qtype == TYPE_A => address.octets().to_vec(),
+            IpAddr::V6(address) if query.qtype == TYPE_AAAA => address.octets().to_vec(),
+            _ => continue,
+        };
+        // The owner is the question's name, by a pointer to it.
+        output.extend_from_slice(&[0xc0, HEADER as u8]);
+        output.extend_from_slice(&query.qtype.to_be_bytes());
+        output.extend_from_slice(&query.qclass.to_be_bytes());
+        output.extend_from_slice(&ttl.to_be_bytes());
+        output.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        output.extend_from_slice(&data);
+        count += 1;
+    }
+    output[6..8].copy_from_slice(&count.to_be_bytes());
     output
 }
 
@@ -611,6 +783,10 @@ mod tests {
         assert_eq!(parse_query(&pointer), Err(MessageError::Malformed));
         let underscore = parse_query(&query("_dmarc.example.com", 16)).unwrap();
         assert_eq!(underscore.name(), None);
+        assert_eq!(
+            underscore.lookup_name().as_deref(),
+            Some("_dmarc.example.com")
+        );
     }
 
     #[test]
@@ -639,6 +815,108 @@ mod tests {
         );
         assert_eq!(answer.rcode, 0);
         assert!(!answer.truncated);
+    }
+
+    #[test]
+    fn names_outside_the_chain_are_listed_and_can_be_left_out() {
+        let request = query("www.example.com", TYPE_A);
+        let parsed = parse_query(&request).unwrap();
+        let (shared, other) = ([203, 0, 113, 5], [203, 0, 113, 6]);
+        let stray = |name: &str, same_address| Stray {
+            name: name.into(),
+            same_address,
+        };
+        let mut mixed = Reply::to(&request)
+            .record(&QUESTION_POINTER, TYPE_CNAME, &name("edge.example.net"))
+            .record(&name("edge.example.net"), TYPE_A, &shared)
+            .record(&name("a.test"), TYPE_A, &shared)
+            .record(&name("b.test"), TYPE_CNAME, &name("c.test"))
+            .record(&name("c.test"), TYPE_CNAME, &name("a.test"))
+            .record(&name("d.test"), TYPE_CNAME, &name("edge.example.net"))
+            .record(&name("e.test"), TYPE_A, &other)
+            .done();
+        let answer = inspect_answer(&parsed, &mixed).unwrap();
+        assert_eq!(answer.addresses.len(), 1);
+        assert_eq!(
+            answer.strays,
+            [
+                stray("a.test", true),
+                stray("b.test", true),
+                stray("c.test", true),
+                stray("d.test", true),
+                stray("e.test", false),
+            ]
+        );
+        let clean = without_strays(&parsed, &mixed, &answer).unwrap();
+        let again = inspect_answer(&parsed, &clean).unwrap();
+        assert!(again.strays.is_empty());
+        assert_eq!(
+            (&again.aliases, &again.addresses),
+            (&answer.aliases, &answer.addresses)
+        );
+        // A malformed one leads nowhere; it is no reason to refuse the answer.
+        mixed.truncate(mixed.len() - 1);
+        let length = mixed.len() - 4;
+        mixed[length] = 3;
+        let answer = inspect_answer(&parsed, &mixed).unwrap();
+        assert_eq!(answer.strays.last(), Some(&stray("e.test", false)));
+
+        // In the additional section: the answer section stays byte for byte.
+        let service = query("_ldap._tcp.example.com", 33);
+        let parsed = parse_query(&service).unwrap();
+        let mut target = vec![0, 0, 0, 100, 1, 133];
+        target.extend(name("dc.example.com"));
+        let answers = Reply::to(&service)
+            .record(&QUESTION_POINTER, 33, &target)
+            .done();
+        let mut glued = Reply::to(&service)
+            .record(&QUESTION_POINTER, 33, &target)
+            .record(&name("dc.example.com"), TYPE_A, &shared)
+            .done();
+        glued.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        glued[6..12].copy_from_slice(&[0, 1, 0, 0, 0, 2]);
+        let answer = inspect_answer(&parsed, &glued).unwrap();
+        assert_eq!(answer.strays, [stray("dc.example.com", false)]);
+        let clean = without_strays(&parsed, &glued, &answer).unwrap();
+        assert_eq!(clean[HEADER..answers.len()], answers[HEADER..]);
+        let again = inspect_answer(&parsed, &clean).unwrap();
+        assert!(again.strays.is_empty() && again.additional_opt.is_some());
+        assert_eq!(u16_at(&clean, 6).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_dname_is_left_out_and_its_cname_kept() {
+        let request = query("www.example.com", TYPE_A);
+        let parsed = parse_query(&request).unwrap();
+        let reply = Reply::to(&request)
+            .record(&name("example.com"), TYPE_DNAME, &name("example.net"))
+            .record(&QUESTION_POINTER, TYPE_CNAME, &name("www.example.net"))
+            .record(&name("www.example.net"), TYPE_A, &[203, 0, 113, 5])
+            .done();
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert!(answer.renames && answer.strays.is_empty());
+        let clean = without_strays(&parsed, &reply, &answer).unwrap();
+        let again = inspect_answer(&parsed, &clean).unwrap();
+        assert!(!again.renames);
+        assert_eq!(again.aliases, ["www.example.net"]);
+        assert_eq!(again.addresses[0].address, answer.addresses[0].address);
+    }
+
+    #[test]
+    fn an_answer_with_too_many_addresses_is_refused() {
+        let request = query("example.com", TYPE_HTTPS);
+        let parsed = parse_query(&request).unwrap();
+        let reply = |count: usize| {
+            let hints = vec![[192, 0, 2, 7]; count];
+            Reply::to(&request)
+                .record(&QUESTION_POINTER, TYPE_HTTPS, &https_rdata(1, &hints, &[]))
+                .done()
+        };
+        assert!(inspect_answer(&parsed, &reply(MAX_ADDRESSES)).is_ok());
+        assert_eq!(
+            inspect_answer(&parsed, &reply(MAX_ADDRESSES + 1)),
+            Err(MessageError::Unsupported)
+        );
     }
 
     #[test]
@@ -773,6 +1051,13 @@ mod tests {
         assert_eq!(u16_at(&rebuilt, 6).unwrap(), 2);
         assert_eq!(u16_at(&rebuilt, 10).unwrap(), 1);
         assert_eq!(&rebuilt[..4], &reply[..4]);
+        // An OPT record whose owner is a pointer would point into other data.
+        let opt = reply.len() - 11;
+        reply.splice(opt..=opt, QUESTION_POINTER);
+        assert_eq!(
+            inspect_answer(&parsed, &reply),
+            Err(MessageError::Malformed)
+        );
     }
 
     #[test]
@@ -800,6 +1085,7 @@ mod tests {
         request.extend_from_slice(b"bank.example");
         request.extend_from_slice(&[0, 0, 1, 0, 1]);
         assert_eq!(parse_query(&request).unwrap().name(), None);
+        assert_eq!(parse_query(&request).unwrap().lookup_name(), None);
         // Nor is such a CNAME target an alias.
         let request = query("www.example.com", TYPE_A);
         let parsed = parse_query(&request).unwrap();
@@ -835,9 +1121,35 @@ mod tests {
                 corrupt[index] = value;
                 if let Ok(answer) = inspect_answer(&parsed, &corrupt) {
                     let _ = without_records(&parsed, &corrupt, &answer, &BTreeSet::from([0]));
+                    let _ = without_strays(&parsed, &corrupt, &answer);
                 }
                 let _ = parse_query(&corrupt);
             }
         }
+    }
+
+    #[test]
+    fn an_address_reply_names_only_the_question() {
+        let message = query("login.example.com", TYPE_A);
+        let parsed = parse_query(&message).unwrap();
+        let addresses = [
+            "203.0.113.9".parse().unwrap(),
+            "2001:db8::9".parse().unwrap(),
+            "203.0.113.10".parse().unwrap(),
+        ];
+        let reply = address_reply(&parsed, &message, &addresses, 60);
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert_eq!((answer.rcode, answer.truncated), (0, false));
+        assert!(answer.aliases.is_empty());
+        let found: Vec<_> = answer.addresses.iter().map(|found| found.address).collect();
+        assert_eq!(found, [addresses[0], addresses[2]]);
+        assert_eq!(answer.ttl(0), Some(60));
+        let empty = address_reply(&parsed, &message, &[], 60);
+        assert!(
+            inspect_answer(&parsed, &empty)
+                .unwrap()
+                .addresses
+                .is_empty()
+        );
     }
 }

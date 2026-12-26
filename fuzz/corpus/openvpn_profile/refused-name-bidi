@@ -1,0 +1,20 @@
+# Synthetic public CA. No matching server or user credentials.
+client
+dev tun
+proto udp
+remote 198.51.100.1 1194
+auth-user-pass
+remote-cert-tls server
+<ca>
+-----BEGIN CERTIFICATE-----
+MIIBZTCCARegAwIBAgIUI1cpx63wdItfjJZFjy4iz2xGxMowBQYDK2VwMCgxJjAk
+BgNVBAMMHU1hc3RlclZQTiBlbWJlZGRpbmcgdGVzdCBvbmx5MB4XDTI2MTExODIy
+MTYyN1oXDTM2MTExNTIyMTYyN1owKDEmMCQGA1UEAwwdTWFzdGVyVlBOIGVtYmVk
+ZGluZyB0ZXN0IG9ubHkwKjAFBgMrZXADIQDKcw7l6bCndcTBDOhi5Ix8iLFPtPBe
+BxZiczCILomEKKNTMFEwHQYDVR0OBBYEFB5CQgd/LX+7enrajrntqXSYKyK/MB8G
+A1UdIwQYMBaAFB5CQgd/LX+7enrajrntqXSYKyK/MA8GA1UdEwEB/wQFMAMBAf8w
+BQYDK2VwA0EAT3CVjWVzjHLzQ8yMCrT16nzuFZCNZvfo1zYt+MRjKJI8PYooG4pw
+7hfADb+VuVc2cC/UUZTEQxCsdNceYvmkAA==
+-----END CERTIFICATE-----
+</ca>
+verify-x509-name "vpn‮.example.com" name

@@ -20,6 +20,8 @@ root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
 script=$(readlink -f -- "${BASH_SOURCE[0]}")
 logs=/var/tmp/mastervpn-desktop-lab
 
+python3 "$root/scripts/linux/lab_machine.py" "$script"
+
 # Stage 1, ordinary user: remember how to reach this user's display and session bus.
 if [[ $1 != --root && $1 != --inner ]]; then
   [[ $(id -u) != 0 ]] || fail 'Run this as your ordinary desktop user, not with sudo; it asks for sudo itself.'
@@ -32,7 +34,7 @@ if [[ $1 != --root && $1 != --inner ]]; then
   [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail 'No DISPLAY or WAYLAND_DISPLAY; run this from a terminal in the VM'"'"'s graphical session.'
   [[ ${DBUS_SESSION_BUS_ADDRESS:-unix:path=} == unix:path=* ]] \
     || fail 'The session bus must be a filesystem socket (unix:path=...); abstract sockets are not reachable from the lab namespace.'
-  exec sudo /bin/bash "$script" --root "$(id -u)" "$controller" "$desktop" \
+  exec sudo env MASTERVPN_LAB_ON_THIS_MACHINE="${MASTERVPN_LAB_ON_THIS_MACHINE:-}" /bin/bash "$script" --root "$(id -u)" "$controller" "$desktop" \
     "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${XAUTHORITY:-}" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}"
 fi
 
@@ -44,7 +46,9 @@ if [[ $1 == --root ]]; then
   [[ $# == 9 ]] || fail 'Unexpected arguments.'
   lab_require_tools setpriv
   upstream=$(lab_upstream_dns)
-  install -d -m 0700 "$logs"
+  # Any user can make this directory first.
+  mkdir -m 0700 -- "$logs" 2>/dev/null || true
+  python3 "$root/scripts/linux/lab_machine.py" "$script" "$logs"
   trap lab_outer_down EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM

@@ -123,6 +123,7 @@ pub(super) fn check() {
             mvp_ovpn_create(
                 different.as_ptr(),
                 different.len(),
+                0,
                 &mut info,
                 &mut raw_target,
             )

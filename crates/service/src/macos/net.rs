@@ -3,14 +3,32 @@
 use super::{
     commands::{self, IFCONFIG, ROUTE, is_link, run},
     dynamic_store::{self, Value},
-    store::write_private,
+    laid_routes::{LaidRoutes, still_laid},
 };
+use crate::names::host_routes::{Listed, Step, already_gone, listed, plan};
+use crate::other_vpns::Tunnel;
 use ipnet::IpNet;
-use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
+use mastervpn_core::other_vpn::macos::{self, Uplinks, is_tunnel};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
+    io,
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    os::fd::AsRawFd,
+    path::Path,
+};
 
 /// The service ID under which DNS is published. A fixed name means a restart
 /// or "restore networking" removes exactly our entry and no one else's.
-const DNS_SERVICE: &str = "com.mastervpn.tunnel";
+pub(super) const DNS_SERVICE: &str = "com.mastervpn.tunnel";
+
+/// Our entry's place among those for the same domain: the lowest is asked
+/// first, and other programs' entries come at 100000 or later.
+const MATCH_ORDER: i64 = 1;
+
+/// Names the session's links in our entry, for the desktop: macOS ignores the
+/// key, and a utun does not tell whose it is.
+const LINKS_KEY: &str = "MasterVPNInterfaces";
 
 /// Only a utun, or an L2TP service's ppp link, is ever configured or routed.
 fn require_link(interface: &str) -> io::Result<()> {
@@ -105,20 +123,80 @@ pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result
     Ok(())
 }
 
+/// What is to be done so that `host` leaves by `via`, given the host route
+/// there is. It is the session's own if it leads one of the ways it was `laid`
+/// to lead, or `in_tunnel` knows its interface.
+pub(super) async fn plan_host_route(
+    host: IpAddr,
+    via: &DefaultRoute,
+    laid: &[DefaultRoute],
+    in_tunnel: impl Fn(&str) -> bool,
+) -> io::Result<Step> {
+    let output = run(
+        ROUTE,
+        &["-n", "get", host_flag(host), "-host", &host.to_string()],
+    )
+    .await?;
+    let listed = listed(&output.stdout);
+    let existing: Vec<DefaultRoute> = if listed == Listed::None {
+        Vec::new()
+    } else {
+        parse_default(&output.stdout).into_iter().collect()
+    };
+    plan(via, &existing, |route| {
+        listed == Listed::Redirect
+            || still_laid(&output.stdout, laid)
+            || in_tunnel(&route.interface)
+    })
+}
+
+/// Carries out a plan for a host route.
+pub(super) async fn place_host_route(
+    host: IpAddr,
+    via: &DefaultRoute,
+    step: Step,
+) -> io::Result<()> {
+    let verb = match step {
+        Step::Create => "add",
+        Step::Replace => "change",
+        Step::Present => return Ok(()),
+    };
+    let gateway = via
+        .gateway
+        .map(|gateway| gateway_argument(gateway, &via.interface));
+    let target: &[&str] = match &gateway {
+        Some(gateway) => &[gateway],
+        None => &["-interface", &via.interface],
+    };
+    let host_text = host.to_string();
+    let args = [&["-n", verb, host_flag(host), "-host", &host_text], target].concat();
+    check_route(&args).await
+}
+
+/// Whether another program's route was there first, so none of ours was made.
+pub(super) fn already_there(error: &io::Error) -> bool {
+    error.to_string().contains("File exists")
+}
+
+fn host_flag(host: IpAddr) -> &'static str {
+    if host.is_ipv4() { "-inet" } else { "-inet6" }
+}
+
 /// A host route into the tunnel, for a tunnel-ruled address the tunnel's
-/// routes do not carry. A route left by a crashed run is changed, not kept.
-pub(super) async fn add_tunnel_host(interface: &str, host: IpAddr) -> io::Result<()> {
+/// routes do not carry. `laid`: the ways a host route of the session's own there
+/// may lead.
+pub(super) async fn add_tunnel_host(
+    interface: &str,
+    host: IpAddr,
+    laid: &[DefaultRoute],
+) -> io::Result<()> {
     require_link(interface)?;
-    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
-    let host = host.to_string();
-    let mut failure = None;
-    for verb in ["add", "change"] {
-        match check_route(&["-n", verb, flag, "-host", &host, "-interface", interface]).await {
-            Ok(()) => return Ok(()),
-            Err(error) => failure = Some(error),
-        }
-    }
-    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+    let via = DefaultRoute {
+        gateway: None,
+        interface: interface.to_owned(),
+    };
+    let step = plan_host_route(host, &via, laid, |link| link == interface).await?;
+    place_host_route(host, &via, step).await
 }
 
 /// Whether the endpoint needs a route around the tunnel. Loopback never uses
@@ -128,32 +206,32 @@ pub(super) fn needs_endpoint_route(endpoint: IpAddr) -> bool {
 }
 
 /// Keeps the tunnel's own packets off the tunnel: the endpoint is reached
-/// through whatever carried the default route before we added ours. A route
-/// that already exists (left by a crashed run) is changed, not deleted.
-pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> io::Result<()> {
-    let flag = if endpoint.is_ipv4() {
-        "-inet"
-    } else {
-        "-inet6"
-    };
-    let host = endpoint.to_string();
-    let gateway = via
-        .gateway
-        .map(|gateway| gateway_argument(gateway, &via.interface));
-    let target: Vec<&str> = match &gateway {
-        Some(gateway) => vec![gateway],
-        None => vec!["-interface", &via.interface],
-    };
-    let mut failure = None;
-    for verb in ["add", "change"] {
-        let mut args = vec!["-n", verb, flag, "-host", &host];
-        args.extend(&target);
-        match check_route(&args).await {
-            Ok(()) => return Ok(()),
-            Err(error) => failure = Some(error),
-        }
+/// through whatever carried the default route before we added ours. Recorded
+/// before it exists, so a controller killed in between still removes it, and
+/// only when it is ours: another program's that fits is used and left alone.
+pub(super) async fn add_endpoint_route(
+    directory: &Path,
+    endpoint: IpAddr,
+    via: &DefaultRoute,
+) -> io::Result<()> {
+    let mut laid = LaidRoutes::read(directory, ENDPOINT_ROUTES)?;
+    let ways = laid.ways(endpoint);
+    let step = plan_host_route(endpoint, via, &ways, |_| false).await?;
+    if step == Step::Present {
+        return Ok(());
     }
-    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+    laid.add(endpoint, via.clone());
+    laid.write(directory, ENDPOINT_ROUTES)?;
+    let placed = place_host_route(endpoint, via, step).await;
+    if placed.is_ok() && !ways.is_empty() {
+        laid.settle(endpoint, via.clone());
+        laid.write(directory, ENDPOINT_ROUTES)?;
+    }
+    if placed.as_ref().is_err_and(already_there) {
+        laid.forget(endpoint);
+        laid.write(directory, ENDPOINT_ROUTES)?;
+    }
+    placed
 }
 
 /// A link-local IPv6 gateway is only meaningful on its interface, so `route`
@@ -165,64 +243,136 @@ fn gateway_argument(gateway: IpAddr, interface: &str) -> String {
     }
 }
 
-/// Removing what is already gone is success.
-pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
-    if !needs_endpoint_route(endpoint) {
-        return Ok(());
-    }
-    let flag = if endpoint.is_ipv4() {
-        "-inet"
-    } else {
-        "-inet6"
-    };
-    let _ = run(
-        ROUTE,
-        &["-n", "delete", flag, "-host", &endpoint.to_string()],
-    )
-    .await?;
-    Ok(())
-}
-
-/// Endpoint host routes are recorded beside the journal, so a restarted
-/// controller or "restore networking" can remove those a killed one left.
-const ENDPOINT_ROUTES: &str = "endpoint-routes";
-
-pub(super) fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
-    std::fs::read_to_string(directory.join(ENDPOINT_ROUTES))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| line.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(super) fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
-    let path = directory.join(ENDPOINT_ROUTES);
-    if routes.is_empty() {
-        return match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+/// Deletes the route to `host` if it still leads one of the `ways` it was laid
+/// to lead; another's in its place stays. What is already gone is success.
+pub(super) async fn delete_laid_route(host: IpAddr, ways: &[DefaultRoute]) -> io::Result<()> {
+    let host_text = host.to_string();
+    let shown = run(ROUTE, &["-n", "get", host_flag(host), "-host", &host_text]).await?;
+    if !still_laid(&shown.stdout, ways) {
+        let refused = shown.stderr.trim();
+        // Without a listing or the kernel's word that there is no route,
+        // nothing is known.
+        return if field(&shown.stdout, "interface").is_some() || already_gone(refused) {
+            Ok(())
+        } else {
+            Err(commands::failed(ROUTE, &shown))
         };
     }
-    let text: String = routes.iter().map(|route| format!("{route}\n")).collect();
-    write_private(&path, &text)
+    let output = run(
+        ROUTE,
+        &["-n", "delete", host_flag(host), "-host", &host_text],
+    )
+    .await?;
+    let refused = output.stderr.trim();
+    if output.success && refused.is_empty() || already_gone(refused) || already_gone(&output.stdout)
+    {
+        Ok(())
+    } else {
+        Err(commands::failed(ROUTE, &output))
+    }
 }
 
-/// Removes every recorded endpoint route, then the record.
+/// Where endpoint host routes are recorded.
+const ENDPOINT_ROUTES: &str = "endpoint-routes";
+
+/// Removes every recorded endpoint route.
 pub(super) async fn delete_recorded_endpoint_routes(directory: &Path) -> io::Result<()> {
-    for endpoint in recorded_endpoint_routes(directory) {
-        delete_endpoint_route(endpoint).await?;
+    delete_recorded_routes(directory, ENDPOINT_ROUTES).await
+}
+
+/// Removes every route that `file` in `directory` records. One that could not
+/// be removed stays recorded, for the next attempt.
+pub(super) async fn delete_recorded_routes(directory: &Path, file: &str) -> io::Result<()> {
+    let laid = LaidRoutes::read(directory, file)?;
+    let mut left = laid.clone();
+    let mut result = Ok(());
+    for (host, ways) in laid.iter() {
+        match delete_laid_route(host, ways).await {
+            Ok(()) => _ = left.forget(host),
+            Err(error) => result = Err(error),
+        }
     }
-    record_endpoint_routes(directory, &[])
+    left.write(directory, file)?;
+    result
 }
 
 /// The kernel's index for an interface name, for `IP_BOUND_IF`.
 pub(super) fn interface_index(name: &str) -> io::Result<std::num::NonZeroU32> {
-    let text = std::ffi::CString::new(name).map_err(|_| io::Error::other("bad interface name"))?;
+    let text = CString::new(name).map_err(|_| io::Error::other("bad interface name"))?;
     // SAFETY: NUL-terminated name; the call only reads it.
     let index = unsafe { libc::if_nametoindex(text.as_ptr()) };
     std::num::NonZeroU32::new(index).ok_or_else(io::Error::last_os_error)
+}
+
+/// `SIOCGIFGENERATIONID` of `bsd/sys/sockio_private.h`, since macOS 14:
+/// `_IOWR('i', 217, struct ifreq)`.
+const GENERATION: libc::c_ulong = 0xc000_0000
+    | (size_of::<libc::ifreq>() as libc::c_ulong) << 16
+    | (b'i' as libc::c_ulong) << 8
+    | 217;
+
+/// Every tunnel interface there is. The kernel gives a new one the name, and
+/// often also the index, of one that is gone, but never its generation.
+pub(super) fn tunnels() -> io::Result<Vec<Tunnel>> {
+    // Any socket will do.
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut found = Vec::new();
+    for (interface, index) in interfaces()? {
+        if !is_tunnel(&interface) {
+            continue;
+        }
+        let generation = match generation(&socket, &interface) {
+            Ok(generation) => Some(generation),
+            // It went meanwhile.
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => continue,
+            Err(_) => None,
+        };
+        found.push(Tunnel {
+            interface,
+            index,
+            generation,
+        });
+    }
+    Ok(found)
+}
+
+fn interfaces() -> io::Result<Vec<(String, u32)>> {
+    // SAFETY: no arguments; the list is checked, and freed below.
+    let list = unsafe { libc::if_nameindex() };
+    if list.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut found = Vec::new();
+    let mut entry = list;
+    // SAFETY: an entry with index 0 and no name ends the list, and every
+    // other name is NUL-terminated.
+    unsafe {
+        while (*entry).if_index != 0 && !(*entry).if_name.is_null() {
+            let name = CStr::from_ptr((*entry).if_name);
+            found.push((name.to_string_lossy().into_owned(), (*entry).if_index));
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(list);
+    }
+    Ok(found)
+}
+
+fn generation(socket: &UdpSocket, interface: &str) -> io::Result<u64> {
+    // SAFETY: a zeroed plain C struct.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    if interface.len() >= request.ifr_name.len() {
+        return Err(io::Error::other("bad interface name"));
+    }
+    for (slot, byte) in request.ifr_name.iter_mut().zip(interface.bytes()) {
+        *slot = byte as libc::c_char;
+    }
+    // SAFETY: a live socket and the record this request reads and fills in.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), GENERATION, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel wrote a 64-bit count at the start of the union, which
+    // is longer; it need not be aligned for one.
+    Ok(unsafe { (&raw const request.ifr_ifru).cast::<u64>().read_unaligned() })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +382,7 @@ pub(super) struct DefaultRoute {
 }
 
 /// `key: value` lines of `route get`.
-fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         (name.trim() == key).then(|| value.trim())
@@ -255,11 +405,63 @@ pub(super) async fn default_route(ipv6: bool) -> io::Result<Option<DefaultRoute>
         .flatten())
 }
 
+/// [`default_route`], if a physical network or a line this Mac dials has it.
+pub(super) async fn physical_default(ipv6: bool) -> io::Result<Option<DefaultRoute>> {
+    Ok(default_route(ipv6)
+        .await?
+        .filter(|route| !carried_by_tunnel(&route.interface)))
+}
+
+pub(super) fn carried_by_tunnel(interface: &str) -> bool {
+    is_tunnel(interface) && uplinks().is_tunnel(interface)
+}
+
+/// The PPPoE and modem lines. None when System Configuration cannot be read,
+/// so that every `ppp` link counts as a tunnel.
+pub(super) fn uplinks() -> Uplinks {
+    let services = services().unwrap_or_else(|error| {
+        crate::log_warn!("routing", "Network services could not be read: {error}");
+        Vec::new()
+    });
+    Uplinks::of(&services)
+}
+
+fn services() -> io::Result<Vec<macos::Service>> {
+    let text = |key: &str, field: &str| -> io::Result<Option<String>> {
+        Ok(
+            match dynamic_store::get(key)?
+                .as_ref()
+                .and_then(|entry| entry.get(field))
+            {
+                Some(Value::Text(text)) => Some(text.clone()),
+                _ => None,
+            },
+        )
+    };
+    let mut found: BTreeMap<String, macos::Service> = BTreeMap::new();
+    for key in dynamic_store::keys("State:/Network/Service/[^/]+/(IPv4|IPv6|PPP)")? {
+        let Some(link) = text(&key, "InterfaceName")?.filter(|link| link.starts_with("ppp")) else {
+            continue;
+        };
+        let id = key.split('/').nth(3).unwrap_or_default().to_owned();
+        found.entry(id).or_default().links.push(link);
+    }
+    for (id, service) in &mut found {
+        let interface = format!("Setup:/Network/Service/{id}/Interface");
+        service.kind = text(&interface, "Type")?;
+        service.subtype = text(&interface, "SubType")?;
+    }
+    Ok(found.into_values().collect())
+}
+
 /// The route the kernel uses for one host: the endpoint route, or whatever
 /// carries the endpoint once that route is gone.
 pub(super) async fn route_to(host: IpAddr) -> io::Result<Option<DefaultRoute>> {
-    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
-    let output = run(ROUTE, &["-n", "get", flag, "-host", &host.to_string()]).await?;
+    let output = run(
+        ROUTE,
+        &["-n", "get", host_flag(host), "-host", &host.to_string()],
+    )
+    .await?;
     Ok(output
         .success
         .then(|| parse_default(&output.stdout))
@@ -306,18 +508,11 @@ pub(super) async fn all_interfaces() -> io::Result<String> {
 }
 
 /// Addresses on this computer's own networks (`ifconfig -a`), for "allow local
-/// network access". Loopback and tunnel interfaces carry no local network.
+/// network access". Loopback and tunnel interfaces carry no local network, nor
+/// does a PPPoE or modem line: the other end is the provider.
 pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
-    let output = std::process::Command::new(IFCONFIG)
-        .arg("-a")
-        .env_clear()
-        .env("LANG", "C")
-        .stdin(std::process::Stdio::null())
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_addresses(&String::from_utf8_lossy(&output.stdout))
-        }
+    match commands::run_blocking(IFCONFIG, &["-a"]) {
+        Ok(output) if output.success => parse_addresses(&output.stdout),
         _ => Vec::new(),
     }
 }
@@ -329,7 +524,7 @@ pub(super) fn parse_addresses(text: &str) -> Vec<(IpAddr, u8)> {
         if !line.starts_with([' ', '\t']) {
             // "en0: flags=8863<UP,...> mtu 1500"
             let name = line.split(':').next().unwrap_or("");
-            skip = name == "lo0" || name.starts_with("utun") || name.starts_with("ppp");
+            skip = name == "lo0" || is_tunnel(name);
             continue;
         }
         if skip {
@@ -366,8 +561,18 @@ fn texts(items: impl IntoIterator<Item = String>) -> Value {
 }
 
 /// The DNS entry for the tunnel's resolvers. The empty supplemental match
-/// domain makes them answer every name.
-pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<String, Value> {
+/// domain makes them answer every name. A longer domain of another program's
+/// entry would win over it, so the domains other VPNs claim are named too.
+pub(super) fn dns_entry(
+    servers: &[IpAddr],
+    search: &[String],
+    claims: &[String],
+) -> BTreeMap<String, Value> {
+    let claims: Vec<String> = claims
+        .iter()
+        .filter(|name| plain_name(name))
+        .cloned()
+        .collect();
     let mut entry = BTreeMap::from([
         (
             "ServerAddresses".to_owned(),
@@ -375,9 +580,15 @@ pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<Strin
         ),
         (
             "SupplementalMatchDomains".to_owned(),
-            texts([String::new()]),
+            texts([String::new()].into_iter().chain(claims.iter().cloned())),
         ),
     ]);
+    if !claims.is_empty() {
+        entry.insert(
+            "SupplementalMatchOrders".to_owned(),
+            Value::List(vec![Value::Number(MATCH_ORDER); claims.len() + 1]),
+        );
+    }
     let names: Vec<String> = search
         .iter()
         .filter(|name| plain_name(name))
@@ -390,11 +601,55 @@ pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<Strin
 }
 
 /// Publishes the tunnel's resolvers under our fixed key.
-pub(super) fn set_dns(servers: &[IpAddr], search: &[String]) -> io::Result<()> {
+pub(super) fn set_dns(
+    servers: &[IpAddr],
+    search: &[String],
+    claims: &[String],
+    links: &[String],
+) -> io::Result<()> {
     if servers.is_empty() {
         return Ok(());
     }
-    dynamic_store::set(&dns_key(), &dns_entry(servers, search))
+    let mut entry = dns_entry(servers, search, claims);
+    entry.insert(LINKS_KEY.to_owned(), texts(links.iter().cloned()));
+    dynamic_store::set(&dns_key(), &entry)
+}
+
+/// The DNS entry of a web sign-in: `server` is asked for `domains` and what
+/// is under them, and for no other name. They are no search domains.
+fn sign_in_entry(server: IpAddr, domains: &[String]) -> io::Result<BTreeMap<String, Value>> {
+    let domains: Vec<String> = domains
+        .iter()
+        .filter(|name| plain_name(name))
+        .cloned()
+        .collect();
+    if domains.is_empty() {
+        return Err(io::Error::other("no site to look up"));
+    }
+    Ok(BTreeMap::from([
+        ("ServerAddresses".to_owned(), texts([server.to_string()])),
+        (
+            "SupplementalMatchOrders".to_owned(),
+            Value::List(vec![Value::Number(MATCH_ORDER); domains.len()]),
+        ),
+        ("SupplementalMatchDomains".to_owned(), texts(domains)),
+        (
+            "SupplementalMatchDomainsNoSearch".to_owned(),
+            Value::Number(1),
+        ),
+    ]))
+}
+
+/// Publishes a web sign-in's entry under the tunnel's key, so whatever removes
+/// the one removes the other.
+pub(super) fn set_sign_in_dns(server: IpAddr, domains: &[String]) -> io::Result<()> {
+    dynamic_store::set(&dns_key(), &sign_in_entry(server, domains)?)
+}
+
+/// Whether our key holds exactly this sign-in's entry.
+pub(super) fn sign_in_dns_published(server: IpAddr, domains: &[String]) -> io::Result<bool> {
+    let wanted = Value::Map(sign_in_entry(server, domains)?);
+    Ok(dynamic_store::get(&dns_key())? == Some(wanted))
 }
 
 /// Search names come from a profile; only plain DNS labels are published.
@@ -411,23 +666,23 @@ pub(super) fn remove_dns() -> io::Result<()> {
     dynamic_store::remove(&dns_key())
 }
 
-/// The nameservers published under our key; empty when there is none.
-pub(super) fn published_dns() -> io::Result<Vec<IpAddr>> {
-    Ok(dynamic_store::get(&dns_key())?
-        .as_ref()
-        .and_then(|entry| entry.get("ServerAddresses"))
-        .map(servers_in)
-        .unwrap_or_default())
+/// Whether our key holds exactly these servers and claimed domains.
+pub(super) fn dns_published(servers: &[IpAddr], claims: &[String]) -> io::Result<bool> {
+    let present = dynamic_store::get(&dns_key())?;
+    Ok(same_dns(present.as_ref(), servers, claims))
 }
 
-fn servers_in(list: &Value) -> Vec<IpAddr> {
-    list.items()
+fn same_dns(present: Option<&Value>, servers: &[IpAddr], claims: &[String]) -> bool {
+    let wanted = dns_entry(servers, &[], claims);
+    present.is_some_and(|present| {
+        [
+            "ServerAddresses",
+            "SupplementalMatchDomains",
+            "SupplementalMatchOrders",
+        ]
         .iter()
-        .filter_map(|item| match item {
-            Value::Text(text) => text.parse().ok(),
-            _ => None,
-        })
-        .collect()
+        .all(|key| present.get(key) == wanted.get(*key))
+    })
 }
 
 #[cfg(test)]
@@ -439,6 +694,16 @@ mod tests {
         assert!(!needs_endpoint_route("127.0.0.1".parse().unwrap()));
         assert!(!needs_endpoint_route("::1".parse().unwrap()));
         assert!(needs_endpoint_route("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_tunnel_is_never_this_macs_own_network() {
+        for tunnel in ["utun4096", "ipsec4096", "ppp4096"] {
+            assert!(carried_by_tunnel(tunnel), "{tunnel}");
+        }
+        for physical in ["en0", "bridge0", "lo0"] {
+            assert!(!carried_by_tunnel(physical), "{physical}");
+        }
     }
 
     #[test]
@@ -495,28 +760,67 @@ mod tests {
             "192.0.2.53".parse().unwrap(),
             "2001:db8::53".parse().unwrap(),
         ];
-        let entry = dns_entry(&servers, &["corp.example.com".into(), "bad name".into()]);
-        assert_eq!(servers_in(&entry["ServerAddresses"]), servers);
+        let entry = dns_entry(
+            &servers,
+            &["corp.example.com".into(), "bad name".into()],
+            &[],
+        );
+        assert!(same_dns(Some(&Value::Map(entry.clone())), &servers, &[]));
+        assert!(!same_dns(
+            Some(&Value::Map(entry.clone())),
+            &servers[..1],
+            &[]
+        ));
+        assert!(!same_dns(None, &servers, &[]));
+        assert!(!entry.contains_key("SupplementalMatchOrders"));
         assert_eq!(entry["SupplementalMatchDomains"], texts([String::new()]));
         assert_eq!(
             entry["SearchDomains"],
             texts(["corp.example.com".to_owned()])
         );
-        assert!(!dns_entry(&servers, &[]).contains_key("SearchDomains"));
+        assert!(!dns_entry(&servers, &[], &[]).contains_key("SearchDomains"));
     }
 
     #[test]
-    fn endpoint_routes_are_recorded_and_forgotten() {
-        let directory =
-            std::env::temp_dir().join(format!("mastervpn-routes-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let routes: [IpAddr; 2] = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
-        record_endpoint_routes(&directory, &routes).unwrap();
-        assert_eq!(recorded_endpoint_routes(&directory), routes);
-        record_endpoint_routes(&directory, &[]).unwrap();
-        assert!(recorded_endpoint_routes(&directory).is_empty());
-        record_endpoint_routes(&directory, &[]).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+    fn other_vpns_domains_are_claimed_first() {
+        let servers: [IpAddr; 1] = ["192.0.2.53".parse().unwrap()];
+        let claims = ["corp.example.com".to_owned(), "bad name".to_owned()];
+        let entry = Value::Map(dns_entry(&servers, &[], &claims));
+        assert_eq!(
+            entry.get("SupplementalMatchDomains"),
+            Some(&texts([String::new(), "corp.example.com".into()]))
+        );
+        assert_eq!(
+            entry
+                .get("SupplementalMatchOrders")
+                .map(|o| o.items().len()),
+            Some(2)
+        );
+        assert!(same_dns(Some(&entry), &servers, &claims));
+        assert!(!same_dns(Some(&entry), &servers, &[]));
+    }
+
+    #[test]
+    fn a_sign_ins_entry_takes_its_sites_and_never_every_name() {
+        let server = "127.77.77.53".parse().unwrap();
+        let entry = sign_in_entry(
+            server,
+            &[
+                "login.example.com".into(),
+                String::new(),
+                "bad name".into(),
+                "idp.example".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            entry["SupplementalMatchDomains"],
+            texts(["login.example.com".to_owned(), "idp.example".to_owned()])
+        );
+        assert_eq!(entry["SupplementalMatchOrders"].items().len(), 2);
+        assert_eq!(entry["ServerAddresses"], texts(["127.77.77.53".to_owned()]));
+        assert!(!entry.contains_key("SearchDomains"));
+        assert!(sign_in_entry(server, &[String::new()]).is_err());
     }
 
     #[test]

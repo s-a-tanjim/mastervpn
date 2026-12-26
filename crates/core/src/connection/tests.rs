@@ -143,6 +143,7 @@ fn verified(protection: ProtectionState) -> Verification {
         ipv6_verified: true,
         protection,
         statistics: None,
+        interface_luid: None,
     }
 }
 
@@ -215,6 +216,46 @@ fn statistics_require_verified_policy_and_ignore_completions_from_cancelled_atte
     assert_eq!(network.manager.snapshot(), stopping);
     network.complete(cleanup);
     assert!(network.manager.snapshot().statistics.is_none());
+}
+
+#[test]
+fn the_interface_is_named_only_while_connected() {
+    let mut network = FakeNetwork::new();
+    let mut effect = network.begin(ProtectionMode::WhileActive);
+    let named = |network: &FakeNetwork| network.manager.snapshot().interface_luid;
+    for luid in [7, 8] {
+        while effect.action != Action::VerifyPolicy {
+            effect = network.complete(effect).unwrap();
+            assert_eq!(named(&network), None);
+        }
+        let mut evidence = verified(ProtectionState::Enforcing);
+        evidence.interface_luid = Some(luid);
+        let attempt = effect.attempt;
+        network
+            .manager
+            .report(attempt, Event::Verified(evidence), network.now);
+        assert_eq!(named(&network), Some(luid.to_string()));
+        network
+            .manager
+            .report(attempt, Event::Observed(counters(1, 1)), network.now);
+        assert_eq!(named(&network), Some(luid.to_string()));
+        network.manager.report(
+            attempt,
+            Event::EngineReconnecting(counters(1, 1)),
+            network.now,
+        );
+        assert_eq!(named(&network), Some(luid.to_string()));
+        // Gone before the interface is, however the connection ends.
+        effect = if luid == 7 {
+            network
+                .manager
+                .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+                .unwrap()
+        } else {
+            network.disconnect()
+        };
+        assert_eq!(named(&network), None);
+    }
 }
 
 #[test]
@@ -844,14 +885,63 @@ fn transient_retries_wait_for_cleanup_and_backoff_and_stop_at_the_budget() {
         prepare = network.complete(rescheduled).unwrap();
         assert_eq!(network.manager.snapshot().retry_count, retry);
     }
-    assert!(
+    let snapshot = network.manager.snapshot();
+    assert_eq!(
         network
             .manager
-            .connect(OWNER, profile(), ProtectionMode::WhileActive)
-            .unwrap()
-            .is_some()
+            .connect(OWNER, profile(), ProtectionMode::WhileActive),
+        Err(ControlError::RecoveryRequired)
     );
-    assert_eq!(network.manager.snapshot().retry_count, 0);
+    assert_eq!(network.manager.snapshot(), snapshot);
+}
+
+#[test]
+fn new_server_settings_reconnect_at_once_a_bounded_number_of_times() {
+    let mut network = FakeNetwork::new();
+    let mut prepare = network.begin(ProtectionMode::WhileActive);
+    for retry in 1..=MAX_RETRIES + 1 {
+        // A connection that proves stable starts the retry budget over, never
+        // the immediate one: a server cannot spin the client by staying up.
+        let attempt = network.finish_setup(prepare);
+        if retry <= 2 {
+            network.now += STABLE_CONNECTION;
+        }
+        let cleanup = network
+            .manager
+            .report(
+                attempt,
+                Event::Failed(FailureCode::ServerSettingsChanged),
+                network.now,
+            )
+            .unwrap();
+        assert_eq!(
+            cleanup.action,
+            Action::CancelAndReconcile {
+                release_protection: false
+            }
+        );
+        let waiting = network.complete(cleanup).unwrap();
+        assert_eq!(
+            network.manager.snapshot().protection,
+            ProtectionState::Blocking
+        );
+        let Action::WaitRetry { delay } = waiting.action else {
+            panic!("retry did not wait")
+        };
+        assert_eq!(delay.is_zero(), retry <= MAX_IMMEDIATE_RETRIES, "{retry}");
+        prepare = network.complete(waiting).unwrap();
+    }
+    assert_eq!(network.manager.snapshot().retry_count, MAX_RETRIES);
+    let cleanup = network
+        .manager
+        .report(
+            prepare.attempt,
+            Event::Failed(FailureCode::ServerSettingsChanged),
+            network.now,
+        )
+        .unwrap();
+    assert!(network.complete(cleanup).is_none());
+    assert_eq!(network.manager.snapshot().phase, ConnectionPhase::Failed);
 }
 
 #[test]
@@ -909,6 +999,8 @@ fn authentication_certificate_and_policy_failures_do_not_retry_automatically() {
         FailureCode::UnsupportedConfiguration,
         FailureCode::PolicyVerificationFailed,
         FailureCode::ProtectionLost,
+        FailureCode::ProxyAuthenticationRejected,
+        FailureCode::ProxyRefused,
     ] {
         let mut network = FakeNetwork::new();
         let prepare = network.begin(ProtectionMode::WhileActive);
@@ -916,7 +1008,15 @@ fn authentication_certificate_and_policy_failures_do_not_retry_automatically() {
             .manager
             .report(prepare.attempt, Event::Failed(failure), network.now)
             .unwrap();
+        // Neither another Connect during the cleanup nor one after it signs in.
+        let connect_again = |network: &mut FakeNetwork| {
+            let mode = ProtectionMode::WhileActive;
+            let again = network.manager.connect(OWNER, profile(), mode);
+            assert_eq!(again, Err(ControlError::RecoveryRequired));
+        };
+        connect_again(&mut network);
         assert!(network.complete(cleanup).is_none());
+        connect_again(&mut network);
         let snapshot = network.manager.snapshot();
         assert_eq!(snapshot.phase, ConnectionPhase::Failed);
         assert_eq!(snapshot.failure, Some(failure));
@@ -954,6 +1054,47 @@ fn protection_off_skips_guard_and_stable_connections_reset_retry_budget() {
         .manager
         .report(attempt, Event::Failed(FailureCode::Transport), network.now);
     assert_eq!(network.manager.snapshot().retry_count, 1);
+}
+
+#[test]
+fn an_engine_that_reconnects_by_itself_keeps_its_attempt_and_guard() {
+    let mut network = FakeNetwork::new();
+    let prepare = network.begin(ProtectionMode::WhileActive);
+    let attempt = network.finish_setup(prepare);
+    for (event, phase) in [
+        (
+            Event::EngineReconnecting(counters(1, 1)),
+            ConnectionPhase::Reconnecting,
+        ),
+        (Event::StatisticsUnavailable, ConnectionPhase::Reconnecting),
+        (Event::Observed(counters(2, 2)), ConnectionPhase::Connected),
+        (
+            Event::EngineReconnecting(counters(2, 2)),
+            ConnectionPhase::Reconnecting,
+        ),
+    ] {
+        // Nothing is undone or signed in again.
+        assert_eq!(network.manager.report(attempt, event, network.now), None);
+        let snapshot = network.manager.snapshot();
+        assert_eq!(snapshot.phase, phase);
+        assert_eq!(snapshot.protection, ProtectionState::Enforcing);
+        assert_eq!((snapshot.retry_count, snapshot.failure), (0, None));
+    }
+    // Giving up is the failure it is for a connected session.
+    let cleanup = network
+        .manager
+        .report(attempt, Event::Failed(FailureCode::Transport), network.now)
+        .unwrap();
+    assert_eq!(
+        cleanup.action,
+        Action::CancelAndReconcile {
+            release_protection: false
+        }
+    );
+    let snapshot = network.manager.snapshot();
+    assert_eq!(snapshot.phase, ConnectionPhase::Reconnecting);
+    assert_eq!(snapshot.protection, ProtectionState::Degraded);
+    assert_eq!(snapshot.retry_count, 1);
 }
 
 #[test]

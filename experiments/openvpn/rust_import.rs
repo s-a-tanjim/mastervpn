@@ -167,7 +167,7 @@ pub(super) fn check() {
         let mut handle = std::ptr::null_mut();
         let mut info = ProfileInfo::default();
         assert_eq!(
-            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), &mut info, &mut handle) },
+            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
             0
         );
         assert!(!handle.is_null() && info.requires_password == 1);
@@ -217,7 +217,7 @@ pub(super) fn check() {
         let mut handle = std::ptr::null_mut();
         let mut info = ProfileInfo::default();
         assert_ne!(
-            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), &mut info, &mut handle) },
+            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
             0
         );
         assert!(handle.is_null());
@@ -248,6 +248,7 @@ pub(super) fn check() {
                     mvp_ovpn_create(
                         profile.source().as_ptr(),
                         profile.source().len(),
+                        0,
                         &mut info,
                         &mut handle,
                     )

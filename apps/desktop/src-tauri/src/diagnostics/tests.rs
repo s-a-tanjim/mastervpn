@@ -3,6 +3,7 @@ use mastervpn_core::connection::model::{SessionIdentity, TrafficStatistics};
 
 fn status() -> ControllerStatus {
     ControllerStatus {
+        network_changes: 0,
         version: "0.1.0".into(),
         tunnel_available: true,
         supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
@@ -11,6 +12,7 @@ fn status() -> ControllerStatus {
         checks: vec![],
         connection: ConnectionSnapshot::default(),
         lockdown: None,
+        app_rules: None,
     }
 }
 
@@ -46,6 +48,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
     });
     status.connection.sequence = secret.into();
     status.connection.routing = Some(mastervpn_core::connection::model::SessionRouting {
+        other_vpns: Vec::new(),
         dns: None,
         mode: mastervpn_core::model::RoutingMode::Split,
         destination_count: 172939,

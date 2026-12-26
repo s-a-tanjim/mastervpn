@@ -5,7 +5,12 @@ use zeroize::Zeroizing;
 
 // A 256 KiB profile can expand sixfold when JSON uses Unicode escapes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+/// A request where only Status is answered.
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
+/// Every reply but `Command::Logs`. What a server, a network or other
+/// software can put into Status is bounded in the controller, whose tests
+/// hold the largest one against this.
+pub const MAX_REPLY_BYTES: usize = 128 * 1024;
 /// A reply to `Command::Logs`; the controller keeps each batch under
 /// `mastervpn_core::logs::BATCH_BYTES`.
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -192,7 +197,9 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             request_id: 42,
             result: Ok(crate::Reply::Status(Box::new(crate::ControllerStatus {
+                network_changes: 0,
                 version: "test".into(),
+                app_rules: None,
                 tunnel_available: true,
                 supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
                 unavailable_protocols: Vec::new(),
@@ -205,6 +212,7 @@ mod tests {
                         mode: mastervpn_core::model::RoutingMode::Split,
                         destination_count: 256,
                         local_networks_excluded: false,
+                        other_vpns: Vec::new(),
                     }),
                     history: history.clone(),
                     statistics: Some(statistics.clone()),
@@ -215,6 +223,7 @@ mod tests {
                     allow_lan: true,
                     paused_seconds: Some(300),
                     enforced: true,
+                    setting_lost: false,
                 }),
             }))),
         };
@@ -252,6 +261,8 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
             },
         };
         let encoded = encode(&request).unwrap();
@@ -358,14 +369,20 @@ mod tests {
                     domains: None,
                     dns: None,
                     source: "client\n<key>synthetic-private-key</key>".to_owned().into(),
-                    remote: 2,
+                    remote: Some(2),
                     allow_bootstrap_dns: false,
                     allow_legacy_crypto: false,
                     destinations: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
                     allow_lan: false,
+                    other_vpns: Vec::new(),
+                    app_rules: None,
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),
+                    allow_proxy_basic: false,
+                    web_sign_in: None,
+                    proxy_username: Default::default(),
+                    proxy_password: Default::default(),
                 },
             },
         };
@@ -380,7 +397,7 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(profile_revision, 3);
-        assert_eq!(configuration.remote, 2);
+        assert_eq!(configuration.remote, Some(2));
         assert!(!configuration.allow_bootstrap_dns);
         assert_eq!(configuration.username.as_str(), "synthetic-user");
         assert_eq!(configuration.password.as_str(), "synthetic-password");

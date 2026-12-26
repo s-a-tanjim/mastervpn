@@ -11,7 +11,7 @@ use mastervpn_core::{
     connection::ProfileRef,
     openvpn::{
         TunPlan,
-        abi::{AuthOffer, Snapshot, TransportOffer, TunOffer},
+        abi::{AuthOffer, SignInOffer, Snapshot, TransportOffer, TunOffer},
         observation::{EngineObservation, EnginePhase},
         remote::TransportTarget,
         transport::TransportReview,
@@ -36,6 +36,30 @@ pub(super) use tun::name as tun_name;
 use tun::{TunBackend, TunDevice};
 use uuid::Uuid;
 
+/// Whether the linked engine, of ABI version `found`, may be used. The log
+/// says why it may not.
+#[cfg(any(feature = "openvpn-native", test))]
+fn engine_fits(found: u32) -> bool {
+    use mastervpn_core::openvpn::abi::ABI_VERSION;
+    if found != ABI_VERSION {
+        crate::log_error!(
+            "service",
+            "OpenVPN is unavailable: libmastervpn_openvpn.so has ABI {found}, expected {ABI_VERSION}"
+        );
+    }
+    found == ABI_VERSION
+}
+
+/// What Status reports for a linked engine of ABI version `found`.
+#[cfg(any(feature = "openvpn-native", test))]
+pub(crate) fn unavailable(found: u32) -> Option<mastervpn_core::model::UnavailableProtocol> {
+    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+    (!engine_fits(found)).then_some(UnavailableProtocol {
+        protocol: Protocol::OpenVPN,
+        reason: UnavailableReason::EngineNotLoaded,
+    })
+}
+
 pub fn require_isolation() -> Result<(), EngineError> {
     lab::require_isolation().map_err(|_| EngineError::IsolationRequired)
 }
@@ -49,6 +73,8 @@ pub trait TransportEngine {
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError>;
     /// Persistent authentication metadata, including after socket/TUN offers close.
     fn auth_offer(&mut self) -> Result<AuthOffer, EngineError>;
+    /// The server's request for a web sign-in while it holds the attempt.
+    fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError>;
     fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError>;
     /// Read the persistent cause on this same owner, including after an offer closes.
     fn failure(
@@ -208,6 +234,14 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             )
             .await?;
         } else {
+            let pinned = self.backend.pin_other_vpns().await?;
+            let resolver = self.backend.resolver_user().await?;
+            self.policy = self
+                .policy
+                .clone()
+                .with_other_vpns(pinned)?
+                .with_app_rules(self.backend.app_rules())?
+                .with_resolver_user(resolver)?;
             self.backend.guard_available(self.id).await?;
         }
         self.current()?;
@@ -277,7 +311,11 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
             self.backend.verify_addresses(index, &addresses).await?;
             self.backend
-                .verify_routes(index, routing::table_id(self.id).get(), &tunnel.routes)
+                .verify_routes(
+                    Some(index),
+                    routing::table_id(self.id).get(),
+                    &tunnel.routes,
+                )
                 .await?;
             let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
             self.backend.verify_dns(index, &dns).await?;
@@ -298,7 +336,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.freshness.expire();
         self.stop();
-        self.backend.stop_forwarder();
+        self.backend.stop_forwarder().await;
         self.backend.stop_latency();
         self.journal.verify_scope()?;
         self.backend
@@ -386,15 +424,13 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         if self.dns_uncertain && !release {
             return Err(EngineError::DnsUncertain);
         }
-        let result = cleanup(
+        cleanup(
             &mut self.backend,
             &mut self.journal,
             &mut self.tunnel,
             release,
         )
-        .await;
-        self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
-        result?;
+        .await?;
         self.retry_ready = !release && self.journal.record().is_some();
         self.guard_armed = self.retry_ready;
         if release {
@@ -425,7 +461,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
             engine: Some(engine),
             backend,
             journal,
-            id: Uuid::new_v4(),
+            id: routing::session_id(),
             target,
             routes,
             dns_servers: Vec::new(),
@@ -604,7 +640,10 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             .map_err(refused)?;
         self.backend.dns_available().await?;
         self.current()?;
-        self.policy = self.journal.prepare_tun(plan.dns().clone())?;
+        let addresses: Vec<_> = plan.addresses().iter().map(|a| a.address).collect();
+        self.policy = self
+            .journal
+            .prepare_tun(plan.dns().clone(), &addresses, &routes)?;
         let device = self.backend.create_tun(self.id, plan.mtu()).await?;
         let index = device.index;
         self.tunnel = Some(Tunnel {
@@ -613,15 +652,6 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             routes,
         });
         self.journal.record_index(index)?;
-        let addresses: Vec<_> = self
-            .tunnel
-            .as_ref()
-            .unwrap()
-            .plan
-            .addresses()
-            .iter()
-            .map(|a| a.address)
-            .collect();
         for address in &addresses {
             self.owned_tun(index).await?;
             self.backend
@@ -688,7 +718,7 @@ async fn cleanup<B: TunBackend>(
     release: bool,
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
-    backend.stop_forwarder();
+    backend.stop_forwarder().await;
     backend.stop_latency();
     let Some(record) = journal.record().cloned() else {
         return if tunnel.is_none() {
@@ -709,7 +739,7 @@ async fn cleanup<B: TunBackend>(
             if tunnel.as_ref().map(|t| t.device.index) != Some(found) {
                 return Err(EngineError::ProtectionRetained);
             }
-            backend.clear_dns(found, &dns).await?;
+            backend.clear_dns(found, &dns).await;
         }
         backend.remove_rules(routing::table_id(id).get()).await?;
         if let Some(tunnel) = tunnel.take() {
@@ -719,7 +749,7 @@ async fn cleanup<B: TunBackend>(
             return Err(EngineError::CleanupIncomplete);
         }
         if let Some(index) = index {
-            backend.dns_removed(index).await?;
+            backend.dns_removed(index).await;
         }
     }
     backend

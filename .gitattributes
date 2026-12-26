@@ -1,1 +1,9 @@
 * text=auto eol=lf
+# Fuzz inputs are exact bytes.
+fuzz/corpus/** binary
+fuzz/regressions/** binary
+experiments/openvpn/fuzz-push-corpus/** binary
+experiments/openvpn/fuzz-proxy-corpus/** binary
+# Patches for pinned sources are exact bytes: their context lines keep the
+# source's own whitespace.
+helpers/openconnect/patches/*.patch -text -whitespace

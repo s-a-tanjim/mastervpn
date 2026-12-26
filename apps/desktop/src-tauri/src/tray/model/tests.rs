@@ -20,6 +20,9 @@ fn profile(id: u128, protocol: Protocol) -> ProfileRecord {
             routing: RoutingMode::Full,
             warnings: vec![],
             legacy_crypto: false,
+            proxy: None,
+            web_sign_in: None,
+            random_server: false,
         },
     }
 }
@@ -36,6 +39,7 @@ fn runtime() -> RuntimeStatus {
         message: "unused".into(),
         connection: Some(ConnectionSnapshot::default()),
         lockdown: None,
+        app_rules: None,
     }
 }
 fn session(
@@ -244,6 +248,7 @@ fn lockdown_offers_a_pause_after_the_profiles_and_names_its_state() {
         allow_lan: true,
         paused_seconds: None,
         enforced: true,
+        setting_lost: false,
     });
     let mut model = Model::default();
     let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));

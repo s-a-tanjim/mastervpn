@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Controller,
     executor::{Depth, Executor, Platform},
+    sign_in::SignIn,
 };
 use mastervpn_core::connection::{
     Action, ConnectionManager, CounterSample, Effect, Event,
@@ -23,9 +24,11 @@ pub(super) struct ControllerPlatform<S: ObservedEngine, B: TunBackend, F> {
 impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, EngineError>>
     ControllerPlatform<S, B, F>
 {
-    pub(super) fn new(
+    /// A sign-in window ends with the controller that opened it: none is left
+    /// once the saved session can be shown.
+    pub(super) async fn new(
         owner: u32,
-        backend: B,
+        mut backend: B,
         journal: Journal,
         create: F,
     ) -> Result<(Self, ConnectionManager), EngineError> {
@@ -41,6 +44,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         } else {
             ConnectionManager::default()
         };
+        if let Some(record) = journal.record()
+            && let Some(guard) = &record.guard
+        {
+            backend.end_left_sign_in(record.device_id, guard).await;
+        }
         Ok((
             Self {
                 state: State::Dormant(Some(Box::new((backend, journal, create)))),
@@ -56,12 +64,16 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         cancel: watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
         if let State::Dormant(context) = &mut self.state {
-            let (_, journal, create) = context
+            let (backend, journal, create) = context
                 .as_deref_mut()
                 .expect("dormant controller owns its context");
             if journal.record().is_some() {
                 return Err(EngineError::ProtectionRetained);
             }
+            backend.set_cancellation(cancel.clone());
+            backend.set_other_vpns(config.other_vpns.clone());
+            backend.set_app_rules(config.app_rules.clone());
+            backend.pin_other_vpns().await?;
             let target = config.prepare_target(true, &cancel).await?;
             let policy = config.guard_policy(&target)?;
             let engine = create(config)?;
@@ -72,7 +84,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     engine: Some(engine),
                     backend,
                     journal,
-                    id: Uuid::new_v4(),
+                    id: routing::session_id(),
                     target,
                     routes: config.routes.clone(),
                     dns_servers: config.dns_servers.clone(),
@@ -99,14 +111,13 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(crate::wireguard::domains::DomainState::session_routing(
-            &config.routes,
-            config.domains.as_deref(),
-            &config.dns_servers,
-        ))
+        Some(config.session_routing())
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
+    }
+    fn sign_in(config: &Configuration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
     }
 
     async fn execute(
@@ -138,7 +149,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                                 ProtectionState::Off
                             },
                         },
-                        Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+                        Err(error) => Event::Failed(super::super::session::cleanup_failure(error)),
                     }
                 } else {
                     Event::Failed(FailureCode::PolicyVerificationFailed)
@@ -211,7 +222,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
 /// thread and stops after every handle has been dropped.
 /// Saved sessions restore ownership without parsing credentials or constructing
 /// a native engine.
-pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, EngineError>>(
+pub(crate) async fn executor<
+    S: ObservedEngine,
+    F: FnMut(&Configuration) -> Result<S, EngineError>,
+>(
     owner: u32,
     deployment: crate::wireguard::Deployment,
     create: F,
@@ -224,9 +238,10 @@ pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
 > {
     deployment.require()?;
     let journal = Journal::open_transport(deployment.openvpn_journal())?;
+    crate::wireguard::app_rules::resume(journal.record().and_then(|record| record.guard.as_ref()));
     let (_cancel, cancel) = watch::channel(false);
     let backend = LinuxBackend::for_recovery(cancel)?;
-    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;
+    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create).await?;
     let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
     Ok((handle, executor.run_with_network_changes()))
 }
@@ -239,7 +254,7 @@ pub async fn serve_lab<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
     require_isolation()?;
     let mut controller = Controller::new(owner)?;
     let runtime = crate::linux::Runtime::new()?;
-    let (handle, executor) = executor(owner, crate::wireguard::Deployment::Lab, create)?;
+    let (handle, executor) = executor(owner, crate::wireguard::Deployment::Lab, create).await?;
     controller.networks.openvpn = Some(handle);
     let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
     result?;

@@ -14,6 +14,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 // Follow the upstream embedding example: one translation unit keeps logging
 // macros and conditional class definitions consistent throughout Core.
 #include <client/ovpncli.cpp>
+#include "core_overlays.hpp"
 #include <openvpn/common/options.hpp>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
@@ -29,9 +30,11 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 #include <thread>
 #include "tun_negotiation.hpp"
 #include "auth_exchange.hpp"
+#include "sign_in.hpp"
 #include "remote_selection.hpp"
 #include "transport_gate.hpp"
 #include "failure.hpp"
+#include "push_policy.hpp"
 #if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
 #include "wintun_client.hpp"
 #endif
@@ -82,7 +85,11 @@ bool decimal(const std::string &text, unsigned low, unsigned high) {
 // Use upstream tokenization so quoting, inline blocks, and escaped options have
 // the same meaning at the policy gate and in the engine. Never merge file paths.
 // `legacy` reports a profile-selected AES-CBC or SHA1 data channel.
-bool allowed_profile(const std::string &text, bool &password_only, bool &legacy, RemoteSelection &selection) {
+struct Tuning {
+    int connect_timeout = 30; // One attempt's budget, in seconds; see mvp_ovpn_create.
+    bool own_silence = false;
+};
+bool allowed_profile(const std::string &text, bool &password_only, bool &legacy, Tuning &tuning, RemoteSelection &selection) {
     openvpn::OptionList options;
     openvpn::OptionList::Limits limits("Profile too large", profile_limit * 4, 64, 16, 16384, 64);
     options.parse_from_config(text, &limits);
@@ -90,9 +97,10 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
     size_t remotes = 0;
     const std::set<std::string> allowed = {"client", "dev", "proto", "remote", "nobind",
         "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "verify-x509-name", "static-challenge",
-        "ca", "cert", "key", "tls-auth", "tls-crypt", "key-direction", "cipher", "data-ciphers",
-        "auth", "tls-version-min", "tun-mtu", "mssfix"};
-    const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt"};
+        "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "crl-verify", "key-direction", "cipher", "data-ciphers",
+        "auth", "tls-version-min", "tun-mtu", "mssfix", "comp-lzo", "compress",
+        "reneg-sec", "ping-restart", "server-poll-timeout", "push-peer-info"};
+    const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "crl-verify"};
     for (const auto &option : options) {
         const auto &name = option.ref(0);
         if (!allowed.count(name)) return false;
@@ -127,6 +135,21 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
         if (name == "tun-mtu" && (option.size() != 2 || !decimal(option.ref(1), 1280, 1500))) return false;
         if (name == "mssfix" && (option.size() < 2 || option.size() > 3 || !decimal(option.ref(1), 576, 1500)
             || (option.size() == 3 && option.ref(2) != "mtu" && option.ref(2) != "fixed"))) return false;
+        // Core's framing without a compressor; it drops a frame that claims one.
+        if (name == "comp-lzo" && (option.size() != 2 || option.ref(1) != "no")) return false;
+        if (name == "compress" && option.size() != 1
+            && (option.size() != 2 || (option.ref(1) != "stub" && option.ref(1) != "stub-v2"))) return false;
+        if (name == "reneg-sec" && (option.size() != 2
+            || (option.ref(1) != "0" && !decimal(option.ref(1), 300, 86400)))) return false;
+        if (name == "ping-restart") {
+            if (option.size() != 2 || !decimal(option.ref(1), 20, 600)) return false;
+            tuning.own_silence = true;
+        }
+        if (name == "server-poll-timeout") {
+            if (option.size() != 2 || !decimal(option.ref(1), 5, 120)) return false;
+            tuning.connect_timeout = std::stoi(option.ref(1));
+        }
+        if (name == "push-peer-info" && option.size() != 1) return false;
         if (name == "remote-cert-tls" && (option.size() != 2 || option.ref(1) != "server")) return false;
         if (name == "remote-cert-eku" && (option.size() != 2
             || (option.ref(1) != "TLS Web Server Authentication" && option.ref(1) != "1.3.6.1.5.5.7.3.1"))) return false;
@@ -142,6 +165,8 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
     password_only = seen.count("auth-user-pass") && !seen.count("cert") && !seen.count("key");
     if (!(remotes && seen.count("client") && seen.count("dev") && seen.count("ca")
         && (seen.count("remote-cert-tls") || seen.count("remote-cert-eku")) && (password_only || (seen.count("cert") && seen.count("key"))))) return false;
+    if (seen.count("comp-lzo") && seen.count("compress")) return false;
+    if (seen.count("tls-auth") + seen.count("tls-crypt") + seen.count("tls-crypt-v2") > 1) return false;
     options.update_map();
     return selection.load(options);
 }
@@ -156,6 +181,8 @@ struct mvp_ovpn : NegotiatingClient {
     std::mutex mutex;
     mvp_snapshot snapshot{};
     AuthExchange auth;
+    SignIn sign_in;
+    bool web_sign_in = false;
     RemoteSelection remotes;
     unsigned char profile_digest[SHA256_DIGEST_LENGTH]{};
     bool requires_password = false;
@@ -165,6 +192,8 @@ struct mvp_ovpn : NegotiatingClient {
     uint32_t test_tun = 0;
     uint32_t test_auth = 0;
     bool test_socket = false;
+    // Stands in for the network when set.
+    std::function<openvpn::TransportClientFactory *(const openvpn::ExternalTransport::Config &)> test_server;
     TransportGate<FixtureTransportSocket> transport;
 #else
     TransportGate<> transport;
@@ -175,6 +204,8 @@ struct mvp_ovpn : NegotiatingClient {
         if (snapshot.event_count != std::numeric_limits<uint64_t>::max()) ++snapshot.event_count;
     }
     char reason[MVP_FAILURE_REASON_SIZE]{};
+    bool waiting_for_proxy = false;
+    std::string failed_event; // Its cause can be finer than its name alone gives.
     // Keeps the label of the cause that set the failure: letters, digits and
     // a few separators only, so no engine or server text can pass through.
     void fail_locked(uint32_t cause, const std::string &label) {
@@ -192,26 +223,17 @@ struct mvp_ovpn : NegotiatingClient {
         }
         snapshot.connected = 0;
     }
-    // Core's event and error names are fixed labels. A push this host refused
-    // carries the filter's option names (push_policy.hpp); other halt text is
-    // the server's and is left out.
-    static std::string event_label(const api::Event &event) {
-        static const std::string refused = "MasterVPN rejected server push: ";
-        if (event.name == "CLIENT_HALT" && event.info.compare(0, refused.size(), refused) == 0)
-            return event.name + " (server push refused: " + event.info.substr(refused.size()) + ")";
-        return event.name;
-    }
     void finish_status(const api::Status &status) {
         std::lock_guard<std::mutex> lock(mutex);
         if (status.error) {
             const auto cause = mastervpn::failure_label(status.status);
-            if (cause) fail_locked(cause, status.status);
+            if (cause && !(snapshot.failure && status.status == failed_event)) fail_locked(cause, status.status);
             else if (!snapshot.failure && auth.state() != MVP_AUTH_DYNAMIC && auth.state() != MVP_AUTH_WAITING)
                 fail_locked(MVP_FAILURE_ENGINE, status.status.empty() ? "ENGINE_ERROR" : status.status);
         }
         // An interrupted deferred authentication exchange cannot be treated as
         // an ordinary timeout and replayed by this host's retry policy.
-        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_UNSUPPORTED, "AUTH_PENDING interrupted");
+        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_SIGN_IN_ENDED, "AUTH_PENDING interrupted");
     }
     void note(uint32_t event) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -244,31 +266,63 @@ struct mvp_ovpn : NegotiatingClient {
         if (cancelled.load()) stop();
         api::OpenVPNClient::connect_run();
     }
+    // connect() hands these to Core's HTTP transport.
+    void use_proxy(openvpn::HTTPProxyTransport::Options::Ptr options) {
+        state->http_proxy_options = std::move(options);
+    }
+    void wipe_proxy() {
+        if (state && state->http_proxy_options) Wipe password{state->http_proxy_options->password};
+    }
     void cancel() {
         cancelled.store(true);
-        { std::lock_guard<std::mutex> lock(mutex); auth.cancel(); snapshot.connected = 0; }
+        { std::lock_guard<std::mutex> lock(mutex); auth.cancel(); sign_in.clear(); snapshot.connected = 0; }
         cancel_offer();
         transport.cancel();
         if (run_ready.load()) stop();
     }
+    // The server let the attempt go on: nothing waits for a sign-in any more.
+    bool tun_builder_new() override {
+        { std::lock_guard<std::mutex> lock(mutex); auth.finish(); sign_in.clear(); }
+        return NegotiatingClient::tun_builder_new();
+    }
     void event(const api::Event &event) override {
         std::lock_guard<std::mutex> lock(mutex);
         uint32_t kind = MVP_EVENT_PROGRESS;
-        const auto cause = mastervpn::failure_label(event.name);
-        const auto label = event_label(event);
+        if (event.name == "WAIT_PROXY") waiting_for_proxy = true;
+        else if (event.name == "WAIT") waiting_for_proxy = false;
+        const bool signing_in = auth.state() == MVP_AUTH_WAITING;
+        std::string refused;
+        if (event.name == "CLIENT_HALT") refused.swap(mastervpn::refused_push);
+        const auto cause = signing_in && event.name == "CONNECTION_TIMEOUT" ? MVP_FAILURE_SIGN_IN_TIMEOUT
+            : mastervpn::failure_event(event.name, event.info, refused, waiting_for_proxy);
+        if (cause) failed_event = event.name;
+        // Core's event names are fixed labels. Its texts can be the server's.
+        const auto label = refused.empty() ? event.name : event.name + " (server push refused: " + refused + ")";
         fail_locked(cause, label);
         if (event.name == "AUTH_FAILED") {
             kind = MVP_EVENT_AUTH_FAILED;
             auth.failed();
+            sign_in.clear();
         } else if (event.name == "DYNAMIC_CHALLENGE") {
             kind = auth.set_dynamic(event.info) ? MVP_EVENT_AUTH_REQUIRED : MVP_EVENT_ENGINE_ERROR;
         } else if (event.name == "AUTH_PENDING") {
             kind = MVP_EVENT_AUTH_REQUIRED;
             auth.waiting();
-        }
+            if (web_sign_in) sign_in.begin(event.info);
+        } else if (event.name == "INFO" && signing_in) sign_in.request(event.info);
         else if (cause || event.error || event.fatal) {
             kind = MVP_EVENT_ENGINE_ERROR;
             if (!cause) fail_locked(MVP_FAILURE_ENGINE, label);
+        }
+        // Core connects again by itself when a connection ends without a cause.
+        // That would repeat a sign-in the server left unanswered, as often as it
+        // likes; the host's retries are few and spaced.
+        if (state && state->creds) {
+            if (event.name == "CONNECTED") state->creds->password_accepted();
+            else if (event.name == "RECONNECTING" && state->creds->password_unanswered()) {
+                fail_locked(signing_in ? MVP_FAILURE_SIGN_IN_ENDED : MVP_FAILURE_TRANSPORT, "RECONNECTING after an unanswered sign-in");
+                stop();
+            }
         }
         if (kind == MVP_EVENT_ENGINE_ERROR && auth.state() == MVP_AUTH_INVALID)
             fail_locked(MVP_FAILURE_UNSUPPORTED, "invalid challenge (" + label + ")");
@@ -303,6 +357,7 @@ struct mvp_ovpn : NegotiatingClient {
             && password == (fixture == 1 ? "CRV1::test-state::123456" : "CRV1::test-state::");
     }
     openvpn::TransportClientFactory *new_transport_factory(const openvpn::ExternalTransport::Config &config) override {
+        if (test_server) return test_server(config);
         std::function<void()> negotiate;
         if (test_tun) negotiate = [this] {
             configure_test_tun(*this, test_tun_source(test_tun));
@@ -342,11 +397,11 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 13; }
-extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 16; }
+extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
-    if (!out || !info || !length || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
+    if (!out || !info || !length || (flags & ~MVP_CREATE_WEB_SIGN_IN) || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
     try {
         initialize();
         api::Config config;
@@ -354,14 +409,17 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profil
         Wipe wipe{config.content};
         auto client = std::make_unique<mvp_ovpn>();
         bool legacy = false;
-        if (!allowed_profile(config.content, config.disableClientCert, legacy, client->remotes)) return MVP_UNSUPPORTED;
+        Tuning tuning;
+        if (!allowed_profile(config.content, config.disableClientCert, legacy, tuning, client->remotes)) return MVP_UNSUPPORTED;
+        // The profile's own silence limit holds against the server's.
+        if (tuning.own_silence) config.content.insert(0, "pull-filter ignore ping-restart\n");
         // Core otherwise permits only AEAD data channels. This widens Core's
         // process-wide table for this session's ClientOptions; each connection
         // resets it, and server pushes stay limited to AEAD by PushPolicy.
         config.enableNonPreferredDCAlgorithms = legacy;
         // One attempt's budget: TCP/TLS to a distant server plus a delayed push
         // reply took over 5 s live. The host's bounded retries handle dead peers.
-        config.connTimeout = 30;
+        config.connTimeout = tuning.connect_timeout;
         // Avoid Core 3.11.8's convenience-timer destruction after its io_context.
         config.clockTickMS = 0;
         config.googleDnsFallback = false;
@@ -369,6 +427,11 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profil
         config.retryOnAuthFailed = false;
         config.tunPersist = false;
         config.compressionMode = "no";
+        if (flags & MVP_CREATE_WEB_SIGN_IN) {
+            client->web_sign_in = true;
+            config.ssoMethods = "webauth,openurl";
+            config.info = true; // The page arrives in an INFO message.
+        }
         const auto evaluated = client->eval_config(config);
         if (evaluated.error) return MVP_INVALID_PROFILE;
         if (evaluated.privateKeyPasswordRequired || (evaluated.externalPki && !config.disableClientCert)) return MVP_UNSUPPORTED;
@@ -419,6 +482,38 @@ extern "C" int mvp_ovpn_transport_pin_resolved(mvp_ovpn *client, uint32_t remote
         std::lock_guard<std::mutex> lock(client->mutex);
         if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
         return client->remotes.pin_resolved(remote_index, *target) ? MVP_OK : MVP_INVALID_PROFILE;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_transport_pin_proxy(mvp_ovpn *client, const mvp_proxy *proxy) {
+    if (!client || !proxy || !RemoteSelection::valid(proxy->target) || proxy->sign_in > MVP_PROXY_BASIC) return MVP_INVALID_ARGUMENT;
+    const bool signs_in = proxy->sign_in != MVP_PROXY_NONE;
+    if (signs_in != (proxy->username_length != 0) || signs_in != (proxy->password_length != 0)
+        || !valid_buffer(proxy->username, proxy->username_length, 255)
+        || !valid_buffer(proxy->password, proxy->password_length, 255)) return MVP_INVALID_ARGUMENT;
+    try {
+        auto username = copy(proxy->username, proxy->username_length); Wipe u{username};
+        auto password = copy(proxy->password, proxy->password_length); Wipe p{password};
+        // Both end up inside HTTP header lines.
+        using openvpn::Unicode::is_valid_utf8;
+        if (signs_in && (!is_valid_utf8(username, openvpn::Unicode::UTF8_NO_CTRL)
+            || !is_valid_utf8(password, openvpn::Unicode::UTF8_NO_CTRL)
+            || username.find_first_of(":\"\\") != std::string::npos)) return MVP_INVALID_ARGUMENT;
+        namespace http = openvpn::HTTPProxyTransport;
+        const auto &ip = proxy->target.remote;
+        const auto address = ip.family == 4 ? openvpn::IP::Addr::from_ipv4(openvpn::IPv4::Addr::from_bytes_net(ip.bytes))
+            : openvpn::IP::Addr::from_ipv6(openvpn::IPv6::Addr::from_byte_string(ip.bytes));
+        http::Options::Ptr options(new http::Options());
+        options->set_proxy_server(address.to_string(), std::to_string(proxy->target.port));
+        options->auth_method = !signs_in ? http::None : proxy->sign_in == MVP_PROXY_DIGEST ? http::Digest : http::Any;
+        options->allow_cleartext_auth = proxy->sign_in == MVP_PROXY_BASIC;
+        options->username = username;
+        options->password = password;
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
+        if (!client->remotes.pin_proxy(proxy->remote_index, proxy->target)) return MVP_INVALID_PROFILE;
+        client->use_proxy(std::move(options));
+        return MVP_OK;
     } catch (...) { return MVP_ENGINE_ERROR; }
 }
 
@@ -490,6 +585,7 @@ extern "C" int mvp_ovpn_destroy(mvp_ovpn *client) {
     try {
         client->cancel();
         if (client->worker.joinable()) client->worker.join();
+        client->wipe_proxy();
         delete client;
         return MVP_OK;
     } catch (...) { return MVP_ENGINE_ERROR; }
@@ -501,6 +597,15 @@ extern "C" int mvp_ovpn_auth_read(mvp_ovpn *client, mvp_auth_offer *out) {
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
         *out = client->auth.read();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_sign_in_read(mvp_ovpn *client, mvp_sign_in *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->auth.state() == MVP_AUTH_WAITING) *out = client->sign_in.read();
         return MVP_OK;
     } catch (...) { return MVP_ENGINE_ERROR; }
 }

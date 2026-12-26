@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WireGuardConnect } from "./WireGuardConnect";
 import type { WireGuardConnectionOptions } from "./bindings/models";
@@ -80,7 +81,12 @@ describe("remembered traffic choice", () => {
         },
       },
     };
-    const dns = { split: true, blockAppDns: true, servers: [] };
+    const dns = {
+      split: true,
+      blockAppDns: true,
+      servers: [],
+      ...NO_DNS_ROUTES,
+    };
     const render = (mapped: boolean) =>
       renderToStaticMarkup(
         <WireGuardConnect
@@ -89,6 +95,7 @@ describe("remembered traffic choice", () => {
             mapped ? { destinations: ["198.51.100.0/24"], domains: null } : null
           }
           dns={dns}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

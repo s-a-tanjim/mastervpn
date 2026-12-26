@@ -3,11 +3,17 @@ import type {
   DnsChoice,
   ProfileRecord,
 } from "./bindings/models";
-import { normalizeAddress } from "./routing-plan";
+import {
+  NO_DNS_ROUTES,
+  loadMap,
+  lookedUpThroughTunnel,
+  matchName,
+  normalizeAddress,
+  resolverServer,
+  storeMap,
+  type RoutingMap,
+} from "./routing-plan";
 import { serverAssignsDns } from "./profile";
-
-/** Where names whose traffic goes direct are looked up. */
-export type DirectDns = "network" | "tunnel";
 
 /**
  * DNS choices sent with every connection. They belong to the routing map but
@@ -15,19 +21,47 @@ export type DirectDns = "network" | "tunnel";
  * are not on it.
  */
 export type DnsSettings = {
-  direct: DirectDns;
   blockAppDns: boolean;
   /** OpenVPN only: servers that replace the assigned ones, per profile id. */
   servers: Record<string, string[]>;
 };
 
 export const DEFAULT_DNS: DnsSettings = {
-  direct: "network",
   blockAppDns: true,
   servers: {},
 };
 /** The controller's limit on replacement servers. */
 export const MAX_DNS_SERVERS = 16;
+
+/**
+ * What Block app DNS refuses: well-known DNS-over-HTTPS hosts and their
+ * subdomains. Mirrors APP_DNS_HOSTS in crates/core/src/domain.rs.
+ */
+export const APP_DNS_HOSTS: readonly string[] = [
+  "dns.google",
+  "dns.google.com",
+  "cloudflare-dns.com",
+  "one.one.one.one",
+  "dns.quad9.net",
+  "dns9.quad9.net",
+  "dns.nextdns.io",
+  "doh.opendns.com",
+  "doh.familyshield.opendns.com",
+  "dns.adguard.com",
+  "dns.adguard-dns.com",
+  "doh.cleanbrowsing.org",
+  "doh.mullvad.net",
+  "dns.mullvad.net",
+  "chrome.cloudflare-dns.com",
+  "doh.dns.sb",
+];
+/** The name Firefox asks for before it turns on DNS-over-HTTPS by default. */
+export const FIREFOX_CANARY = "use-application-dns.net";
+const APP_DNS = new Map(APP_DNS_HOSTS.map((host) => [host, true]));
+
+/** `name` comes from `queryName`. */
+export const isAppDns = (name: string): boolean =>
+  matchName(APP_DNS, name) !== null;
 
 /** Stored beside the routing map (`mastervpn-routing-map`). */
 const KEY = "mastervpn-routing-dns";
@@ -36,7 +70,7 @@ export function loadDns(): DnsSettings {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(KEY) ?? "null");
     if (typeof value !== "object" || value === null) return DEFAULT_DNS;
-    const { direct, blockAppDns, servers } = value as Record<string, unknown>;
+    const { blockAppDns, servers } = value as Record<string, unknown>;
     const read: Record<string, string[]> = {};
     if (typeof servers === "object" && servers !== null)
       for (const [id, list] of Object.entries(servers)) {
@@ -48,7 +82,6 @@ export function loadDns(): DnsSettings {
           read[id] = addresses;
       }
     return {
-      direct: direct === "tunnel" ? "tunnel" : "network",
       blockAppDns: blockAppDns !== false,
       servers: read,
     };
@@ -59,31 +92,69 @@ export function loadDns(): DnsSettings {
 
 export function storeDns(settings: DnsSettings): boolean {
   try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
+    // An unmoved choice stays until a map holds it.
+    const kept = tunnelStored() ? { direct: "tunnel" } : {};
+    localStorage.setItem(KEY, JSON.stringify({ ...kept, ...settings }));
     return true;
   } catch {
     return false;
   }
 }
 
+/** The old "Names sent direct: Through the tunnel", now a wire on the map. */
+function tunnelStored(): boolean {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(KEY) ?? "null");
+    return (value as { direct?: unknown } | null)?.direct === "tunnel";
+  } catch {
+    return false;
+  }
+}
+
+/** Once a map holds the old choice, or replaces it. */
+export function forgetTunnelStored(): void {
+  try {
+    if (tunnelStored()) localStorage.setItem(KEY, JSON.stringify(loadDns()));
+  } catch {
+    /* It is moved again next time. */
+  }
+}
+
 /**
- * What a connection to `profile` sends: only what the controller builds
- * (`features`), and never servers for WireGuard. The stored settings stay as
- * they are, for a controller that builds the rest.
+ * The saved map, with the old choice moved into it. Without a saved map
+ * `tunnelDns` says that the map shown instead starts with that wire.
+ */
+export function loadRouting(): { map: RoutingMap | null; tunnelDns: boolean } {
+  const map = loadMap();
+  if (!tunnelStored()) return { map, tunnelDns: false };
+  if (!map) return { map, tunnelDns: true };
+  const moved = lookedUpThroughTunnel(map);
+  if (storeMap(moved)) forgetTunnelStored();
+  return { map: moved, tunnelDns: false };
+}
+
+/**
+ * What a connection to `profile` sends when it does not use the routing map,
+ * whose `ConnectRouting.lookups` replace the rest: only what the controller
+ * builds (`features`), and never servers for WireGuard. The stored settings
+ * stay as they are, for a controller that builds the rest. `tunnelDns` is
+ * whether everything else is wired to the VPN's DNS.
  */
 export function dnsChoice(
   settings: DnsSettings,
   profile: ProfileRecord,
   features: readonly ControllerFeature[],
+  tunnelDns: boolean,
 ): DnsChoice {
   return {
-    split: features.includes("splitDns") && settings.direct === "network",
+    split: features.includes("splitDns") && !tunnelDns,
     blockAppDns: features.includes("blockAppDns") && settings.blockAppDns,
     servers:
       serverAssignsDns(profile.summary.protocol) &&
       features.includes("dnsServers")
         ? [...(settings.servers[profile.id] ?? [])]
         : [],
+    ...NO_DNS_ROUTES,
   };
 }
 
@@ -99,10 +170,21 @@ export function withServers(
   return { ...settings, servers: next };
 }
 
+type ReadServers =
+  { servers: string[]; error: null } | { servers: null; error: string };
+
+/** The same for an added resolver, which needs one that can be asked. */
+export function readResolverServers(text: string): ReadServers {
+  const read = readServers(text);
+  const bad = read.servers?.find((server) => !resolverServer(server));
+  if (bad) return { servers: null, error: `${bad} cannot be used here.` };
+  return read.servers?.length === 0
+    ? { servers: null, error: "Add an IP address." }
+    : read;
+}
+
 /** Reads typed servers: IP addresses separated by commas, spaces or lines. */
-export function readServers(
-  text: string,
-): { servers: string[]; error: null } | { servers: null; error: string } {
+export function readServers(text: string): ReadServers {
   const servers: string[] = [];
   for (const token of text.split(/[\s,]+/).filter(Boolean)) {
     const address = normalizeAddress(token);

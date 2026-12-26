@@ -6,7 +6,7 @@
 
 // Keep the real engine waiting for transport, without opening sockets or
 // pretending to complete a handshake. Core still owns its timers and events.
-class WaitingTransport final : public openvpn::TransportClient {
+class WaitingTransport : public openvpn::TransportClient {
     openvpn::TransportClientParent *parent;
     openvpn::Protocol protocol;
     openvpn_io::io_context &context;

@@ -4,12 +4,15 @@ import type {
   ConnectionSnapshot,
   ProfileRecord,
   RuntimeStatus,
+  SessionIdentity,
 } from "./bindings/models";
 import {
   ALL_FEATURES,
   connectionControl,
   installCommand,
+  offersDtls,
   supportedFeatures,
+  unavailableRemedy,
   unavailableTag,
   unavailableText,
 } from "./connection";
@@ -40,6 +43,7 @@ function runtime(
     supportedProtocols: available ? ["WireGuard"] : [],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     controllerReachable: Boolean(connection),
     checks: [],
     lockdown: null,
@@ -51,6 +55,7 @@ function render(
   connection: ConnectionSnapshot | null,
   available = false,
   selected?: ProfileRecord,
+  session: SessionIdentity | null = connection?.session ?? null,
 ) {
   return renderToStaticMarkup(
     <Overview
@@ -58,10 +63,9 @@ function render(
       onRetryProfiles={() => {}}
       onDiagnostics={() => {}}
       status={runtime(connection, available)}
+      session={session}
       selected={selected}
-      activeProfile={
-        selected?.id === connection?.session?.profileId ? selected : undefined
-      }
+      activeProfile={selected?.id === session?.profileId ? selected : undefined}
       pending={false}
       onConnect={() => {}}
       onDisconnect={() => {}}
@@ -135,6 +139,23 @@ describe("protocols the controller cannot run", () => {
     ).toBe(
       "/usr/sbin/xl2tpd must be owned by root and not writable by others.",
     );
+    expect(
+      unavailableText("AnyConnect", {
+        kind: "unsuitableHelper",
+        path: "/usr/sbin/openconnect",
+      }),
+    ).toBe(
+      "/usr/sbin/openconnect must be version 9.1 or newer, built with GnuTLS.",
+    );
+    const restricted = {
+      kind: "missingCapabilities" as const,
+      capabilities: ["CAP_SETUID"],
+    };
+    expect(unavailableTag(restricted)).toBe("Missing privileges");
+    expect(unavailableRemedy(restricted)).toBe("CAP_SETUID");
+    expect(unavailableText("AnyConnect", restricted)).toBe(
+      "AnyConnect needs CAP_SETUID.",
+    );
   });
 
   it("shows the install command on Overview instead of a sentence", () => {
@@ -192,9 +213,22 @@ describe("controller features", () => {
   it("uses the reported list, and everything while the controller is unknown", () => {
     expect(supportedFeatures(null)).toEqual(ALL_FEATURES);
     const unreachable = { ...runtime(null), supportedFeatures: [] };
-    expect(supportedFeatures(unreachable)).toEqual(ALL_FEATURES);
+    expect(supportedFeatures({ ...unreachable, platform: "linux" })).toEqual(
+      ALL_FEATURES,
+    );
+    // Only Linux can have it, so elsewhere it is not unknown.
+    expect(
+      supportedFeatures({ ...unreachable, platform: "macos" }),
+    ).not.toContain("appRules");
     const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
     expect(supportedFeatures(reachable)).toEqual([]);
+  });
+
+  it("offers DTLS on Linux only", () => {
+    const on = (platform: RuntimeStatus["platform"]) =>
+      offersDtls({ ...runtime(null), platform });
+    expect(offersDtls(null)).toBe(true);
+    expect(["linux", "windows", "macos"].map(on)).toEqual([true, false, false]);
   });
 });
 
@@ -304,6 +338,46 @@ describe("controller snapshot presentation", () => {
     expect(expired).toContain("authentication prompt expired");
     expect(expired).toContain("Restore networking");
     expect(expired).not.toContain("server rejected authentication");
+  });
+  it("shows the host and time of a web sign-in, and asks only for a new host", () => {
+    const signIn = {
+      host: "login.example.com",
+      remainingSeconds: 65,
+      siteCount: 0,
+      needsApproval: true,
+      open: false,
+    };
+    const waiting: ConnectionSnapshot = {
+      ...snapshot,
+      session: { id: "session", profileId: "profile", profileRevision: 1 },
+      phase: "authenticating",
+      protection: "blocking",
+      webSignIn: signIn,
+    };
+    const html = render(waiting, true);
+    for (const text of [
+      "Signing in",
+      "login.example.com",
+      "1:05",
+      "Cancel connection",
+      "every program can reach login.example.com outside the VPN",
+    ])
+      expect(html).toContain(text);
+    const known = { ...signIn, needsApproval: false };
+    expect(render({ ...waiting, webSignIn: known }, true)).not.toContain(
+      "every program",
+    );
+    expect(
+      render(
+        {
+          ...waiting,
+          webSignIn: undefined,
+          phase: "failed",
+          failure: "signInTimedOut",
+        },
+        true,
+      ),
+    ).toContain("not finished in time");
   });
   it("shows an engine failure while retaining explicit protection recovery", () => {
     const failed: ConnectionSnapshot = {
@@ -449,6 +523,18 @@ describe("controller snapshot presentation", () => {
     expect(idle).toContain("Protection off");
   });
 
+  it("offers Disconnect for the last reported session while the status is unreadable", () => {
+    const session = { id: "session", profileId: "profile", profileRevision: 0 };
+    const html = render(null, false, profile, session);
+    expect(panel(html)).toMatch(
+      /Office WireGuard Session only Status unreadable Disconnect $/,
+    );
+    expect(html).not.toContain('disabled=""');
+    // Deleted here, or never stored: the session is still the controller's.
+    expect(panel(render(null, false, undefined, session))).toContain(
+      "VPN session Status unreadable Disconnect",
+    );
+  });
   it("keeps protection independent of connection state and surfaces incomplete cleanup", () => {
     const active = {
       ...snapshot,

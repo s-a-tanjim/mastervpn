@@ -1,7 +1,12 @@
+use mastervpn_core::app_rules::{AppKind, AppMode, AppRefusal, AppRulesStatus, InstalledApp};
 use mastervpn_core::connection::model::*;
+use mastervpn_core::domain::DomainExit;
+use mastervpn_core::host_edit::{self, *};
 use mastervpn_core::import::ImportMaterial;
 use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
+use mastervpn_core::other_vpn::{self, OtherVpnProgram};
+use mastervpn_core::remote_access::openconnect::OpenConnectSignIn;
 use ts_rs::TS;
 
 fn main() {
@@ -10,24 +15,47 @@ fn main() {
         Protocol::decl(),
         ControllerFeature::decl(),
         LockdownStatus::decl(),
+        AppMode::decl(),
+        AppRulesStatus::decl(),
+        AppKind::decl(),
+        AppRefusal::decl(),
+        InstalledApp::decl(),
         RoutingMode::decl(),
         StorageMode::decl(),
+        ProxySummary::decl(),
         ProfileSummary::decl(),
         ProfileRecord::decl(),
         TrayAction::decl(),
         PeerSettings::decl(),
         WireGuardSettings::decl(),
         OpenVpnRemoteSettings::decl(),
+        ProxySignIn::decl(),
+        OpenVpnWebSignIn::decl(),
+        OpenVpnProxySettings::decl(),
+        TlsVersion::decl(),
+        ServerNameKind::decl(),
+        OpenVpnServerName::decl(),
+        MssfixMode::decl(),
+        OpenVpnMssfix::decl(),
+        OpenVpnAdvanced::decl(),
         OpenVpnSettings::decl(),
+        OpenConnectSignIn::decl(),
+        OpenConnectSettings::decl(),
         RemoteAccessSettings::decl(),
         EditableSettings::decl(),
         ProfileSettings::decl(),
         ProfileEditPreview::decl(),
+        SettingsField::decl(),
+        EditRefusal::decl(),
         OpenVpnRemoteChoice::decl(),
         WireGuardConnectionOptions::decl(),
         DomainRulesInput::decl(),
+        DomainExit::decl(),
+        DnsResolver::decl(),
+        DnsAssignment::decl(),
         DnsChoice::decl(),
         WireGuardConnectInput::decl(),
+        OpenVpnProxyOptions::decl(),
         OpenVpnConnectionOptions::decl(),
         StaticChallengePrompt::decl(),
         AuthenticationPrompt::decl(),
@@ -36,13 +64,48 @@ fn main() {
         RemoteAccessConnectionOptions::decl(),
         RemoteAccessConnectInput::decl(),
         ImportPreview::decl(),
+        IgnoredOption::decl(),
         ServerCheck::decl(),
         MaterialKind::decl(),
         ImportStep::decl(),
         ImportMaterial::decl(),
         CheckState::decl(),
+        AutoConnectTraffic::decl(),
+        AutoConnectInput::decl(),
+        AutoConnectSettings::decl(),
+        AutoConnectBlock::decl(),
+        AutoConnectCandidate::decl(),
+        TrustedNetwork::decl(),
+        TrustBlock::decl(),
+        AutoConnectNotice::decl(),
+        KnownVpn::decl(),
+        NetworkState::decl(),
         DirectNetwork::decl(),
+        HostNetwork::decl(),
+        HostOwner::decl(),
+        HostRouteKind::decl(),
+        HostRouteOrigin::decl(),
+        HostRoute::decl(),
+        HostRuleAction::decl(),
+        HostRule::decl(),
+        HostMark::decl(),
+        HostResolver::decl(),
+        HostDomain::decl(),
+        OtherVpnProgram::decl(),
+        HostVpn::decl(),
         DirectStatistics::decl(),
+        HostStaticRoute::decl(),
+        HostIpEdit::decl(),
+        HostIpSettings::decl(),
+        HostConnection::decl(),
+        HostConnectionChange::decl(),
+        PendingHostEdit::decl(),
+        HostEditState::decl(),
+        HostEditField::decl(),
+        HostEditRow::decl(),
+        HostEditReason::decl(),
+        HostEditProblem::decl(),
+        HostEditPreview::decl(),
         UnavailableReason::decl(),
         UnavailableProtocol::decl(),
         ReadinessCheck::decl(),
@@ -58,8 +121,11 @@ fn main() {
         ConnectionHistory::decl(),
         DomainActivity::decl(),
         ResolverActivity::decl(),
+        AddedResolverActivity::decl(),
         SessionDns::decl(),
+        SessionOtherVpn::decl(),
         SessionRouting::decl(),
+        WebSignInStatus::decl(),
         ConnectionSnapshot::decl(),
         RuntimeStatus::decl(),
         LogLevel::decl(),
@@ -68,4 +134,16 @@ fn main() {
     ] {
         println!("export {declaration}\n");
     }
+    println!("/** The priority of a session's policy rule on Linux. */");
+    println!(
+        "export const SESSION_PRIORITY = {};\n",
+        other_vpn::SESSION_PRIORITY
+    );
+    println!("/** How many other VPNs one connection may leave reachable. */");
+    println!(
+        "export const MAX_OTHER_VPNS = {};\n",
+        other_vpn::MAX_ALLOWED
+    );
+    println!("/** The highest metric an edit may set. */");
+    println!("export const MAX_METRIC = {};", host_edit::MAX_METRIC);
 }

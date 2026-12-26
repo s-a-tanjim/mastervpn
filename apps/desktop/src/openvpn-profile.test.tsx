@@ -29,6 +29,7 @@ const status: RuntimeStatus = {
   supportedProtocols: ["WireGuard"],
   unavailableProtocols: [],
   supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+  appRules: null,
   controllerReachable: true,
   checks: [],
   lockdown: null,
@@ -66,6 +67,28 @@ describe("saved OpenVPN profile", () => {
     expect(html).not.toContain('disabled=""');
     expect(html).toContain("Rename");
     expect(html).toContain("Delete");
+  });
+  it("tags a profile whose proxy may take the password by Basic", () => {
+    const render = (basicAuth: boolean) =>
+      renderToStaticMarkup(
+        <Connections
+          profiles={[
+            {
+              ...profile,
+              summary: {
+                ...profile.summary,
+                proxy: { endpoint: "192.0.2.8:3128", basicAuth },
+              },
+            },
+          ]}
+          onImport={noop}
+          onRename={noop}
+          onDelete={noop}
+          onEdit={noop}
+        />,
+      );
+    expect(render(true)).toContain("Basic proxy auth");
+    expect(render(false)).not.toContain("Basic proxy auth");
   });
   it("never enables OpenVPN connect just because the WireGuard controller is available", () => {
     const control = connectionControl(status, true, false, "OpenVPN");

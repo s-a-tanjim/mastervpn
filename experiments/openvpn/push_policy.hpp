@@ -9,6 +9,12 @@
 namespace mastervpn {
 struct ControlPolicyTest;
 
+// PushPolicy::refused() of the session that just ended on this thread, set
+// where cliproto.hpp ends it (core_overlay.cmake) and taken by the adapter with
+// the CLIENT_HALT event that follows. The event's own text cannot tell: a
+// server's HALT arrives as the same event with whatever text the server chose.
+inline thread_local std::string refused_push;
+
 // Owned by one Core protocol session and used only on its reactor thread.
 // This is a syntax/capability gate. Rust still authorizes the effective TUN plan.
 class PushPolicy {
@@ -27,6 +33,7 @@ public:
                 if (reply(message)) return true;
             } else {
                 const auto type = message.substr(0, message.find(','));
+                // failure.hpp compares the PUSH_UPDATE form of this reason.
                 why = word(type) ? "unsupported " + type : "unsupported push message";
             }
         } catch (...) {
@@ -161,6 +168,9 @@ private:
             for (size_t i = 4; i < n; ++i) if (!ip(o.ref(i))) return false;
             return true;
         }
+        // Framing without compression. Anything else would switch a compressor on.
+        if (name == "comp-lzo") return n == 2 && o.ref(1) == "no";
+        if (name == "compress") return n == 2 && one_of(o.ref(1), {"stub", "stub-v2"});
         if (name == "cipher")
             return n == 2 && one_of(o.ref(1), {"AES-128-GCM", "AES-256-GCM", "CHACHA20-POLY1305"});
         if (name == "auth") return n == 2 && one_of(o.ref(1), {"SHA256", "SHA384", "SHA512"});
@@ -169,6 +179,7 @@ private:
             return n >= 2 && n <= 5 && flags(o, {"cc-exit", "dyn-tls-crypt", "tls-ekm", "aead-epoch"});
         if (name == "peer-id") return n == 2 && number(o.ref(1), 0, 0xFFFFFE);
         if (name == "ping") return n == 2 && number(o.ref(1), 1, 3600);
+        // Dropped later when the profile sets its own (adapter.cpp).
         if (name == "ping-restart") return n == 2 && number(o.ref(1), 2, 86400);
         if (name == "auth-token") return n == 2 && o.ref(1).size() <= 256 && token(o.ref(1));
         if (name == "auth-token-user") {
@@ -242,6 +253,7 @@ private:
         if (complete) return refreshed.count("auth-token") != 0;
         // Core can silently omit routes for an unassigned family and ignore
         // legacy DNS when modern DNS exists. Reject those combinations first.
+        if (seen.count("comp-lzo") && seen.count("compress")) return refuse("comp-lzo with compress");
         if (seen.count("dns") && seen.count("dhcp-option")) return refuse("dns with dhcp-option");
         if (!continuation) {
             if (seen.count("auth-token-user") && !seen.count("auth-token")) return refuse("auth-token-user without auth-token");

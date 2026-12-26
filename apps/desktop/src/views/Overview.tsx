@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
-import { Power, RefreshCw } from "lucide-react";
+import { ExternalLink, Power, RefreshCw } from "lucide-react";
 import type {
   DomainActivity,
   ProfileRecord,
   RuntimeStatus,
+  SessionIdentity,
   SessionRouting,
+  WebSignInStatus,
 } from "../bindings/models";
 import {
   connectionControl,
@@ -14,6 +16,7 @@ import {
   installPlan,
   pauseLeft,
   protectionLabel,
+  signInTime,
   standingGuard,
   unavailableReason,
   unavailableRemedy,
@@ -25,6 +28,7 @@ import { formatDuration, type TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
 import { Traffic } from "./Traffic";
 import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
+import { ProxyTag } from "@/components/app/tags";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -41,6 +45,7 @@ export function Overview({
   onSelect,
   activeProfile,
   status,
+  session = null,
   pending,
   history = { points: [], now: 0 },
   profileLoadState,
@@ -49,6 +54,7 @@ export function Overview({
   onConnect,
   onDisconnect,
   onPauseLockdown,
+  onSignIn,
   onImport,
 }: {
   profiles?: ProfileRecord[];
@@ -56,6 +62,8 @@ export function Overview({
   onSelect?: (id: string) => void;
   activeProfile?: ProfileRecord;
   status: RuntimeStatus | null;
+  /** The session last reported, also while the status cannot be read. */
+  session?: SessionIdentity | null;
   pending: boolean;
   history?: TrafficHistory;
   profileLoadState: ProfileLoadState;
@@ -65,18 +73,20 @@ export function Overview({
   onDisconnect: () => void;
   /** Lets traffic through lockdown for `seconds`; 0 blocks again. */
   onPauseLockdown?: (seconds: number) => void;
+  /** Opens the sign-in page the server waits for. */
+  onSignIn?: (signIn: WebSignInStatus) => void;
   onImport: () => void;
 }) {
   const connection = status?.connection;
-  const active = Boolean(connection?.session);
+  const active = Boolean(connection ? connection.session : session);
   // Read only while the traffic card shows.
   const direct = useDirectTraffic(Boolean(connection?.statistics));
   const needsAttention = Boolean(
-    connection &&
-    (active ||
-      connection.phase !== "disconnected" ||
-      connection.protection !== "off" ||
-      connection.cleanupRequired),
+    active ||
+    (connection &&
+      (connection.phase !== "disconnected" ||
+        connection.protection !== "off" ||
+        connection.cleanupRequired)),
   );
   // A protocol the controller cannot run: its state is a tag beside the
   // protocol, and the line below says only what to do about it.
@@ -135,15 +145,16 @@ export function Overview({
     );
   const displayed = active ? activeProfile : selected;
   const newerSettings = Boolean(
-    active &&
+    connection?.session &&
     displayed &&
-    displayed.revision !== connection?.session?.profileRevision,
+    displayed.revision !== connection.session.profileRevision,
   );
   const control = connectionControl(
     status,
     Boolean(selected),
     pending,
     selected?.summary.protocol,
+    session,
   );
   const controllable = Boolean(selected || active);
   // One line under the status: why the button is disabled, else what to do.
@@ -159,6 +170,7 @@ export function Overview({
   // With no session, lockdown's standing guard is the protection to show.
   const standing = standingGuard(status);
   const domains = active ? connection?.routing?.domains : undefined;
+  const signIn = connection?.webSignIn;
   return (
     <div className="flex flex-col gap-4">
       <section
@@ -169,7 +181,7 @@ export function Overview({
         <Card className="gap-4 px-6">
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
             <div className="grid min-w-0 gap-2.5">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {!active && selected && profiles.length > 1 && onSelect ? (
                   <h2 className="min-w-0">
                     <NativeSelect
@@ -206,6 +218,9 @@ export function Overview({
                 {displayed?.storage === "session" && (
                   <Badge variant="secondary">Session only</Badge>
                 )}
+                {displayed?.summary.proxy && !newerSettings && (
+                  <ProxyTag endpoint={displayed.summary.proxy.endpoint} />
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <span className="flex items-center gap-2 font-medium">
@@ -214,7 +229,7 @@ export function Overview({
                     className="size-2.5"
                   />
                   <span id="connection-status" role="status" aria-live="polite">
-                    {connectionLabel(connection)}
+                    {connectionLabel(connection, session)}
                   </span>
                   {active && connection?.statistics && (
                     <span className="font-normal text-muted-foreground tabular-nums">
@@ -222,6 +237,22 @@ export function Overview({
                     </span>
                   )}
                 </span>
+                {signIn && (
+                  <>
+                    <Badge
+                      variant="secondary"
+                      className="max-w-full min-w-0 shrink"
+                      title={signIn.host}
+                    >
+                      <span className="truncate font-mono text-[11px] leading-4 tracking-tight">
+                        {signIn.host}
+                      </span>
+                    </Badge>
+                    <Badge variant="outline" className="tabular-nums">
+                      {signInTime(signIn.remainingSeconds)}
+                    </Badge>
+                  </>
+                )}
                 {connection && (
                   <Badge
                     variant="outline"
@@ -264,6 +295,16 @@ export function Overview({
                     {standing.state === "paused" ? "Block now" : "Allow 5 min"}
                   </Button>
                 )}
+              {signIn && onSignIn && (
+                <Button
+                  disabled={pending}
+                  aria-describedby={note ? "connection-note" : undefined}
+                  onClick={() => onSignIn(signIn)}
+                >
+                  <ExternalLink />
+                  Open sign-in
+                </Button>
+              )}
               {controllable ? (
                 <Button
                   variant={
@@ -299,12 +340,12 @@ export function Overview({
               )}
             </div>
           </div>
-          {active && (
+          {connection?.session && (
             <p
               aria-label="Session routing"
               className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
             >
-              {connection?.routing ? (
+              {connection.routing ? (
                 <>
                   <Badge variant="secondary">
                     {sessionScope(connection.routing)}

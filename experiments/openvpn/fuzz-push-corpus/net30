@@ -1,0 +1,1 @@
+PUSH_REPLY,ifconfig 10.8.0.6 10.8.0.5,redirect-gateway def1,block-outside-dns,auth SHA256,key-derivation tls-ekm

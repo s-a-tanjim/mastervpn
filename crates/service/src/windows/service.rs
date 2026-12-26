@@ -13,6 +13,9 @@
 //! recovery actions when it stops with an error, not only when it crashes, so
 //! a failed pipe or startup restarts it like a crash does.
 //!
+//! A resume from sleep makes every session and the standing guard run their
+//! full check at once, as a network change does; the periodic checks remain.
+//!
 //! Stop and pre-shutdown stop accepting requests, end in-flight ones, and let
 //! the executor cancel and reconcile its work. They do not release traffic
 //! protection: as on Linux, only an explicit Disconnect or "Restore
@@ -20,23 +23,33 @@
 //! the restarted service (or the installer's restore step) releases them.
 
 use super::{
-    SERVICE_NAME,
+    SERVICE_NAME, installation,
     openvpn::{Libraries, WindowsOpenVpn},
-    pipe,
+    pipe, ras,
     remote::{self, WindowsRemote},
     store::{self, Journal, Record, Startup},
     tunnel::WindowsTunnel,
     wfp,
 };
-use crate::{Controller, SHARED_OWNER, executor::Executor};
-use mastervpn_core::{connection::ConnectionManager, model::Protocol};
-use std::{error::Error, ffi::OsString, io, sync::Arc, time::Duration};
+use crate::{
+    Availability, Controller, SHARED_OWNER, engaged,
+    executor::Executor,
+    hosts_windows::{self, KeptRecord},
+    remote_access_windows::openconnect::Unfit,
+};
+use mastervpn_core::{
+    connection::ConnectionManager,
+    model::{Protocol, UnavailableProtocol, UnavailableReason},
+};
+use std::{
+    convert::Infallible, error::Error, ffi::OsString, io, path::Path, sync::Arc, time::Duration,
+};
 use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
-        ServiceStatus, ServiceType,
+        PowerEventParam, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode,
+        ServiceState, ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
@@ -55,8 +68,9 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
 }
 
 fn service_main(_arguments: Vec<OsString>) {
-    // A service has no console, so records go to `service.log` once the data
-    // directory is ready (see `run_service`) and to the log buffer always.
+    // A service has no console, so records go to the Event Log, to
+    // `service.log` once the data directory is ready (see `run_service`) and
+    // to the log buffer always.
     if let Err(error) = run_service() {
         crate::log_error!("service", "The service stopped with an error: {error}");
     }
@@ -70,27 +84,34 @@ enum Owner {
     Remote,
 }
 
-/// Applies the retained-filter policy at start. Returns the recovered
-/// session's manager and the engine that owned it.
-fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<dyn Error>> {
-    // An IKEv2, L2TP or PPTP connection lives in Windows' connection manager
+/// Between attempts to remove a hosts line that stayed.
+const UNPIN_PAUSE: Duration = Duration::from_secs(60);
+
+/// What an earlier run left.
+enum Left {
+    Nothing,
+    /// No session, but perhaps its hosts line.
+    HostsLine(KeptRecord),
+    /// The session's manager and the engine that owned it.
+    Session(Owner, Box<ConnectionManager>),
+}
+
+/// Applies the retained-filter policy at start.
+fn recover(directory: &Path, journal: &Journal) -> Result<Left, Box<dyn Error>> {
+    // An IKEv2, L2TP, PPTP or SSTP connection lives in Windows' connection manager
     // and outlives this service, as the filters do.
-    let dialled = remote::dialled();
+    let dialled = remote::dialled(directory);
     let retained = wfp::retained()? || dialled;
     let startup = Startup::decide(retained, journal.read());
     let record = match startup {
         Startup::Idle => {
-            if let Err(error) = remote::remove_leftovers() {
-                crate::log_warn!(
-                    "service",
-                    "Removing an earlier IKEv2, L2TP or PPTP phonebook or hosts entry failed: {error}"
-                );
-            }
+            // The hosts line goes last, so any error may mean that it stays.
+            let removed = remote::remove_leftovers(directory);
             // Direct routes learned before a crash, when no guard remains.
-            super::names::remove_owned(&store::directory_path())?;
-            journal.clear()?;
+            super::names::remove_owned(directory)?;
             store::set_session_flag(false)?;
-            return Ok(None);
+            let kept = KeptRecord::unless_removed(journal, removed)?;
+            return Ok(kept.map_or(Left::Nothing, Left::HostsLine));
         }
         Startup::Recover(record) => record,
         Startup::Orphan => {
@@ -105,13 +126,29 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
         record.session_id()
     );
     store::set_session_flag(true)?;
+    // Also of a connection of Windows' that is still up: the session counts as
+    // failed, so nothing would notice its interface going. Disconnect hangs up.
+    // Nothing here would try it again, so the start fails: Windows starts the
+    // service anew, and what the filters block stays blocked meanwhile.
+    wfp::revoke_left().map_err(|error| {
+        format!("The permits an earlier run left could not be withdrawn: {error}")
+    })?;
+    if dialled {
+        crate::log_warn!(
+            "guard",
+            "The earlier run's IKEv2, L2TP, PPTP or SSTP connection is still up. Its traffic is blocked until Disconnect ends it."
+        );
+    }
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,
         Protocol::OpenVPN => Owner::OpenVpn,
-        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => Owner::Remote,
         Protocol::WireGuard => Owner::WireGuard,
+        _ => Owner::Remote,
     };
-    Ok(Some((owner, record.manager(SHARED_OWNER)?)))
+    Ok(Left::Session(
+        owner,
+        Box::new(record.manager(SHARED_OWNER)?),
+    ))
 }
 
 fn report(
@@ -151,7 +188,71 @@ fn restart_on_error() -> windows_service::Result<()> {
     service.set_failure_actions_on_non_crash_failures(true)
 }
 
+/// Windows sends `ResumeAutomatic` on every wake, then `ResumeSuspend` once a
+/// user is there; both ask for a check, as the network may only be back by the
+/// second.
+fn resumed(event: &PowerEventParam) -> bool {
+    matches!(
+        event,
+        PowerEventParam::ResumeAutomatic
+            | PowerEventParam::ResumeSuspend
+            | PowerEventParam::ResumeCritical
+    )
+}
+
+/// Protocols whose engine is installed but was not loaded.
+fn not_loaded(protocols: &[Protocol]) -> Vec<UnavailableProtocol> {
+    let unavailable = |protocol: &Protocol| UnavailableProtocol {
+        protocol: protocol.clone(),
+        reason: UnavailableReason::EngineNotLoaded,
+    };
+    protocols.iter().map(unavailable).collect()
+}
+
+/// `trusted`: the service runs from its own closed directory.
+fn remote_protocols(trusted: bool) -> Availability {
+    const HELPED: [Protocol; 3] = [
+        Protocol::AnyConnect,
+        Protocol::GlobalProtect,
+        Protocol::Fortinet,
+    ];
+    // RAS is part of Windows: its protocols need no file of ours.
+    let mut remote = Availability {
+        available: vec![
+            Protocol::IKEv2,
+            Protocol::L2TP,
+            Protocol::PPTP,
+            Protocol::SSTP,
+        ],
+        unavailable: Vec::new(),
+    };
+    if !trusted {
+        remote.unavailable = not_loaded(&remote.available);
+        remote.unavailable.extend(not_loaded(&HELPED));
+        remote.available.clear();
+        return remote;
+    }
+    match super::openconnect::check_installed() {
+        Ok(()) => remote.available.extend(HELPED),
+        Err(unfit) => {
+            crate::log_warn!("service", "{unfit}");
+            let reason = match unfit {
+                Unfit::Missing => UnavailableReason::NotInBuild,
+                _ => UnavailableReason::EngineNotLoaded,
+            };
+            remote
+                .unavailable
+                .extend(HELPED.map(|protocol| UnavailableProtocol {
+                    protocol,
+                    reason: reason.clone(),
+                }));
+        }
+    }
+    remote
+}
+
 fn run_service() -> Result<(), Box<dyn Error>> {
+    super::event_log::start();
     // Both are logged once the log file is open.
     let library_search = restrict_library_search();
     let recovery = restart_on_error();
@@ -159,6 +260,17 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Preshutdown => {
             let _ = stop.send(true);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(event) => {
+            if resumed(&event) {
+                crate::log_info!(
+                    "service",
+                    "The computer resumed from sleep; checking traffic protection."
+                );
+                super::changes::notify_resume();
+                super::lockdown::check_now();
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -180,7 +292,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         for path in moved {
             crate::log_warn!(
                 "service",
-                "Moved an untrusted object at the data directory's path to {}.",
+                "Moved an untrusted object to {}.",
                 path.display()
             );
         }
@@ -209,37 +321,58 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         runtime.block_on(async {
             // First: a pass left by a crashed run must not outlive it.
             super::lockdown::start(directory.clone());
+            super::sign_in::remove_left().await?;
+            // It ends with this service, and must not outlive a crash either.
+            if let Err(error) = super::openconnect::stop_service() {
+                crate::log_warn!("service", "An earlier OpenConnect helper did not stop: {error}");
+            }
             let journal = Journal::in_directory(&directory);
-            let recovered = recover(&journal)?;
+            let left = recover(&directory, &journal)?;
+            // Otherwise the service offers no protocol and loads nothing, but
+            // still ends an earlier session and keeps lockdown.
+            let trusted = installation::check_service()
+                .inspect_err(|error| {
+                    crate::log_error!(
+                        "service",
+                        "No connection is possible: {error}. Install MasterVPN again."
+                    );
+                })
+                .is_ok();
             // OpenVPN is offered only when its engine and Wintun load; the
             // service and WireGuard run without them.
-            let mut unavailable = Vec::new();
-            let libraries = match Libraries::load() {
-                Ok(libraries) => Some(libraries),
-                Err(error) => {
-                    crate::log_warn!("service", "OpenVPN is unavailable: {error}");
-                    // The installer always carries both libraries.
-                    unavailable.push(mastervpn_core::model::UnavailableProtocol {
-                        protocol: Protocol::OpenVPN,
-                        reason: mastervpn_core::model::UnavailableReason::EngineNotLoaded,
-                    });
-                    None
+            let (libraries, unavailable) = if trusted {
+                match Libraries::load() {
+                    Ok(libraries) => (Some(libraries), Vec::new()),
+                    Err(error) => {
+                        crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                        // The installer always carries both libraries.
+                        (None, not_loaded(&[Protocol::OpenVPN]))
+                    }
                 }
+            } else {
+                (None, not_loaded(&[Protocol::WireGuard, Protocol::OpenVPN]))
             };
             // A retained session goes back to the engine that owned it; any
             // executor's Disconnect releases the same filters.
             let idle = ConnectionManager::default;
-            let (wireguard_manager, openvpn_manager, remote_manager) = match recovered {
-                Some((Owner::OpenVpn, manager)) if libraries.is_some() => {
-                    (idle(), manager, idle())
+            let mut kept = None;
+            let (wireguard_manager, openvpn_manager, remote_manager) = match left {
+                Left::Session(Owner::OpenVpn, manager) if libraries.is_some() => {
+                    (idle(), *manager, idle())
                 }
-                Some((Owner::Remote, manager)) => (idle(), idle(), manager),
-                Some((_, manager)) => (manager, idle(), idle()),
-                None => (idle(), idle(), idle()),
+                Left::Session(owner, manager) if owner == Owner::Remote || !trusted => {
+                    (idle(), idle(), *manager)
+                }
+                Left::Session(_, manager) => (*manager, idle(), idle()),
+                Left::Nothing => (idle(), idle(), idle()),
+                Left::HostsLine(record) => {
+                    kept = Some(record);
+                    (idle(), idle(), idle())
+                }
             };
             let (handle, executor) = Executor::with_manager(
                 SHARED_OWNER,
-                WindowsTunnel::new(Some(Journal::in_directory(&directory))),
+                WindowsTunnel::new(&directory),
                 wireguard_manager,
             )
             .map_err(|_| "The connection executor could not start.")?;
@@ -247,38 +380,49 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 Some(libraries) => Some(
                     Executor::with_manager(
                         SHARED_OWNER,
-                        WindowsOpenVpn::new(libraries, Some(Journal::in_directory(&directory))),
+                        WindowsOpenVpn::new(libraries, &directory),
                         openvpn_manager,
                     )
                     .map_err(|_| "The OpenVPN executor could not start.")?,
                 ),
                 None => None,
             };
-            // RAS is part of Windows: IKEv2, L2TP and PPTP are always offered.
             let (remote_handle, remote_executor) = Executor::with_manager(
                 SHARED_OWNER,
-                WindowsRemote::new(Some(Journal::in_directory(&directory))),
+                WindowsRemote::new(&directory),
                 remote_manager,
             )
-            .map_err(|_| "The IKEv2, L2TP and PPTP executor could not start.")?;
+            .map_err(|_| "The IKEv2, L2TP, PPTP and SSTP executor could not start.")?;
+            let pinning = remote_handle.snapshots.clone();
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
-            controller.networks.wireguard = Some(handle);
+            controller.networks.wireguard = trusted.then_some(handle);
+controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             let openvpn_executor = openvpn.map(|(handle, executor)| {
                 controller.networks.openvpn = Some(handle);
                 executor
             });
             controller.networks.remote = Some(remote_handle);
-            controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(crate::Availability {
-                available: vec![Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP],
-                unavailable: Vec::new(),
-            });
+            controller.networks.remote_protocols =
+                crate::RemoteProtocols::Fixed(remote_protocols(trusted));
             controller.networks.unavailable = unavailable;
+            let connect = controller.networks.connect.clone();
+            let unpin_kept = async {
+                if let Some(kept) = kept {
+                    let engaged = || engaged(&pinning.borrow());
+                    hosts_windows::unpin_later(UNPIN_PAUSE, &connect, engaged, ras::unpin_hosts)
+                        .await;
+                    kept.forget(&journal);
+                }
+                std::future::pending::<Infallible>().await
+            };
             let listener = pipe::bind()?;
             report(
                 &status,
                 ServiceState::Running,
-                ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+                ServiceControlAccept::STOP
+                    | ServiceControlAccept::PRESHUTDOWN
+                    | ServiceControlAccept::POWER_EVENT,
                 0,
             )?;
             // The tunnel's native handles are not Send, so both run on this
@@ -290,8 +434,14 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                     None => false,
                 }
             };
+            let served = async {
+                tokio::select! {
+                    served = pipe::serve(Arc::new(controller), listener, stopped) => served,
+                    never = unpin_kept => match never {},
+                }
+            };
             let (served, stopped_with, openvpn_cleanup, remote_stopped) = tokio::join!(
-                pipe::serve(Arc::new(controller), listener, stopped),
+                served,
                 executor.run_with_network_changes(),
                 openvpn_stopped,
                 remote_executor.run_with_network_changes()
@@ -310,6 +460,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     if let Err(error) = &result {
         crate::log_error!("service", "Startup or serving failed: {error}");
     }
+    super::event_log::finish();
 
     // ERROR_SERVICE_SPECIFIC_ERROR would need a ServiceSpecific code; a plain
     // generic failure (ERROR_GEN_FAILURE, 31) is enough for the SCM's
@@ -322,4 +473,34 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         exit,
     )?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_resume_asks_for_a_check() {
+        for event in [
+            PowerEventParam::ResumeAutomatic,
+            PowerEventParam::ResumeSuspend,
+            PowerEventParam::ResumeCritical,
+        ] {
+            assert!(resumed(&event));
+        }
+        for event in [
+            PowerEventParam::Suspend,
+            PowerEventParam::PowerStatusChange,
+            PowerEventParam::BatteryLow,
+        ] {
+            assert!(!resumed(&event));
+        }
+    }
+
+    #[test]
+    fn outside_its_directory_the_service_offers_no_protocol() {
+        let offered = remote_protocols(false);
+        assert!(offered.available.is_empty());
+        assert_eq!(offered.unavailable.len(), 7);
+    }
 }

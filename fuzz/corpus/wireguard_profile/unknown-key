@@ -1,0 +1,13 @@
+# Synthetic, public test keys. Never use this profile for a real VPN.
+[Interface]
+PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Address = 10.8.0.2/32, fd00::2/128
+DNS = 10.8.0.1
+MTU = 1420
+
+[Peer]
+PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+Endpoint = vpn.example.com:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+Table = off
