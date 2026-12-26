@@ -792,10 +792,10 @@ def case_names_reconnect(case):
     connected(case, ["10.200.0.0/24"], domains={"tunnel": [RULED_PATTERN], "direct": [], "fixed": []},
               dns={"split": False, "blockAppDns": False, "servers": []})
     with lookups_under_way(RULED):
-        # Longer than the service takes to give a silent server up.
-        outage(90)
-        wait({"reconnecting", "preparing", "authenticating", "failed"}, 90)
-        current = wait({"connected", "failed"}, 240)
+        # Longer than the service takes to give a silent WireGuard server up: nearly four minutes.
+        outage(275)
+        wait({"reconnecting", "preparing", "authenticating", "failed"}, 300)
+        current = wait({"connected", "failed"}, 360)
     expect(current["phase"] == "connected", f"after the outage: {current['phase']} {current['failure']}")
     check_dns(FORWARDER)
     resolve_ruled()
