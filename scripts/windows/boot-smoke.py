@@ -112,13 +112,16 @@ def put_route_back():
     if not ROUTE.exists():
         return
     (card, gateway), was = lab_route(), json.loads(ROUTE.read_text())
+    active, kept, said = was["ActiveStore"], was["PersistentStore"], []
     route_command(["delete"])
-    for store, metric in was.items():
-        if metric is not None:
-            powershell(f"New-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{card}' -NextHop {gateway} "
-                       f"-RouteMetric {metric} -PolicyStore {store} | Out-Null")
+    if kept is not None:
+        # New-NetRoute adds no persistent route beside an active one; this adds both.
+        said.append(route_command(["-p", "add"], "metric", str(kept))[1])
+    if active not in (None, kept):
+        said.append(powershell(f"{'New' if kept is None else 'Set'}-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{card}' "
+                               f"-NextHop {gateway} -RouteMetric {active} -PolicyStore ActiveStore | Out-Null"))
     now = {store: routes(store).get((card, gateway), (None,))[0] for store in was}
-    expect(now == was, f"the metrics of the lab's default route were {was} and are {now}")
+    expect(now == was, f"the metrics of the lab's default route were {was} and are {now}; {' '.join(' '.join(said).split())[:400]}")
     ROUTE.unlink()
 
 

@@ -339,14 +339,18 @@ pub(super) fn arm_session(
     armed: &mut Option<Guard>,
 ) -> Result<(), GuardError> {
     let guard = armed.insert(Guard::arm(policy, persistence)?);
-    if !guard.verify() {
+    if !guard.whole()? {
         return Err(io::Error::other("the armed guard is not whole").into());
     }
     log_forwarding();
     let mut state = state();
     state.session = true;
     if state.settings.is_some() {
-        state.apply()?;
+        state.apply().map_err(|error| {
+            io::Error::other(format!(
+                "the standing guard could not let the session's guard decide: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -380,12 +384,8 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     }
     // A name the hosts file gives is answered there alone, as the system
     // resolver would; a stale pin of our own is never an answer.
-    let hosts = super::ras::hosts_path().inspect_err(|error| {
-        crate::log_error!(
-            "lockdown",
-            "The hosts file was not found ({error}); the lookup ends."
-        );
-    })?;
+    let hosts = super::ras::hosts_path()
+        .map_err(|error| io::Error::other(format!("the hosts file was not found: {error}")))?;
     let mut addresses = crate::bootstrap::hosts_file_addresses(
         move || super::ras::read_hosts(&hosts, crate::bootstrap::MAX_FILE_BYTES + 1),
         host,

@@ -427,8 +427,10 @@ mod tests {
         let start = function("async fn start(");
         let (before, after) = start.split_once("ras::pin_hosts(").unwrap();
         assert!(before.contains("self.pin_left = true;"));
-        assert!(after.contains("failed(\"Pinning the server in the hosts file\")"));
-        assert!(start.contains("FailureCode::EngineFailed"));
+        let (_, code) = after
+            .split_once("\"Pinning the server in the hosts file\",")
+            .unwrap();
+        assert!(code.trim_start().starts_with("FailureCode::EngineFailed"));
         let removal = function("async fn remove_interface(");
         assert!(removal.trim_end().ends_with("self.clear_pin().await"));
     }

@@ -46,7 +46,7 @@ use super::{
     route_check,
     sign_in::{self, Window},
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
+    wfp::{self, Endpoint, Guard, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
@@ -54,6 +54,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     interface_end,
     latency::Probe,
+    logging::step_failed,
     names::{forwarder::Forwarder, state::DomainState},
     openconnect_session::{check_sign_in, sign_in_request},
     other_vpns::{Pace, Yield},
@@ -294,7 +295,12 @@ impl WindowsRemote {
             && self.dial.is_none()
             && self.link.is_none()
             && self.connection.is_none();
-        if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+        if clean
+            && wfp::retained().map_err(step_failed(
+                "Looking for an earlier session's guard",
+                FailureCode::EngineFailed,
+            ))?
+        {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
@@ -337,12 +343,16 @@ impl WindowsRemote {
                     .and_then(|target| target.hosts_pin.as_ref())
                     .map(|(_, name)| name.clone()),
             );
-        self.journal
-            .write(&record)
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal.write(&record).map_err(step_failed(
+            "Writing the session journal",
+            FailureCode::CleanupIncomplete,
+        ))?;
         // Before any filter exists: the installer refuses to replace the
         // service while it is set.
-        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
+        super::store::set_session_flag(true).map_err(step_failed(
+            "Marking the session for the installer",
+            FailureCode::CleanupIncomplete,
+        ))?;
         self.target = target;
         Ok(Event::Prepared)
     }
@@ -385,10 +395,7 @@ impl WindowsRemote {
                 self.persistence,
                 &mut self.guard,
             )
-            .map_err(|error| match error {
-                GuardError::Retained => FailureCode::CleanupIncomplete,
-                GuardError::Platform(_) => FailureCode::ProtectionLost,
-            })?;
+            .map_err(wfp::not_armed)?;
             // A fresh session: what the link carries is known once it is up.
             self.domains = config.domains.clone().map(|rules| {
                 let state = DomainState::with_lookup(
@@ -418,26 +425,29 @@ impl WindowsRemote {
             return Ok(Event::TunnelStarted);
         }
         let target = self.target.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let failed = |what: &'static str| {
-            move |error: std::io::Error| {
-                crate::log_error!("engine", "{what} failed: {error}");
-                FailureCode::EngineFailed
-            }
-        };
         if let Some((address, name)) = &target.hosts_pin {
             let (address, name) = (*address, name.clone());
             self.pin_left = true;
             off_thread(move || ras::pin_hosts(address, name))
                 .await
-                .map_err(failed("Pinning the server in the hosts file"))?;
+                .map_err(step_failed(
+                    "Pinning the server in the hosts file",
+                    FailureCode::EngineFailed,
+                ))?;
         }
         let protocol = config.protocol();
         self.protocol = Some(protocol);
         let entry = plan::entry_plan(protocol, &target.phone)
             .ok_or(FailureCode::UnsupportedConfiguration)?;
-        ras::write_entry(&self.phonebook, &entry).map_err(failed("Writing the phonebook"))?;
+        ras::write_entry(&self.phonebook, &entry).map_err(step_failed(
+            "Writing the phonebook",
+            FailureCode::EngineFailed,
+        ))?;
         if let Some(psk) = config.profile.l2tp_psk() {
-            ras::set_psk(&self.phonebook, psk).map_err(failed("Storing the pre-shared key"))?;
+            ras::set_psk(&self.phonebook, psk).map_err(step_failed(
+                "Storing the pre-shared key",
+                FailureCode::EngineFailed,
+            ))?;
         }
         let dial = ras::Dial::start(&self.phonebook, &config.username, &config.password).map_err(
             |code| {
@@ -510,12 +520,10 @@ impl WindowsRemote {
             crate::log_error!("engine", "Reading the negotiated addresses failed: {error}");
             FailureCode::EngineFailed
         })?;
-        let refused = |what: &str| {
-            crate::log_error!("engine", "{what}");
-            FailureCode::PolicyVerificationFailed
-        };
-        let adapters =
-            ras::adapters().map_err(|_| refused("The network interfaces could not be read."))?;
+        let adapters = ras::adapters().map_err(step_failed(
+            "Reading the network interfaces",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         let guid = dial.entry_guid(&self.phonebook).map_err(|error| {
             crate::log_error!("engine", "Identifying the connection failed: {error}");
             FailureCode::PolicyVerificationFailed
@@ -650,7 +658,10 @@ impl WindowsRemote {
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(luid, &assigned.addresses, &yielded.dns_only())
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .map_err(step_failed(
+                "Permitting the tunnel in the guard",
+                FailureCode::ProtectionLost,
+            ))?;
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
             latency: Probe::start(index, &servers),

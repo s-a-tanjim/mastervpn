@@ -35,7 +35,7 @@ use super::{
     ras::PublishedDns,
     route_check,
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope},
+    wfp::{self, Endpoint, Guard, Others, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
 };
 use crate::{
@@ -43,6 +43,7 @@ use crate::{
     interface_end,
     latency::Probe,
     liveness::{Counters, Liveness},
+    logging::step_failed,
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::{Pace, Yield},
 };
@@ -198,18 +199,27 @@ impl WindowsTunnel {
         profile: &ProfileRef,
         config: &Configuration,
     ) -> Result<(), FailureCode> {
-        if self.guard.is_none() && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+        if self.guard.is_none()
+            && wfp::retained().map_err(step_failed(
+                "Looking for an earlier session's guard",
+                FailureCode::EngineFailed,
+            ))?
+        {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
         let record = Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
-        self.journal
-            .write(&record)
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal.write(&record).map_err(step_failed(
+            "Writing the session journal",
+            FailureCode::CleanupIncomplete,
+        ))?;
         // Before any filter exists: the installer refuses to replace the
         // service while it is set.
-        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
+        super::store::set_session_flag(true).map_err(step_failed(
+            "Marking the session for the installer",
+            FailureCode::CleanupIncomplete,
+        ))?;
         if self.library.is_none() {
             let library = Library::load_beside_executable().map_err(|error| {
                 crate::log_error!("engine", "WireGuardNT could not be loaded: {error}");
@@ -245,12 +255,8 @@ impl WindowsTunnel {
     fn arm(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let policy = config.policy(other_vpns::guarded(&config.other_vpns)?);
-            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard).map_err(
-                |error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(_) => FailureCode::ProtectionLost,
-                },
-            )?;
+            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard)
+                .map_err(wfp::not_armed)?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -265,28 +271,41 @@ impl WindowsTunnel {
         wfp::begin_attempt(ended, || self.guard.as_ref().is_some_and(Guard::verify))?;
         self.liveness = Liveness::default();
         self.handshake = None;
-        let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID).map_err(
+            step_failed("Creating the tunnel adapter", FailureCode::EngineFailed),
+        )?;
         adapter
             .configure(&config.interface()?)
-            .map_err(|_| FailureCode::EngineFailed)?;
+            .map_err(step_failed(
+                "Configuring WireGuard on the tunnel adapter",
+                FailureCode::EngineFailed,
+            ))?;
         let luid = adapter.luid();
-        let failed = |_| FailureCode::PolicyVerificationFailed;
         for address in config.wireguard.addresses() {
-            net::add_address(luid, *address).map_err(failed)?;
+            net::add_address(luid, *address).map_err(step_failed(
+                "Setting the tunnel's addresses",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
         }
-        net::set_interface_metric(luid, AF_INET, 0).map_err(failed)?;
+        let metric_failed = step_failed(
+            "Setting the tunnel's interface metric",
+            FailureCode::PolicyVerificationFailed,
+        );
+        net::set_interface_metric(luid, AF_INET, 0).map_err(&metric_failed)?;
         if config
             .wireguard
             .addresses()
             .iter()
             .any(|a| a.addr().is_ipv6())
         {
-            net::set_interface_metric(luid, AF_INET6, 0).map_err(failed)?;
+            net::set_interface_metric(luid, AF_INET6, 0).map_err(&metric_failed)?;
         }
         let yielded = config.yielded();
         self.routes =
-            net::add_routes(luid, &yielded.destinations(&config.routes)).map_err(failed)?;
+            net::add_routes(luid, &yielded.destinations(&config.routes)).map_err(step_failed(
+                "Adding the tunnel's routes",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
         if let Some(state) = &config.domains {
             let logged = |error: std::io::Error| {
                 crate::log_error!("tunnel", "The DNS forwarder could not start: {error}");
@@ -311,13 +330,21 @@ impl WindowsTunnel {
                     .map_err(logged)?,
             );
         }
-        let dns = self
-            .dns
-            .insert(PublishedDns::set(luid, &config.published()).map_err(failed)?);
-        adapter
-            .set_up(true)
-            .map_err(|_| FailureCode::EngineFailed)?;
-        dns.confirm().await.map_err(failed)?;
+        let dns =
+            self.dns.insert(
+                PublishedDns::set(luid, &config.published()).map_err(step_failed(
+                    "Setting the tunnel's DNS servers",
+                    FailureCode::PolicyVerificationFailed,
+                ))?,
+            );
+        adapter.set_up(true).map_err(step_failed(
+            "Bringing the tunnel adapter up",
+            FailureCode::EngineFailed,
+        ))?;
+        dns.confirm().await.map_err(step_failed(
+            "Confirming the tunnel's DNS servers",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         let addresses: Vec<IpAddr> = config
             .wireguard
             .addresses()
@@ -328,7 +355,10 @@ impl WindowsTunnel {
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(luid, &addresses, &yielded.dns_only())
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .map_err(step_failed(
+                "Permitting the tunnel in the guard",
+                FailureCode::ProtectionLost,
+            ))?;
         self.adapter = Some(adapter);
         self.latency = net::index_of(luid)
             .ok()
@@ -391,13 +421,8 @@ impl WindowsTunnel {
         }
     }
 
-    /// Every filter we installed is still there. After a service restart the
-    /// guard object is gone, so only the presence of our filters can be read.
     fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify(),
-            None => wfp::retained().unwrap_or(false),
-        }
+        wfp::intact(self.guard.as_ref())
     }
 
     fn check_others(&mut self, config: &Configuration) -> Result<(), FailureCode> {
@@ -412,8 +437,10 @@ impl WindowsTunnel {
 
     /// The routes made for the session are still on its adapter.
     fn check_routes(&self, adapter: &Adapter) -> Result<(), FailureCode> {
-        let present =
-            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        let present = net::routes_on(adapter.luid()).map_err(step_failed(
+            "Reading the tunnel's routes",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         if self.routes.iter().all(|route| present.contains(route)) {
             Ok(())
         } else {
@@ -442,9 +469,10 @@ impl WindowsTunnel {
 
     fn sample(&self, config: &Configuration) -> Result<CounterSample, FailureCode> {
         let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let peers = adapter
-            .statistics()
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let peers = adapter.statistics().map_err(step_failed(
+            "Reading WireGuard's statistics",
+            FailureCode::EngineFailed,
+        ))?;
         let handshaken = peers.iter().filter(|p| p.last_handshake.is_some()).count();
         Ok(CounterSample {
             received_bytes: peers.iter().map(|p| p.rx_bytes).sum(),

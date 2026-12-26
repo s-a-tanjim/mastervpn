@@ -51,7 +51,7 @@ use super::{
     sign_in::{self, Window},
     store::{Journal, Record},
     uplink,
-    wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
+    wfp::{self, Endpoint, Guard, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
@@ -59,6 +59,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     interface_end,
     latency::Probe,
+    logging::step_failed,
     names::{forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
     other_vpns::Yield,
@@ -262,7 +263,12 @@ impl WindowsOpenVpn {
             .validate_at(std::time::SystemTime::now())
             .map_err(|_| FailureCode::CertificateRejected)?;
         let clean = self.guard.is_none() && self.tunnel.is_none();
-        if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+        if clean
+            && wfp::retained().map_err(step_failed(
+                "Looking for an earlier session's guard",
+                FailureCode::EngineFailed,
+            ))?
+        {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
@@ -280,12 +286,16 @@ impl WindowsOpenVpn {
         self.target = Some(target);
         let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
             .map_err(|_| FailureCode::CleanupIncomplete)?;
-        self.journal
-            .write(&record)
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal.write(&record).map_err(step_failed(
+            "Writing the session journal",
+            FailureCode::CleanupIncomplete,
+        ))?;
         // Before any filter exists: the installer refuses to replace the
         // service while it is set.
-        super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
+        super::store::set_session_flag(true).map_err(step_failed(
+            "Marking the session for the installer",
+            FailureCode::CleanupIncomplete,
+        ))?;
         // A fresh, unstarted handle for every attempt.
         self.engine = None;
         let response = config.take_response()?;
@@ -298,8 +308,10 @@ impl WindowsOpenVpn {
             response: &response,
             web_sign_in: config.sign_in().is_some(),
         };
-        let engine = Engine::create(self.libraries.engine.clone(), &input)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        let engine = Engine::create(self.libraries.engine.clone(), &input).map_err(step_failed(
+            "Preparing the OpenVPN engine",
+            FailureCode::UnsupportedConfiguration,
+        ))?;
         self.engine = Some(engine);
         Ok(Event::Prepared)
     }
@@ -309,12 +321,8 @@ impl WindowsOpenVpn {
             let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
             let others = other_vpns::guarded(&config.other_vpns)?;
             let policy = policy(config, target, &self.libraries.application, others);
-            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard).map_err(
-                |error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(_) => FailureCode::ProtectionLost,
-                },
-            )?;
+            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard)
+                .map_err(wfp::not_armed)?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -327,7 +335,10 @@ impl WindowsOpenVpn {
             .as_mut()
             .ok_or(FailureCode::EngineFailed)?
             .start()
-            .map_err(|_| FailureCode::EngineFailed)?;
+            .map_err(step_failed(
+                "Starting the OpenVPN engine",
+                FailureCode::EngineFailed,
+            ))?;
         Ok(Event::TunnelStarted)
     }
 
@@ -339,13 +350,21 @@ impl WindowsOpenVpn {
     /// state. Errors are the failure to report.
     async fn progress(&mut self, config: &OpenVpnConfiguration) -> Result<Progress, FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
-        let observation =
-            EngineObservation::compile(&raw).map_err(|_| FailureCode::EngineFailed)?;
+        let raw = engine.snapshot().map_err(step_failed(
+            "Reading the OpenVPN engine's state",
+            FailureCode::EngineFailed,
+        ))?;
+        let observation = EngineObservation::compile(&raw).map_err(step_failed(
+            "Reading the OpenVPN engine's state",
+            FailureCode::EngineFailed,
+        ))?;
         if let Some(cause) = observation.failure() {
             return Err(cause);
         }
-        let auth = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let auth = engine.auth_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::EngineFailed,
+        ))?;
         match AuthStatus::read(&auth)
             .map_err(|error| {
                 crate::log_error!(
@@ -393,7 +412,10 @@ impl WindowsOpenVpn {
         self.review_tunnel(config).await?;
         if observation.connected() {
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+            let offer = engine.tun_offer().map_err(step_failed(
+                "Reading the OpenVPN engine's tunnel proposal",
+                FailureCode::EngineFailed,
+            ))?;
             let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
             if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
                 return Err(FailureCode::Transport);
@@ -446,10 +468,14 @@ impl WindowsOpenVpn {
         }
         let request = if config.sign_in().is_some() {
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let offer = engine
-                .sign_in_offer()
-                .map_err(|_| FailureCode::EngineFailed)?;
-            SignInRequest::read(&offer).map_err(|_| FailureCode::PolicyVerificationFailed)?
+            let offer = engine.sign_in_offer().map_err(step_failed(
+                "Reading the OpenVPN engine's web sign-in request",
+                FailureCode::EngineFailed,
+            ))?;
+            SignInRequest::read(&offer).map_err(step_failed(
+                "Reading the OpenVPN engine's web sign-in request",
+                FailureCode::PolicyVerificationFailed,
+            ))?
         } else {
             SignInRequest::Pending
         };
@@ -461,9 +487,10 @@ impl WindowsOpenVpn {
     fn review_transport(&mut self) -> Result<(), FailureCode> {
         let target = self.target.ok_or(FailureCode::EngineFailed)?;
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let offer = engine
-            .transport_offer()
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let offer = engine.transport_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's transport proposal",
+            FailureCode::EngineFailed,
+        ))?;
         if offer.state != 1 {
             return Ok(());
         }
@@ -493,7 +520,10 @@ impl WindowsOpenVpn {
     /// lend it to the engine. Later proposals end the attempt.
     async fn review_tunnel(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let offer = engine.tun_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's tunnel proposal",
+            FailureCode::EngineFailed,
+        ))?;
         if let Some(tunnel) = &self.tunnel {
             // Core closes the adapter's session (state 7) when its connection
             // ends: the end of this attempt, not a renegotiation.
@@ -639,7 +669,10 @@ impl WindowsOpenVpn {
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(luid, &addresses, &yielded.dns_only())
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .map_err(step_failed(
+                "Permitting the tunnel in the guard",
+                FailureCode::ProtectionLost,
+            ))?;
         Ok(Tunnel {
             priming: None,
             session,
@@ -681,8 +714,10 @@ impl WindowsOpenVpn {
             names::check(state, self.forwarder.as_ref()).await?;
         }
         let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let present = net::routes_on(tunnel.adapter.luid())
-            .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        let present = net::routes_on(tunnel.adapter.luid()).map_err(step_failed(
+            "Reading the tunnel's routes",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         if !tunnel.routes.iter().all(|route| present.contains(route)) {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -752,8 +787,14 @@ impl WindowsOpenVpn {
             return Err(FailureCode::PolicyVerificationFailed);
         }
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let raw = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
-        let auth = AuthStatus::read(&raw).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        let raw = engine.auth_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::EngineFailed,
+        ))?;
+        let auth = AuthStatus::read(&raw).map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         if auth.state() != AuthState::Dynamic {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -770,9 +811,14 @@ impl WindowsOpenVpn {
                 return Err(FailureCode::ProtectionLost);
             }
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
-            let value = EngineObservation::compile(&raw)
-                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            let raw = engine.snapshot().map_err(step_failed(
+                "Reading the OpenVPN engine's state",
+                FailureCode::EngineFailed,
+            ))?;
+            let value = EngineObservation::compile(&raw).map_err(step_failed(
+                "Reading the OpenVPN engine's state",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
             if let Some(cause) = value.failure() {
                 return Err(cause);
             }
@@ -801,10 +847,10 @@ impl WindowsOpenVpn {
         let pending = Pending { engine, generation };
         // A prompt never hides incomplete cleanup: on error the joined
         // handle is dropped with its challenge.
-        let protection = self
-            .reconcile(false)
-            .await
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        let protection = self.reconcile(false).await.map_err(step_failed(
+            "Removing the tunnel for the sign-in challenge",
+            FailureCode::CleanupIncomplete,
+        ))?;
         if protection != ProtectionState::Blocking {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -847,8 +893,12 @@ impl WindowsOpenVpn {
             response: "",
             web_sign_in: config.sign_in().is_some(),
         };
-        let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input).map_err(
+            step_failed(
+                "Preparing the OpenVPN engine",
+                FailureCode::UnsupportedConfiguration,
+            ),
+        )?;
         pending
             .engine
             .answer_authentication(pending.generation, &mut next, &response)

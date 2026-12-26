@@ -56,11 +56,7 @@ pub async fn resolve(
         let port = endpoint.port();
         let answers = tokio::select! {
             _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-            found = tokio::time::timeout(remaining, lookup(&host, port)) => {
-                found
-                    .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                    .map_err(|_| FailureCode::EndpointResolutionFailed)?
-            }
+            found = answers(&host, port, remaining) => found?,
         };
         if answers.is_empty()
             || answers.len() > 64
@@ -88,11 +84,7 @@ pub async fn resolve_remote(
     let port = remote.endpoint().port();
     let answers = tokio::select! {
         _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-        found = tokio::time::timeout(OVERALL, lookup(name, port)) => {
-            found
-                .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                .map_err(|_| FailureCode::EndpointResolutionFailed)?
-        }
+        found = answers(name, port, OVERALL) => found?,
     };
     if answers.is_empty() || answers.len() > 64 || answers.iter().any(|answer| !usable(answer.ip()))
     {
@@ -115,11 +107,7 @@ pub async fn resolve_host(
     let mut cancel = cancel.clone();
     let answers = tokio::select! {
         _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-        found = tokio::time::timeout(OVERALL, lookup(host, 0)) => {
-            found
-                .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                .map_err(|_| FailureCode::EndpointResolutionFailed)?
-        }
+        found = answers(host, 0, OVERALL) => found?,
     };
     if answers.is_empty() || answers.len() > 64 || answers.iter().any(|answer| !usable(answer.ip()))
     {
@@ -130,6 +118,17 @@ pub async fn resolve_host(
         .map(SocketAddr::ip)
         .find(|address| accept(*address))
         .ok_or(FailureCode::EndpointResolutionFailed)
+}
+
+/// [`lookup`] within `limit`.
+async fn answers(host: &str, port: u16, limit: Duration) -> Result<Vec<SocketAddr>, FailureCode> {
+    tokio::time::timeout(limit, lookup(host, port))
+        .await
+        .unwrap_or_else(|late| Err(late.into()))
+        .map_err(|error| {
+            crate::log_error!("engine", "Looking up the VPN server failed: {error}");
+            FailureCode::EndpointResolutionFailed
+        })
 }
 
 /// At most 65 answers for `host`, enough to tell more than 64 apart: from

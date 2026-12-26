@@ -318,30 +318,35 @@ class Boot(unittest.TestCase):
 
     def test_the_route_is_put_back_as_it_was(self):
         lab = (smoke.LAB_CARD, smoke.LAB_GATEWAY)
-        stores = {"ActiveStore": {lab: (0, 5)}, "PersistentStore": {}}
-        before = json.dumps({store: str(value) for store, value in stores.items()})
+        stores = {}
 
         def route(*command):
             for held in stores.values():
                 if command[1] == "delete":
                     held.pop(lab, None)
                 elif command[1] == "-p":
-                    held[lab] = (1, 5)
+                    held[lab] = (int(command[command.index("metric") + 1]), 5)
             return 0, ""
 
         def powershell(script):
-            if made := re.search(r"-RouteMetric (\d+) -PolicyStore (\w+)", script):
-                stores[made[2]][lab] = (int(made[1]), 5)
+            if made := re.match(r"(New|Set)-NetRoute .*-RouteMetric (\d+) -PolicyStore (\w+)", script):
+                if any(lab in held for held in stores.values()) != (made[1] == "Set"):
+                    return f"{made[1]}-NetRoute : no"
+                stores[made[3]][lab] = (int(made[2]), 5)
             return "7"
         with tempfile.TemporaryDirectory() as directory, mock.patch.multiple(boot, ROUTE=Path(directory, "route.json"), powershell=powershell,
                                                                              routes=lambda store: dict(stores[store])), \
                 mock.patch.object(boot.smoke, "run_status", route):
-            boot.keep_route()
-            self.assertEqual([held[lab] for held in stores.values()], [(1, 5)] * 2)
-            boot.keep_route()
-            boot.put_route_back()
-            self.assertEqual(json.dumps({store: str(value) for store, value in stores.items()}), before)
-            self.assertFalse(boot.ROUTE.exists())
+            for active, kept in ((0, None), (1, 1), (0, 256), (None, None)):
+                with self.subTest(active=active, kept=kept):
+                    before = {"ActiveStore": {} if active is None else {lab: (active, 5)}, "PersistentStore": {} if kept is None else {lab: (kept, 5)}}
+                    stores.update({store: dict(held) for store, held in before.items()})
+                    boot.keep_route()
+                    self.assertEqual([held[lab] for held in stores.values()], [(1, 5)] * 2)
+                    boot.keep_route()
+                    boot.put_route_back()
+                    self.assertEqual(stores, before)
+                    self.assertFalse(boot.ROUTE.exists())
 
     def test_a_recovered_session_is_what_the_product_says(self):
         found = {"phase": "failed", "protection": "degraded", "failure": "cleanupIncomplete", "cleanupRequired": True, "retryCount": 0}

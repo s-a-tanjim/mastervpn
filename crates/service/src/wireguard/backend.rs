@@ -10,7 +10,7 @@ use crate::{
     other_vpns::{OtherVpn, OtherVpns, Yield},
     sign_in::Sites,
 };
-use futures_util::TryStreamExt;
+use futures_util::{TryFutureExt, TryStreamExt};
 use mastervpn_core::{
     app_rules::AppRules, domain::DomainExit, other_vpn::Detected, policy::RoutePlan,
 };
@@ -912,6 +912,10 @@ impl Backend for LinuxBackend {
     }
 
     async fn create(&mut self, name: &str, alias: &str, mtu: u16) -> Result<(), EngineError> {
+        // `EngineError` does not carry the kernel's own error.
+        let not_created = |error: &rtnetlink::Error| {
+            crate::log_error!("engine", "Creating the tunnel interface failed: {error}");
+        };
         self.netlink(
             self.handle
                 .link()
@@ -921,7 +925,8 @@ impl Backend for LinuxBackend {
                         .mtu(mtu.into())
                         .build(),
                 )
-                .execute(),
+                .execute()
+                .inspect_err(not_created),
             true,
         )
         .await?;
@@ -945,7 +950,8 @@ impl Backend for LinuxBackend {
                             .alias(alias)
                             .build(),
                     )
-                    .execute(),
+                    .execute()
+                    .inspect_err(not_created),
                 false,
             )
             .await;
@@ -984,7 +990,10 @@ impl Backend for LinuxBackend {
             self.handle
                 .link()
                 .set(LinkUnspec::new_with_index(index).up().build())
-                .execute(),
+                .execute()
+                .inspect_err(|error| {
+                    crate::log_error!("engine", "Bringing the tunnel interface up failed: {error}");
+                }),
             true,
         )
         .await

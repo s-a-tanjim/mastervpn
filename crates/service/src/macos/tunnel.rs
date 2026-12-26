@@ -37,6 +37,7 @@ use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
+    logging::step_failed,
     other_vpns::{OtherVpn, Pace, Yield},
     session_config::{Session, key},
     session_journal::{Journal, Record},
@@ -296,8 +297,9 @@ impl MacTunnel {
         }
 
         let keys = config.keys()?;
-        let tun = TunDevice::from_name("utun").map_err(|_| FailureCode::EngineFailed)?;
-        let interface = tun.name().map_err(|_| FailureCode::EngineFailed)?;
+        let not_created = step_failed("Creating the tunnel interface", FailureCode::EngineFailed);
+        let tun = TunDevice::from_name("utun").map_err(&not_created)?;
+        let interface = tun.name().map_err(&not_created)?;
         if !is_utun(&interface) {
             return Err(FailureCode::EngineFailed);
         }
@@ -312,7 +314,15 @@ impl MacTunnel {
         let device = builder
             .build()
             .await
-            .map_err(|_| FailureCode::EngineFailed)?;
+            .map_err(|error| match error {
+                // Its own text has the profile's port.
+                gotatun::device::Error::Bind(error, _) => error.to_string(),
+                error => error.to_string(),
+            })
+            .map_err(step_failed(
+                "Starting WireGuard on the tunnel interface",
+                FailureCode::EngineFailed,
+            ))?;
         // Recorded at once, so a failure below still tears the tunnel down.
         let running = self.running.insert(Running {
             device,

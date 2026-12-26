@@ -123,7 +123,8 @@ impl Library {
 
 /// Engine calls report only that they failed; the cause comes from the
 /// snapshot's typed failure and [`Engine::failure_reason`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the engine gave no reason")]
 pub struct Refused;
 
 fn checked(result: i32) -> Result<(), Refused> {

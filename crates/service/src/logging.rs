@@ -6,6 +6,8 @@
 //!
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
+#[cfg(any(windows, target_os = "macos"))]
+use mastervpn_core::connection::model::FailureCode;
 use mastervpn_core::logs::{LogBatch, LogBuffer, LogLevel, Pushed};
 use std::{
     fs::{self, File, OpenOptions},
@@ -191,6 +193,19 @@ macro_rules! log_debug {
         $crate::logging::record(
             mastervpn_core::logs::LogLevel::Debug, $source, &format!($($message)+))
     };
+}
+
+/// For `map_err`: logs which step of a connection failed and the system's or a
+/// library's own `error`, which the `code` to report does not carry.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn step_failed<E: std::fmt::Display>(
+    step: &'static str,
+    code: FailureCode,
+) -> impl Fn(E) -> FailureCode {
+    move |error| {
+        crate::log_error!("engine", "{step} failed: {error}");
+        code
+    }
 }
 
 #[cfg(test)]

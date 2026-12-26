@@ -1421,7 +1421,7 @@ impl Guard {
             return Ok(());
         }
         self.delete(lost)?;
-        if !self.verify() {
+        if !self.whole()? {
             return Err(io::Error::other("the guard differs after the change"));
         }
         Ok(())
@@ -1437,14 +1437,18 @@ impl Guard {
     /// Every filter we added is still present and ours. An added filter
     /// cannot be changed, only deleted, so its ID stands for its content; the
     /// provider tells it from another's after BFE restarted its count.
+    pub fn whole(&self) -> io::Result<bool> {
+        let owned: BTreeSet<u64> = self.engine.owned()?.into_iter().collect();
+        Ok(self
+            .base
+            .iter()
+            .chain(&self.tunnel)
+            .all(|id| owned.contains(id)))
+    }
+
+    /// [`Self::whole`]; a guard that cannot be read is not.
     pub fn verify(&self) -> bool {
-        self.engine.owned().is_ok_and(|owned| {
-            let owned: BTreeSet<u64> = owned.into_iter().collect();
-            self.base
-                .iter()
-                .chain(&self.tunnel)
-                .all(|id| owned.contains(id))
-        })
+        self.whole().unwrap_or_else(unread)
     }
 
     /// Explicit release after safe cleanup (user Disconnect).
@@ -1768,7 +1772,23 @@ pub fn begin_attempt(
 pub fn intact(guard: Option<&Guard>) -> bool {
     match guard {
         Some(guard) => guard.verify(),
-        None => retained().unwrap_or(false),
+        None => retained().unwrap_or_else(unread),
+    }
+}
+
+fn unread(error: io::Error) -> bool {
+    crate::log_error!("guard", "The guard's filters could not be read: {error}");
+    false
+}
+
+/// What an attempt reports whose guard could not be armed.
+pub fn not_armed(error: GuardError) -> FailureCode {
+    match error {
+        GuardError::Retained => FailureCode::CleanupIncomplete,
+        GuardError::Platform(error) => {
+            crate::log_error!("guard", "The guard could not be armed: {error}");
+            FailureCode::ProtectionLost
+        }
     }
 }
 
