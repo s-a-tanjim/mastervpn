@@ -35,10 +35,22 @@ include(core_overlay.cmake)
 # (MIT-licensed file).
 if(WIN32)
   set(tap_windows_dir "${CMAKE_CURRENT_BINARY_DIR}/tap-windows")
-  file(DOWNLOAD
-    "https://raw.githubusercontent.com/OpenVPN/tap-windows6/0cad8664c2a51832df61f2e1853b6da317d1c129/src/tap-windows.h"
-    "${tap_windows_dir}/tap-windows.h"
-    EXPECTED_HASH SHA256=0b9ea5e4b4dc2c2764fde3383440af9a11a1ead3f2a4bbec674be40da384d10e)
+  # A download is cut off now and then: ask up to three times. The hash decides.
+  foreach(attempt RANGE 1 3)
+    file(DOWNLOAD
+      "https://raw.githubusercontent.com/OpenVPN/tap-windows6/0cad8664c2a51832df61f2e1853b6da317d1c129/src/tap-windows.h"
+      "${tap_windows_dir}/tap-windows.h"
+      STATUS tap_windows_download)
+    list(GET tap_windows_download 0 tap_windows_failed)
+    if(NOT tap_windows_failed)
+      break()
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 10)
+  endforeach()
+  file(SHA256 "${tap_windows_dir}/tap-windows.h" tap_windows_hash)
+  if(NOT tap_windows_hash STREQUAL "0b9ea5e4b4dc2c2764fde3383440af9a11a1ead3f2a4bbec674be40da384d10e")
+    message(FATAL_ERROR "tap-windows.h is not the pinned file (download: ${tap_windows_download}).")
+  endif()
 endif()
 
 function(add_windows_core_dependencies target)

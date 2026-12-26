@@ -16,8 +16,9 @@ itself, so a ping is a real round trip through the helper. Addresses are in
 198.18.0.0/15, a range reserved for tests.
 
 Cases: connect with everything selected, the helper's process and user, the
-guard's rules for that user, a blocked leak, a restart of the server, a server that
-falls silent, a clean disconnect; with one network selected, what that user reaches; SIGKILL of the
+guard's rules for that user, a blocked leak, a restart of the server, a clean
+disconnect; with one network selected, what that user reaches and a server
+that falls silent; SIGKILL of the
 daemon with a running and with a stopped helper, and with a process of that
 user that outlives it; a wrong password; and compression that the server forces.
 
@@ -405,6 +406,7 @@ def server_restart(uid):
 def server_silent(uid):
     """The server stops for longer than dead peer detection takes, with its connections open."""
     pid = the_helper(uid, "silent server")
+    sign_ins()
     peer.send_signal(signal.SIGSTOP)
     began = time.monotonic()
     try:
@@ -546,7 +548,6 @@ def main():
     session = connected("connect")["session"]["id"]
     checks("connect", uid, local, leak_before)
     server_restart(uid)
-    server_silent(uid)
     disconnect(session, baseline_state, "connect", uid)
     require("the client said goodbye" in peer_log(), "connect: the server saw no logout.")
     note("logout", "the server saw it")
@@ -555,6 +556,8 @@ def main():
     session = connected("one network")["session"]["id"]
     require(pings(), "one network: no answer to three pings through the tunnel.")
     confinement(uid, leak_before)
+    # Here, where this computer keeps its own network while the server is silent.
+    server_silent(uid)
     disconnect(session, baseline_state, "one network", uid)
 
     pid = after_kill(pid, uid, baseline_state, "sigkill", stopped=False)

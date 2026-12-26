@@ -182,6 +182,7 @@ jobs:
             target/openconnect-macos/source/config.log
       - name: Run the OpenConnect smoke test
         if: ${{ !cancelled() && steps.openconnect.outcome == 'success' }}
+        timeout-minutes: 20
         env:
           MASTERVPN_EXPECT_PROTOCOLS: AnyConnect
         run: python3 scripts/macos/openconnect-smoke.py
