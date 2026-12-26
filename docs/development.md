@@ -191,10 +191,8 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `resolver-restart`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`; `split-dns*` but over WireGuard, OpenVPN and L2TP; every other case but `connect` over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `suspend`, which needs a VM whose clock can wake it |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
-| [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | The lockdown case of web sign-in, which CI skips |
-| [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
 | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `server-silent` (the server VM needs `ocserv python3-cryptography`, and `ocserv.service`, `ocserv.socket` and `dnsmasq.service` disabled) |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | `arm fast` (Fast Startup) |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | `pipe-rdp`, which needs Remote Desktop |

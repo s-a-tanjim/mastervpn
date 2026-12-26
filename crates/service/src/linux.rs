@@ -185,17 +185,30 @@ pub async fn serve_network(
     controller.networks.remote = Some(handle);
     controller.networks.remote_protocols =
         crate::RemoteProtocols::Detected(crate::wireguard::remote::availability);
+    #[cfg(feature = "openvpn-native")]
+    controller
+        .networks
+        .unavailable
+        .extend(crate::openvpn::unavailable(
+            crate::openvpn::native::abi_version(),
+        ));
+    let openvpn_engine = if !cfg!(feature = "openvpn-native") {
+        "not linked"
+    } else if controller
+        .networks
+        .lacks_engine(&mastervpn_core::model::Protocol::OpenVPN)
+    {
+        "linked but unusable"
+    } else {
+        "linked"
+    };
     crate::log_info!(
         "controller",
         "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}, remote access {:?}; {}.",
         env!("CARGO_PKG_VERSION"),
         mastervpn_ipc::PROTOCOL_VERSION,
         deployment,
-        if cfg!(feature = "openvpn-native") {
-            "linked"
-        } else {
-            "not linked"
-        },
+        openvpn_engine,
         controller.networks.remote_protocols.current().available,
         match allowed_uid {
             Some(uid) => format!("only UID {uid} may connect"),
@@ -206,12 +219,6 @@ pub async fn serve_network(
     // It is attached even when its engine is refused, to recover a saved session.
     #[cfg(feature = "openvpn-native")]
     let (result, openvpn_retained) = {
-        controller
-            .networks
-            .unavailable
-            .extend(crate::openvpn::unavailable(
-                crate::openvpn::native::abi_version(),
-            ));
         let (handle, executor) =
             crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)
                 .await?;

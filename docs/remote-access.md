@@ -60,7 +60,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - AnyConnect on Windows ([`anyconnect_cases.py`](../scripts/windows/anyconnect_cases.py)): `helper` (account, filters, mitigations, nothing left), `confinement` (a program with the helper's token reaches loopback alone, and the server's port only from the helper's path), `mtu`, `group`, `tls-only`, `hostile-pushes`, `system-trust`, `refused-once`, `server-silent` (as on Linux), `server-restart`, `compression-forced`, `helper-crash`, `altered-install`, `browser-sign-in`. Skipped while the service does not offer AnyConnect.
 - `sign-in-*` (Windows, OpenVPN; [`sign_in_cases.py`](../scripts/windows/sign_in_cases.py)): the page is out of reach until the user opens it, then it alone is reachable. The window closes on success, refusal, deadline, Disconnect and a killed service, also with lockdown on. `sign-in-resume` prints whether a suspended service leaves the page reachable after the deadline. Skipped while the service does not report `webSignIn`.
 
-Windows passes every case, `--nat` included, but `server-silent`, which has not run there; IKEv2 certificate and PSK are refused up front. Linux passes `connect` for every protocol, the cases up to `far-server` for IKEv2, L2TP and PPTP, and split DNS over WireGuard, OpenVPN and L2TP; the others are [not yet run](development.md#privileged-tests-in-a-disposable-vm). Not covered: GlobalProtect and Fortinet, which have no free server; a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
+Windows passes every case, `--nat` included, but `server-silent`, which has not run there; IKEv2 certificate and PSK are refused up front. Linux passes every case too, but `suspend`, which has [not yet run](development.md#privileged-tests-in-a-disposable-vm), and OpenVPN over TCP, which the lab peer does not serve. Not covered: GlobalProtect and Fortinet, which have no free server; a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
 
 ### Independent servers
 
@@ -170,7 +170,7 @@ This is the Linux engine; [Windows and macOS](#helper-on-windows-and-macos) run 
 
 Before the tunnel is up the network sees the server's name in the TLS handshake. The proven server also learns the version of `openconnect` and that this is Linux and on which kind of processor (32 or 64 bits). Where the protocol has a field for this computer's name, it gets `localhost`; no hardware address, serial number or local address is sent.
 
-Open: every lab case but `connect`; GlobalProtect and Fortinet altogether.
+Open: GlobalProtect and Fortinet.
 
 ### Helper on Windows and macOS
 
