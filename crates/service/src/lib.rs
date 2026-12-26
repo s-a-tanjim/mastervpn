@@ -279,7 +279,8 @@ struct Networks {
     /// The remote-access protocols, with those this host can run.
     remote: Option<executor::Handle<RemoteAccessConfiguration>>,
     remote_protocols: RemoteProtocols,
-    /// Protocols whose bundled engine did not load, so they have no executor.
+    /// Protocols whose bundled engine did not load or was refused. An executor
+    /// they still have only recovers a saved session.
     unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
     /// Absent in tests and on the read-only controller.
     changes: Option<changes::NetworkCounter>,
@@ -390,6 +391,13 @@ impl Networks {
         self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
     }
 
+    /// Whether the bundled engine of `protocol` did not load or was refused.
+    fn lacks_engine(&self, protocol: &mastervpn_core::model::Protocol) -> bool {
+        self.unavailable
+            .iter()
+            .any(|unavailable| unavailable.protocol == *protocol)
+    }
+
     fn protocols(&self) -> Availability {
         use mastervpn_core::model::Protocol;
         let mut result = Availability {
@@ -399,6 +407,7 @@ impl Networks {
         for (engine, _) in self.snapshots() {
             match engine {
                 Engine::WireGuard => result.available.push(Protocol::WireGuard),
+                Engine::OpenVpn if self.lacks_engine(&Protocol::OpenVPN) => {}
                 Engine::OpenVpn => result.available.push(Protocol::OpenVPN),
                 Engine::RemoteAccess => {
                     let remote = self.remote_protocols.current();
@@ -778,6 +787,10 @@ impl Controller {
                     let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
+                    if networks.lacks_engine(&mastervpn_core::model::Protocol::OpenVPN) {
+                        log_warn!("request", "Refused OpenVPN: this controller cannot run it.");
+                        return Err(ErrorCode::NetworkingUnavailable);
+                    }
                     self.throttle()?;
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;

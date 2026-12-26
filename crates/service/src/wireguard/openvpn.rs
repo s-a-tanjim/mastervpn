@@ -36,6 +36,30 @@ pub(super) use tun::name as tun_name;
 use tun::{TunBackend, TunDevice};
 use uuid::Uuid;
 
+/// Whether the linked engine, of ABI version `found`, may be used. The log
+/// says why it may not.
+#[cfg(any(feature = "openvpn-native", test))]
+fn engine_fits(found: u32) -> bool {
+    use mastervpn_core::openvpn::abi::ABI_VERSION;
+    if found != ABI_VERSION {
+        crate::log_error!(
+            "service",
+            "OpenVPN is unavailable: libmastervpn_openvpn.so has ABI {found}, expected {ABI_VERSION}"
+        );
+    }
+    found == ABI_VERSION
+}
+
+/// What Status reports for a linked engine of ABI version `found`.
+#[cfg(any(feature = "openvpn-native", test))]
+pub(crate) fn unavailable(found: u32) -> Option<mastervpn_core::model::UnavailableProtocol> {
+    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+    (!engine_fits(found)).then_some(UnavailableProtocol {
+        protocol: Protocol::OpenVPN,
+        reason: UnavailableReason::EngineNotLoaded,
+    })
+}
+
 pub fn require_isolation() -> Result<(), EngineError> {
     lab::require_isolation().map_err(|_| EngineError::IsolationRequired)
 }

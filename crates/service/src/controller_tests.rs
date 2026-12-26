@@ -693,6 +693,57 @@ async fn a_sign_in_page_opens_for_who_started_the_session_in_both_kinds_of_acces
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_openvpn_engine_of_another_abi_is_reported_and_never_started() {
+    use mastervpn_core::{
+        model::{Protocol, UnavailableProtocol, UnavailableReason},
+        openvpn::abi::ABI_VERSION,
+    };
+    for (found, fits) in [
+        (ABI_VERSION - 1, false),
+        (ABI_VERSION, true),
+        (ABI_VERSION + 1, false),
+    ] {
+        let (handle, executor) = Executor::with_manager(
+            1000,
+            Fake::<openvpn::Configuration>::default(),
+            ConnectionManager::default(),
+        )
+        .unwrap();
+        let worker = tokio::spawn(executor.run());
+        let mut controller = Controller::new(1000).unwrap();
+        controller.networks.openvpn = Some(handle);
+        controller
+            .networks
+            .unavailable
+            .extend(openvpn::unavailable(found));
+
+        let idle = status(&controller).await;
+        let connected = controller.handle(1000, connect_openvpn()).await.result;
+        if fits {
+            assert_eq!(idle.supported_protocols, [Protocol::OpenVPN]);
+            assert!(idle.unavailable_protocols.is_empty());
+            assert!(connected.is_ok());
+            let session = settled(&controller, ConnectionPhase::Connected).await;
+            disconnect(&controller, session.session.unwrap().id).await;
+        } else {
+            assert!(idle.supported_protocols.is_empty());
+            assert_eq!(
+                idle.unavailable_protocols,
+                [UnavailableProtocol {
+                    protocol: Protocol::OpenVPN,
+                    reason: UnavailableReason::EngineNotLoaded,
+                }]
+            );
+            assert!(matches!(connected, Err(ErrorCode::NetworkingUnavailable)));
+            assert!(status(&controller).await.connection.session.is_none());
+        }
+        drop(controller);
+        worker.await.unwrap();
+    }
+}
+
 #[test]
 fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
     for uid in [0, SHARED_OWNER, u32::MAX] {

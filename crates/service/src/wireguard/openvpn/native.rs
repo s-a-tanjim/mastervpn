@@ -8,8 +8,8 @@ use crate::{
 };
 use mastervpn_core::openvpn::{
     abi::{
-        ABI_VERSION, AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, Proxy, SignInOffer,
-        Snapshot, TransportOffer, TransportTarget, TunOffer,
+        AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, Proxy, SignInOffer, Snapshot,
+        TransportOffer, TransportTarget, TunOffer,
     },
     profile::OpenVpnProfile,
 };
@@ -80,6 +80,11 @@ pub struct Native {
     reason_logged: bool,
     _serialized: PhantomData<Rc<()>>,
 }
+/// The ABI version of the linked library.
+pub(crate) fn abi_version() -> u32 {
+    // SAFETY: no arguments and no state.
+    unsafe { mvp_ovpn_abi_version() }
+}
 fn checked(result: i32) -> Result<(), EngineError> {
     if result == 0 {
         Ok(())
@@ -128,7 +133,7 @@ impl Native {
     }
     fn create(profile: &OpenVpnProfile, pin: &Pin<'_>) -> Result<(Self, Info), EngineError> {
         // ABI is checked before any record/handle is exchanged.
-        if unsafe { mvp_ovpn_abi_version() } != ABI_VERSION {
+        if !super::engine_fits(abi_version()) {
             return Err(EngineError::OpenVpn);
         }
         let source = profile.engine_source();

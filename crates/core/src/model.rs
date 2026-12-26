@@ -1127,7 +1127,8 @@ pub enum UnavailableReason {
     MissingCapabilities { capabilities: Vec<String> },
     /// Windows and macOS: the package was built without this protocol.
     NotInBuild,
-    /// Windows and macOS: the bundled engine is installed but did not load.
+    /// The bundled engine is installed but did not load, or has another ABI
+    /// version than the service.
     EngineNotLoaded,
 }
 

@@ -203,8 +203,15 @@ pub async fn serve_network(
         }
     );
     // Native OpenVPN objects are not Send: that executor runs on this task.
+    // It is attached even when its engine is refused, to recover a saved session.
     #[cfg(feature = "openvpn-native")]
     let (result, openvpn_retained) = {
+        controller
+            .networks
+            .unavailable
+            .extend(crate::openvpn::unavailable(
+                crate::openvpn::native::abi_version(),
+            ));
         let (handle, executor) =
             crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)
                 .await?;
