@@ -265,11 +265,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("The isolated controller experiment requires Linux.".into());
             }
         }
-        // UNVERIFIED Windows entry point; see docs/windows.md. Started by the
-        // Service Control Manager, never interactively.
+        // Windows entry point; see docs/windows.md. Started by the Service
+        // Control Manager, never interactively.
         #[cfg(windows)]
         ["windows-service"] => mastervpn_service::windows::service::run_dispatcher()?,
-        // UNVERIFIED: releases MasterVPN's retained traffic filters. For the
+        // Releases MasterVPN's retained traffic filters. For the
         // uninstaller, which adds the option, and administrators; needs an
         // elevated prompt.
         #[cfg(windows)]

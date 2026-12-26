@@ -15,7 +15,7 @@
 //! that holds the local address. What a packet arrived on is therefore judged
 //! before them, per packet, in `INBOUND_IPPACKET_V4/V6`: nobody on another
 //! network reaches the tunnel's address, whatever the interfaces' weak-host
-//! setting (CVE-2019-14899). That rule has not run on Windows yet.
+//! setting (CVE-2019-14899).
 //!
 //! What this computer forwards for others has no local socket, so the ALE
 //! layers never see it. `IPFORWARD_V4/V6` do: nothing is forwarded while the

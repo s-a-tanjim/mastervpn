@@ -355,6 +355,6 @@ Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
 - With `arp_filter=1` and local networks routed to the tunnel, Linux stops answering the gateway's ARP requests, so the connection can stall.
 - Local network access covers networks attached at connect time.
 - Apps with their own DNS-over-HTTPS bypass domain rules.
-- The roaming, resume and split DNS [cases](remote-access.md#qualification) are not yet run; no harness covers a real sleep outside a VM.
+- The roaming and resume [cases](remote-access.md#qualification) are not yet run; no harness covers a real sleep outside a VM.
 - No endpoint re-resolution.
 - No release signing key or repository hosting.

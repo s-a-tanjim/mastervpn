@@ -1,6 +1,6 @@
 # Windows controller
 
-The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. WireGuard, IKEv2, L2TP and PPTP are qualified in a Windows 11 VM; see [What must be proven](#what-must-be-proven).
+The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. Every protocol but GlobalProtect and Fortinet is qualified in a Windows 11 VM; see [What must be proven](#what-must-be-proven).
 
 | Concern | Windows |
 | --- | --- |
@@ -9,7 +9,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | WireGuard | WireGuardNT (`wireguard.dll`) |
 | OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
-| AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos), a service of its own, over Wintun; status reports `notInBuild` without it, `engineNotLoaded` if it was changed. Not yet run |
+| AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos), a service of its own, over Wintun; status reports `notInBuild` without it, `engineNotLoaded` if it was changed |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), [everything as two halves](#routes); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
@@ -38,11 +38,12 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 14 | block | everything else of the OpenConnect helper's account except loopback, whatever is routed |
 | 14 | permit | loopback |
 | 14 | block | the server's address on the interface of a dialled VPN or unidentified tunnel |
-| 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted; not yet run |
+| 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted |
 | 13 | permit | tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
+| 13 | permit | outbound port 53 to a reachable VPN's DNS servers on its interface, the DNS Client service only, by its service SID; only while Windows asks them [that VPN's names alone](#other-vpn-software) |
 | 13 | permit | web sign-in: this network's DNS servers, port 53, `mastervpn-service.exe` as LocalSystem only |
 | 12 | block | outbound port 53, 853, 5353, 5355; everything outbound of the DNS Client service, by its service SID; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
@@ -65,14 +66,14 @@ Windows gives a LUID out again, so the permits on the tunnel's interface are del
 
 A cleanup that fails, a service stop and a start that finds a guard withdraw the permits on the session's interface and on other VPNs', the DNS Client's and Tailscale's packets included (`left_permits.rs`, `wfp::revoke_left`). After a failed cleanup this is tried again every 5 s and on network changes until Disconnect, with one log record when it starts to fail and one when it succeeds. What stays: every block, and the permits for loopback, the server, DHCP and neighbor discovery, local networks, learned direct addresses, and the service's own lookups of this computer's DNS servers. At a start, a RAS connection that is still up stays up, but protected traffic no longer leaves, not even through it, until Disconnect hangs it up.
 
-The tunnel's DNS servers are read back from the interface list when they are set, and after its interface is closed no interface with its LUID may still list them; otherwise Connect or the cleanup fails. Not yet run.
+The tunnel's DNS servers are read back from the interface list when they are set, and after its interface is closed no interface with its LUID may still list them; otherwise Connect or the cleanup fails.
 
 ## Other VPN software
 
-As on [Linux](linux-controller.md#other-vpn-software) unless said here. Not yet passed in the lab. Code: `windows/other_vpns.rs`, `windows/name_rules.rs`, `crates/ipc/src/network_devices.rs`, decisions in `crates/core/src/other_vpn/windows.rs`.
+As on [Linux](linux-controller.md#other-vpn-software) unless said here. Code: `windows/other_vpns.rs`, `windows/name_rules.rs`, `crates/ipc/src/network_devices.rs`, decisions in `crates/core/src/other_vpn/windows.rs`.
 
 - **Found:** adapters that are up, not ours (the session's LUID, or our adapters' GUIDs with an installed device), with routes, and either interface type 53 (Wintun, WireGuardNT) or an OpenVPN TAP or DCO driver. The driver comes from the adapter's own device: the present device with a network interface (`GUID_DEVINTERFACE_NET`) whose driver key holds the adapter's GUID (`NetCfgInstanceId`) and LUID (`*IfType`, `NetLuidIndex`), in any setup class. Only administrators create devices or write these keys. Other vendors' Ethernet-type adapters are not recognised and count as ordinary interfaces.
-- **Dialled connections:** PPP and RAS (interface type 23), and RAS's own miniports (`SWD\MSRRAS`). Any user can dial one, so it is always blocked and never offered to be kept; naming it gives `otherVpnChanged`. Not so a line to the Internet: a connection that RAS (`RasEnumConnections`) lists on a `PPPoE`, `modem` or `isdn` device, found by its phonebook entry's GUID, which its interface has. It may be this computer's uplink. One that RAS does not list, or lists with another device, counts as a VPN; the log says what was read. Not yet run with a PPPoE line.
+- **Dialled connections:** PPP and RAS (interface type 23), and RAS's own miniports (`SWD\MSRRAS`). Any user can dial one, so it is always blocked and never offered to be kept; naming it gives `otherVpnChanged`. Not so a line to the Internet: a connection that RAS (`RasEnumConnections`) lists on a `PPPoE`, `modem` or `isdn` device, found by its phonebook entry's GUID, which its interface has. It may be this computer's uplink. One that RAS does not list, or lists with another device, counts as a VPN; the log says what was read.
 - **This computer's own network** (`windows/uplink.rs`) is never a dialled VPN or an unidentified tunnel, even if Windows routes everything into it: not for direct routes, this computer's DNS servers, the map's direct resolvers, local networks, a web sign-in, lockdown's lookups, or the interface OpenVPN's and OpenConnect's sockets are bound to. WireGuard's and RAS's packets to the server follow Windows' routes, so the guard blocks the server's address on such an interface.
 - **Unidentified tunnels:** a type 53 adapter with no such device, with two, or with one that names no driver. Treated as a dialled VPN, as it may be any user's; the log says what was read. An Ethernet-type adapter without a device stays an ordinary interface and is logged too.
 - **Tailscale:** the adapter GUID `{37217669-42da-4657-a55b-0d995d328250}` with an installed device. Its outer packets pass only if the `Tailscale` service runs as LocalSystem from `tailscaled.exe` under Program Files; otherwise they stay blocked and the log says so.
@@ -121,7 +122,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
 - **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route of [this computer's own network](#other-vpn-software), unless another program has that route already; one that leads elsewhere refuses the address. Direct routes of our own are written to `learned-routes` before they exist, move to the new gateway when that default route changes (checked every 5 s), and are removed on cleanup, at start and by `windows-restore-networking`.
 - **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route. The map's direct resolvers are asked through that adapter too, so one reached only through a second adapter does not answer. Never run with added resolvers.
-- **Web sign-in:** rule `{5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a04}` sends the page's host and the profile's sites to `127.77.77.53`. A group policy with name rules refuses the sign-in. Not yet run.
+- **Web sign-in:** rule `{5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a04}` sends the page's host and the profile's sites to `127.77.77.53`. A group policy with name rules refuses the sign-in.
 - **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 
 ## Lifetime and recovery
@@ -176,12 +177,12 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 - Everything is installed in `C:\Program Files\MasterVPN`, the service in `service\` there. Tauri's template takes `INSTALLDIR` from HKCU, the command line or a dialog, so the fragment gives the service directories of its own, sets `INSTALLDIR` again and skips the dialog. Launch conditions refuse an install for one user (`ALLUSERS=""`, or `ALLUSERS=2 MSIINSTALLPERUSER=1`), which Windows Installer would put below that user's profile. A transform can take all of this out. An upgrade moves an install that is elsewhere but leaves its `Uninstall MasterVPN.lnk`, which no longer works.
 - The service checks its place and the access lists there (`installation.rs`) when it starts and before it loads a library or starts the helper. If its own directory fails, it logs `No connection is possible`, and every protocol is unavailable (`engineNotLoaded`) until it starts again from a sound install. A service in a build directory therefore offers none.
 - The MSI carries Microsoft's WebView2 bootstrapper, whose signature `build-installer.ps1` checks, and runs it where Windows has no WebView2.
-- `packaging/windows/openconnect-fragment.wxs` adds the OpenConnect helper as a service of its own when it was built. The installer runs it once without waiting for it, so that Windows' first check of its files, which may need the network, does not fall into the first Connect. Not yet run.
+- `packaging/windows/openconnect-fragment.wxs` adds the OpenConnect helper as a service of its own when it was built. The installer runs it once without waiting for it, so that Windows' first check of its files, which may need the network, does not fall into the first Connect.
 - `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports and an engine whose ABI version is not the service's, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs only with `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
 - `packaging/windows/build-openconnect.ps1` builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) with a pinned MinGW into `target\openconnect-stage`. When that exists, the MSI installs it in `openconnect\` beside the service, as the demand-start service `MasterVPNOpenConnect` (`openconnect-fragment.wxs`: virtual account, `SeChangeNotifyPrivilege` alone, restricted SID, start and change for LocalSystem only). Administrators cannot stop it with `sc`.
 - DLLs load only from beside the service (`dll.rs`); other libraries only from System32.
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
-- [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. A helper's profile that is left passes only while it is loaded and closed to others. Not yet run: `steered-by-registry`, `steered-by-command-line` and `upgrade-from-elsewhere` (a user names another directory), `refused-per-user` and `refused-without-all-users` (an administrator asks for an install for themselves alone) and `unsafe-directory` (users may write the service's directory or the helper's library). `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
+- [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. A helper's profile that is left passes only while it is loaded and closed to others. So do an install that a user steers to another directory (`steered-*`, `upgrade-from-elsewhere`), one for a single user, which is refused (`refused-*`), and one whose service directory or helper library users may write (`unsafe-directory`). `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
 
 CI runs clippy and unit tests on `windows-latest` in `check.yml`; its `windows-packages` job builds the OpenVPN DLL with its ABI test, the OpenConnect helper and the MSI when the engine or packaging inputs change. Type-check on Linux:
 
@@ -193,17 +194,15 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 
 ## What must be proven
 
-In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](remote-access.md#qualification): leak, name-lookup, outage, `taskkill /f`, IPv6, large-download and rekey checks, IKEv2 and L2TP also behind NAT. WireGuardNT installed its driver on first use. OpenVPN connected to public servers over UDP and TCP with a clean capture. Unproven, by risk:
+In a Windows 11 VM, every protocol but GlobalProtect and Fortinet passes the [qualification](remote-access.md#qualification), IKEv2 and L2TP also behind NAT, and so do web sign-in, [other local users' attacks](../scripts/windows/local-attacks-smoke.py) and a [crash, restart and power cut](../scripts/windows/boot-smoke.py) under lockdown. WireGuardNT installed its driver on first use. OpenVPN connected to public servers over UDP and TCP with a clean capture. Unproven, by risk:
 
-1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
-2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run); the tunnel's permits gone before its adapter, with each engine.
-3. Names: learned routes across network changes (`gateway-change`, not yet run).
-4. DNS: OS DoH (`os-doh*`, not yet run with the block on the DNS Client service): whether its HTTPS sockets carry the service SID, and whether names always resolve while its lookups at the network's resolver are blocked. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
-5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting; a flood of connections ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
-6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`planted-*` in `local-attacks-smoke.py`): taking over locked directories by handle and `windows-restore-networking` with an unreadable store, a file held with an oplock (`planted-oplock`) and handles that outlive the take-over (`planted-old-handle`) are not yet run; nor is a held hosts file (`hosts-oplock`).
-7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
-8. OpenVPN against a 2.6 server of our own, and over IPv6.
-9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); a PPPoE uplink, and that a dialled connection's interface has its entry's GUID; whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
-10. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants, and SSTP altogether, including the TLS version Windows agrees (the lab server logs it and refuses less than 1.2); see [remote access](remote-access.md#windows).
-11. The OpenConnect helper (every AnyConnect case, not yet run): that it starts under its restricted account and job, that WFP matches that account, the relay's throughput, and that a failed upgrade restores the service's settings.
-12. Web sign-in (`sign-in-*`, not yet run): that the DNS Client picks up the name rule, dynamic filters under the guard's provider, a page left open at the end.
+1. Forwarded traffic of WSL2, Hyper-V guests and Mobile hotspot, and forwarded IPv6: [`forward-smoke.py`](../scripts/windows/forward-smoke.py) shows IPv4 between network cards blocked.
+2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters (`boot-smoke.py arm fast`, not yet run); the tunnel's permits gone before its adapter, with each engine.
+3. DNS: OS DoH while Tailscale is kept. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
+4. Pipe identity under Fast User Switching, Remote Desktop (`pipe-rdp` in `local-attacks-smoke.py`, not yet run) and lock screen.
+5. Sleep and resume (Modern Standby too).
+6. Installer: signed packages, SmartScreen, the desktop app's own install and update paths, an install that another user's administrator account approves, and one without WebView2.
+7. Other VPN software: full tunnels beside a kept VPN with MasterVPN over anything but WireGuard; Twingate; whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
+8. Routes: whether Windows shows the tunnel as Internet access without a `/0`.
+9. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants; see [remote access](remote-access.md#windows).
+10. The OpenConnect helper: a server that falls silent (`server-silent`, not yet run), the relay's throughput, and that a failed upgrade restores the service's settings.

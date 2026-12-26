@@ -9,12 +9,12 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | WireGuard | Works (kernel WireGuard) | Works (WireGuardNT) | CI only (gotatun on utun) |
 | OpenVPN | Works (OpenVPN 3 Core) | Works (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
-| SSTP | In development; lab cases not yet run ([details](remote-access.md#sstp-client)) | In development; lab cases not yet run. A server certificate whose revocation data Windows has not cached is refused | In development |
-| AnyConnect (also ocserv) | In development; lab cases not yet run ([details](remote-access.md#openconnect)) | In development; lab cases not yet run | In development |
+| SSTP | Works ([details](remote-access.md#sstp-client)) | Works. A server certificate whose revocation data Windows has not cached is refused | In development |
+| AnyConnect (also ocserv) | Works ([details](remote-access.md#openconnect)) | Works | CI only |
 | GlobalProtect, Fortinet SSL VPN | **Untested**: no free server exists for them. Username and password, or with a one-time code; no SAML | **Untested**, as on Linux | **Untested**, as on Linux |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
-| Beside another VPN | [See below](#other-vpn-software) | Not yet run | Not yet run |
+| Beside another VPN | [See below](#other-vpn-software) | [See below](#other-vpn-software) | Not yet run |
 | Apps with their own exit | cgroup v2, kernel 5.8 or later, systemd user session ([details](routing-map.md#apps)) | Not planned | Not planned |
 | Block traffic without VPN | nftables, from boot | WFP, persistent | CI only (pf anchor, from daemon start) |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
@@ -35,8 +35,8 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Hostname servers | Looked up through the system resolver only after the user approves it on Connect, or once for the auto-connect profile. One address per server is pinned for the session; no re-resolution while connected. |
 | Connect options | Saved [routing map](routing-map.md), all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations. |
 | Exclude mode | "Everything else through the tunnel, these direct" compiles to at most 256 tunnel prefixes. |
-| OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. [Web sign-in](openvpn-import.md#web-sign-in) when the profile allows it; not yet run on Windows and macOS. |
-| AnyConnect authentication | Username/password, with a one-time code, client certificate, or [the system browser](remote-access.md#openconnect) (untested). |
+| OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. [Web sign-in](openvpn-import.md#web-sign-in) when the profile allows it; on macOS CI only. |
+| AnyConnect authentication | Username/password, with a one-time code, client certificate, or [the system browser](remote-access.md#openconnect) (tested on Windows only, against a server of our own). |
 | Tray / menu bar | Connection state, saved profiles, three recent connections, open window, quit. Linux needs AppIndicator support; the window works without it. |
 | Block traffic without VPN | One switch in Settings, on at once. With no connection, traffic is blocked (tag **Blocking**) except the local network unless turned off there; "Allow 5 min" in the window and tray pauses it. When a connection ends, one system notification, unless the window is in front. Hostname servers still work. Turn off from a terminal with `mastervpn-service lockdown off`; with the Windows service stopped, `windows-restore-networking` as administrator; on macOS, `sudo mastervpn-service macos-restore-networking`. |
 | Close | Closing the window never disconnects. |
@@ -51,10 +51,10 @@ Each other VPN is an exit on the [routing map](routing-map.md#other-vpns), reach
 
 | Software | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Tailscale | 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode). Tested: 1.106.6 in both modes (iptables-nft; nftables, its `ts-*` chains beside MasterVPN's own table) | Yes; not yet run | As **Other VPN**, beside selected destinations only; not yet run |
-| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN**. Tested: kernel WireGuard | Yes, as **Other VPN**; not yet run | Yes, as **Other VPN**; not yet run |
+| Tailscale | 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode). Tested: 1.106.6 in both modes (iptables-nft; nftables, its `ts-*` chains beside MasterVPN's own table) | Yes. Tested with MasterVPN over WireGuard; over other protocols in split mode only | As **Other VPN**, beside selected destinations only; not yet run |
+| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN**. Tested: kernel WireGuard | Yes, as **Other VPN**. Tested: WireGuard for Windows, as for Tailscale | Yes, as **Other VPN**; not yet run |
 | Twingate | By its `sdwan` interface; untested | By its adapter's name; not yet run | As **Other VPN**; not yet run |
-| PPP, RAS and other dialled connections | Not listed | Always blocked; not yet run | Not listed |
+| PPP, RAS and other dialled connections | Not listed | Always blocked | Not listed |
 
 - Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([Linux](linux-controller.md#other-vpn-software), [Windows](windows.md#other-vpn-software)), but not on macOS, where a full tunnel silences it. Any other VPN's go through the tunnel, or are blocked if it binds to the physical adapter.
 - Names a tailnet claims are resolved by Tailscale, which may ask its resolvers outside MasterVPN's tunnel. Names on the map or of the session's VPN never reach it.

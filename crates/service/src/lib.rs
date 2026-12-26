@@ -104,7 +104,7 @@ mod web_sign_in_step;
 pub mod wireguard;
 #[cfg(target_os = "linux")]
 pub use wireguard::openvpn;
-/// Windows service. UNVERIFIED: never run on Windows; see docs/windows.md.
+/// Windows service; see docs/windows.md.
 #[cfg(windows)]
 pub mod windows;
 

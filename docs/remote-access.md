@@ -1,6 +1,6 @@
 # IKEv2, L2TP, PPTP, SSTP and OpenConnect
 
-One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it.
+One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)). On macOS, CI connects IKEv2, PPTP and AnyConnect to test servers on the same machine; L2TP and SSTP have never reached a server there.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
@@ -60,7 +60,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - AnyConnect on Windows ([`anyconnect_cases.py`](../scripts/windows/anyconnect_cases.py)): `helper` (account, filters, mitigations, nothing left), `confinement` (a program with the helper's token reaches loopback alone, and the server's port only from the helper's path), `mtu`, `group`, `tls-only`, `hostile-pushes`, `system-trust`, `refused-once`, `server-silent` (as on Linux), `server-restart`, `compression-forced`, `helper-crash`, `altered-install`, `browser-sign-in`. Skipped while the service does not offer AnyConnect.
 - `sign-in-*` (Windows, OpenVPN; [`sign_in_cases.py`](../scripts/windows/sign_in_cases.py)): the page is out of reach until the user opens it, then it alone is reachable. The window closes on success, refusal, deadline, Disconnect and a killed service, also with lockdown on. `sign-in-resume` prints whether a suspended service leaves the page reachable after the deadline. Skipped while the service does not report `webSignIn`.
 
-Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP and AnyConnect cases, the Windows web sign-in cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: GlobalProtect and Fortinet, which have no free server; a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
+Windows passes every case, `--nat` included, but `server-silent`, which has not run there; IKEv2 certificate and PSK are refused up front. Linux passes `connect` for every protocol, the cases up to `far-server` for IKEv2, L2TP and PPTP, and split DNS over WireGuard, OpenVPN and L2TP; the others are [not yet run](development.md#privileged-tests-in-a-disposable-vm). Not covered: GlobalProtect and Fortinet, which have no free server; a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
 
 ### Independent servers
 
@@ -170,11 +170,11 @@ This is the Linux engine; [Windows and macOS](#helper-on-windows-and-macos) run 
 
 Before the tunnel is up the network sees the server's name in the TLS handshake. The proven server also learns the version of `openconnect` and that this is Linux and on which kind of processor (32 or 64 bits). Where the protocol has a field for this computer's name, it gets `localhost`; no hardware address, serial number or local address is sent.
 
-Open: every lab case; GlobalProtect and Fortinet altogether.
+Open: every lab case but `connect`; GlobalProtect and Fortinet altogether.
 
 ### Helper on Windows and macOS
 
-[`helpers/openconnect`](../helpers/openconnect/README.md) links a patched libopenconnect 9.21 ([source](dependencies.md#openconnect-helper-windows-macos)). It runs one attempt, without privileges, and never holds the tunnel's device: the controller owns that and passes packets on after a check. Code: `crates/core/src/remote_access/openconnect/channel.rs` and `openconnect_session.rs` for both, `windows/openconnect.rs`, `macos/remote/openconnect.rs`. Not yet run on either system.
+[`helpers/openconnect`](../helpers/openconnect/README.md) links a patched libopenconnect 9.21 ([source](dependencies.md#openconnect-helper-windows-macos)). It runs one attempt, without privileges, and never holds the tunnel's device: the controller owns that and passes packets on after a check. Code: `crates/core/src/remote_access/openconnect/channel.rs` and `openconnect_session.rs` for both, `windows/openconnect.rs`, `macos/remote/openconnect.rs`.
 
 - **Confinement.** Windows: the service `MasterVPNOpenConnect` under its own virtual account, in a job of one process ([packaging](windows.md#packaging)). macOS: the user `_mastervpnoc` ([packaging](macos.md#packaging)). Neither has a system-call filter ([accepted risk](security.md#accepted-risks)).
 - **Channel.** Two pipes on Windows, socket pairs on macOS; `channel.h` is the specification. The controller sends options and secrets once. The helper reports that the server is proven, then what it assigned, when it loses the server and has it back, and at the end why it ended.
@@ -209,7 +209,7 @@ RAS runs IKEv2, L2TP, PPTP and SSTP, so they are always offered; the others need
 
 RAS answers `ERROR_INVALID_HANDLE` for a moment after an asynchronous dial starts, so that answer counts as a failure only after 3 s. A failed EAP-MSCHAPv2 login ends as RAS error 645, reported as `authenticationRejected` for IKEv2 only. When a server vanishes, Windows can remove the connection's routes before RAS reports the drop: a check that finds them missing watches the connection for 6 s and reports `transport` (retried) if it drops, `policyVerificationFailed` if it stays. Windows notices a dead L2TP or PPTP peer slowly: a short outage can pass with the session still `connected`, with protection on and no leak.
 
-Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows' algorithms cannot be reached. SSTP: no connection made yet; which certificates pass the revocation check; Windows chooses the TLS version (the lab server refuses less than 1.2 and logs the one agreed); whether its socket belongs to `svchost.exe`, which the guard's permit names; a system-wide proxy, which the guard blocks.
+Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows' algorithms cannot be reached. SSTP: which certificates pass the revocation check; Windows chooses the TLS version (the lab server refuses less than 1.2 and logs the one agreed); a system-wide proxy, which the guard blocks.
 
 ## macOS
 

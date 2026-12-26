@@ -1,6 +1,5 @@
 //! Routes, adapters and neighbours from the IP Helper, the Network List
 //! Manager's network ID, and Wi-Fi security from the WLAN service.
-//! UNVERIFIED on Windows.
 use super::{HardwareAddress, Link, Medium, Route, internet_links, wlan_profile};
 use crate::host_network::{forward_table, ip, is_vpn};
 use mastervpn_core::other_vpn::windows::{Device, Origin};

@@ -191,16 +191,13 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `resolver-restart`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `resolver-restart`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`; `split-dns*` but over WireGuard, OpenVPN and L2TP; every other case but `connect` over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
-| [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
+| [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | The lockdown case of web sign-in, which CI skips |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
-| [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `neighbour`, `gateway-change`, `os-doh*`, `sign-in-*`, and every AnyConnect case (the server VM needs `ocserv python3-cryptography`, and `ocserv.service`, `ocserv.socket` and `dnsmasq.service` disabled) |
-| [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) (macOS CI) | The guard's rule for the tunnel's address, stateless passes, ending states on release, and recording host routes; in `smoke.py` also the Mac's own traffic to it; in `openvpn-smoke.py` web sign-in |
-| [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) (macOS CI) | All |
-| [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
-| [`forward-smoke.py`](../scripts/windows/forward-smoke.py) (Windows) | Another machine's packets through this computer: under lockdown, in sessions, after a kill |
-| [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe, the data directory and the hosts file against other local users |
+| [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `server-silent` (the server VM needs `ocserv python3-cryptography`, and `ocserv.service`, `ocserv.socket` and `dnsmasq.service` disabled) |
+| [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | `arm fast` (Fast Startup) |
+| [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | `pipe-rdp`, which needs Remote Desktop |
 
 **Independent servers.** On a Linux client VM, with `qemu-system-x86 freeradius openssh-client e2fsprogs wireguard-tools` installed and `freeradius` stopped:
 

@@ -2,9 +2,6 @@
 # libopenconnect-5.dll, into the staging directory target\openconnect-stage.
 # build-installer.ps1 puts the helper into the MSI when that directory exists.
 #
-# Unverified: that libtool links libopenconnect-5.dll, and all that follows. On
-# Windows the pinned tools run, vcpkg builds the libraries, and openconnect compiles.
-#
 # Needs git, Python 3 as `python`, and about 6 GB; no Visual Studio. Everything
 # else is fetched by the SHA-256 below, or taken from the download directory
 # (target\openconnect-downloads, or MASTERVPN_OPENCONNECT_DOWNLOADS, which CI

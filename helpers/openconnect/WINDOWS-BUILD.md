@@ -1,12 +1,10 @@
 # Building for Windows
 
-**Unverified.** `platform_windows.c`, `trust_windows.c` and the patches compile on Windows; no DLL or helper has been
-linked or run there.
-
 [`packaging/windows/build-openconnect.ps1`](../../packaging/windows/build-openconnect.ps1) builds `openconnect-helper.exe` and
 `libopenconnect-5.dll` into `target\openconnect-stage`. It fetches the pinned MinGW-w64 GCC, the only kind of toolchain upstream
 supports, and a POSIX shell, builds the libraries with vcpkg, and runs
-[`build-openconnect.sh`](../../packaging/windows/build-openconnect.sh) for the library and the helper.
+[`build-openconnect.sh`](../../packaging/windows/build-openconnect.sh) for the library and the helper. The `windows-packages`
+CI job runs it when its inputs change.
 
 - Both files link GCC's runtime (libgcc, libssp, winpthread) statically; `-static-libgcc` covers only the first. The library
   is built with `CC="...-gcc --static"`, because libtool takes the spelling `-static` for itself and then makes an archive
@@ -33,7 +31,7 @@ $m.DynamicCode; $m.ImageLoad; $m.ExtensionPoint; $m.ChildProcess
 | `DisableExtensionPoints` | `ExtensionPoint`: `DisableExtensionPoints` ON |
 | not set: the job forbids child processes | `ChildProcess`: `DisallowChildProcessCreation` not ON |
 
-The names in the right column are from the module's documentation, not from a run.
+The `helper` case of [`anyconnect_cases.py`](../../scripts/windows/anyconnect_cases.py) checks this table.
 
 **Process Explorer**, run as administrator:
 
@@ -41,12 +39,11 @@ The names in the right column are from the module's documentation, not from a ru
 - Properties, "Job": one active process at most, kill on job close.
 - Properties, "Security": only `SeChangeNotifyPrivilege`.
 
-**Behaviour**, in this order:
+**Behaviour** that no lab case covers:
 
-1. A sign-in and a session with the policies set, with `system` trust and with a pin.
+1. A session with a pin.
 2. Packets both ways at once for minutes; a reconnect under load; closing each pipe.
-3. `system` trust with a public server, a wrong name, an IP address as host, and an authority that Windows has not fetched
-   yet (refused).
+3. `system` trust with a public server, an IP address as host, and an authority that Windows has not fetched yet (refused).
 4. Browser sign-in: `Get-NetTCPConnection -LocalPort 29786 -State Listen` shows the helper alone. A second program that
    binds `[::1]:29786` with `SO_REUSEADDR` gets an error. With the port taken first, the helper ends with status 13. Two
    sign-ins in a row work: the first connection may hold the port for a while.

@@ -268,8 +268,6 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     }
 }
 
-/// UNVERIFIED: never run on Windows; see docs/windows.md.
-///
 /// Opens the controller's named pipe at identification level (the server may
 /// learn who we are but cannot act as us), then checks that the server end is
 /// the process the Service Control Manager reports for the `MasterVPN` service

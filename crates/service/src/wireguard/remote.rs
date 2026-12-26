@@ -2,9 +2,6 @@
 //! charon, xl2tpd, pppd and openconnect run as private helper processes, SSTP
 //! as a thread of this service, inside the same guard, routing table and DNS
 //! handling as the other engines.
-//!
-//! UNVERIFIED: the helpers' configuration, the hook and the guard's IPsec
-//! and helper rules have unit tests only; no live server has been reached.
 use super::{
     Backend, EngineError,
     backend::LinuxBackend,
