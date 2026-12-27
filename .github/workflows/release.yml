@@ -138,11 +138,12 @@ jobs:
 
   # Assemble the release assets exactly as sign does and run scripts/install.sh
   # against them: install, check the controller, run again expecting no change,
-  # remove. The Linux test installs the Ubuntu 24.04 package on a real systemd host.
+  # remove. The Linux test installs the Ubuntu 26.04 package on a real systemd host,
+  # whose sudo is sudo-rs: that one needs install.sh to take the foreground.
   install-linux:
     needs: [linux, macos, windows]
     if: ${{ !cancelled() && needs.linux.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
