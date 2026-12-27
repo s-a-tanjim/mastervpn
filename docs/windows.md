@@ -203,6 +203,6 @@ In a Windows 11 VM, every protocol but GlobalProtect and Fortinet passes the [qu
 5. Sleep and resume (Modern Standby too).
 6. Installer: signed packages, SmartScreen, the desktop app's own install and update paths, an install that another user's administrator account approves, and one without WebView2.
 7. Other VPN software: full tunnels beside a kept VPN with MasterVPN over anything but WireGuard; Twingate; whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
-8. Routes: whether Windows shows the tunnel as Internet access without a `/0`.
+8. Routes: whether Windows shows the tunnel as Internet access without a `/0`; whether lockdown's block at boot leaves one of two default gateways marked dead (seen once in the lab, cause unproven).
 9. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants; see [remote access](remote-access.md#windows).
-10. The OpenConnect helper: a server that falls silent (`server-silent`, not yet run), the relay's throughput, and that a failed upgrade restores the service's settings.
+10. The OpenConnect helper: the relay's throughput, and that a failed upgrade restores the service's settings.

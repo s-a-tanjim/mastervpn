@@ -193,7 +193,6 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | --- | --- |
 | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `suspend`, which needs a VM whose clock can wake it |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
-| [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `server-silent` (the server VM needs `ocserv python3-cryptography`, and `ocserv.service`, `ocserv.socket` and `dnsmasq.service` disabled) |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | `arm fast` (Fast Startup) |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | `pipe-rdp`, which needs Remote Desktop |
 
