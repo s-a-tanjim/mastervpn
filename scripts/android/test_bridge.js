@@ -26,6 +26,8 @@
     profile_storage_status: () => false,
     always_on_vpn: () => "unknown",
     system_start: () => ({ refused: null, paused: false }),
+    saved_settings: () => null,
+    save_settings: () => null,
     list_apps: () => [],
     list_profiles: () => structuredClone(smoke.profiles),
     controller_logs: () => ({ records: [], next: "0", missed: false, more: false }),

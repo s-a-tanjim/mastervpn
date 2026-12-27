@@ -26,6 +26,7 @@ mod quit;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod routing_socket;
+mod saved_settings;
 mod store;
 #[cfg(target_os = "linux")]
 mod system_bus;
@@ -696,6 +697,8 @@ pub fn run() {
             always_on::open_vpn_settings,
             system_start::system_start,
             system_start::prepare_system_start,
+            saved_settings::saved_settings,
+            saved_settings::save_settings,
             photos::discard_photos,
             auto_connect::auto_connect_candidates,
             auto_connect::auto_connect_settings,

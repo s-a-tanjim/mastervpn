@@ -19,6 +19,8 @@ mod dpapi;
 mod keychain;
 #[cfg(test)]
 pub(crate) mod memory_keychain;
+#[cfg(any(mobile, test))]
+mod saved_settings;
 mod secret_text;
 #[cfg(any(mobile, test))]
 mod system_start;
@@ -308,7 +310,10 @@ impl<V: CredentialStore> ProfileStore<V> {
             _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
         }
         #[cfg(any(mobile, test))]
-        system_start::create_table(&db)?;
+        {
+            system_start::create_table(&db)?;
+            saved_settings::create_table(&db)?;
+        }
         Ok(Self {
             db,
             vault,

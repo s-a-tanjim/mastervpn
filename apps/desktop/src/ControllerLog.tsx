@@ -28,6 +28,7 @@ import {
   NativeSelect,
   NativeSelectOption,
 } from "@/components/ui/native-select";
+import { saveSettings } from "./saved-settings";
 
 const POLL_MILLIS = 1000;
 const LEVEL_KEY = "mastervpn-log-level";
@@ -151,7 +152,7 @@ export function ControllerLog() {
               const next = event.target.value as LogLevel;
               setLevel(next);
               try {
-                localStorage.setItem(LEVEL_KEY, next);
+                saveSettings({ [LEVEL_KEY]: next });
               } catch {
                 /* Storage is optional. */
               }

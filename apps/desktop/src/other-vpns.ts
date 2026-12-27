@@ -7,6 +7,7 @@ import {
   type OtherVpnProgram,
   type SessionOtherVpn,
 } from "./bindings/models";
+import { saveSettings } from "./saved-settings";
 
 /** Other VPN software the user blocks while connected: programs, or interfaces of unknown ones. */
 const KEY = "mastervpn.blockedVpns";
@@ -56,7 +57,7 @@ export function storeReachable(
   );
   const blocked = reachable ? others : [...others, keyOf(vpn)];
   try {
-    localStorage.setItem(KEY, JSON.stringify(blocked));
+    saveSettings({ [KEY]: JSON.stringify(blocked) });
   } catch {
     // Storage is optional; the choice holds until the app quits.
   }

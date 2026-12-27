@@ -11,7 +11,7 @@ import type {
   ProfileRecord,
   UnavailableReason,
 } from "../../apps/desktop/src/bindings/models";
-import type { SystemStart } from "../../apps/desktop/src/bridge";
+import type { SavedSettings, SystemStart } from "../../apps/desktop/src/bridge";
 import { IPHONE, PHONE, quitFixture, type Host } from "./quit-fixture";
 
 declare global {
@@ -36,6 +36,8 @@ declare global {
       photosDiscarded: number;
       /** What the system starts by itself, and each request left for it. */
       systemStart: SystemStart;
+      /** Each copy of the settings that the window sent. */
+      settingsCopies: SavedSettings[];
       /** The system does not take what the window leaves it. */
       refusesPrepared: boolean;
       prepared: Array<{
@@ -69,6 +71,7 @@ async function phoneFixture(
     protocol = "WireGuard",
     noIkev2,
     failure,
+    savedSettings = null,
   }: {
     host?: Host;
     phase?: ConnectionPhase;
@@ -78,11 +81,21 @@ async function phoneFixture(
     /** Why the controller has no IKEv2. */
     noIkev2?: UnavailableReason;
     failure?: FailureCode;
+    /** The app's copy of the settings, or an app that never answers. */
+    savedSettings?: SavedSettings | "silent" | null;
   } = {},
 ) {
   await quitFixture(page, host);
   await page.addInitScript(
-    ({ phase, second, protocol, noIkev2, failure, longMessage }) => {
+    ({
+      phase,
+      second,
+      protocol,
+      noIkev2,
+      failure,
+      savedSettings,
+      longMessage,
+    }) => {
       Object.defineProperty(window, "isTauri", { value: true });
       const summary: ProfileRecord["summary"] = {
         protocol,
@@ -107,6 +120,7 @@ async function phoneFixture(
         vpnSettingsOpened: 0,
         photosDiscarded: 0,
         systemStart: { refused: null, paused: false },
+        settingsCopies: [],
         prepared: [],
         refusesPrepared: false,
         profiles: [
@@ -199,6 +213,15 @@ async function phoneFixture(
                 return;
               case "system_start":
                 return structuredClone(state.systemStart);
+              case "saved_settings":
+                return savedSettings === "silent"
+                  ? new Promise(() => {})
+                  : savedSettings;
+              case "save_settings":
+                state.settingsCopies.push(
+                  structuredClone(args as SavedSettings),
+                );
+                return;
               case "prepare_system_start":
                 state.prepared.push(
                   structuredClone(
@@ -330,6 +353,7 @@ async function phoneFixture(
       protocol,
       noIkev2,
       failure,
+      savedSettings,
       longMessage: LONG_MESSAGE,
     },
   );
@@ -1349,4 +1373,28 @@ test("nothing is under the status bar or the gesture bar", async ({ page }) => {
   await visit(page, "Connections");
   await page.getByRole("button", { name: "Import profile" }).tap();
   await within(page.getByRole("dialog", { name: "Add a connection" }));
+});
+
+test("a setting that the webview lost comes back before anything is drawn", async ({
+  page,
+}) => {
+  await phoneFixture(page, {
+    savedSettings: { revision: 7, values: { "mastervpn-theme": "dark" } },
+  });
+  await expect(heading(page)).toHaveText("Overview");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+});
+
+test("a changed setting is copied, and an app that does not answer delays the window only briefly", async ({
+  page,
+}) => {
+  await phoneFixture(page, { savedSettings: "silent" });
+  await expect(heading(page)).toHaveText("Overview");
+  await visit(page, "Settings");
+  await page.getByRole("button", { name: "Dark" }).tap();
+  await expect
+    .poll(() =>
+      page.evaluate(() => window.__PHONE__.settingsCopies.at(-1)?.values),
+    )
+    .toMatchObject({ "mastervpn-theme": "dark" });
 });

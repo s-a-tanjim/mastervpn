@@ -14,6 +14,7 @@ import {
   type RoutingMap,
 } from "./routing-plan";
 import { serverAssignsDns } from "./profile";
+import { saveSettings } from "./saved-settings";
 
 /**
  * DNS choices sent with every connection. They belong to the routing map but
@@ -97,7 +98,7 @@ export function storeDns(settings: DnsSettings): boolean {
   try {
     // An unmoved choice stays until a map holds it.
     const kept = tunnelStored() ? { direct: "tunnel" } : {};
-    localStorage.setItem(KEY, JSON.stringify({ ...kept, ...settings }));
+    saveSettings({ [KEY]: JSON.stringify({ ...kept, ...settings }) });
     return true;
   } catch {
     return false;
@@ -117,7 +118,7 @@ function tunnelStored(): boolean {
 /** Once a map holds the old choice, or replaces it. */
 export function forgetTunnelStored(): void {
   try {
-    if (tunnelStored()) localStorage.setItem(KEY, JSON.stringify(loadDns()));
+    if (tunnelStored()) saveSettings({ [KEY]: JSON.stringify(loadDns()) });
   } catch {
     /* It is moved again next time. */
   }

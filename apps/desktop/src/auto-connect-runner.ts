@@ -30,6 +30,7 @@ import { backend, isDesktop, type ConnectInput } from "./bridge";
 import { authenticationSession } from "./connection";
 import type { ControllerState } from "./controller";
 import { onDesktopChange } from "./desktop-changes";
+import { saveSettings } from "./saved-settings";
 
 /** The part of the app that connections go through. */
 export type AutoConnectHost = {
@@ -67,7 +68,7 @@ function loadSession(): string | null {
 }
 function storeSession(id: string) {
   try {
-    localStorage.setItem(SESSION_KEY, id);
+    saveSettings({ [SESSION_KEY]: id });
   } catch {
     // Without it a restarted app treats the session as the user's.
   }
@@ -161,7 +162,7 @@ export class AutoConnectRunner {
     if (text !== this.storedSignIns) {
       this.storedSignIns = text;
       try {
-        localStorage.setItem(SIGN_INS_KEY, text);
+        saveSettings({ [SIGN_INS_KEY]: text });
       } catch {
         // They hold until the app quits.
       }

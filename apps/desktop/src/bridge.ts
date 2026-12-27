@@ -50,6 +50,12 @@ export type SystemStart = {
 
 export type AlwaysOnVpn = "unknown" | "off" | "on" | "blocking";
 
+/** Of `saved-settings.ts`, by key. */
+export type SavedSettings = {
+  revision: number;
+  values: Record<string, string>;
+};
+
 export const isDesktop = () => isTauri();
 const desktopOnly = () =>
   Promise.reject(
@@ -76,6 +82,14 @@ export const backend = {
   /** The controller's log after `after`, a decimal sequence. */
   controllerLogs: (after: string | null): Promise<LogBatch> =>
     isDesktop() ? invoke("controller_logs", { after }) : desktopOnly(),
+  /** A phone's copy of the window's settings; null when there is none. */
+  savedSettings: (): Promise<SavedSettings | null> =>
+    isDesktop() ? invoke("saved_settings") : Promise.resolve(null),
+  saveSettings: (
+    revision: number,
+    values: Record<string, string>,
+  ): Promise<void> =>
+    isDesktop() ? invoke("save_settings", { revision, values }) : desktopOnly(),
   /** Null when no tray icon can bring a hidden window back. */
   closeToTray: (): Promise<boolean | null> =>
     isDesktop() ? invoke("close_to_tray") : Promise.resolve(null),

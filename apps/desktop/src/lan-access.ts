@@ -1,3 +1,5 @@
+import { saveSettings } from "./saved-settings";
+
 /** Per-profile "allow local network access" choice; a convenience, not policy. */
 const KEY = "mastervpn.allowLan";
 
@@ -21,7 +23,7 @@ export function storeAllowLan(profileId: string, allow: boolean): void {
     const choices = load();
     if (allow) choices[profileId] = true;
     else delete choices[profileId];
-    localStorage.setItem(KEY, JSON.stringify(choices));
+    saveSettings({ [KEY]: JSON.stringify(choices) });
   } catch {
     // Storage is optional; the connection still uses the choice.
   }
@@ -44,7 +46,7 @@ export function loadLockdownAllowLan(): boolean {
 
 export function storeLockdownAllowLan(allow: boolean): void {
   try {
-    localStorage.setItem(LOCKDOWN_KEY, String(allow));
+    saveSettings({ [LOCKDOWN_KEY]: String(allow) });
   } catch {
     // Storage is optional; the controller keeps the choice while on.
   }
