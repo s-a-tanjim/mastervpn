@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -217,6 +218,32 @@ class Clicks(Browser):
         self.assertEqual(page.evaluate("() => [window.sent, window.picked]"), [True, "b"])
         with self.assertRaisesRegex(PageError, "no choice 'c'"):
             page.choose("select", "c", "Pick")
+
+    def test_a_word_that_the_keyboard_composes_is_replaced_too(self):
+        """Marked before the field is filled, and once more just before the text is there."""
+        page = self.body("<input aria-label=Line value='Pasted profile'>")
+        send, late = page.call, [True]
+
+        def compose():
+            send("Input.imeSetComposition", text="profile", selectionStart=7, selectionEnd=7, replacementStart=7, replacementEnd=14)
+
+        def call(method, *arguments, **parameters):
+            if method == "Input.insertText" and late:
+                late.pop()
+                page.evaluate("() => { document.querySelector('input').value = 'Pasted profile'; }")
+                compose()
+            return send(method, *arguments, **parameters)
+
+        page.click("input", "Line")
+        compose()
+        with mock.patch.object(page, "call", call):
+            page.fill("input", "Smoke test", "Line")
+        self.assertEqual((page.evaluate("() => document.querySelector('input').value"), late), ("Smoke test", []))
+
+    def test_a_field_that_changes_the_text_is_told(self):
+        page = self.body("<input aria-label=Line maxlength=3>")
+        with self.assertRaisesRegex(PageError, "did not take the text"):
+            page.fill("input", "word", "Line", timeout=0.3)
 
     def test_a_screenshot_has_no_pasted_text(self):
         page = self.body("<textarea>PrivateKey</textarea>")

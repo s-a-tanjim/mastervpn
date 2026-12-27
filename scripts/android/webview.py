@@ -214,13 +214,22 @@ class Page:
         for kind in ("mousePressed", "mouseReleased"):
             self.call("Input.dispatchMouseEvent", type=kind, x=point["x"], y=point["y"], button="left", clickCount=1)
 
-    def fill(self, css, text, name=None, within=None):
+    def fill(self, css, text, name=None, within=None, timeout=5):
         self.click(css, name, within)
-        self.evaluate("() => document.activeElement.select()")
-        self.call("Input.insertText", text=text)
-        # Without the text: it can be a profile.
-        if self.evaluate("() => document.activeElement.value") != text:
-            raise PageError(f"{describe(target(css, name, within))} did not take the text.")
+        deadline = time.monotonic() + timeout
+        while True:
+            # A keyboard marks the word at the click as being composed, and new text replaces that word
+            # instead of the selection. This takes the mark, and the word with it. The keyboard works
+            # beside the page and may mark a word again before the text is there: then once more.
+            self.call("Input.imeSetComposition", text="", selectionStart=0, selectionEnd=0)
+            self.evaluate("() => document.activeElement.select()")
+            self.call("Input.insertText", text=text)
+            if self.evaluate("() => document.activeElement.value") == text:
+                return
+            if time.monotonic() > deadline:
+                # Without the text: it can be a profile.
+                raise PageError(f"{describe(target(css, name, within))} did not take the text.")
+            time.sleep(POLL)
 
     def press_enter(self):
         for kind in ("keyDown", "keyUp"):

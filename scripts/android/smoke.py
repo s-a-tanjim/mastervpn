@@ -10,7 +10,7 @@ to a server on this computer, which needs no root. It checks what the app says, 
 VPN, and what arrives at the server and outside the tunnel: while connected, while the server is gone,
 after it is back, after Disconnect and after the system took the VPN away.
 
-UNVERIFIED: it has not run on an emulator or a device yet. Its parts are tested without one
+It has passed on an emulator with Android 14, not on a phone yet. Its parts are tested without one
 (test_smoke.py, test_webview.py).
 
 It never creates, starts or stops an emulator. On the device it changes these, and puts them back:
@@ -73,7 +73,7 @@ class Smoke:
     def __init__(self, arguments, adb, sdk, emulator):
         self.arguments, self.adb, self.sdk, self.emulator = arguments, adb, sdk, emulator
         self.undo, self.lines = device.Undo(), []
-        self.page = self.app = self.pid = self.peer = self.profile = None
+        self.page = self.port = self.app = self.pid = self.peer = self.profile = None
         # Whether the app is still there after the test.
         self.stays = True
         self.name = f"Smoke test {secrets.token_hex(3)}"
@@ -114,6 +114,8 @@ class Smoke:
         if before:
             self.say("The app was installed already: it stays, with its data.")
         self.undo.add("stop the app", lambda: self.adb.shell(f"am force-stop {PACKAGE}"))
+        # Here, although no page is open yet: what is undone through the window comes before it.
+        self.undo.add("leave the page", self.detach)
         dump = self.adb.shell(f"dumpsys package {PACKAGE}")
         if self.sdk >= 33:
             # Android's question would cover the window at the first Connect.
@@ -172,10 +174,15 @@ class Smoke:
             self.wait_for("DevTools of the WebView", lambda: self.pid in device.devtools_sockets(self.adb.shell("cat /proc/net/unix", check=False)))
         except Failed as error:
             raise Failed(f"{error}. Is this a debug build, and does the app still run?") from None
-        port = int(self.adb.run("forward", "tcp:0", f"localabstract:webview_devtools_remote_{self.pid}").strip())
-        self.undo.add("remove the forwarded port", lambda: self.adb.run("forward", "--remove", f"tcp:{port}"))
-        self.page = self.wait_for("the app's page", functools.partial(self.find_page, port))
-        self.undo.add("leave the page", self.page.close)
+        self.port = int(self.adb.run("forward", "tcp:0", f"localabstract:webview_devtools_remote_{self.pid}").strip())
+        self.page = self.wait_for("the app's page", functools.partial(self.find_page, self.port))
+
+    def detach(self):
+        if self.page:
+            self.page.close()
+        if self.port:
+            self.adb.run("forward", "--remove", f"tcp:{self.port}")
+        self.page = self.port = None
 
     @staticmethod
     def find_page(port):
@@ -267,7 +274,8 @@ class Smoke:
         self.check("Android has one VPN", len(found) == 1, found)
         [vpn] = found
         self.check("Its address, DNS server and MTU are the profile's", (vpn.addresses, vpn.dns, vpn.mtu) == ({CLIENT}, (SERVER,), MTU), vpn)
-        self.check("It carries all IPv4 and makes IPv6 unreachable", vpn.carried == {"0.0.0.0/0"} and "::/0" in vpn.refused, vpn)
+        # Android 14 also lists a route to the VPN's own address.
+        self.check("It carries all IPv4 and makes IPv6 unreachable", vpn.carried - vpn.addresses == {"0.0.0.0/0"} and "::/0" in vpn.refused, vpn)
         shown = self.adb.shell(f"ip -o addr show dev {vpn.interface}")
         self.check("Its interface has the address", CLIENT.split("/")[0] in shown, shown)
         self.passes_traffic()
@@ -378,7 +386,12 @@ class Smoke:
             return self.skip("--names, --private-dns", "the app has a routing map of its user's")
         self.app.route_name(NAME)
         if self.stays:
-            self.undo.add("remove the routing map", self.app.remove_routing_map)
+            self.undo.add("remove the routing map", lambda: self.app.remove_routing_map())
+        # As when the user swipes the app away: the WebView itself has not written the map to disk yet.
+        self.adb.shell(f"am force-stop {PACKAGE}")
+        self.detach()
+        self.open_app()
+        self.check("The routing map is still there after the app's process ended", self.app.has_routing_map())
         if self.arguments.names:
             self.resolve_name()
         if self.arguments.private_dns:
