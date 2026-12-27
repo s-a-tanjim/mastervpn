@@ -546,6 +546,13 @@ export function App() {
     setError("");
     change.catch((err) => setError(errorMessage(err)));
   };
+  const changeOpenAtLogin = (enabled: boolean) => {
+    setOpenAtLogin(enabled);
+    void backend.setOpenAtLogin(enabled).catch((err) => {
+      setOpenAtLogin(!enabled);
+      setError(errorMessage(err));
+    });
+  };
   const choice = phone ? systemStart.settings : automatic.settings;
   const refused = phone
     ? (systemStart.state?.refused ?? null)
@@ -1135,13 +1142,7 @@ export function App() {
                 theme={theme}
                 setTheme={setTheme}
                 openAtLogin={openAtLogin ?? undefined}
-                onOpenAtLogin={(enabled) => {
-                  setOpenAtLogin(enabled);
-                  void backend.setOpenAtLogin(enabled).catch((err) => {
-                    setOpenAtLogin(!enabled);
-                    setError(errorMessage(err));
-                  });
-                }}
+                onOpenAtLogin={changeOpenAtLogin}
                 alwaysOn={alwaysOn}
                 onVpnSettings={() =>
                   void backend
@@ -1197,6 +1198,9 @@ export function App() {
                                 )
                               : null,
                           );
+                          // Only the open app connects, so it opens at login.
+                          if (profile && openAtLogin === false)
+                            changeOpenAtLogin(true);
                         },
                         onTraffic: (traffic) =>
                           saveAutoConnect({

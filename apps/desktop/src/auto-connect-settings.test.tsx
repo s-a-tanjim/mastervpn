@@ -89,6 +89,35 @@ describe("auto-connect settings", () => {
     expect(html).not.toMatch(/Local network access|Stay off/);
   });
 
+  it("puts the settings in the order they act after a restart", () => {
+    // Without the login setting, as on a phone, there is no order to show.
+    expect(render(view(), on)).not.toContain("After a restart");
+    const html = render(view(), on, true);
+    const order = [
+      "From boot",
+      "Block traffic without VPN",
+      "At sign-in",
+      "Open at login",
+      "Then",
+      "Connect automatically",
+    ].map((text) => html.indexOf(`>${text}<`));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    // Unknown while the controller cannot be reached: left out, not guessed.
+    const unknown = render(view(), undefined, true);
+    expect(unknown).not.toContain("From boot");
+    expect(unknown).toContain("Connects");
+  });
+
+  it("says at the end of the order when nothing connects", () => {
+    expect(render(view({ settings: null }), on, true)).toContain(
+      "Stays blocked",
+    );
+    const html = render(view({ problem: "Lookup not allowed" }), on, true);
+    expect(html).toContain("Cannot connect");
+    expect(html).not.toContain(">Connects<");
+  });
+
   it("disables a profile that needs the user and says why", () => {
     const html = render(view());
     expect(html).toMatch(
@@ -167,20 +196,6 @@ describe("auto-connect settings", () => {
     );
     expect(html).toContain("Stay off on trusted networks");
     expect(html).not.toMatch(/Trust this network|Remove Home/);
-    expect(html.split("Always-on")).toHaveLength(3);
-  });
-
-  it("offers always-on beside lockdown until a profile is marked", () => {
-    expect(
-      render(
-        view({ settings: null, trusted: trusted({ lockdown: true }) }),
-        on,
-      ),
-    ).toMatch(/<button[^>]*>Make always-on/);
-    expect(
-      render(view({ trusted: trusted({ lockdown: true }) }), on),
-    ).not.toContain("Make always-on");
-    const off = render(view(), { ...on, enabled: false });
-    expect(off).not.toMatch(/always-on/i);
+    expect(html.split("Off while blocking")).toHaveLength(2);
   });
 });

@@ -1,8 +1,8 @@
 import { Monitor, Moon, Sun } from "lucide-react";
-import { useId, useRef } from "react";
+import { useId } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -10,6 +10,8 @@ import { cn } from "@/lib/utils";
 import type { LockdownStatus } from "../bindings/models";
 import type { AlwaysOnVpn } from "../bridge";
 import { AutoConnect, type AutoConnectView } from "./AutoConnect";
+import { RailStep, StartupRail } from "./StartupRail";
+import { startupSteps } from "../startup";
 export type Theme = "light" | "dark" | "system";
 
 const themes = [
@@ -57,150 +59,165 @@ export function Settings({
   const lockdownId = useId();
   const lanId = useId();
   const loginId = useId();
-  const picker = useRef<HTMLSelectElement>(null);
-  return (
-    // One list of rows: each names its own setting, so no section titles.
-    <Card>
-      <CardContent className="grid gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <p className="text-sm font-medium">Theme</p>
-          <div
-            role="group"
-            aria-label="Theme"
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-          >
-            {themes.map(({ id, label, icon: Icon }) => (
-              <Button
-                key={id}
-                variant="ghost"
-                size="sm"
-                aria-pressed={theme === id}
-                onClick={() => setTheme(id)}
-                className={cn(
-                  "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
-                  theme === id &&
-                    "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
-                )}
-              >
-                <Icon />
-                {label}
-              </Button>
-            ))}
+  const startupId = useId();
+  const login = openAtLogin !== undefined && onOpenAtLogin && (
+    <div className="flex items-center justify-between gap-4">
+      <Label htmlFor={loginId}>Open at login</Label>
+      <Switch
+        id={loginId}
+        checked={openAtLogin}
+        onCheckedChange={onOpenAtLogin}
+      />
+    </div>
+  );
+  const connect = autoConnect && <AutoConnect view={autoConnect} />;
+  const block =
+    lockdown === null ? (
+      <PlannedRow title="Block traffic without VPN" />
+    ) : (
+      lockdown &&
+      onLockdown &&
+      onLockdownLan && (
+        <>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor={lockdownId}>Block traffic without VPN</Label>
+              {lockdown.enabled && !lockdown.enforced && (
+                <Badge variant="destructive">Not in place</Badge>
+              )}
+            </div>
+            <Switch
+              id={lockdownId}
+              checked={lockdown.enabled}
+              disabled={lockdownPending}
+              onCheckedChange={onLockdown}
+            />
           </div>
-        </div>
-        {closeToTray !== undefined && onCloseToTray && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor={trayId}>Close to {trayName}</Label>
+          {lockdown.settingLost && (
+            <p className="text-muted-foreground text-sm">
+              The saved setting was replaced or removed. Turn this off to clear
+              it.
+            </p>
+          )}
+          {lockdown.enabled && (
+            <div className="flex items-center justify-between gap-4 pl-4">
+              <Label htmlFor={lanId} className="font-normal">
+                Allow local network
+              </Label>
               <Switch
-                id={trayId}
-                checked={closeToTray}
-                onCheckedChange={onCloseToTray}
-              />
-            </div>
-          </>
-        )}
-        {openAtLogin !== undefined && onOpenAtLogin && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor={loginId}>Open at login</Label>
-              <Switch
-                id={loginId}
-                checked={openAtLogin}
-                onCheckedChange={onOpenAtLogin}
-              />
-            </div>
-          </>
-        )}
-        {alwaysOn && onVpnSettings && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                Always-on VPN
-                {alwaysOn !== "unknown" && (
-                  <Badge variant="secondary">
-                    {alwaysOn === "off" ? "Off" : "On"}
-                  </Badge>
-                )}
-                {alwaysOn === "blocking" && (
-                  <Badge variant="secondary">Blocks without VPN</Badge>
-                )}
-              </div>
-              <Button variant="outline" size="sm" onClick={onVpnSettings}>
-                Open settings
-              </Button>
-            </div>
-          </>
-        )}
-        {autoConnect && (
-          <>
-            <Separator />
-            <AutoConnect view={autoConnect} pickerRef={picker} />
-          </>
-        )}
-        {lockdown === null && (
-          <>
-            <Separator />
-            <PlannedRow title="Block traffic without VPN" />
-          </>
-        )}
-        {lockdown && onLockdown && onLockdownLan && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
-                <Label htmlFor={lockdownId}>Block traffic without VPN</Label>
-                {lockdown.enabled && !lockdown.enforced && (
-                  <Badge variant="destructive">Not in place</Badge>
-                )}
-                {lockdown.enabled &&
-                  autoConnect &&
-                  (autoConnect.settings ? (
-                    <Badge variant="secondary">Always-on</Badge>
-                  ) : (
-                    <Badge asChild variant="outline" className="tap-target">
-                      <button
-                        type="button"
-                        onClick={() => picker.current?.focus()}
-                      >
-                        Make always-on
-                      </button>
-                    </Badge>
-                  ))}
-              </div>
-              <Switch
-                id={lockdownId}
-                checked={lockdown.enabled}
+                id={lanId}
+                checked={lockdown.allowLan}
                 disabled={lockdownPending}
-                onCheckedChange={onLockdown}
+                onCheckedChange={onLockdownLan}
               />
             </div>
-            {lockdown.settingLost && (
-              <p className="text-muted-foreground text-sm">
-                The saved setting was replaced or removed. Turn this off to
-                clear it.
-              </p>
-            )}
-            {lockdown.enabled && (
-              <div className="flex items-center justify-between gap-4 pl-4">
-                <Label htmlFor={lanId} className="font-normal">
-                  Allow local network
-                </Label>
+          )}
+        </>
+      )
+    );
+  const steps = startupSteps({
+    openAtLogin: openAtLogin === true,
+    lockdown,
+    profile: autoConnect?.settings
+      ? { blocked: autoConnect.problem !== null }
+      : null,
+  });
+  return (
+    <div className="grid gap-4">
+      <Card>
+        <CardContent className="grid gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <p className="text-sm font-medium">Theme</p>
+            <div
+              role="group"
+              aria-label="Theme"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
+            >
+              {themes.map(({ id, label, icon: Icon }) => (
+                <Button
+                  key={id}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={theme === id}
+                  onClick={() => setTheme(id)}
+                  className={cn(
+                    "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
+                    theme === id &&
+                      "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
+                  )}
+                >
+                  <Icon />
+                  {label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          {closeToTray !== undefined && onCloseToTray && (
+            <>
+              <Separator />
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor={trayId}>Close to {trayName}</Label>
                 <Switch
-                  id={lanId}
-                  checked={lockdown.allowLan}
-                  disabled={lockdownPending}
-                  onCheckedChange={onLockdownLan}
+                  id={trayId}
+                  checked={closeToTray}
+                  onCheckedChange={onCloseToTray}
                 />
               </div>
+            </>
+          )}
+          {alwaysOn && onVpnSettings && (
+            <>
+              <Separator />
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  Always-on VPN
+                  {alwaysOn !== "unknown" && (
+                    <Badge variant="secondary">
+                      {alwaysOn === "off" ? "Off" : "On"}
+                    </Badge>
+                  )}
+                  {alwaysOn === "blocking" && (
+                    <Badge variant="secondary">Blocks without VPN</Badge>
+                  )}
+                </div>
+                <Button variant="outline" size="sm" onClick={onVpnSettings}>
+                  Open settings
+                </Button>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+      {(login || connect || block) && (
+        <Card>
+          {login && (
+            <CardHeader>
+              <CardTitle>
+                <h2 id={startupId} className="text-base">
+                  After a restart
+                </h2>
+              </CardTitle>
+            </CardHeader>
+          )}
+          <CardContent className="grid gap-4">
+            {login ? (
+              <StartupRail labelledBy={startupId}>
+                {block && <RailStep step={steps.boot}>{block}</RailStep>}
+                <RailStep step={steps.signIn}>{login}</RailStep>
+                {connect && <RailStep step={steps.connect}>{connect}</RailStep>}
+              </StartupRail>
+            ) : (
+              // A phone's system decides when to connect.
+              <>
+                {connect}
+                {connect && block && <Separator />}
+                {block}
+              </>
             )}
-          </>
-        )}
-      </CardContent>
-    </Card>
+          </CardContent>
+        </Card>
+      )}
+    </div>
   );
 }
 
