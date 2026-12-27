@@ -21,6 +21,21 @@ wait_for() {
   done
 }
 
+# Installs on a terminal, with an apt hook that reads a line from it: apt-get must
+# have the terminal's foreground, or it is stopped and the installer hangs.
+terminal_install() {
+  sudo --version | head -n 1
+  hook=/etc/apt/apt.conf.d/99mastervpn-install-test
+  # shellcheck disable=SC2016 # the hook's shell expands it
+  echo 'DPkg::Pre-Invoke { "read -r line </dev/tty && echo terminal-line=$line"; };' | sudo -n tee "$hook" >/dev/null
+  result=0
+  echo typed | timeout -k 5 "${INSTALL_TIMEOUT:-300}" script -qec "sh '$root/scripts/install.sh'" "$scratch/terminal.log" || result=$?
+  sudo -n rm -f "$hook"
+  [ "$result" -ne 124 ] && [ "$result" -ne 137 ] || fail "install.sh hung on a terminal"
+  [ "$result" -eq 0 ] || fail "install.sh failed"
+  grep -q "terminal-line=typed" "$scratch/terminal.log" || fail "apt-get could not read the terminal"
+}
+
 if [ "$(uname -s)" = Linux ]; then
   scratch="$(mktemp -d)"
   trap 'GNUPGHOME="$scratch/gnupg" gpgconf --kill gpg-agent 2>/dev/null || :; rm -rf -- "$scratch"' EXIT
@@ -45,7 +60,11 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 
 echo "First run"
-sh "$root/scripts/install.sh" || fail "install.sh failed"
+if [ "$(uname -s)" = Linux ]; then
+  terminal_install
+else
+  sh "$root/scripts/install.sh" || fail "install.sh failed"
+fi
 case "$(uname -s)" in
 Linux)
   version="$(dpkg-query -W -f='${Version}' mastervpn)" || fail "the package is not installed"

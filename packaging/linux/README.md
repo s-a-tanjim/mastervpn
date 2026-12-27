@@ -49,7 +49,7 @@ local testing only. Nothing is uploaded. `--sign-existing <codename directory>`
 signs such an unsigned build in place, building nothing.
 
 `.github/workflows/release.yml` runs the build for all three distributions
-without the key, on version tags or on demand, and installs the Ubuntu 24.04
+without the key, on version tags or on demand, and installs the Ubuntu 26.04
 package with `scripts/install.sh` on a runner
 (`scripts/release/install-test.sh`). Job `sign`, the only one that sees the
 key, runs no npm or cargo: it signs each repository with `--sign-existing`,

@@ -96,4 +96,4 @@ npm run format:check && cargo fmt --all -- --check
 
 Browser tests: `npx playwright install chromium && npm run test:e2e`. Run privileged experiments only in a disposable VM ([Linux controller](docs/linux-controller.md)).
 
-More: [architecture](docs/ARCHITECTURE.md), [packaging](packaging/linux/README.md), [security](docs/security.md), [compatibility](docs/compatibility.md), [Android](docs/android.md), [iOS](docs/ios.md), [dependencies](docs/dependencies.md). Licensed under the [MIT License](LICENSE). No public release is approved yet.
+More: [architecture](docs/ARCHITECTURE.md), [packaging](packaging/linux/README.md), [security](docs/security.md), [compatibility](docs/compatibility.md), [Android](docs/android.md), [iOS](docs/ios.md), [dependencies](docs/dependencies.md). Licensed under the [MIT License](LICENSE).

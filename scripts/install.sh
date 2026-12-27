@@ -92,6 +92,14 @@ if [ "$os" = Darwin ]; then
   fi
   installer -pkg "$package" -target /
 else
+  # sudo can start this shell in the background of its terminal. When apt-get then
+  # uses the terminal, the whole group is stopped, and sudo-rs continues only this
+  # shell. So the shell stops itself first, alone, and sudo continues it in the
+  # foreground. A sudo-rs that leaves SIGTTIN ignored has no such stop to avoid.
+  if [ -t 0 ]; then
+    read -r _ _ _ _ group _ _ foreground _ <"/proc/$$/stat"
+    if [ "$group" != "$foreground" ]; then kill -TTIN "$$"; fi
+  fi
   apt-get install -y "$package"
 fi
 '
