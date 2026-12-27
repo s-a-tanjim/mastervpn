@@ -13,26 +13,26 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 const OFFICE: &str = "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01";
 const LAB: &str = "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c02";
 const TUNNEL: &str = "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c03";
 
-fn value(value: impl Into<Value<'static>>) -> OwnedValue {
+fn value(value: impl Into<Variant<'static>>) -> OwnedVariant {
     value.into().try_to_owned().unwrap()
 }
 
-fn section(entries: Vec<(&str, OwnedValue)>) -> Section {
+fn section(entries: Vec<(&str, OwnedVariant)>) -> Section {
     entries
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
         .collect()
 }
 
-type Entry = HashMap<String, Value<'static>>;
+type Entry = HashMap<String, Variant<'static>>;
 
-fn entry(entries: Vec<(&str, Value<'static>)>) -> Entry {
+fn entry(entries: Vec<(&str, Variant<'static>)>) -> Entry {
     entries
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
@@ -47,8 +47,8 @@ fn ipv4_number(address: &str) -> u32 {
 /// The shape NetworkManager 1.46 answers `GetSettings` with for a Wi-Fi
 /// connection: every setting in its old and new spelling, no secrets.
 fn captured(id: &str, name: &str) -> Wire {
-    let route = |rest: Vec<(&'static str, Value<'static>)>| {
-        let mut route = entry(vec![("prefix", Value::U32(16))]);
+    let route = |rest: Vec<(&'static str, Variant<'static>)>| {
+        let mut route = entry(vec![("prefix", Variant::U32(16))]);
         route.extend(entry(rest));
         route
     };
@@ -81,7 +81,7 @@ fn captured(id: &str, name: &str) -> Wire {
                     "address-data",
                     value(vec![entry(vec![
                         ("address", "192.0.2.77".into()),
-                        ("prefix", Value::U32(24)),
+                        ("prefix", Variant::U32(24)),
                         ("label", "eth0:1".into()),
                     ])]),
                 ),
@@ -98,9 +98,9 @@ fn captured(id: &str, name: &str) -> Wire {
                         ]),
                         route(vec![
                             ("dest", "10.2.0.0".into()),
-                            ("metric", Value::U32(50)),
-                            ("table", Value::U32(100)),
-                            ("onlink", Value::Bool(true)),
+                            ("metric", Variant::U32(50)),
+                            ("table", Variant::U32(100)),
+                            ("onlink", Variant::Bool(true)),
                         ]),
                     ]),
                 ),

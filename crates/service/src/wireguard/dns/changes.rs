@@ -1,13 +1,15 @@
 //! Resolver signals only request inspection; they never establish DNS policy.
 use super::{DEADLINE, EngineError, PATH, Resolved, SERVICE};
 use futures_util::{Stream, StreamExt, stream};
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use zbus::{MatchRule, MessageStream, OwnedMatchRule, message::Message};
 
 /// Between looks for a resolver to watch.
 const RECONNECT: Duration = Duration::from_secs(2);
 const DBUS: &str = "org.freedesktop.DBus";
+/// One signal waits per stream; more would only ask for the same look.
+const QUEUE: Option<NonZeroUsize> = Some(NonZeroUsize::MIN);
 
 pub(crate) struct Monitor {
     changes: watch::Receiver<()>,
@@ -57,20 +59,20 @@ impl Rules {
         Ok(Self {
             properties: MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
-                .sender(owner)?
-                .path_namespace(PATH)?
-                .interface("org.freedesktop.DBus.Properties")?
-                .member("PropertiesChanged")?
-                .build()
+                .sender(owner)
+                .path_namespace(PATH)
+                .interface("org.freedesktop.DBus.Properties")
+                .member("PropertiesChanged")
+                .build()?
                 .into(),
             owner: MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
-                .sender(DBUS)?
-                .path("/org/freedesktop/DBus")?
-                .interface(DBUS)?
-                .member("NameOwnerChanged")?
-                .add_arg(SERVICE)?
-                .build()
+                .sender(DBUS)
+                .path("/org/freedesktop/DBus")
+                .interface(DBUS)
+                .member("NameOwnerChanged")
+                .add_arg(SERVICE)
+                .build()?
                 .into(),
         })
     }
@@ -81,7 +83,7 @@ impl Rules {
         if self.owner.matches(message).unwrap_or(false) {
             return Activity::OwnerLost;
         }
-        // zbus 4's namespace matcher accepts plain string prefixes. Require the
+        // zbus's namespace matcher accepts plain string prefixes. Require the
         // actual object or a child path, never a similarly named sibling.
         let within_resolver = header.path().is_some_and(|path| {
             path.as_str() == PATH
@@ -105,13 +107,12 @@ async fn observe(changes: &watch::Sender<()>) -> Result<(), EngineError> {
     let rules = Rules::new(&resolver.owner).map_err(|_| EngineError::DnsUnavailable)?;
     let (properties, owner) = tokio::time::timeout(DEADLINE, async {
         let properties =
-            MessageStream::for_match_rule(rules.properties.clone(), &resolver.connection, Some(1))
+            MessageStream::for_match_rule(rules.properties.clone(), &resolver.connection, QUEUE)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
-        let owner =
-            MessageStream::for_match_rule(rules.owner.clone(), &resolver.connection, Some(1))
-                .await
-                .map_err(|_| EngineError::DnsUnavailable)?;
+        let owner = MessageStream::for_match_rule(rules.owner.clone(), &resolver.connection, QUEUE)
+            .await
+            .map_err(|_| EngineError::DnsUnavailable)?;
         resolver.stable_owner().await?;
         Ok::<_, EngineError>((properties, owner))
     })

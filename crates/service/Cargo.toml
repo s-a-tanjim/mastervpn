@@ -39,7 +39,7 @@ mastervpn-sstp = { path = "../sstp" }
 libc = "0.2"
 rtnetlink = "0.24"
 futures-util = "0.3"
-zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+zbus = { version = "6.9", default-features = false, features = ["tokio", "proxy"] }
 # Only for the feature `mobile`.
 gotatun = { version = "=0.11.0", features = ["device"], optional = true }
 ipnetwork = { version = "0.21", optional = true }

@@ -123,7 +123,7 @@ CI runs `cargo audit` on `Cargo.lock`, `fuzz/Cargo.lock` and `experiments/openvp
 | RUSTSEC-2024-0429 | `glib` 0.18.5 | Desktop, Linux | Unsound only in `VariantStrIter`, which `Variant::array_iter_str` returns. Nothing in this project or in the crates it builds calls either. The fix is in 0.20; Tauri 2's GTK 3 crates need 0.18. |
 | RUSTSEC-2024-0370 | `proc-macro-error` 1.0.4 | Desktop, Linux, build time | Unmaintained. Used by the macros of `glib` 0.18 and GTK 3; it goes with them. |
 | RUSTSEC-2026-0543 | `chrono` 0.4.45 | Lockfile only | Unmaintained. An optional dependency of `serde_with` (through `tauri-utils`) that no build enables. |
-| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Linux controller (`zbus` 4.4); desktop (`zbus` 5, through Tauri's single-instance and notification plugins) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. `zbus` 6 is a breaking change for the controller, and the plugins choose theirs. |
+| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Desktop, Linux (`zbus` 5, through Tauri's single-instance and notification plugins); lockfile only (`zbus` 4, through an optional dependency of `keyring` that no build enables) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. The plugins and `keyring` choose their `zbus`. |
 
 ## Current evidence and release work
 

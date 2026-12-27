@@ -11,7 +11,7 @@ use mastervpn_core::other_vpn::{
 };
 use std::{collections::HashMap, future::Future, net::IpAddr, pin::Pin, time::Duration};
 use tokio::sync::watch;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 const SERVICE: &str = "org.freedesktop.NetworkManager";
 const PATH: &str = "/org/freedesktop/NetworkManager";
@@ -161,9 +161,9 @@ impl NetworkManager {
     }
 }
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
-fn take<T: TryFrom<OwnedValue>>(properties: &mut Properties, name: &str) -> Result<T, HostError> {
+fn take<T: TryFrom<OwnedVariant>>(properties: &mut Properties, name: &str) -> Result<T, HostError> {
     properties
         .remove(name)
         .and_then(|value| value.try_into().ok())
@@ -415,12 +415,12 @@ async fn routing_dump() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     #[test]
     fn a_connection_in_memory_or_of_another_program_is_never_edited() {
         let wifi = || {
-            let value = OwnedValue::try_from(Value::from("802-11-wireless")).unwrap();
+            let value = OwnedVariant::try_from(Variant::from("802-11-wireless")).unwrap();
             let connection = Section::from([("type".to_owned(), value)]);
             Settings::new(Wire::from([("connection".to_owned(), connection)]))
         };
