@@ -1,6 +1,6 @@
 # MasterVPN
 
-A rich desktop VPN client with custom routing support.
+A rich VPN client with custom routing support for Linux, Windows and macOS, with Android and iOS apps in development.
 
 **Early development.** Testing is ongoing.
 
@@ -8,25 +8,29 @@ A rich desktop VPN client with custom routing support.
 
 ## Protocols
 
-|             | Linux          | Windows        | macOS          |
-| ----------- | -------------- | -------------- | -------------- |
-| WireGuard   | Works          | Works          | CI only        |
-| OpenVPN     | Works          | Works          | CI only        |
-| IKEv2/IPsec | Works          | Works          | CI only        |
-| L2TP/IPsec  | Works          | Works          | In development |
-| PPTP        | Works          | Works          | CI only        |
-| SSTP        | Works          | Works          | In development |
-| AnyConnect  | Works          | Works          | CI only        |
-| GlobalProtect, Fortinet | Untested | Untested | Untested       |
+|                         | Linux    | Windows  | macOS          | Android        | iOS            |
+| ----------------------- | -------- | -------- | -------------- | -------------- | -------------- |
+| WireGuard               | Works    | Works    | CI only        | In development | In development |
+| OpenVPN                 | Works    | Works    | CI only        | In development | In development |
+| IKEv2/IPsec             | Works    | Works    | CI only        | In development | —              |
+| L2TP/IPsec              | Works    | Works    | In development | —              | —              |
+| PPTP                    | Works    | Works    | CI only        | —              | —              |
+| SSTP                    | Works    | Works    | In development | In development | In development |
+| AnyConnect              | Works    | Works    | CI only        | —              | —              |
+| GlobalProtect, Fortinet | Untested | Untested | Untested       | —              | —              |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. AnyConnect's one-time codes, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.
 - **In development:** written and unit-tested, never connected to a server.
 - **Untested:** written, with no server to test against.
+- **—:** not offered.
 - PPTP is insecure; use it only when nothing else is offered.
 - On Linux, IKEv2, L2TP, PPTP, AnyConnect, GlobalProtect and Fortinet need strongSwan, xl2tpd, pptp and openconnect packages that MasterVPN does not install; the app shows the command for what is missing.
 - Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [remote access](docs/remote-access.md).
-- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM.
+- The phone apps need Android 10 or iOS 15. CI builds them, but they have never run on a device, an emulator or a simulator.
+- IKEv2 on Android needs Android 14 and runs in the system's client, without MasterVPN's traffic protection and without rules for apps or hostnames.
+- The phone apps refuse OpenVPN profiles that sign in at a web page.
+- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM. On Android they are in development and refused while Private DNS names a provider; iOS has neither.
 
 ## Install or update
 
@@ -52,11 +56,13 @@ Rerun to update. The script checks the latest release against `SHA256SUMS`.
 
 The package installs the desktop app and the MasterVPN service, which owns routes, DNS and the firewall while connected.
 
+The phone apps are not released, only [built from source](#build-from-source).
+
 ## Use it
 
-1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add server**. Keys and passwords go to the system keychain.
+1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add server**. A phone also scans a QR code. Keys and passwords go to the system keychain, on Android to files encrypted with a Keystore key.
 2. **Connect** with your saved routing map, all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations.
-3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)). On Linux, chosen apps can have an exit of their own.
+3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)). On Linux and Android, chosen apps can have an exit of their own.
 
 While connected, a firewall guard keeps protected traffic inside the tunnel. If the connection drops, that traffic stays blocked while MasterVPN retries, up to five times.
 
@@ -77,6 +83,8 @@ python3 scripts/linux/build_release.py ~/mastervpn-release --unsigned
 sudo apt install ~/mastervpn-release/$(. /etc/os-release; echo "$VERSION_CODENAME")/mastervpn_*.deb
 ```
 
+Phone apps: `scripts/android/build.sh --debug --apk` on Linux x86-64 ([Android](docs/android.md#build)), or a Mac with Xcode, and for a device an Apple developer account ([iOS](docs/ios.md#build)).
+
 Checks before a change:
 
 ```sh
@@ -88,4 +96,4 @@ npm run format:check && cargo fmt --all -- --check
 
 Browser tests: `npx playwright install chromium && npm run test:e2e`. Run privileged experiments only in a disposable VM ([Linux controller](docs/linux-controller.md)).
 
-More: [architecture](docs/ARCHITECTURE.md), [packaging](packaging/linux/README.md), [security](docs/security.md), [compatibility](docs/compatibility.md), [dependencies](docs/dependencies.md). Licensed under the [MIT License](LICENSE). No public release is approved yet.
+More: [architecture](docs/ARCHITECTURE.md), [packaging](packaging/linux/README.md), [security](docs/security.md), [compatibility](docs/compatibility.md), [Android](docs/android.md), [iOS](docs/ios.md), [dependencies](docs/dependencies.md). Licensed under the [MIT License](LICENSE). No public release is approved yet.
