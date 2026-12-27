@@ -26,6 +26,7 @@ import {
   HostEditFooter,
   showsEditor,
 } from "./HostEdit";
+import { saveSettings } from "../saved-settings";
 
 /** Rows shown before the rest fold behind a count. */
 const SHOWN_ROWS = 6;
@@ -107,7 +108,7 @@ export function useHostRoutesOpen(): [boolean, () => void] {
   });
   const toggle = () => {
     try {
-      localStorage.setItem(OPEN_KEY, String(!open));
+      saveSettings({ [OPEN_KEY]: String(!open) });
     } catch {
       // Storage is optional; the list still opens.
     }

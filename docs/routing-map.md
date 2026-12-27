@@ -111,7 +111,7 @@ On Connect, a map that names hostnames cannot be started when the controller doe
 
 ## Storage
 
-- The map is saved in `localStorage` under `mastervpn-routing-map`. It holds no secrets. Unreadable data is ignored, never repaired.
+- The map is saved in `localStorage` under `mastervpn-routing-map`, on a phone also in `profiles.db`, as its web view writes to disk late. It holds no secrets. Unreadable data is ignored, never repaired.
 - With nothing saved, the page shows a default map that reproduces each profile's own routing.
 - An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
 - The older setting for names sent direct (`direct` in `mastervpn-routing-dns`) becomes wires to the VPN's DNS on the saved map, once. With no saved map it shows on the default one until a map is saved or removed.

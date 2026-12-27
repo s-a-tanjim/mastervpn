@@ -27,7 +27,7 @@ A rich VPN client with custom routing support for Linux, Windows and macOS, with
 - PPTP is insecure; use it only when nothing else is offered.
 - On Linux, IKEv2, L2TP, PPTP, AnyConnect, GlobalProtect and Fortinet need strongSwan, xl2tpd, pptp and openconnect packages that MasterVPN does not install; the app shows the command for what is missing.
 - Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [remote access](docs/remote-access.md).
-- The phone apps need Android 10 or iOS 15. CI builds them, but they have never run on a device, an emulator or a simulator.
+- The phone apps need Android 10 or iOS 15. CI builds them. On Android, WireGuard has passed a smoke test on an emulator; nothing has run on a phone or an iOS simulator.
 - IKEv2 on Android needs Android 14 and runs in the system's client, without MasterVPN's traffic protection and without rules for apps or hostnames.
 - The phone apps refuse OpenVPN profiles that sign in at a web page.
 - Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM. On Android they are in development and refused while Private DNS names a provider; iOS has neither.

@@ -1,3 +1,5 @@
+import { saveSettings } from "./saved-settings";
+
 /**
  * Per-profile "traffic to protect" choice, as last connected with; a
  * convenience, not policy. A saved routing map is never stored here: while
@@ -54,7 +56,7 @@ export function storeTrafficChoice(
       mode,
       destinations: destinations.length <= MAX_TEXT ? destinations : "",
     };
-    localStorage.setItem(KEY, JSON.stringify(choices));
+    saveSettings({ [KEY]: JSON.stringify(choices) });
   } catch {
     // Storage is optional; the next connection opens on the default.
   }

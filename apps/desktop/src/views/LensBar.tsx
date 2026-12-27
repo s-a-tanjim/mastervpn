@@ -3,6 +3,7 @@ import { ChevronRight, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { saveSettings } from "../saved-settings";
 
 /** The same map by where traffic goes, or by who answers names. */
 export type Lens = "traffic" | "dns";
@@ -26,7 +27,7 @@ export function useLens(): [Lens, (lens: Lens) => void] {
     lens,
     (next) => {
       try {
-        localStorage.setItem(LENS_KEY, next);
+        saveSettings({ [LENS_KEY]: next });
       } catch {
         // Storage is optional; the lens still changes.
       }

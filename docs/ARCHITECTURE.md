@@ -57,7 +57,7 @@ flowchart LR
 |---|---|---|
 | React UI | Views: Overview, Connections, Routing, Traffic, Diagnostics, Settings. Polls status (step 12 below). | `apps/desktop/src`, `bridge.ts` → `invoke()`, `controller.ts` |
 | Tauri backend | The desktop's Rust side, running as you: import, profile edits, connect, disconnect, authentication, diagnostics, tray, quit. It never changes the network itself. | `apps/desktop/src-tauri/src/lib.rs` |
-| `profiles.db` | SQLite in the app data folder (mode 0700): names, summaries and revision numbers. A profile you choose not to save stays in memory only. | `src-tauri/src/store.rs` |
+| `profiles.db` | SQLite in the app data folder (mode 0700): names, summaries and revision numbers; on a phone also a copy of the window's settings (`saved-settings.ts`). A profile you choose not to save stays in memory only. | `src-tauri/src/store.rs` |
 | OS keychain | The private key and the rest of the profile text, under the service `app.mastervpn.profiles`. | `src-tauri/src/store.rs` (keyring crate) |
 | `control.sock` | Root-owned folder, socket mode 0666: anyone can connect, and the controller decides whom it answers using the kernel's peer UID. Frames are a 4-byte length plus JSON. | `crates/ipc/src/lib.rs` (`PROTOCOL_VERSION`), `frame.rs` |
 | polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.mastervpn.network-control.policy`, `crates/service/src/linux/polkit.rs` |

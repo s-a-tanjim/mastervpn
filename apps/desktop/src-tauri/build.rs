@@ -11,6 +11,8 @@ fn main() {
             "open_vpn_settings",
             "system_start",
             "prepare_system_start",
+            "saved_settings",
+            "save_settings",
             "discard_photos",
             "auto_connect_candidates",
             "auto_connect_settings",

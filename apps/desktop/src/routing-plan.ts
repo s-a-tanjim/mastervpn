@@ -8,6 +8,7 @@ import type {
 } from "./bindings/models";
 import catalog from "./domain-groups.json";
 import { carriesIpv6 } from "./profile";
+import { saveSettings } from "./saved-settings";
 
 /**
  * A routing map is a small longest-prefix routing table drawn as a graph:
@@ -2228,9 +2229,10 @@ export function loadMap(): RoutingMap | null {
 /** Null removes the map. The old per-profile maps go too, so they never return. */
 export function storeMap(map: RoutingMap | null): boolean {
   try {
-    if (map) localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
-    else localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(PLANS_KEY);
+    saveSettings({
+      [STORAGE_KEY]: map ? JSON.stringify(map) : null,
+      [PLANS_KEY]: null,
+    });
     return true;
   } catch {
     return false;
@@ -2348,7 +2350,7 @@ export function loadApplied(): AppliedRouting | null {
 
 export function storeApplied(applied: AppliedRouting): void {
   try {
-    localStorage.setItem(APPLIED_KEY, JSON.stringify(applied));
+    saveSettings({ [APPLIED_KEY]: JSON.stringify(applied) });
   } catch {
     /* Without it the page reports the connection as not using the map. */
   }

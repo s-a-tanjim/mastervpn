@@ -112,6 +112,7 @@ import {
   withServers,
   type DnsSettings,
 } from "./dns-settings";
+import { saveSettings } from "./saved-settings";
 
 function initialTheme(): Theme {
   try {
@@ -222,7 +223,7 @@ export function App() {
   const managed = profiles.find((p) => p.id === managedId) ?? selected;
   useEffect(() => {
     try {
-      if (selectedId) localStorage.setItem(SELECTED_KEY, selectedId);
+      if (selectedId) saveSettings({ [SELECTED_KEY]: selectedId });
     } catch {
       /* The choice is a convenience; losing it is harmless. */
     }
@@ -687,7 +688,7 @@ export function App() {
     apply();
     media?.addEventListener("change", apply);
     try {
-      localStorage.setItem("mastervpn-theme", theme);
+      saveSettings({ "mastervpn-theme": theme });
     } catch {
       /* Appearance can remain session-only. */
     }

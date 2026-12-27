@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a device: it builds, and its parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.mastervpn.mobile`.
+In development and never run on a phone. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14; of the rest only the parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.mastervpn.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -186,7 +186,7 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Smoke test
 
-[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. `UNVERIFIED`: it has not run on either yet. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
+[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. It has passed on an emulator with Android 14 and WebView 113, not on a phone yet. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
 
 ```sh
 scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone
@@ -203,13 +203,14 @@ It needs `adb` on `PATH` or `ANDROID_HOME`, and an image of Android 10 to 16 wit
 | Blocking | A connection to this computer goes into the tunnel, and IPv6 nowhere |
 | Lost server | The app reconnects by itself, and until then nothing leaves outside |
 | Disconnect, and the system's own "Disconnect" | The VPN is gone, the app shows no session, and the network works again |
-| `--names` | A name resolves to an address of `198.18.0.0/15`, which leads to the real one |
+| `--names` | The saved routing map is still there after the process was ended right after it. A name resolves to an address of `198.18.0.0/15`, which leads to the real one |
 | `--private-dns` | A session with a name is refused while Private DNS names a provider |
 
 - **What it changes** it puts back, also after a failure or Ctrl+C; `--help` has the list. An app that was installed before stays, with its profiles.
 - **After a failure** it prints a directory with its log, the app's logcat, page and status. A screenshot of the device shows the app black (`FLAG_SECURE`).
 - **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in.
 - **Android 17** is refused: this computer is in the emulator's or phone's local network, which the app cannot reach there ([Known gaps](#known-gaps)).
+- **IPv6 outside the tunnel** is checked only while the emulator has a route for it. The Private DNS stage takes that route away, so restart the emulator before the next run, or the check says `[SKIP]`.
 - **Not covered:** apps with their own exit, OpenVPN, SSTP, IKEv2, always-on VPN and a change of network.
 
 A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with the options AND-20 and AND-21 of the [security checklist](security-checklist.md) again.

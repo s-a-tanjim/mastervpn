@@ -47,10 +47,10 @@ def fixture(name):
 
 class Readers(unittest.TestCase):
     def test_the_vpn_among_the_networks(self):
-        for name in ("full", "android10"):
+        for name, own in (("full", {"198.51.100.2/32"}), ("android10", set())):
             [vpn] = device.vpn_networks(fixture(f"connectivity-{name}.txt"))
             self.assertEqual((vpn.interface, vpn.addresses, vpn.dns, vpn.mtu), ("tun0", {"198.51.100.2/32"}, ("198.51.100.1",), 1380))
-            self.assertEqual((vpn.carried, vpn.refused), ({"0.0.0.0/0"}, {"::/0"}))
+            self.assertEqual((vpn.carried, vpn.refused), ({"0.0.0.0/0"} | own, {"::/0"}))
         [vpn] = device.vpn_networks(fixture("connectivity-names.txt"))
         self.assertEqual((vpn.dns, vpn.carried, vpn.refused), (("198.18.0.1",), {"198.18.0.0/15", "198.51.100.1/32"}, set()))
 
@@ -144,7 +144,7 @@ class FakeApp:
     lab, wrong = None, None
 
     def __init__(self, page):
-        self.failure, self.gone, self.profiles, self.map = None, 0, [], False
+        self.page, self.failure, self.gone, self.profiles = page, None, 0, []
 
     def wait_drawn(self):
         return "Overview"
@@ -155,16 +155,18 @@ class FakeApp:
         return name
 
     def delete_profile(self, profile):
+        assert not self.page.close.called, "The page is closed"
         self.lab.change(deleted=profile)
 
     def has_routing_map(self):
-        return self.map
+        return self.lab.state().get("map", False)
 
     def route_name(self, name):
-        self.map = True
+        self.lab.change(map=self.wrong != "forgets the map")
 
     def remove_routing_map(self):
-        self.lab.change(map_removed=True)
+        assert not self.page.close.called, "The page is closed"
+        self.lab.change(map=False)
 
     def connect(self, name, traffic="profile"):
         if traffic == "map" and self.lab.state()["settings"].get("private_dns_mode") == "hostname":
@@ -244,10 +246,12 @@ class WithLab(unittest.TestCase):
 
     def smoke(self, *more, wrong=None):
         """The exit status and what was printed."""
-        page = mock.Mock(evaluate=lambda function: "visible" if "visibility" in function else "page", screenshot=lambda: b"PNG")
+        def new_page(port):
+            return mock.Mock(evaluate=lambda function: "visible" if "visibility" in function else "page", screenshot=lambda: b"PNG")
+
         times = {"STEADY_SECONDS": 0, "GONE_SECONDS": 0.5}
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out), mock.patch.multiple(smoke, PhoneApp=FakeApp, **times), \
-                mock.patch.multiple(FakeApp, lab=self.lab, wrong=wrong), mock.patch.object(smoke.Smoke, "find_page", return_value=page):
+                mock.patch.multiple(FakeApp, lab=self.lab, wrong=wrong), mock.patch.object(smoke.Smoke, "find_page", side_effect=new_page):
             code = smoke.main(self.lab.arguments(*more))
         return code, out.getvalue()
 
@@ -316,7 +320,7 @@ class Rehearsal(WithLab):
         self.assertEqual(code, 0, out)
         self.assert_restored()
         self.assertTrue(self.lab.state()["deleted"].startswith("Smoke test "))
-        self.assertTrue(self.lab.state()["map_removed"])
+        self.assertIs(self.lab.state()["map"], False)
 
     def test_keep_leaves_the_app_without_the_profile(self):
         code, out = self.smoke("--keep")
@@ -331,10 +335,10 @@ class Rehearsal(WithLab):
         self.assertEqual((code, out.count("[SKIP]")), (0, 2), out)
         self.assert_restored()
 
-    def failing(self, why, wrong=None, **changes):
+    def failing(self, why, *more, wrong=None, **changes):
         self.lab.initial |= changes
         self.lab.write(self.lab.initial)
-        code, out = self.smoke(wrong=wrong)
+        code, out = self.smoke(*more, wrong=wrong)
         self.assertEqual(code, 1, out)
         self.assertRegex(out, r"\[FAIL\] .*" + why)
         self.assertNotIn("Every check passed", out)
@@ -355,6 +359,9 @@ class Rehearsal(WithLab):
 
     def test_a_session_that_does_not_end_fails(self):
         self.failing("Still connected", wrong="stays connected")
+
+    def test_a_map_that_is_lost_with_the_process_fails(self):
+        self.failing("still there after the app's process ended", "--names", wrong="forgets the map")
 
     def test_a_refused_installation_is_told(self):
         self.failing("INSTALL_FAILED_INSUFFICIENT_STORAGE", refuses_install=True)

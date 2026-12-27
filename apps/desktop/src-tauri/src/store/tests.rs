@@ -1,4 +1,5 @@
 use super::*;
+use crate::saved_settings::SavedSettings;
 use mastervpn_core::config::{ValidatedProfile, parse_profile};
 use std::sync::{Arc, Mutex};
 
@@ -906,4 +907,62 @@ fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
     let full = store.save("Full", &parse(Some(&names)), true).unwrap();
     assert!(store.approve_sign_in(&full.id, "more.example.com").is_err());
     assert!(store.load(&full.id).is_ok());
+}
+
+fn settings(revision: u32, values: &[(&str, &str)]) -> SavedSettings {
+    SavedSettings {
+        revision,
+        values: values
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    }
+}
+
+#[test]
+fn the_copy_of_the_settings_survives_a_restart_and_is_replaced_whole() {
+    let directory = Directory::new();
+    let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
+    assert_eq!(store.saved_settings().unwrap(), None);
+    let first = settings(
+        1,
+        &[("mastervpn-theme", "dark"), ("mastervpn.allowLan", "{}")],
+    );
+    store.save_settings(&first).unwrap();
+    drop(store);
+
+    let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
+    assert_eq!(store.saved_settings().unwrap(), Some(first));
+    let second = settings(2, &[("mastervpn-theme", "light")]);
+    store.save_settings(&second).unwrap();
+    assert_eq!(store.saved_settings().unwrap(), Some(second));
+}
+
+#[test]
+fn only_the_windows_own_settings_are_kept_and_within_a_limit() {
+    let directory = Directory::new();
+    let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
+    let kept = settings(1, &[("mastervpn-theme", "dark")]);
+    store.save_settings(&kept).unwrap();
+    let long = "x".repeat(saved_settings::MAX_BYTES + 1);
+    for refused in [
+        settings(0, &[]),
+        settings(2, &[("mastervpn.autoSignIns", "{}")]),
+        settings(2, &[("mastervpn-routing-map", &long)]),
+    ] {
+        assert!(store.save_settings(&refused).is_err());
+    }
+    assert_eq!(store.saved_settings().unwrap(), Some(kept));
+}
+
+#[test]
+fn the_window_and_the_store_name_the_same_settings() {
+    let source = include_str!("../../../src/saved-settings.ts");
+    let list = source.split_once("COPIED_KEYS = [").unwrap().1;
+    let list = list.split_once(']').unwrap().0;
+    let keys: Vec<&str> = list
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+        .collect();
+    assert_eq!(keys, saved_settings::KEYS);
 }
