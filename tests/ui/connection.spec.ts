@@ -966,24 +966,53 @@ test("auto-connect settings: login, the marked profile, its approval, trusted ne
   await page.getByRole("switch", { name: "Open at login" }).click();
   expect(await page.evaluate(() => window.__QUIT__.openAtLogin)).toBe(true);
 
-  // Lockdown alone offers the picker; with a marked profile it is always-on.
+  // Blocking without a profile leaves the computer offline after a restart.
   const lockdown = page.getByRole("switch", {
     name: "Block traffic without VPN",
   });
   await lockdown.click();
-  await page.getByRole("button", { name: "Make always-on" }).click();
-  const picker = page.getByLabel("Connect automatically");
-  await expect(picker).toBeFocused();
-  await picker.selectOption({ label: "Office" });
-  await expect(page.getByText("Always-on", { exact: true })).toHaveCount(2);
+  const rail = page.getByRole("list", { name: "After a restart" });
   await expect(
-    page.getByRole("switch", { name: "Stay off on trusted networks" }),
-  ).toBeDisabled();
+    page.getByRole("heading", { name: "After a restart" }),
+  ).toBeVisible();
+  await expect(rail).toContainText("Stays blocked");
+  const login = page.getByRole("switch", { name: "Open at login" });
+  await login.click();
+  const picker = page.getByLabel("Connect automatically");
+  await picker.selectOption({ label: "Office" });
+  // Only the open app connects, so choosing a profile opens it at login.
+  await expect(login).toBeChecked();
+  expect(await page.evaluate(() => window.__QUIT__.openAtLogin)).toBe(true);
+  await expect(rail).toContainText("Cannot connect");
+  await page.screenshot({ path: test.info().outputPath("not-allowed.png") });
+  await page.getByRole("button", { name: "Allow lookup" }).click();
+  await expect(rail).toContainText("Connects");
+  await expect(rail).not.toContainText("Cannot connect");
+  await page.screenshot({ path: test.info().outputPath("connects.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: test.info().outputPath("narrow.png") });
+  await page.setViewportSize({ width: 1180, height: 900 });
+  const stayOff = page.getByRole("switch", {
+    name: "Stay off on trusted networks",
+  });
+  await expect(stayOff).toBeDisabled();
+  await expect(page.getByText("Off while blocking")).toBeVisible();
   await lockdown.click();
-  await expect(page.getByText("Always-on", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Off while blocking")).toHaveCount(0);
+
+  // It may also wait until the user opens the app.
+  await login.click();
+  await expect(rail).toContainText("When you open MasterVPN");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.evaluate(() =>
+    Promise.allSettled(
+      document.getAnimations().map(({ finished }) => finished),
+    ).then(() => undefined),
+  );
+  await page.screenshot({ path: test.info().outputPath("by-hand-dark.png") });
+  await page.emulateMedia({ colorScheme: "light" });
 
   await expect(page.getByText("vpn.example.com")).toBeVisible();
-  await page.getByRole("button", { name: "Allow lookup" }).click();
   await expect(page.getByText("Lookup approved")).toBeVisible();
   await page.getByRole("switch", { name: "Local network access" }).click();
   await expect(page.getByText("Lookup approved")).toBeVisible();

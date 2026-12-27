@@ -1,4 +1,4 @@
-import { useId, type RefObject } from "react";
+import { useId } from "react";
 import { X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,13 +44,7 @@ export type AutoConnectView = {
   onApproveLookup: () => void;
 };
 
-export function AutoConnect({
-  view,
-  pickerRef,
-}: {
-  view: AutoConnectView;
-  pickerRef: RefObject<HTMLSelectElement | null>;
-}) {
+export function AutoConnect({ view }: { view: AutoConnectView }) {
   const pickerId = useId();
   const trafficId = useId();
   const lanId = useId();
@@ -75,7 +69,6 @@ export function AutoConnect({
         </div>
         <NativeSelect
           id={pickerId}
-          ref={pickerRef}
           size="sm"
           value={settings?.profileId ?? ""}
           disabled={pending}
@@ -99,13 +92,13 @@ export function AutoConnect({
                 </span>
                 {unapproved && (
                   <p className="text-xs text-muted-foreground">
-                    Each connection looks this name up outside the VPN once.
+                    Needed to connect: each connection looks this name up
+                    outside the VPN once.
                   </p>
                 )}
               </div>
               {unapproved ? (
                 <Button
-                  variant="outline"
                   size="sm"
                   disabled={pending}
                   onClick={view.onApproveLookup}
@@ -177,11 +170,13 @@ function TrustedNetworks({
     <>
       <div className="flex items-center justify-between gap-4 pl-4">
         <div className="grid gap-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <Label htmlFor={id} className="font-normal">
               Stay off on trusted networks
             </Label>
-            {view.lockdown && <Badge variant="secondary">Always-on</Badge>}
+            {view.lockdown && (
+              <Badge variant="secondary">Off while blocking</Badge>
+            )}
           </div>
           {shown && (
             <p id={`${id}-hint`} className="text-xs text-muted-foreground">
