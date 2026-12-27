@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "idna",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-desktop"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-fuzz-targets"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "ipnet",
@@ -2739,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-ipc"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mastervpn-core",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-mobile"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "core-foundation 0.10.1",
  "jni",
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-pptp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "des",
  "libc",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-service"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-sstp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "mastervpn-pptp",
@@ -4945,7 +4945,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-mastervpn"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "tauri",
