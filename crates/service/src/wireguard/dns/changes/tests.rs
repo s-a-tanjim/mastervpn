@@ -4,9 +4,7 @@ const OWNER: &str = ":1.42";
 
 fn property(sender: &str, path: &str, interface: &str, member: &str) -> Message {
     Message::signal(path, interface, member)
-        .unwrap()
         .sender(sender)
-        .unwrap()
         // Deliberately no property values: hints never establish policy.
         .build(&())
         .unwrap()
@@ -14,9 +12,7 @@ fn property(sender: &str, path: &str, interface: &str, member: &str) -> Message 
 
 fn changed(sender: &str, service: &str) -> Message {
     Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")
-        .unwrap()
         .sender(sender)
-        .unwrap()
         .build(&(service, OWNER, ":1.43"))
         .unwrap()
 }
@@ -82,12 +78,9 @@ fn property_hints_require_the_pinned_sender_signal_and_resolver_path() {
             Activity::Ignore
         );
     }
-    let call = Message::method(PATH, "PropertiesChanged")
-        .unwrap()
+    let call = Message::method_call(PATH, "PropertiesChanged")
         .sender(OWNER)
-        .unwrap()
         .interface("org.freedesktop.DBus.Properties")
-        .unwrap()
         .build(&())
         .unwrap();
     assert_eq!(rules.activity(&call), Activity::Ignore);

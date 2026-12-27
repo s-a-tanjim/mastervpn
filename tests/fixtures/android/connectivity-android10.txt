@@ -1,0 +1,14 @@
+NetworkProviders for:
+  WifiNetworkFactory
+
+Active default network: 100
+
+Current network preferences: 
+
+Current Networks:
+  NetworkAgentInfo{ ni{[type: VPN[], state: CONNECTED/CONNECTED, reason: agentConnect, extra: (none), failover: false, available: true, roaming: false]}  network{101}  nethandle{437197393933}  lp{{InterfaceName: tun0 LinkAddresses: [ 198.51.100.2/32 ] DnsAddresses: [ /198.51.100.1 ] Domains:  MTU: 1380 TcpBufferSizes: null Routes: [ 0.0.0.0/0 -> 0.0.0.0 tun0,::/0 unreachable ]}}  nc{[ Transports: WIFI|VPN Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED Uids: <{0-99999}> EstablishingAppUid: 10190]}  Score{101}  everValidated{true}  lastValidated{true}  created{true} lingering{false} explicitlySelected{false} acceptUnvalidated{false} everCaptivePortalDetected{false} lastCaptivePortalDetected{false} captivePortalValidationPending{false} partialConnectivity{false} acceptPartialConnectivity{false} clat{mBaseIface: null, mIface: null, mState: IDLE} }
+    Requests: REQUEST:1 LISTEN:20 BACKGROUND_REQUEST:0 total:21
+    Inactivity Timers:
+
+Network Requests:
+  NetworkRequest [ LISTEN id=20, [ Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED Uid: 10098 RequestorUid: 10098] ]

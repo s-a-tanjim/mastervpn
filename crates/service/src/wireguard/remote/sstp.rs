@@ -1,10 +1,11 @@
 //! SSTP: this service's own client ([`crate::sstp`]) on the session's TUN.
 use super::{Configuration, EngineError, Report, Session, strongswan::system_authorities};
 use crate::{
-    sstp::{Client, Settings},
+    sstp::{Client, Device, Framing, Settings, socket},
     wireguard::journal::ChildRecord,
 };
 use mastervpn_core::remote_access::ipv4_server;
+use mastervpn_sstp::tls::Trust;
 use std::net::IpAddr;
 
 pub(in crate::wireguard) struct Sstp {
@@ -17,7 +18,7 @@ pub(in crate::wireguard) struct Sstp {
 impl Sstp {
     pub fn new(config: &Configuration) -> Result<Self, EngineError> {
         Ok(Self {
-            settings: Settings::new(config, system_authorities)?,
+            settings: Settings::new(config, || system_authorities().map(Trust::Authorities))?,
             mtu: config.profile.mtu(),
             client: None,
         })
@@ -31,9 +32,16 @@ impl Sstp {
         ) else {
             return Err(EngineError::InvalidConfiguration);
         };
-        let device = device.try_clone().map_err(|_| EngineError::NotRunning)?;
-        let client = Client::start(settings, server, Some(session.mark), device)
-            .map_err(|_| EngineError::NotRunning)?;
+        let failed = |_| EngineError::NotRunning;
+        let device = Device {
+            descriptor: device.try_clone().map_err(failed)?,
+            framing: Framing::Bare,
+        };
+        let socket = socket().map_err(failed)?;
+        // The guard and the routing rules know the connection by its mark, so
+        // it is set before the first packet.
+        socket.set_mark(session.mark).map_err(failed)?;
+        let client = Client::start(settings, server, socket, device).map_err(failed)?;
         self.client = Some(client);
         // A thread of this service: there is no process to journal.
         Ok(Vec::new())

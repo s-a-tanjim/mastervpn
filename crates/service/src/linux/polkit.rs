@@ -3,7 +3,7 @@
 //! administrator's rule. Every failure to ask is a refusal.
 use crate::{Peer, wireguard::dns::system_bus};
 use std::{collections::HashMap, fs, time::Duration};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 /// Must match `packaging/linux/app.mastervpn.network-control.policy`.
 pub const ACTION: &str = "app.mastervpn.network-control";
@@ -84,12 +84,12 @@ async fn ask(action: &str, caller: Caller) -> Option<HashMap<String, String>> {
     let proxy = zbus::Proxy::new(&connection, SERVICE, PATH, INTERFACE)
         .await
         .ok()?;
-    let subject: (&str, HashMap<&str, Value>) = (
+    let subject: (&str, HashMap<&str, Variant>) = (
         "unix-process",
         HashMap::from([
-            ("pid", Value::U32(caller.pid)),
-            ("start-time", Value::U64(caller.started)),
-            ("uid", Value::I32(uid)),
+            ("pid", Variant::U32(caller.pid)),
+            ("start-time", Variant::U64(caller.started)),
+            ("uid", Variant::I32(uid)),
         ]),
     );
     let details: HashMap<&str, &str> = HashMap::new();

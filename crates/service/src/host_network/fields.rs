@@ -7,9 +7,9 @@ use std::{
     collections::{BTreeMap, HashMap},
     net::IpAddr,
 };
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
-pub(super) type Section = HashMap<String, OwnedValue>;
+pub(super) type Section = HashMap<String, OwnedVariant>;
 /// Settings as `GetSettings` and `GetAppliedConnection` return them, which is
 /// without secrets.
 pub(super) type Wire = HashMap<String, Section>;
@@ -92,11 +92,11 @@ impl Route {
         let options = entry
             .into_iter()
             .map(|(name, value)| {
-                let option = match Value::from(value) {
-                    Value::U32(number) => RouteOption::Number(number),
-                    Value::U8(byte) => RouteOption::Byte(byte),
-                    Value::Bool(flag) => RouteOption::Flag(flag),
-                    Value::Str(text) => RouteOption::Text(text.to_string()),
+                let option = match Variant::from(value) {
+                    Variant::U32(number) => RouteOption::Number(number),
+                    Variant::U8(byte) => RouteOption::Byte(byte),
+                    Variant::Bool(flag) => RouteOption::Flag(flag),
+                    Variant::Str(text) => RouteOption::Text(text.to_string()),
                     _ => return None,
                 };
                 Some((name, option))
@@ -105,27 +105,27 @@ impl Route {
         Some(Self { options, ..route })
     }
 
-    fn write(&self) -> HashMap<String, Value<'static>> {
-        let mut entry: HashMap<String, Value<'static>> = self
+    fn write(&self) -> HashMap<String, Variant<'static>> {
+        let mut entry: HashMap<String, Variant<'static>> = self
             .options
             .iter()
             .map(|(name, option)| {
                 let value = match option {
-                    RouteOption::Number(number) => Value::U32(*number),
-                    RouteOption::Byte(byte) => Value::U8(*byte),
-                    RouteOption::Flag(flag) => Value::Bool(*flag),
-                    RouteOption::Text(text) => Value::from(text.clone()),
+                    RouteOption::Number(number) => Variant::U32(*number),
+                    RouteOption::Byte(byte) => Variant::U8(*byte),
+                    RouteOption::Flag(flag) => Variant::Bool(*flag),
+                    RouteOption::Text(text) => Variant::from(text.clone()),
                 };
                 (name.clone(), value)
             })
             .collect();
-        entry.insert("dest".into(), Value::from(self.destination.clone()));
-        entry.insert("prefix".into(), Value::U32(self.prefix));
+        entry.insert("dest".into(), Variant::from(self.destination.clone()));
+        entry.insert("prefix".into(), Variant::U32(self.prefix));
         if let Some(gateway) = &self.gateway {
-            entry.insert("next-hop".into(), Value::from(gateway.clone()));
+            entry.insert("next-hop".into(), Variant::from(gateway.clone()));
         }
         if let Some(metric) = self.metric {
-            entry.insert("metric".into(), Value::U32(metric));
+            entry.insert("metric".into(), Variant::U32(metric));
         }
         entry
     }
@@ -198,7 +198,7 @@ impl IpFields {
         if let Some(routes) = &self.routes {
             section.remove("routes");
             let routes: Vec<_> = routes.iter().map(Route::write).collect();
-            section.insert("route-data".into(), owned(Value::from(routes))?);
+            section.insert("route-data".into(), owned(Variant::from(routes))?);
         }
         if let Some(never_default) = self.never_default {
             section.insert("never-default".into(), never_default.into());
@@ -214,11 +214,11 @@ impl IpFields {
             } else {
                 // A server with options, which only a daemon that knows
                 // `dns-data` can have given us.
-                section.insert("dns-data".into(), owned(Value::from(servers.clone()))?);
+                section.insert("dns-data".into(), owned(Variant::from(servers.clone()))?);
             }
         }
         if let Some(domains) = &self.dns_search {
-            section.insert("dns-search".into(), owned(Value::from(domains.clone()))?);
+            section.insert("dns-search".into(), owned(Variant::from(domains.clone()))?);
         }
         if let Some(ignore) = self.ignore_auto_dns {
             section.insert("ignore-auto-dns".into(), ignore.into());
@@ -544,15 +544,15 @@ impl Settings {
     }
 }
 
-fn owned(value: Value<'_>) -> Option<OwnedValue> {
+fn owned(value: Variant<'_>) -> Option<OwnedVariant> {
     value.try_to_owned().ok()
 }
 
-fn text(value: OwnedValue) -> Option<String> {
+fn text(value: OwnedVariant) -> Option<String> {
     String::try_from(value).ok()
 }
 
-fn texts(value: &OwnedValue) -> Option<Vec<String>> {
+fn texts(value: &OwnedVariant) -> Option<Vec<String>> {
     Vec::try_from(value.try_clone().ok()?).ok()
 }
 
@@ -565,13 +565,13 @@ fn flag(section: &Section, key: &str) -> Option<bool> {
 
 fn holds_any(section: &Section, key: &str) -> bool {
     section.get(key).is_some_and(|value| {
-        <&zbus::zvariant::Array>::try_from(value).is_ok_and(|entries| !entries.is_empty())
+        <&zbus::Array>::try_from(value).is_ok_and(|entries| !entries.is_empty())
     })
 }
 
 /// `dns` is a number in network byte order per IPv4 server, and 16 bytes per
 /// IPv6 one.
-fn legacy_dns(value: &OwnedValue, ipv6: bool) -> Option<Vec<String>> {
+fn legacy_dns(value: &OwnedVariant, ipv6: bool) -> Option<Vec<String>> {
     let value = value.try_clone().ok()?;
     if ipv6 {
         Vec::<Vec<u8>>::try_from(value)
@@ -591,7 +591,7 @@ fn legacy_dns(value: &OwnedValue, ipv6: bool) -> Option<Vec<String>> {
 }
 
 /// `None` when a server is more than an address.
-fn write_legacy_dns(servers: &[String], ipv6: bool) -> Option<Value<'static>> {
+fn write_legacy_dns(servers: &[String], ipv6: bool) -> Option<Variant<'static>> {
     if ipv6 {
         let servers: Vec<Vec<u8>> = servers
             .iter()
@@ -600,7 +600,7 @@ fn write_legacy_dns(servers: &[String], ipv6: bool) -> Option<Value<'static>> {
                 _ => None,
             })
             .collect::<Option<_>>()?;
-        Some(Value::from(servers))
+        Some(Variant::from(servers))
     } else {
         let servers: Vec<u32> = servers
             .iter()
@@ -609,6 +609,6 @@ fn write_legacy_dns(servers: &[String], ipv6: bool) -> Option<Value<'static>> {
                 _ => None,
             })
             .collect::<Option<_>>()?;
-        Some(Value::from(servers))
+        Some(Variant::from(servers))
     }
 }

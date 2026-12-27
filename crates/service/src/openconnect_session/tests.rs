@@ -44,6 +44,7 @@ pub(crate) fn request(protocol: &str, section: serde_json::Value, mtu: Option<u1
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         destinations: vec!["0.0.0.0/0".into()],
         domains: None,
         dns: None,

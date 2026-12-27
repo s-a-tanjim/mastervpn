@@ -17,7 +17,7 @@ import root_directory
 HERE = Path(__file__).resolve().parent
 # Each demands root, and is started by hand or by CI. The other files that do are started by these.
 ENTRIES = {"app-rules-smoke.py", "controller-smoke.py", "desktop-lab.sh", "host-network-smoke.py", "independent-peer.py", "lab-headscale.py",
-           "openvpn-guard-smoke.sh", "openvpn-live-smoke.sh", "openvpn-session-smoke.sh", "openvpn-tun-smoke.sh", "other-vpn-matrix.py", "other-vpn-server.py",
+           "openvpn-guard-smoke.sh", "openvpn-live-smoke.sh", "openvpn-phone-smoke.sh", "openvpn-session-smoke.sh", "openvpn-tun-smoke.sh", "other-vpn-matrix.py", "other-vpn-server.py",
            "remote-access-peer.sh", "remote-access-smoke.py", "wireguard-smoke.sh"}
 STARTED_BY_THEM = {"desktop-smoke.py", "domain-rules-smoke.py", "network-controller-smoke.py", "openvpn-live-smoke.py", "openvpn-session-smoke.py"}
 

@@ -397,6 +397,10 @@ export type WireGuardConnectInput = {
    */
   appRules: AppMode | null;
   /**
+   * The apps set apart, where the system goes by their packages (Android).
+   */
+  apps?: Array<string>;
+  /**
    * Only with `destinations` from the same routing map.
    */
   domains: DomainRulesInput | null;
@@ -462,6 +466,10 @@ export type OpenVpnConnectInput = {
    * The apps set apart: those in this mode's slice.
    */
   appRules: AppMode | null;
+  /**
+   * The apps set apart, where the system goes by their packages (Android).
+   */
+  apps?: Array<string>;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -513,6 +521,10 @@ export type RemoteAccessConnectInput = {
    * The apps set apart: those in this mode's slice.
    */
   appRules: AppMode | null;
+  /**
+   * The apps set apart, where the system goes by their packages (Android).
+   */
+  apps?: Array<string>;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -640,6 +652,8 @@ export type TrustBlock =
 
 export type AutoConnectNotice =
   "failedBlocking" | "failed" | "stuck" | "trusted";
+
+export type Reach = "stop" | "stopHere" | "retry";
 
 export type KnownVpn = {
   program: OtherVpnProgram;
@@ -991,7 +1005,9 @@ export type UnavailableReason =
   | { kind: "unsuitableHelper"; path: string }
   | { kind: "missingCapabilities"; capabilities: Array<string> }
   | { kind: "notInBuild" }
-  | { kind: "engineNotLoaded" };
+  | { kind: "engineNotLoaded" }
+  | { kind: "needsSystemVersion"; version: number }
+  | { kind: "notOnThisDevice" };
 
 export type UnavailableProtocol = {
   protocol: Protocol;
@@ -1043,6 +1059,10 @@ export type FailureCode =
   | "otherVpnInternet"
   | "otherVpnChanged"
   | "otherVpnTooWide"
+  | "appsMissing"
+  | "alwaysOnVpn"
+  | "privateDns"
+  | "serverAuthorityNeeded"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -1349,3 +1369,57 @@ export const MAX_OTHER_VPNS = 4;
 
 /** The highest metric an edit may set. */
 export const MAX_METRIC = 65535;
+
+/** What a failure means for the next automatic attempt, where the server is proven. */
+export const FAILURE_REACH: Record<FailureCode, Reach> = {
+  alwaysOnVpn: "retry",
+  appsMissing: "retry",
+  authenticationExpired: "stop",
+  authenticationRejected: "stop",
+  certificateRejected: "stopHere",
+  cleanupIncomplete: "retry",
+  controllerStopped: "retry",
+  dnsMissing: "retry",
+  endpointResolutionFailed: "retry",
+  engineFailed: "retry",
+  otherDns: "retry",
+  otherVpnChanged: "retry",
+  otherVpnInternet: "retry",
+  otherVpnTooWide: "retry",
+  peerUnreachable: "retry",
+  policyVerificationFailed: "retry",
+  privateDns: "retry",
+  protectionLost: "retry",
+  proxyAuthenticationRejected: "stopHere",
+  proxyRefused: "retry",
+  proxyUnreachable: "retry",
+  serverAuthorityNeeded: "retry",
+  serverSettingsChanged: "retry",
+  signInDisabled: "stop",
+  signInPageRefused: "stop",
+  signInRejected: "stop",
+  signInTimedOut: "stop",
+  signInUnsupported: "stop",
+  tailscaleDns: "retry",
+  tailscaleExitNode: "retry",
+  transport: "retry",
+  unsupportedConfiguration: "retry",
+};
+
+/** Where anyone on the network path can refuse a sign-in in the server's name. */
+export const UNPROVEN_REFUSAL: readonly Protocol[] = ["IKEv2", "PPTP", "L2TP"];
+
+/** Waits before the second, third and fourth attempt; there is no fifth. */
+export const RETRY_DELAYS = [30000, 120000, 300000];
+
+/** A session that was connected this long in all starts the attempts over when it fails. */
+export const STABLE_MILLIS = 300000;
+
+/** How often attempts start over on another network at most: whoever can disturb the network decides how often it changes. */
+export const ROUND_MILLIS = 900000;
+
+/** Attempts for one profile within an hour, whatever the network does. */
+export const HOURLY_ATTEMPTS = 12;
+
+/** Unproven refusals in a row before they stop for good: each sent the saved password once. */
+export const MAX_UNPROVEN_REFUSALS = 3;

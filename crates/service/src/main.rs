@@ -1,3 +1,4 @@
+#[cfg(desktop)]
 use mastervpn_service::Controller;
 use std::error::Error;
 use std::process::ExitCode;
@@ -77,6 +78,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     allow_lan: false,
                     other_vpns: Vec::new(),
                     app_rules: None,
+                    apps: Vec::new(),
                     domains,
                 },
             ))?;
@@ -212,6 +214,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("The isolated WireGuard experiment requires Linux.".into());
             }
         }
+        #[cfg(desktop)]
         ["serve", "--allow-uid", uid] => {
             let controller = Controller::new(uid.parse()?)?;
             #[cfg(target_os = "linux")]

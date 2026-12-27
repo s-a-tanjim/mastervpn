@@ -131,12 +131,12 @@ export function ControllerLog() {
         <CardTitle>
           <h3>Controller log</h3>
         </CardTitle>
-        <CardAction className="flex flex-wrap items-center justify-end gap-2">
+        <CardAction className="flex flex-wrap items-center justify-end gap-2 max-sm:col-span-full max-sm:col-start-1 max-sm:row-start-2 max-sm:justify-start max-sm:justify-self-stretch">
           <Input
             type="search"
             aria-label="Filter records"
             placeholder="Filter"
-            className="h-8 w-44"
+            className="h-8 w-44 max-sm:w-24 max-sm:flex-1"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />

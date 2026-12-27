@@ -47,17 +47,26 @@ pub struct Request {
     pub routes: RoutePlan,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub dns_servers: Vec<IpAddr>,
-    /// How names are looked up.
+    /// How names are looked up. A phone's `names` has it.
+    #[cfg(desktop)]
     pub(crate) lookup: LookupPolicy,
     /// Compiled name rules, with this computer's networks wired direct when allowed.
     pub domains: Option<DomainRules>,
     pub local: Vec<ipnet::IpNet>,
-    /// Other VPN software to keep reachable.
+    /// Other VPN software to keep reachable, which a phone refuses.
+    #[cfg(desktop)]
     pub(crate) other_vpns: Arc<OtherVpns>,
     /// The user's apps set apart; set by the Linux controller, which knows
     /// the user.
     #[cfg(target_os = "linux")]
     pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
+    /// Name rules and how names are looked up, on a phone; present only when the
+    /// session needs the DNS forwarder.
+    #[cfg(mobile)]
+    pub(crate) names: Option<Arc<crate::names::state::DomainState>>,
+    /// Apps with their own exit, on Android; set by the phones' controller.
+    #[cfg(mobile)]
+    pub(crate) packages: Option<mastervpn_core::app_rules::PackageRules>,
     pub allow_bootstrap_dns: bool,
     /// The server's address: the profile's, or the one lookup's answer,
     /// kept for every retry of this connection.
@@ -177,16 +186,31 @@ impl Request {
                 address.is_ipv4() || profile.protocol().carries_ipv6()
             })
             .map_err(|_| RequestError::Routing)?;
+        // The profile assigns no names, and the server's addresses come later.
+        #[cfg(mobile)]
+        let names = domains
+            .clone()
+            .filter(|rules| !rules.is_empty() || lookup.needs_forwarder())
+            .map(|rules| {
+                let routes = routes.clone();
+                crate::names::state::DomainState::with_lookup(rules, routes, None, lookup.clone())
+            });
         Ok(Self {
             profile: Arc::new(profile),
             routes,
             dns_servers,
+            #[cfg(desktop)]
             lookup,
             domains,
             local,
+            #[cfg(desktop)]
             other_vpns,
             #[cfg(target_os = "linux")]
             app_rules: None,
+            #[cfg(mobile)]
+            names,
+            #[cfg(mobile)]
+            packages: None,
             allow_bootstrap_dns: input.allow_bootstrap_dns,
             server: profile_server,
             username: input.username,
@@ -207,7 +231,6 @@ impl Request {
     }
 
     /// A one-time code and a browser sign-in are the user's for one attempt.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn retry_policy(&self) -> RetryPolicy {
         if self.code.is_empty() && self.sign_in.is_none() {
             RetryPolicy::Automatic
@@ -221,9 +244,41 @@ impl Request {
     }
 }
 
+/// The DNS servers the session publishes: the request's or the profile's
+/// replacements, else the server's; only those of a family the tunnel
+/// carries. None at all is `DnsMissing`.
+#[cfg(any(target_os = "macos", mobile, all(test, unix)))]
+pub(crate) fn dns_servers(
+    replacements: &[IpAddr],
+    assigned: &[IpAddr],
+    carries_v4: bool,
+    carries_v6: bool,
+) -> Result<Vec<IpAddr>, mastervpn_core::connection::model::FailureCode> {
+    let chosen = if replacements.is_empty() {
+        assigned
+    } else {
+        replacements
+    };
+    let servers: Vec<IpAddr> = chosen
+        .iter()
+        .copied()
+        .filter(|server| {
+            if server.is_ipv4() {
+                carries_v4
+            } else {
+                carries_v6
+            }
+        })
+        .collect();
+    if servers.is_empty() {
+        return Err(mastervpn_core::connection::model::FailureCode::DnsMissing);
+    }
+    Ok(servers)
+}
+
 /// The failure a PPTP or SSTP session's PPP ended with, as the connection
 /// model reports it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", mobile))]
 pub(crate) fn ppp_failure(
     failure: mastervpn_pptp::Failure,
 ) -> mastervpn_core::connection::model::FailureCode {
@@ -261,6 +316,7 @@ mod tests {
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,

@@ -1,7 +1,10 @@
-//! The user's installed apps, and starting one in the systemd slice whose
-//! apps a session sets apart (docs/routing-map.md). Everything here runs as
-//! the user, in the user's own systemd manager; the controller finds the
-//! slice by itself and learns no app.
+//! The user's installed apps, and on Linux starting one in the systemd slice
+//! whose apps a session sets apart (docs/routing-map.md). Everything there runs
+//! as the user, in the user's own systemd manager; the controller finds the
+//! slice by itself and learns no app. Android needs no start: it goes by the
+//! packages that Connect names.
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod entry;
@@ -27,7 +30,7 @@ fn check(ids: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn work<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -44,7 +47,9 @@ const UNSUPPORTED: &str = "Apps cannot have their own exit on this system.";
 pub(super) async fn list_apps() -> Result<Vec<InstalledApp>, String> {
     #[cfg(target_os = "linux")]
     return work(|| Ok(linux::installed())).await;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    return work(android::installed).await;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     Ok(Vec::new())
 }
 
@@ -85,7 +90,8 @@ pub(super) async fn place_apps(ids: Vec<String>, mode: AppMode) -> Result<(), St
     }
 }
 
-/// Before a connection that sets apps apart: their slice exists.
+/// Before a connection that sets apps apart: their slice exists. Android has
+/// none, and tells its apps apart itself.
 pub(super) async fn prepare(mode: Option<AppMode>) -> Result<(), String> {
     let Some(mode) = mode else { return Ok(()) };
     #[cfg(target_os = "linux")]
@@ -93,7 +99,11 @@ pub(super) async fn prepare(mode: Option<AppMode>) -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = mode;
-        Err(UNSUPPORTED.into())
+        if cfg!(target_os = "android") {
+            Ok(())
+        } else {
+            Err(UNSUPPORTED.into())
+        }
     }
 }
 
@@ -117,7 +127,7 @@ pub(super) async fn open_app(id: String, mode: AppMode) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return work(move || linux::open(&id, mode)).await;
     #[cfg(not(target_os = "linux"))]
-    Ok(())
+    Err(UNSUPPORTED.into())
 }
 
 #[cfg(test)]

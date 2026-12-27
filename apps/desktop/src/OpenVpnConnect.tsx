@@ -32,7 +32,7 @@ import {
   FormField,
   HelpText,
 } from "@/components/app/form-field";
-import { settingsList } from "./ProfileEditor";
+import { remoteDestinations } from "./RemoteAccessConnect";
 import { errorMessage } from "./bridge";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { protocolTags, transportLabel } from "./profile";
@@ -43,7 +43,7 @@ import {
   loadAllowLan,
   storeAllowLan,
 } from "./lan-access";
-import type { ConnectRouting } from "./routing-plan";
+import { offersMap, type ConnectRouting } from "./routing-plan";
 
 export function OpenVpnConnect({
   options,
@@ -80,7 +80,8 @@ export function OpenVpnConnect({
     (contact) => contact?.requiresBootstrapDns,
   );
   const mapped = routing?.destinations ?? null;
-  const onMap = mapped !== null || routing?.unsupported !== undefined;
+  const offered = offersMap(routing);
+  const onMap = offered || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(options.profile.id, ["full", "ipv4", "split"] as const),
@@ -88,7 +89,7 @@ export function OpenVpnConnect({
   const [mode, setMode] = useState<"full" | "ipv4" | "split" | "map">(
     onMap ? "map" : (last?.mode ?? "full"),
   );
-  const unsent = mode === "map" && !mapped;
+  const unsent = mode === "map" && !offered;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
@@ -130,19 +131,13 @@ export function OpenVpnConnect({
       allowBootstrapDns: needsDns && allowDns,
       allowLan,
       otherVpns,
-      destinations:
-        mode === "map" && mapped
-          ? mapped
-          : mode === "split"
-            ? settingsList(destinations)
-            : mode === "ipv4"
-              ? ["0.0.0.0/0"]
-              : ["0.0.0.0/0", "::/0"],
-      domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
-      appRules: mode === "map" && mapped ? (routing?.appRules ?? null) : null,
+      destinations: remoteDestinations(mode, true, mapped, destinations),
+      domains: mode === "map" ? (routing?.domains ?? null) : null,
+      appRules: mode === "map" ? (routing?.appRules ?? null) : null,
+      ...(mode === "map" && routing?.apps ? { apps: routing.apps } : {}),
       dns: {
         ...dns,
-        ...(mode === "map" && mapped ? routing?.lookups : null),
+        ...(mode === "map" ? routing?.lookups : null),
         servers: [...dns.servers],
       },
       username: username.current?.value ?? "",

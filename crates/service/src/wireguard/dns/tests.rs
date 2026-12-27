@@ -597,27 +597,52 @@ fn broker_errors_cannot_be_mistaken_for_a_rejected_mutation() {
     }
 }
 
+/// zbus sorts error replies into two kinds by who defined the name.
+#[test]
+fn every_error_reply_is_known_by_its_name() {
+    use zbus::message::Message;
+    let call = Message::method_call(PATH, "GetLink").build(&()).unwrap();
+    for name in [
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.NoReply",
+        "org.freedesktop.resolve1.NoSuchLink",
+        "org.freedesktop.NetworkManager.Device.VersionIdMismatch",
+    ] {
+        let reply = Message::error(&call.header(), name)
+            .build(&("synthetic",))
+            .unwrap();
+        assert_eq!(error_reply(&reply.into()).unwrap(), name);
+    }
+    // No answer, so nothing is known of what the service did.
+    assert!(error_reply(&zbus::Error::InvalidReply).is_none());
+    assert!(error_reply(&std::io::Error::from(ErrorKind::BrokenPipe).into()).is_none());
+}
+
 #[test]
 fn one_get_all_reply_decodes_every_property_a_check_needs() {
     use std::collections::HashMap;
-    use zbus::zvariant::{Value, serialized::Context, to_bytes};
-    let context = Context::new_dbus(zbus::zvariant::LE, 0);
-    let mut link: HashMap<&str, Value> = HashMap::new();
+    use zbus::{
+        Variant,
+        wire::{LE, serialized::Context, to_bytes},
+    };
+    let context = Context::new(LE, 0);
+    let mut link: HashMap<&str, Variant> = HashMap::new();
     link.insert(
         "DNSEx",
-        Value::from(vec![(
+        Variant::from(vec![(
             libc::AF_INET,
             vec![10u8, 8, 0, 1],
             0u16,
             String::new(),
         )]),
     );
-    link.insert("Domains", Value::from(vec![(".".to_owned(), true)]));
-    link.insert("DefaultRoute", Value::from(true));
-    link.insert("LLMNR", Value::from("no"));
-    link.insert("MulticastDNS", Value::from("no"));
-    link.insert("DNSOverTLS", Value::from("no"));
-    link.insert("ScopesMask", Value::from(1u64));
+    link.insert("Domains", Variant::from(vec![(".".to_owned(), true)]));
+    link.insert("DefaultRoute", Variant::from(true));
+    link.insert("LLMNR", Variant::from("no"));
+    link.insert("MulticastDNS", Variant::from("no"));
+    link.insert("DNSOverTLS", Variant::from("no"));
+    link.insert("ScopesMask", Variant::from(1u64));
     let (decoded, _): (LinkProperties, _) =
         to_bytes(context, &link).unwrap().deserialize().unwrap();
     assert_eq!(
@@ -634,11 +659,11 @@ fn one_get_all_reply_decodes_every_property_a_check_needs() {
         ),
         ("no", "no", "no")
     );
-    let mut manager: HashMap<&str, Value> = HashMap::new();
-    manager.insert("ResolvConfMode", Value::from("stub"));
-    manager.insert("DNSStubListener", Value::from("yes"));
-    manager.insert("DNSOverTLS", Value::from("no"));
-    manager.insert("Domains", Value::from(Vec::<(i32, String, bool)>::new()));
+    let mut manager: HashMap<&str, Variant> = HashMap::new();
+    manager.insert("ResolvConfMode", Variant::from("stub"));
+    manager.insert("DNSStubListener", Variant::from("yes"));
+    manager.insert("DNSOverTLS", Variant::from("no"));
+    manager.insert("Domains", Variant::from(Vec::<(i32, String, bool)>::new()));
     let (decoded, _): (ManagerProperties, _) =
         to_bytes(context, &manager).unwrap().deserialize().unwrap();
     assert_eq!(decoded.mode, "stub");

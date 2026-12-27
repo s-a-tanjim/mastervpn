@@ -1,9 +1,12 @@
+import { useState } from "react";
 import type { RemoteAccessSettings } from "./bindings/models";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
 import { OpenConnectFields } from "./OpenConnectFields";
+import { usesSystemClient } from "./connection";
+import { usePhone } from "./platform";
 import { isOpenConnect } from "./profile";
 
 /** Plain remote-access settings; secrets and sign-in stay as added. */
@@ -24,6 +27,9 @@ export function RemoteAccessFields({
   onChange: (settings: RemoteAccessSettings) => void;
   onDns: (dns: string) => void;
 }) {
+  const systemClient = usesSystemClient(settings.remoteProtocol, usePhone());
+  // It takes none, so one from an import can only be removed.
+  const [showsDns] = useState(!systemClient || dns !== "");
   return (
     <div className="grid gap-4">
       <div
@@ -73,7 +79,7 @@ export function RemoteAccessFields({
             <Input
               id={id}
               type="number"
-              min={576}
+              min={systemClient ? 1280 : 576}
               max={1500}
               value={settings.mtu ?? ""}
               placeholder="Automatic"
@@ -143,21 +149,23 @@ export function RemoteAccessFields({
           onChange={(openconnect) => onChange({ ...settings, openconnect })}
         />
       )}
-      <FormField label="DNS servers">
-        {(id) => (
-          <Textarea
-            id={id}
-            className="min-h-16 font-mono text-[13px]"
-            value={dns}
-            onChange={(event) => onDns(event.target.value)}
-            placeholder="Assigned by the server"
-            maxLength={4096}
-            rows={2}
-            disabled={busy}
-            spellCheck={false}
-          />
-        )}
-      </FormField>
+      {showsDns && (
+        <FormField label="DNS servers">
+          {(id) => (
+            <Textarea
+              id={id}
+              className="min-h-16 font-mono text-[13px]"
+              value={dns}
+              onChange={(event) => onDns(event.target.value)}
+              placeholder="Assigned by the server"
+              maxLength={4096}
+              rows={2}
+              disabled={busy}
+              spellCheck={false}
+            />
+          )}
+        </FormField>
+      )}
     </div>
   );
 }

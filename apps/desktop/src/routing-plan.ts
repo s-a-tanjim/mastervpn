@@ -62,7 +62,10 @@ export type MapResolver = {
   exit: Exit;
 };
 
-/** An installed app, by its desktop entry's ID; the name is what it was called. */
+/**
+ * An installed app, by its desktop entry's ID or its package on Android; the
+ * name is what it was called.
+ */
 export type MapApp = { id: string; name: string };
 
 export type MapRule = {
@@ -186,7 +189,10 @@ export const NO_DNS_ROUTES: Omit<DnsLookups, "split"> = {
   fallback: null,
 };
 
-/** What a connection review needs; null destinations mean the saved map no longer fits. */
+/**
+ * What a connection review needs; `offersMap` says whether the saved map fits.
+ * Null destinations with app rules are the profile's own.
+ */
 export type ConnectRouting = {
   destinations: string[] | null;
   domains: DomainRulesInput | null;
@@ -194,8 +200,10 @@ export type ConnectRouting = {
   lookups?: DnsLookups;
   /** Set when the map sets apps apart from everything else. */
   appRules?: AppMode;
+  /** Their packages, where the system goes by them (Android). */
+  apps?: string[];
   /** Set when the map is not offered because it needs this feature. */
-  unsupported?: "nameRules" | "dnsRoutes" | "appRules";
+  unsupported?: keyof typeof UNSUPPORTED;
 };
 
 /** What a map needs and the controller does not build. */
@@ -203,6 +211,8 @@ export const UNSUPPORTED = {
   nameRules: "Name rules unsupported",
   dnsRoutes: "DNS routes unsupported",
   appRules: "App rules unsupported",
+  /** On a phone, whose routes do not change while a session runs. */
+  directNames: "No direct names in a full tunnel",
 };
 
 export const FALLBACK = "fallback";
@@ -1350,6 +1360,24 @@ export function sentLookups(
   };
 }
 
+/**
+ * Whether lookups that follow their traffic out of the tunnel ask this
+ * network's DNS. On a phone only where the map wires something to it: its
+ * sessions have a resolver of ours only when the user asks for what needs one.
+ */
+export const splitsDns = (
+  features: readonly ControllerFeature[],
+  phone: boolean,
+  {
+    looked,
+    fallbackResolver,
+  }: Pick<CompiledRouting, "looked" | "fallbackResolver">,
+): boolean =>
+  features.includes("splitDns") &&
+  (!phone ||
+    fallbackResolver === NETWORK_DNS ||
+    [...looked.values()].some(({ resolver }) => resolver === NETWORK_DNS));
+
 /** Whether the controller must build DNS routes for these lookups. */
 export const needsDnsRoutes = (lookups: DnsLookups | null | undefined) =>
   Boolean(
@@ -1571,6 +1599,7 @@ export function checkMap(
   profiles: ProfileRecord[],
   /** Replacement DNS servers by profile id. */
   replacements: Record<string, string[]> = {},
+  phone = false,
 ): MapCheck {
   const uses: Record<string, ProfileUse> = {};
   for (const profile of profiles) {
@@ -1656,8 +1685,30 @@ export function checkMap(
       blocking: false,
       traffic: true,
     });
-  // A map no VPN takes would only stand in for every profile's own routing.
-  if (profiles.length > 0 && onMap.length === 0)
+  if (isAppsAlone(map, phone)) {
+    for (const rule of tunnelRules(map))
+      add({
+        target: rule.id,
+        message: "Only the apps use the VPN. Wire this to Direct.",
+        blocking: true,
+      });
+    for (const { id, resolver } of [
+      ...map.rules,
+      { id: FALLBACK, resolver: map.fallbackResolver },
+    ])
+      if (resolver && resolver !== TUNNEL)
+        add({
+          target: id,
+          message: "Only the apps use the VPN, and its DNS.",
+          blocking: true,
+          fix: {
+            kind: "followTraffic",
+            target: id,
+            label: "Follow traffic",
+          },
+        });
+  } else if (profiles.length > 0 && onMap.length === 0)
+    // Such a map would only stand in for every profile's own routing.
     add({
       target: "tunnel",
       message:
@@ -1831,6 +1882,16 @@ export function lookedUpThroughTunnel(map: RoutingMap): RoutingMap {
 export const appMode = (map: RoutingMap): AppMode =>
   map.fallback === DIRECT ? "tunnelOnly" : "direct";
 
+/**
+ * Whether only the map's apps use the VPN. A phone gives it either to them or
+ * to everything else, so no destination can be wired to it as well.
+ */
+export const isAppsAlone = (map: RoutingMap, phone: boolean): boolean =>
+  phone && map.apps !== undefined && appMode(map) === "tunnelOnly";
+
+const tunnelRules = (map: RoutingMap): MapRule[] =>
+  map.rules.filter(({ exit }) => exit !== null && exit !== DIRECT);
+
 /** The map with these apps; none leaves no `apps` key, so maps compare equal. */
 export function withApps(map: RoutingMap, apps: MapApp[]): RoutingMap {
   const { apps: _, ...rest } = map;
@@ -1900,17 +1961,24 @@ export function domainSentence(
 export const hasNames = (domains: DomainRulesInput | null) =>
   Boolean(domains && (domains.tunnel.length > 0 || domains.direct.length > 0));
 
+/** Whether the tunnel takes more than what is wired to it. */
+const takesRest = ({ defaults, restTunneled }: CompiledRouting) =>
+  restTunneled || defaults.ipv4 === "tunnel" || defaults.ipv6 === "tunnel";
+
 /** What a map needs and the controller does not build, if anything. */
 export function unsupportedFeature(
   map: RoutingMap,
   compiled: CompiledRouting,
   features: readonly ControllerFeature[],
+  phone: boolean,
 ): keyof typeof UNSUPPORTED | null {
   if (map.apps && !features.includes("appRules")) return "appRules";
   if (!features.includes("nameRules") && hasNames(compiled.domains))
     return "nameRules";
+  if (phone && compiled.domains?.direct.length && takesRest(compiled))
+    return "directNames";
   return !features.includes("dnsRoutes") &&
-    needsDnsRoutes(sentLookups(compiled, features.includes("splitDns")))
+    needsDnsRoutes(sentLookups(compiled, splitsDns(features, phone, compiled)))
     ? "dnsRoutes"
     : null;
 }
@@ -1920,20 +1988,32 @@ export function unsupportedFeature(
  * with names is not offered when the controller lacks name rules, nor one
  * with resolver wires when it lacks DNS routes, nor one with apps when it lacks
  * app rules: sending it without them would move traffic, or show names to a
- * resolver the map does not choose.
+ * resolver the map does not choose. On a phone no name leaves a full tunnel.
  */
 export function connectRouting(
   map: RoutingMap | null,
   profile: ProfileRecord,
   features: readonly ControllerFeature[],
+  phone = false,
 ): ConnectRouting | null {
+  const packages = phone ? map?.apps?.map(({ id }) => id) : undefined;
+  if (map && isAppsAlone(map, phone)) {
+    const none = { destinations: null, domains: null };
+    if (!features.includes("appRules"))
+      return { ...none, unsupported: "appRules" };
+    return tunnelRules(map).length > 0
+      ? none
+      : { ...none, appRules: "tunnelOnly", apps: packages };
+  }
   const projected = map && projectMap(map, profile.id);
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
   if (!compiled.valid) return { destinations: null, domains: null };
-  const unsupported = unsupportedFeature(map, compiled, features);
+  const unsupported = unsupportedFeature(map, compiled, features, phone);
   if (unsupported) return { destinations: null, domains: null, unsupported };
-  const lookups = sentLookups(compiled, features.includes("splitDns"));
+  const wired = sentLookups(compiled, splitsDns(features, phone, compiled));
+  // Without routes, a phone's session has what it has without a map.
+  const lookups = phone && !needsDnsRoutes(wired) ? null : wired;
   // Where another profile takes everything else, this one's apps already go
   // the way of the rest.
   const mode = appMode(map);
@@ -1944,8 +2024,14 @@ export function connectRouting(
     domains: compiled.domains,
     ...(lookups ? { lookups } : {}),
     ...(apart ? { appRules: mode } : {}),
+    ...(apart && packages ? { apps: packages } : {}),
   };
 }
+
+/** Whether a connection can use the map. */
+export const offersMap = (routing: ConnectRouting | null): boolean =>
+  routing !== null &&
+  (routing.destinations !== null || routing.appRules !== undefined);
 
 const STORAGE_KEY = "mastervpn-routing-map";
 /** Before one map served every profile: a map per profile id. */
@@ -2163,15 +2249,20 @@ const isLookups = (value: unknown): value is DnsLookups => {
   return Array.isArray(resolvers) && Array.isArray(assignments);
 };
 
-/** The lookups a connection was started with, when they differ from none. */
+/**
+ * The lookups a connection was started with, when they differ from none: on a
+ * phone, that is from all through the tunnel.
+ */
 export function appliedLookups(
   dns: DnsChoice | null,
   features: readonly ControllerFeature[],
+  phone = false,
 ): Pick<ConnectRouting, "lookups"> {
   if (!dns) return {};
   const { split, resolvers, assignments, fallback } = dns;
   const lookups = { split, resolvers, assignments, fallback };
-  return needsDnsRoutes(lookups) || (!split && features.includes("splitDns"))
+  return needsDnsRoutes(lookups) ||
+    (!phone && !split && features.includes("splitDns"))
     ? { lookups }
     : {};
 }
@@ -2181,7 +2272,13 @@ export function sameRouting(
   left: ConnectRouting,
   right: ConnectRouting,
 ): boolean {
-  const text = ({ destinations, domains, lookups, appRules }: ConnectRouting) =>
+  const text = ({
+    destinations,
+    domains,
+    lookups,
+    appRules,
+    apps,
+  }: ConnectRouting) =>
     JSON.stringify([
       destinations,
       domains && [domains.tunnel, domains.direct, domains.fixed],
@@ -2201,6 +2298,7 @@ export function sameRouting(
           ]
         : null,
       appRules ?? null,
+      apps ?? null,
     ]);
   return text(left) === text(right);
 }
@@ -2213,7 +2311,7 @@ export function loadApplied(): AppliedRouting | null {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(APPLIED_KEY) ?? "");
     if (typeof value !== "object" || value === null) return null;
-    const { session, destinations, domains, lookups, appRules } =
+    const { session, destinations, domains, lookups, appRules, apps } =
       value as Record<string, unknown>;
     const rules = domains as Record<string, unknown> | null;
     if (
@@ -2241,6 +2339,7 @@ export function loadApplied(): AppliedRouting | null {
       ...(appRules === "direct" || appRules === "tunnelOnly"
         ? { appRules }
         : {}),
+      ...(isList(apps) ? { apps } : {}),
     };
   } catch {
     return null;

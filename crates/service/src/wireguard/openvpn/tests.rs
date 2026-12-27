@@ -1,6 +1,6 @@
 use super::super::{journal::tests::Directory, tests::FakeBackend};
 use super::*;
-use mastervpn_core::openvpn::profile::OpenVpnProfile;
+use mastervpn_core::{logs::LogRecord, openvpn::profile::OpenVpnProfile};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 mod authentication;
@@ -252,6 +252,7 @@ fn configuration() -> Configuration {
         allow_lan: false,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -583,7 +584,8 @@ async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
         exclude: 0,
     };
     observed.borrow_mut().tun_offer = offer;
-    let logged: u64 = crate::logging::read(None).next.parse().unwrap();
+    let sequence = |record: &LogRecord| record.sequence.parse::<u64>().unwrap();
+    let logged = crate::logging::everything().last().map_or(0, sequence);
     let mut host = host.begin(1000, &profile_ref()).await.unwrap();
     assert!(host.approve().await.unwrap());
     assert!(host.negotiate().await.unwrap());
@@ -600,16 +602,12 @@ async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
     assert!(selected.len() > 1);
     assert_eq!(destinations, selected);
     assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv6()));
-    assert!(
-        crate::logging::read(Some(logged))
-            .records
-            .iter()
-            .any(|record| {
-                record.source == "engine"
-                    && record.message.contains("offered no route")
-                    && record.message.contains("0 IPv6")
-            })
-    );
+    assert!(crate::logging::everything().iter().any(|record| {
+        sequence(record) > logged
+            && record.source == "engine"
+            && record.message.contains("offered no route")
+            && record.message.contains("0 IPv6")
+    }));
     host.verify().await.unwrap();
     host.finish().await.unwrap();
     assert!(host.journal.record().is_none());
@@ -964,6 +962,7 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         allow_lan,
         other_vpns: Vec::new(),
         app_rules: None,
+        apps: Vec::new(),
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),

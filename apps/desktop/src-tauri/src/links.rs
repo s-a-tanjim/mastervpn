@@ -65,7 +65,35 @@ pub(super) fn open(url: &str) -> Result<(), ()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "android")]
+pub(super) fn open(url: &str) -> Result<(), ()> {
+    mastervpn_mobile::android::open_in_browser(url).map_err(|_| ())
+}
+
+/// Returns before iOS has opened it: iOS does that on the main thread, which
+/// can be the caller's.
+#[cfg(target_os = "ios")]
+pub(super) fn open(url: &str) -> Result<(), ()> {
+    if !url.starts_with("https://") {
+        return Err(());
+    }
+    let url = url.to_owned();
+    tauri::async_runtime::spawn(async move {
+        // The address can be a sign-in page: not logged.
+        if tauri_plugin_mastervpn::open_url(&url).await.is_err() {
+            eprintln!("The browser could not be opened.");
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+)))]
 pub(super) fn open(_url: &str) -> Result<(), ()> {
     Err(())
 }

@@ -17,13 +17,16 @@ import { HostRouting } from "../host-routes";
 import { loadAllowLan } from "../lan-access";
 import type { DnsSettings } from "../dns-settings";
 import { failureLabel } from "../connection";
+import { usePhone } from "../platform";
 import { vpnConflict, type OtherVpn } from "../other-vpns";
 import {
   UNSUPPORTED,
   checkMap,
   connectRouting,
   defaultMap,
+  isAppsAlone,
   lookedUpThroughTunnel,
+  offersMap,
   sameMap,
   sameRouting,
   unsupportedFeature,
@@ -123,6 +126,7 @@ export function Routing({
 }) {
   const [message, setMessage] = useState("");
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const phone = usePhone();
   // checkMap compiles the map once per profile, so it runs only when its
   // inputs change, not on every render.
   const base = useMemo(() => {
@@ -135,15 +139,17 @@ export function Routing({
     ? dns.servers
     : undefined;
   const check = useMemo(
-    () => checkMap(map, profiles, replacements),
-    [map, profiles, replacements],
+    () => checkMap(map, profiles, replacements, phone),
+    [map, profiles, replacements, phone],
   );
   const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
     () =>
-      saved && connected ? connectRouting(saved, connected, features) : null,
-    [saved, connected, features],
+      saved && connected
+        ? connectRouting(saved, connected, features, phone)
+        : null,
+    [saved, connected, features, phone],
   );
   if (!selected)
     return (
@@ -173,7 +179,7 @@ export function Routing({
   const unsupported = Object.values(check.uses)
     .map((use) =>
       use.kind === "map" && use.compiled.valid
-        ? unsupportedFeature(map, use.compiled, features)
+        ? unsupportedFeature(map, use.compiled, features, phone)
         : null,
     )
     .find((feature) => feature !== null);
@@ -183,9 +189,9 @@ export function Routing({
   // A map applies when a connection starts, so a session from before it was
   // saved (or started with other routing) keeps what it started with.
   const inUse = Boolean(
-    offered?.destinations && live && sameRouting(live, offered),
+    offered && offersMap(offered) && live && sameRouting(live, offered),
   );
-  const unused = Boolean(offered?.destinations) && !inUse;
+  const unused = offersMap(offered) && !inUse;
   const change = (next: RoutingMap) => {
     setMessage("");
     onDraft(next);
@@ -327,6 +333,7 @@ export function Routing({
 
       <Outcome
         map={map}
+        appsAlone={isAppsAlone(map, phone)}
         profiles={profiles}
         selected={selected}
         blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
@@ -386,6 +393,7 @@ function shownIssues(
 
 function Outcome({
   map,
+  appsAlone,
   profiles,
   selected,
   blockAppDns,
@@ -398,6 +406,8 @@ function Outcome({
   onSelect,
 }: {
   map: RoutingMap;
+  /** Only the map's apps use the VPN. */
+  appsAlone: boolean;
   profiles: ProfileRecord[];
   selected: ProfileRecord;
   blockAppDns: boolean;
@@ -416,7 +426,7 @@ function Outcome({
   const compiled = use?.kind === "map" ? use.compiled : null;
   const marked =
     check.issues.some((issue) => issue.blocking && !issue.fit) ||
-    (!several && !compiled?.valid);
+    (!several && !appsAlone && !compiled?.valid);
   // While Connect is refused there is no session to describe.
   const conflict = vpnConflict(
     hostRouting?.host ?? null,
@@ -431,11 +441,13 @@ function Outcome({
     ? null
     : marked
       ? "Fix the marked parts of the map to see what it sends."
-      : !compiled
-        ? `${selected.name} is not on the map. It connects with the profile's own routing.`
-        : !compiled.valid
-          ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
-          : null;
+      : appsAlone
+        ? "Only the apps use the VPN. What the profile does not carry is blocked for them."
+        : !compiled
+          ? `${selected.name} is not on the map. It connects with the profile's own routing.`
+          : !compiled.valid
+            ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
+            : null;
   return (
     <Card
       className="routing-outcome gap-4"
@@ -447,7 +459,7 @@ function Outcome({
           <h2 className="text-base">When you connect</h2>
         </CardTitle>
         {several && (
-          <CardAction>
+          <CardAction className="max-sm:col-span-full max-sm:col-start-1 max-sm:row-span-1 max-sm:row-start-2 max-sm:justify-self-start">
             <NativeSelect
               aria-label="Profile"
               size="sm"
@@ -465,7 +477,7 @@ function Outcome({
         )}
         {note && <CardDescription>{note}</CardDescription>}
       </CardHeader>
-      <CardContent className="grid gap-4">
+      <CardContent className="grid grid-cols-1 gap-4">
         {conflict && <FormError>{failureLabel(conflict)}</FormError>}
         {general.map((issue) => (
           <FormError key={issue.message}>{issue.message}</FormError>
@@ -629,7 +641,7 @@ function Listed({
   const toggle = folds && (
     <button
       type="button"
-      className="routing-more inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      className="routing-more tap-target inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
       aria-expanded={open}
       aria-label={
         open ? `Show fewer ${noun}` : `Show all ${values.length} ${noun}`
@@ -676,9 +688,10 @@ function DomainLimits({
   wireguard: boolean;
   blockAppDns: boolean;
 }) {
+  const phone = usePhone();
   return (
     <details className="routing-limits group text-xs text-muted-foreground">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+      <summary className="tap-target inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         Limits of domain rules
         <ChevronDown
           aria-hidden="true"
@@ -705,8 +718,9 @@ function DomainLimits({
         </li>
         <li>
           Names resolved before you connect follow the new rules after their
-          next lookup. MasterVPN flushes the system DNS cache and looks up exact
-          names when you connect.
+          next lookup.
+          {!phone &&
+            " MasterVPN flushes the system DNS cache and looks up exact names when you connect."}
         </li>
         <li>
           Whoever answers DNS for a name you send direct decides which addresses

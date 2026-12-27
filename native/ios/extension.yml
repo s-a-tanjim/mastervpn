@@ -1,0 +1,67 @@
+# XcodeGen: the tunnel extension, merged by add-extension.sh into the project
+# that `tauri ios init` generates.
+#
+# XcodeGen reads paths relative to this file. Build settings are Xcode's, with
+# SRCROOT being apps/desktop/src-tauri/gen/apple. `info` and `entitlements` of a
+# target would overwrite the files they name, so the extension's are settings.
+targets:
+  MasterVPNTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Shared
+      - path: Tunnel
+    preBuildScripts:
+      - name: Build the controller
+        script: sh "$MASTERVPN_ROOT/native/ios/build-library.sh"
+        # Cargo knows what changed.
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/libmastervpn_mobile.a
+    settings:
+      base:
+        MASTERVPN_ROOT: $(SRCROOT)/../../../../..
+        PRODUCT_BUNDLE_IDENTIFIER: app.mastervpn.mobile.tunnel
+        PRODUCT_NAME: MasterVPNTunnel
+        # Of the app, which must have the same. From add-extension.sh.
+        MARKETING_VERSION: ${MASTERVPN_VERSION}
+        CURRENT_PROJECT_VERSION: ${MASTERVPN_VERSION}
+        DEVELOPMENT_TEAM: ${APPLE_DEVELOPMENT_TEAM}
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: $(MASTERVPN_ROOT)/native/ios/Info.plist
+        CODE_SIGN_ENTITLEMENTS: $(MASTERVPN_ROOT)/native/ios/MasterVPNTunnel.entitlements
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: $(MASTERVPN_ROOT)/native/ios/Tunnel/Bridging.h
+        HEADER_SEARCH_PATHS: $(inherited) $(MASTERVPN_ROOT)/crates/mobile/include
+        LIBRARY_SEARCH_PATHS: $(inherited) $(DERIVED_FILE_DIR)
+        OTHER_LDFLAGS: $(inherited) -lmastervpn_mobile
+        ARCHS: arm64
+        APPLICATION_EXTENSION_API_ONLY: true
+        # The script writes to Cargo's target directory.
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        SKIP_INSTALL: true
+    dependencies:
+      - sdk: Network.framework
+      - sdk: NetworkExtension.framework
+      # What the Rust library uses.
+      - sdk: libc++.tbd
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libiconv.tbd
+      - sdk: libresolv.tbd
+
+  # Tauri's target for the app.
+  mastervpn-desktop_iOS:
+    dependencies:
+      - target: MasterVPNTunnel
+      # Of the OpenVPN engine, which the app's library has as well.
+      - sdk: libc++.tbd
+    entitlements:
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        # The first is the app's own, where its profiles go. The second is the
+        # extension's too (MasterVPNTunnel.entitlements, and both Info.plists).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.mastervpn.mobile
+          - $(AppIdentifierPrefix)app.mastervpn.mobile.shared

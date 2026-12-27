@@ -1,18 +1,27 @@
+mod always_on;
 mod apps;
 mod auto_connect;
+#[cfg_attr(mobile, path = "phone/background.rs")]
 mod background;
 mod controller_watch;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod edit_tests;
+#[cfg_attr(mobile, allow(dead_code))]
 mod host_edit;
+#[cfg_attr(mobile, allow(dead_code))]
 mod host_network;
 #[cfg(test)]
 mod import_tests;
 mod links;
 mod network;
+#[cfg_attr(mobile, allow(dead_code))]
 mod network_identity;
+#[cfg(mobile)]
+mod phone;
+mod photos;
+#[cfg_attr(mobile, path = "phone/quit.rs")]
 mod quit;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -20,7 +29,9 @@ mod routing_socket;
 mod store;
 #[cfg(target_os = "linux")]
 mod system_bus;
+mod system_start;
 mod text;
+#[cfg_attr(mobile, path = "phone/tray.rs")]
 mod tray;
 
 #[cfg(test)]
@@ -306,7 +317,7 @@ async fn save_profile_edit(
     token: String,
     state: State<'_, SharedState>,
 ) -> Result<ProfileRecord, String> {
-    access(state.inner().clone(), move |s| {
+    let updated = access(state.inner().clone(), move |s| {
         let pending = s
             .pending
             .as_ref()
@@ -323,7 +334,10 @@ async fn save_profile_edit(
         s.pending = None;
         Ok(updated)
     })
-    .await
+    .await?;
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -338,7 +352,14 @@ async fn cleanup_profile_credentials(state: State<'_, SharedState>) -> Result<()
 
 #[tauri::command]
 async fn delete_profile(id: String, state: State<'_, SharedState>) -> Result<(), String> {
-    access(state.inner().clone(), move |s| s.profiles.delete(&id)).await
+    #[cfg(target_os = "ios")]
+    phone::forget_on_demand(&state, &id).await?;
+    #[cfg(target_os = "android")]
+    network::forget_system_session(&state, &id).await?;
+    access(state.inner().clone(), move |s| s.profiles.delete(&id)).await?;
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -367,7 +388,7 @@ fn direct_statistics(meter: State<'_, direct::SharedMeter>) -> Option<DirectStat
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
     let result = mastervpn_ipc::client::status().await;
     let mut status = controller_status(result);
-    status.checks.push(tray::readiness(&app));
+    status.checks.extend(tray::readiness(&app));
     status
 }
 
@@ -377,12 +398,15 @@ async fn connect_profile(
     input: Option<mastervpn_core::model::WireGuardConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
-    if let Some(input) = input {
+    let status = if let Some(input) = input {
         apps::prepare(input.app_rules).await?;
         network::connect_reviewed(state.inner().clone(), id, input).await
     } else {
         network::connect(state.inner().clone(), id).await
-    }
+    }?;
+    #[cfg(target_os = "ios")]
+    phone::resume_on_demand().await;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -429,11 +453,20 @@ async fn connect_remote_access_profile(
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     apps::prepare(input.app_rules).await?;
-    network::remote_access::connect(state.inner().clone(), id, input).await
+    let result = network::remote_access::connect(state.inner().clone(), id, input).await;
+    // It may have saved a sign-in either way.
+    #[cfg(mobile)]
+    phone::system_start_changed(&state).await;
+    let status = result?;
+    #[cfg(target_os = "ios")]
+    phone::resume_on_demand().await;
+    Ok(status)
 }
 
 #[tauri::command]
 async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String> {
+    #[cfg(target_os = "ios")]
+    phone::pause_on_demand().await;
     network::disconnect(session_id).await
 }
 
@@ -494,6 +527,13 @@ async fn open_sign_in(
     network::web_sign_in::open(state.inner().clone(), session_id, host, approve).await
 }
 
+/// A phone's controller is part of the app.
+const CONTROLLER: &str = if cfg!(mobile) {
+    "controller"
+} else {
+    "system controller"
+};
+
 fn controller_status(
     result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
 ) -> RuntimeStatus {
@@ -525,7 +565,7 @@ fn controller_status(
                 "VPN controller",
                 CheckState::Detected,
                 format!(
-                    "Connected to system controller {}. {}",
+                    "Connected to {CONTROLLER} {}. {}",
                     status.version,
                     if available {
                         "Connection controls are enabled."
@@ -564,13 +604,19 @@ fn controller_status(
         lockdown,
         app_rules,
         checks,
-        message: if available { "MasterVPN can connect through the system controller." }
-            else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
+        message: if available {
+            format!("MasterVPN can connect through the {CONTROLLER}.")
+        } else {
+            "VPN connections are not available from this controller. You can securely prepare your profiles.".into()
+        },
     }
 }
 
-pub fn run() {
-    tauri::Builder::default()
+/// What only a desktop has: one instance, opening at login, notifications, a
+/// tray and a window that asks before it quits.
+#[cfg(desktop)]
+fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    app
         // First, so a second launch exits before opening the profile store; it
         // brings back the running window instead, even one hidden to the tray.
         .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
@@ -587,25 +633,55 @@ pub fn run() {
         .manage(quit::QuitState::default())
         .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
+}
+
+/// The system's own question before the first VPN.
+#[cfg(mobile)]
+fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    app.plugin(tauri_plugin_mastervpn::init())
+}
+
+/// Opens the profiles in `directory`, which only this user can read.
+fn open_state(directory: &std::path::Path) -> std::io::Result<SharedState> {
+    std::fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(target_os = "ios")]
+    if let Err(error) = phone::exclude_from_backups(directory) {
+        eprintln!("Profiles' details stay in backups: {error}");
+    }
+    let profiles = ProfileStore::open(directory, SystemKeychain::new(directory))
+        .map_err(std::io::Error::other)?;
+    Ok(Arc::new(Mutex::new(DesktopState {
+        profiles,
+        pending: None,
+    })))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    system_parts(tauri::Builder::default())
         .manage(direct::SharedMeter::default())
         .manage(auto_connect::SharedTracker::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&directory)?;
-            #[cfg(unix)]
+            #[cfg(desktop)]
+            let state = open_state(&directory)?;
+            #[cfg(mobile)]
+            let state = phone::state(&directory)?;
+            app.manage(state);
+            #[cfg(desktop)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+                background::load(&app.state(), &directory);
+                let _ = tray::install(app.handle());
             }
-            let profiles = ProfileStore::open(&directory, SystemKeychain::new(&directory))
-                .map_err(std::io::Error::other)?;
-            app.manage(Arc::new(Mutex::new(DesktopState {
-                profiles,
-                pending: None,
-            })));
-            background::load(&app.state(), &directory);
-            let _ = tray::install(app.handle());
+            #[cfg(mobile)]
+            phone::start(app.handle());
             controller_watch::start(app.handle().clone());
+            #[cfg(desktop)]
             background::reveal(app.handle(), std::env::args());
             Ok(())
         })
@@ -616,6 +692,11 @@ pub fn run() {
             background::set_close_to_tray,
             background::open_at_login,
             background::set_open_at_login,
+            always_on::always_on_vpn,
+            always_on::open_vpn_settings,
+            system_start::system_start,
+            system_start::prepare_system_start,
+            photos::discard_photos,
             auto_connect::auto_connect_candidates,
             auto_connect::auto_connect_settings,
             auto_connect::set_auto_connect,

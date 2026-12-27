@@ -9,6 +9,7 @@ import type {
   Protocol,
   UnavailableReason,
 } from "./bindings/models";
+import { isPhonePlatform } from "./platform";
 
 const phases: Record<ConnectionPhase, string> = {
   disconnected: "Disconnected",
@@ -88,12 +89,34 @@ const failures: Record<FailureCode, string> = {
   otherVpnChanged: "The other VPN changed. Connect again.",
   otherVpnTooWide:
     "The other VPN is too wide to stay reachable. Connect again to block it.",
+  alwaysOnVpn:
+    "Android's always-on VPN is on for MasterVPN. Turn it off to connect.",
+  privateDns: "Private DNS is on. Turn it off to route names.",
+  serverAuthorityNeeded:
+    "This device has added CA certificates. Add the server's CA to the profile.",
+  appsMissing: "None of the chosen apps is installed.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",
   controllerStopped:
     "The connection controller stopped. Check networking recovery.",
 };
+
+/** What Android's own client cannot tell apart, or the user cannot set for it. */
+const systemClientFailures: Partial<Record<FailureCode, string>> = {
+  authenticationRejected:
+    "The server refused the sign-in, or its certificate was not accepted.",
+  dnsMissing: "The server assigned no DNS server.",
+};
+
+/**
+ * Whether the phone's system runs the session with its own client: without
+ * traffic protection, app rules, name rules or DNS servers of ours.
+ */
+export const usesSystemClient = (
+  protocol: Protocol | undefined,
+  phone: boolean,
+): boolean => phone && protocol === "IKEv2";
 
 /** `session` is the one last reported, known even while the status is not. */
 export function connectionLabel(
@@ -127,16 +150,29 @@ export function supportedFeatures(
   status: RuntimeStatus | null,
 ): ControllerFeature[] {
   if (status?.controllerReachable) return status.supportedFeatures;
-  // Only Linux can tell apps apart.
+  // Only Linux and Android can tell apps apart.
   return ALL_FEATURES.filter(
     (feature) =>
-      feature !== "appRules" || !status || status.platform === "linux",
+      feature !== "appRules" ||
+      !status ||
+      status.platform === "linux" ||
+      status.platform === "android",
   );
 }
 
+/** What the controller builds of a routing map for a profile of `protocol`. */
+export const profileFeatures = (
+  features: ControllerFeature[],
+  protocol: Protocol,
+  phone: boolean,
+): ControllerFeature[] => (usesSystemClient(protocol, phone) ? [] : features);
+
 /** DTLS is Linux's: elsewhere a profile that allows it connects over TLS alone. */
 export const offersDtls = (status: RuntimeStatus | null): boolean =>
-  status?.platform !== "windows" && status?.platform !== "macos";
+  !status ||
+  (status.platform !== "windows" &&
+    status.platform !== "macos" &&
+    !isPhonePlatform(status.platform));
 
 export function authenticationSession(
   status: RuntimeStatus | null,
@@ -200,8 +236,10 @@ export function failureLabel(code: FailureCode): string {
   return failures[code];
 }
 
+/** `systemClient` as in `usesSystemClient`. */
 export function connectionFailure(
   snapshot?: ConnectionSnapshot | null,
+  systemClient = false,
 ): string | null {
   if (
     cleanFailedAttempt(snapshot) &&
@@ -209,7 +247,12 @@ export function connectionFailure(
   ) {
     return "Connection setup could not finish. Check Diagnostics.";
   }
-  return snapshot?.failure ? failures[snapshot.failure] : null;
+  const failure = snapshot?.failure;
+  if (!failure) return null;
+  return (
+    (systemClient ? systemClientFailures[failure] : undefined) ??
+    failures[failure]
+  );
 }
 
 function cleanFailedAttempt(snapshot?: ConnectionSnapshot | null): boolean {
@@ -222,7 +265,10 @@ function cleanFailedAttempt(snapshot?: ConnectionSnapshot | null): boolean {
 }
 
 /** Empty while idle or connected: the status line already says it. */
-export function connectionDescription(status: RuntimeStatus | null): string {
+export function connectionDescription(
+  status: RuntimeStatus | null,
+  systemClient = false,
+): string {
   if (cleanFailedAttempt(status?.connection)) {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
@@ -240,7 +286,10 @@ export function connectionDescription(status: RuntimeStatus | null): string {
     connection.protection === "blocking"
   )
     return "";
-  return connection?.session ? sessionDescriptions[connection.phase] : "";
+  if (!connection?.session) return "";
+  if (systemClient && connection.phase === "preparing")
+    return "Preparing the tunnel.";
+  return sessionDescriptions[connection.phase];
 }
 
 /** Why the controller cannot run `protocol`, if it said. */
@@ -275,6 +324,10 @@ export function unavailableTag(reason: UnavailableReason | undefined): string {
       return "Unsuitable version";
     case "missingCapabilities":
       return "Missing privileges";
+    case "needsSystemVersion":
+      return `Needs Android ${reason.version}`;
+    case "notOnThisDevice":
+      return "Not on this device";
     default:
       return "Unavailable";
   }
@@ -298,6 +351,10 @@ export function unavailableText(
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
       return `The ${protocol} engine did not load. Reinstall MasterVPN.`;
+    case "needsSystemVersion":
+      return `${protocol} needs Android ${reason.version}.`;
+    case "notOnThisDevice":
+      return `${protocol} is not available on this device.`;
   }
 }
 

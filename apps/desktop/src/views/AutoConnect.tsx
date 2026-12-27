@@ -15,24 +15,33 @@ import type {
 } from "../bindings/models";
 import { trustBlockTag } from "../auto-connect";
 
+/** Networks without automatic connections; a phone cannot tell them. */
+type TrustedNetworksView = {
+  network: NetworkState | null;
+  /** Lockdown is on: it is always-on, so no network is exempt. */
+  lockdown: boolean;
+  onStayOff: (enabled: boolean) => void;
+  onTrust: () => void;
+  onForget: (id: number) => void;
+};
+
 export type AutoConnectView = {
+  /** What the system calls it, where the system connects. */
+  label?: string;
   settings: AutoConnectSettings | null;
   /** Every profile; a tag says why one cannot connect without the user. */
   candidates: Array<{ id: string; name: string; tag: string | null }>;
   traffic: Array<{ value: AutoConnectTraffic; label: string }>;
   /** Why the marked profile does not connect on its own right now. */
   problem: string | null;
-  network: NetworkState | null;
-  /** Lockdown is on: it is always-on, so no network is exempt. */
-  lockdown: boolean;
+  /** The user stopped it until they connect again. */
+  paused?: boolean;
+  trusted?: TrustedNetworksView;
   pending: boolean;
   onProfile: (id: string | null) => void;
   onTraffic: (traffic: AutoConnectTraffic) => void;
   onAllowLan: (allowLan: boolean) => void;
   onApproveLookup: () => void;
-  onStayOffTrusted: (enabled: boolean) => void;
-  onTrustNetwork: () => void;
-  onForgetNetwork: (id: number) => void;
 };
 
 export function AutoConnect({
@@ -54,9 +63,14 @@ export function AutoConnect({
     <>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Label htmlFor={pickerId}>Connect automatically</Label>
+          <Label htmlFor={pickerId}>
+            {view.label ?? "Connect automatically"}
+          </Label>
           {view.problem && !unapproved && (
             <Badge variant="destructive">{view.problem}</Badge>
+          )}
+          {view.paused && !view.problem && !unapproved && (
+            <Badge variant="secondary">Paused</Badge>
           )}
         </div>
         <NativeSelect
@@ -134,7 +148,13 @@ export function AutoConnect({
               onCheckedChange={view.onAllowLan}
             />
           </div>
-          <TrustedNetworks view={view} settings={settings} />
+          {view.trusted && (
+            <TrustedNetworks
+              view={view.trusted}
+              settings={settings}
+              pending={pending}
+            />
+          )}
         </>
       )}
     </>
@@ -144,12 +164,14 @@ export function AutoConnect({
 function TrustedNetworks({
   view,
   settings,
+  pending,
 }: {
-  view: AutoConnectView;
+  view: TrustedNetworksView;
   settings: AutoConnectSettings;
+  pending: boolean;
 }) {
   const id = useId();
-  const { network, pending } = view;
+  const { network } = view;
   const shown = settings.stayOffTrusted && !view.lockdown;
   return (
     <>
@@ -173,7 +195,7 @@ function TrustedNetworks({
           aria-describedby={shown ? `${id}-hint` : undefined}
           checked={shown}
           disabled={pending || view.lockdown}
-          onCheckedChange={view.onStayOffTrusted}
+          onCheckedChange={view.onStayOff}
         />
       </div>
       {shown && network && (
@@ -191,7 +213,7 @@ function TrustedNetworks({
                     size="icon-sm"
                     aria-label={`Remove ${name}`}
                     disabled={pending}
-                    onClick={() => view.onForgetNetwork(id)}
+                    onClick={() => view.onForget(id)}
                   >
                     <X />
                   </Button>
@@ -213,7 +235,7 @@ function TrustedNetworks({
                 variant="outline"
                 size="sm"
                 disabled={pending || network.trustBlock !== null}
-                onClick={view.onTrustNetwork}
+                onClick={view.onTrust}
               >
                 Trust this network
               </Button>

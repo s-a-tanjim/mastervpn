@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/fuzz-targets", "crates/ipc", "crates/pptp", "crates/service", "crates/sstp", "apps/desktop/src-tauri"]
+members = ["crates/core", "crates/fuzz-targets", "crates/ipc", "crates/mobile", "crates/mobile-plugin", "crates/pptp", "crates/service", "crates/sstp", "apps/desktop/src-tauri"]
 default-members = ["crates/core", "crates/ipc", "crates/pptp", "crates/service", "crates/sstp"]
 resolver = "2"
 

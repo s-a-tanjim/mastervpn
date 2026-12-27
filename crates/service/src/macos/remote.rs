@@ -53,7 +53,7 @@ use crate::{
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     openconnect_session::{check_sign_in, sign_in_request},
     other_vpns::{Pace, Yield},
-    remote_access::Request,
+    remote_access::{Request, dns_servers},
     remote_access_macos::{self as plan, Leftovers},
     session_config::FEATURES,
     session_journal::{Journal, Record},
@@ -606,7 +606,7 @@ impl MacRemote {
         let carries_v6 = protocol.carries_ipv6() && interface_for(&up.links, false).is_some();
         // The request's replacements, else the profile's own, replace the
         // server's.
-        let dns = plan::dns_servers(config.requested_dns(), &up.dns, carries_v4, carries_v6)
+        let dns = dns_servers(config.requested_dns(), &up.dns, carries_v4, carries_v6)
             .inspect_err(|_| {
                 crate::log_error!(
                     "engine",

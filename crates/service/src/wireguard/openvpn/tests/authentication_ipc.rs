@@ -90,6 +90,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             allow_lan: false,
             other_vpns: Vec::new(),
             app_rules: None,
+            apps: Vec::new(),
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),

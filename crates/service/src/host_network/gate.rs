@@ -3,7 +3,7 @@
 use super::{bus::Bus, manager::Pending};
 use crate::linux::polkit::{self, Caller};
 use std::time::Duration;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
@@ -80,7 +80,7 @@ async fn at_this_computer(caller: Caller) -> Option<bool> {
         .ok()?;
     let flag = |name: &str| -> Option<bool> { session.get(name)?.try_into().ok() };
     let text = |name: &str| -> Option<&str> { session.get(name)?.try_into().ok() };
-    let user: &zbus::zvariant::Structure = session.get("User")?.try_into().ok()?;
+    let user: &zbus::Structure = session.get("User")?.try_into().ok()?;
     let owner: u32 = user.fields().first()?.try_into().ok()?;
     Some(is_local(
         flag("Active")?,
@@ -111,10 +111,9 @@ mod tests {
     #[test]
     fn reads_the_session_out_of_a_users_properties() {
         let path = OwnedObjectPath::try_from("/org/freedesktop/login1/session/_31").unwrap();
-        let value: zbus::zvariant::OwnedValue =
-            zbus::zvariant::Value::from(("1".to_owned(), path.clone()))
-                .try_to_owned()
-                .unwrap();
+        let value: zbus::OwnedVariant = zbus::Variant::from(("1".to_owned(), path.clone()))
+            .try_to_owned()
+            .unwrap();
         let read: (String, OwnedObjectPath) = value.try_into().unwrap();
         assert_eq!(read, ("1".to_owned(), path));
     }

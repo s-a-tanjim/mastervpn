@@ -1,14 +1,16 @@
-//! Name rules and split DNS, shared by the Linux, macOS and Windows
+//! Name rules and split DNS, shared by the Linux, macOS, Windows and phone
 //! controllers: the per-session state ([`state`]) and the DNS forwarder
-//! ([`forwarder`]), and the resolver of a web sign-in ([`sign_in`]). Each
-//! platform supplies a [`forwarder::Host`] for its
+//! ([`forwarder`]), and on desktops the resolver of a web sign-in
+//! ([`sign_in`]). Each platform supplies a [`forwarder::Host`] for its
 //! guard, routes and sockets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, mem::size_of, os::fd::RawFd};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", mobile, test))]
 pub(crate) mod darwin;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+// A phone's forwarder has no sockets of its own.
+#[cfg(networked)]
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub(crate) mod forwarder;
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod host_routes;

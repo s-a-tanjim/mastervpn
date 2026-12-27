@@ -5,13 +5,39 @@ import type {
   AutoConnectSettings,
   KnownVpn,
   NetworkState,
+  RuntimeStatus,
   TrayAction,
 } from "../../apps/desktop/src/bindings/models";
+
+/** What a runtime status says of the platform and its controller. */
+export type Host = Pick<
+  RuntimeStatus,
+  "platform" | "supportedProtocols" | "supportedFeatures"
+>;
+/** A phone's controller runs in the app and builds none of the features. */
+export const PHONE: Host = {
+  platform: "android",
+  supportedProtocols: ["WireGuard", "SSTP"],
+  supportedFeatures: [
+    "appRules",
+    "nameRules",
+    "splitDns",
+    "blockAppDns",
+    "dnsRoutes",
+  ],
+};
+export const IPHONE: Host = {
+  ...PHONE,
+  platform: "ios",
+  supportedFeatures: [],
+};
 
 type NativeEvent = { event: string; id: number; payload: string | null };
 declare global {
   interface Window {
     __QUIT__: {
+      /** Absent on a desktop, whose specs each have their own. */
+      host?: Host;
       register: (callback: (event: NativeEvent) => void) => number;
       handles: (command: string) => boolean;
       invoke: (command: string, args?: Record<string, unknown>) => unknown;
@@ -42,8 +68,9 @@ declare global {
 }
 
 /** Desktop event delivery and quit arguments only; never a native process exit. */
-export async function quitFixture(page: Page) {
-  await page.addInitScript(() => {
+export async function quitFixture(page: Page, host?: Host) {
+  await page.addInitScript((host) => {
+    const phone = host?.platform === "android" || host?.platform === "ios";
     let nextId = 0;
     const callbacks = new Map<
       number,
@@ -53,6 +80,7 @@ export async function quitFixture(page: Page) {
     let pending: string | null = null;
     let pendingTray: TrayAction | null = null;
     const state = {
+      host,
       closeToTray: true as boolean | null,
       failCloseToTray: false,
       openAtLogin: false,
@@ -153,6 +181,29 @@ export async function quitFixture(page: Page) {
         if (command === "plugin:event|unlisten") {
           listeners.delete(Number(args.eventId));
           return;
+        }
+        // On a phone these answer with nothing, or that there is no such thing.
+        if (phone) {
+          if (
+            [
+              "close_to_tray",
+              "open_at_login",
+              "pending_desktop_quit",
+              "take_tray_action",
+            ].includes(command)
+          )
+            return null;
+          if (
+            ![
+              "window_hidden",
+              "note_other_vpns",
+              "auto_connect_settings",
+              "auto_connect_candidates",
+              "set_auto_connect",
+              "approve_auto_connect_lookup",
+            ].includes(command)
+          )
+            throw "Not available on a phone.";
         }
         if (command === "close_to_tray") return state.closeToTray;
         if (command === "set_close_to_tray") {
@@ -287,5 +338,5 @@ export async function quitFixture(page: Page) {
         },
       },
     });
-  });
+  }, host);
 }

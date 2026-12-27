@@ -1,7 +1,10 @@
-//! Per-app routing on Linux: apps that leave the VPN while everything else
-//! uses it, or that alone use it. An app counts by the systemd slice its
-//! processes run in; the kernel marks their sockets as they are made, and
-//! policy rules and the session's guard go by that mark.
+//! Per-app routing: apps that leave the VPN while everything else uses it, or
+//! that alone use it.
+//!
+//! On Linux an app counts by the systemd slice its processes run in; the kernel
+//! marks their sockets as they are made, and policy rules and the session's
+//! guard go by that mark. Android does it by itself for the packages it is
+//! given ([`PackageRules`]).
 use crate::{
     other_vpn::{PolicyRule, RuleAction, SESSION_PROTOCOL},
     policy::is_local_address,
@@ -170,6 +173,41 @@ impl AppRules {
     }
 }
 
+/// As many as a routing map names (`MAX_APPS` in routing-plan.ts).
+const MAX_PACKAGES: usize = 64;
+const MAX_PACKAGE_NAME: usize = 255;
+
+/// One session's app rules on Android, whose VPN interface takes a list of
+/// packages. [`AppMode::TunnelOnly`] leaves the VPN to them alone, so nothing
+/// else on the phone uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageRules {
+    pub mode: AppMode,
+    pub packages: Vec<String>,
+}
+
+impl PackageRules {
+    /// `None` without a package: Android takes an empty list for every app.
+    pub fn new(mode: AppMode, mut packages: Vec<String>) -> Option<Self> {
+        packages.sort_unstable();
+        packages.dedup();
+        ((1..=MAX_PACKAGES).contains(&packages.len())
+            && packages.iter().all(|name| is_package_name(name)))
+        .then_some(Self { mode, packages })
+    }
+}
+
+/// Two or more parts of letters, digits and underscores, each beginning with a
+/// letter.
+pub fn is_package_name(name: &str) -> bool {
+    let is_part = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic())
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    name.len() <= MAX_PACKAGE_NAME && name.contains('.') && name.split('.').all(is_part)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +258,35 @@ mod tests {
         for public in ["198.51.100.0/24", "0.0.0.0/0", "2001:db8::/32", "::/0"] {
             assert!(AppRules::new(AppMode::TunnelOnly, 1000, &[net(public)]).is_none());
         }
+    }
+
+    #[test]
+    fn package_rules_name_one_to_64_packages() {
+        let rules = |names: &[&str]| {
+            PackageRules::new(
+                AppMode::TunnelOnly,
+                names.iter().map(|name| (*name).into()).collect(),
+            )
+        };
+        let named = rules(&["org.example.b", "org.example.a", "org.example.b"]).unwrap();
+        assert_eq!(named.packages, ["org.example.a", "org.example.b"]);
+        assert!(rules(&[]).is_none());
+        for bad in [
+            "",
+            "android",
+            "org.",
+            "org.1x",
+            "org.example app",
+            "../org.example",
+        ] {
+            assert!(rules(&["org.example.a", bad]).is_none(), "{bad:?}");
+        }
+        assert!(!is_package_name(&format!("org.{}", "a".repeat(252))));
+        let many = |count: usize| {
+            let names = (0..count).map(|index| format!("org.example.app{index}"));
+            PackageRules::new(AppMode::Direct, names.collect())
+        };
+        assert!(many(MAX_PACKAGES).is_some());
+        assert!(many(MAX_PACKAGES + 1).is_none());
     }
 }

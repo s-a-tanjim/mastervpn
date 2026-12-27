@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -22,14 +23,18 @@ import {
 } from "@/components/ui/sidebar";
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
-import { backend, errorMessage, isDesktop } from "./bridge";
+import { backStack, visit } from "./back-stack";
+import { backend, errorMessage, isDesktop, type AlwaysOnVpn } from "./bridge";
+import { onDesktopChange } from "./desktop-changes";
 import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
   connectionControl,
   failureLabel,
   offersDtls,
+  profileFeatures,
   supportedFeatures,
+  usesSystemClient,
 } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
 import {
@@ -37,12 +42,14 @@ import {
   autoConnectProblem,
   candidateTag,
   firstChoice,
+  mapFits,
   rejectionTag,
   trafficOptions,
   typedDestinations,
 } from "./auto-connect";
 import { AutoConnectRunner, type AutoConnectHost } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
+import { useSystemStart } from "./use-system-start";
 import { useHostNetwork } from "./host-network";
 import {
   loadBlockedVpns,
@@ -67,6 +74,7 @@ import type {
 } from "./bindings/models";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import { RemoteAccessConnect } from "./RemoteAccessConnect";
+import { PhoneContext, isPhonePlatform, looksLikePhone } from "./platform";
 import { isRemoteAccess } from "./profile";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { ProfileEditor } from "./ProfileEditor";
@@ -124,7 +132,11 @@ function loadSelected(): string | null {
 }
 
 export function App() {
-  const [page, setPage] = useState<Page>("overview");
+  /** The pages behind the one shown and itself; Overview is under them all. */
+  const [trail, setTrail] = useState<Page[]>([]);
+  const page = trail.at(-1) ?? "overview";
+  const setPage = (next: Page) =>
+    setTrail((current) => visit(current, next, "overview"));
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(loadSelected);
   const [managedId, setManagedId] = useState<string | null>(null);
@@ -140,6 +152,21 @@ export function App() {
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot,
+  );
+  const phone = status
+    ? isPhonePlatform(status.platform)
+    : looksLikePhone(navigator);
+  useEffect(() => (phone ? backStack.start() : undefined), [phone]);
+  // One is left if the app or its window ended before the import read it.
+  useEffect(() => {
+    if (phone) void backend.discardPhotos().catch(() => {});
+  }, [phone]);
+  useLayoutEffect(
+    () =>
+      backStack.setPages(trail.length, () =>
+        setTrail((current) => current.slice(0, -1)),
+      ),
+    [trail.length],
   );
   const [autoConnect] = useState(() => new AutoConnectRunner(controller));
   const automatic = useSyncExternalStore(
@@ -181,10 +208,15 @@ export function App() {
   const [oldTunnelDns, setOldTunnelDns] = useState(stored.tunnelDns);
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
-  const [dnsSettings, setDnsSettings] = useState(loadDns);
+  const [changedDns, setChangedDns] = useState<DnsSettings | null>(null);
+  const dnsSettings = useMemo(
+    () => changedDns ?? loadDns(phone),
+    [changedDns, phone],
+  );
   const hostNetwork = useHostNetwork();
   const [blockedVpns, setBlockedVpns] = useState(loadBlockedVpns);
   const [closeToTray, setCloseToTray] = useState<boolean | null>(null);
+  const [alwaysOn, setAlwaysOn] = useState<AlwaysOnVpn | null>(null);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   // Connections manages a profile without changing what Connect starts.
   const managed = profiles.find((p) => p.id === managedId) ?? selected;
@@ -209,7 +241,8 @@ export function App() {
       dnsSettings,
       profile,
       current,
-      routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns,
+      phone ||
+        (routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns),
     );
   // Flatpak and Snap start their apps themselves, so they are told apart
   // before one starts.
@@ -382,7 +415,16 @@ export function App() {
   };
 
   const routingFor = (profile: ProfileRecord, current = status) =>
-    connectRouting(routingMap, profile, supportedFeatures(current));
+    connectRouting(
+      routingMap,
+      profile,
+      profileFeatures(
+        supportedFeatures(current),
+        profile.summary.protocol,
+        phone,
+      ),
+      phone,
+    );
 
   const host: AutoConnectHost = {
     busy: (hidden) =>
@@ -473,31 +515,80 @@ export function App() {
   };
   // The runner outlives a render and must see this one's state.
   useLayoutEffect(() => autoConnect.setHost(host));
-  useEffect(() => autoConnect.start(), [autoConnect]);
+  // On a phone the system does, with what this window leaves it.
+  const autoConnects = isDesktop() && !phone;
+  useEffect(
+    () => (autoConnects ? autoConnect.start() : undefined),
+    [autoConnect, autoConnects],
+  );
+
+  const systemStart = useSystemStart(
+    isDesktop() && phone,
+    (settings) => {
+      const profile = profiles.find((p) => p.id === settings.profileId);
+      if (!profile || !status?.controllerReachable) return undefined;
+      const routing = routingFor(profile);
+      if (settings.traffic === "map" && !mapFits(routing)) return null;
+      // The saved sign-in is added where it is kept.
+      return autoConnectInput(
+        settings,
+        profile,
+        false,
+        routing,
+        dnsFor(profile),
+        [],
+      );
+    },
+    (error) => setError(errorMessage(error)),
+  );
 
   const changeAutoConnect = (change: Promise<void>) => {
     setError("");
     change.catch((err) => setError(errorMessage(err)));
   };
-  const marked = profiles.find((p) => p.id === automatic.settings?.profileId);
-  const saveAutoConnect = (patch: Partial<AutoConnectInput>) => {
-    if (!automatic.settings) return;
-    const { profileId, traffic, destinations, allowLan } = automatic.settings;
+  const choice = phone ? systemStart.settings : automatic.settings;
+  const refused = phone
+    ? (systemStart.state?.refused ?? null)
+    : automatic.rejected;
+  const marked = profiles.find((p) => p.id === choice?.profileId);
+  const storeAutoConnect = (input: AutoConnectInput | null) =>
     changeAutoConnect(
-      autoConnect.save({
-        profileId,
-        traffic,
-        destinations,
-        allowLan,
-        ...patch,
-      }),
+      phone
+        ? systemStart.change(backend.setAutoConnect(input))
+        : autoConnect.save(input),
     );
+  const saveAutoConnect = (patch: Partial<AutoConnectInput>) => {
+    if (!choice) return;
+    const { profileId, traffic, destinations, allowLan } = choice;
+    storeAutoConnect({
+      profileId,
+      traffic,
+      destinations,
+      allowLan,
+      ...patch,
+    });
   };
 
+  useEffect(() => {
+    if (page !== "settings") return;
+    let cancelled = false;
+    backend
+      .autoConnectCandidates()
+      .then((value) => {
+        if (!cancelled) setCandidates(value);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [page]);
   // Read on each visit: on Linux a tray host can appear or go away, and the
   // login entry can be changed outside the app.
   useEffect(() => {
-    if (page !== "settings") return;
+    // Nothing here is a phone's: no tray, no login, no trusted networks.
+    if (page !== "settings" || phone) return;
     let cancelled = false;
     backend
       .openAtLogin()
@@ -506,14 +597,6 @@ export function App() {
       })
       .catch(() => {
         if (!cancelled) setOpenAtLogin(null);
-      });
-    backend
-      .autoConnectCandidates()
-      .then((value) => {
-        if (!cancelled) setCandidates(value);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
       });
     // Settings stay readable without a network reading.
     if (isDesktop())
@@ -532,7 +615,29 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [page, autoConnect]);
+  }, [page, phone, autoConnect]);
+
+  const { readState: readSystemStart } = systemStart;
+  // The user changes it in the system's settings, and it can be read only
+  // while the VPN runs: read again on the way back and with every change.
+  useEffect(() => {
+    if (page !== "settings" || !phone) return;
+    let cancelled = false;
+    const read = () =>
+      backend
+        .alwaysOnVpn()
+        .catch(() => null)
+        .then((value) => {
+          if (!cancelled) setAlwaysOn(value);
+        })
+        .then(readSystemStart);
+    void read();
+    const unlisten = onDesktopChange(() => void read());
+    return () => {
+      cancelled = true;
+      unlisten();
+    };
+  }, [page, phone, readSystemStart]);
 
   useEffect(() => {
     let cancelled = false;
@@ -607,7 +712,7 @@ export function App() {
 
   /** DNS choices apply from the next connection, without saving the map. */
   function changeDns(next: DnsSettings) {
-    setDnsSettings(next);
+    setChangedDns(next);
     if (!storeDns(next))
       setError(
         "DNS settings could not be stored on this device. They apply until you quit MasterVPN.",
@@ -626,8 +731,9 @@ export function App() {
       session,
       destinations: input.destinations,
       domains: input.domains,
-      ...appliedLookups(input.dns, features),
+      ...appliedLookups(input.dns, features, phone),
       ...(input.appRules ? { appRules: input.appRules } : {}),
+      ...(input.apps ? { apps: input.apps } : {}),
     };
     setAppliedRouting(applied);
     storeApplied(applied);
@@ -742,7 +848,7 @@ export function App() {
       }
     } finally {
       await refreshStorage();
-      void autoConnect.reload().catch(() => {});
+      void (phone ? systemStart : autoConnect).reload().catch(() => {});
       setBusy(false);
     }
   }
@@ -773,7 +879,7 @@ export function App() {
     (profile) => profile.id === session?.profileId,
   );
 
-  return (
+  const shell = (
     <SidebarProvider className="h-svh overflow-hidden">
       <QuitManager
         token={quitToken}
@@ -797,7 +903,7 @@ export function App() {
       />
 
       <SidebarInset className="min-w-0 overflow-hidden">
-        <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4 lg:px-6">
+        <header className="flex h-[calc(3.5rem+var(--inset-top))] shrink-0 items-center gap-2 border-b px-4 pt-(--inset-top) lg:px-6">
           <SidebarTrigger className="-ml-1" />
           <Separator
             orientation="vertical"
@@ -823,7 +929,7 @@ export function App() {
           )}
         </header>
 
-        <main className="@container/main flex-1 overflow-y-auto">
+        <main className="@container/main flex-1 overflow-y-auto pb-(--inset-bottom)">
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
             {!status && !(session && page === "overview") && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -894,9 +1000,11 @@ export function App() {
               >
                 <TriangleAlert className="size-4 shrink-0" />
                 <p className="flex-1">
-                  An earlier profile change left unused keychain entries. Unlock
-                  your keychain, then retry cleanup. Current saved credentials
-                  will be kept.
+                  An earlier profile change left unused{" "}
+                  {phone
+                    ? "credentials. Retry"
+                    : "keychain entries. Unlock your keychain, then retry"}{" "}
+                  cleanup. Current saved credentials will be kept.
                 </p>
                 <Button
                   variant="outline"
@@ -1034,10 +1142,21 @@ export function App() {
                     setError(errorMessage(err));
                   });
                 }}
+                alwaysOn={alwaysOn}
+                onVpnSettings={() =>
+                  void backend
+                    .openVpnSettings()
+                    .catch((err) => setError(errorMessage(err)))
+                }
                 autoConnect={
                   isDesktop()
                     ? {
-                        settings: automatic.settings,
+                        label: phone
+                          ? status?.platform === "ios"
+                            ? "Connect On Demand"
+                            : "Always-on profile"
+                          : undefined,
+                        settings: choice,
                         candidates: profiles.map((profile) => ({
                           id: profile.id,
                           name: profile.name,
@@ -1051,35 +1170,32 @@ export function App() {
                         traffic: marked
                           ? trafficOptions(
                               marked,
-                              Boolean(routingFor(marked)?.destinations),
-                              automatic.settings ?? undefined,
+                              mapFits(routingFor(marked)),
+                              choice ?? undefined,
                             )
                           : [],
                         problem:
-                          automatic.settings &&
-                          (automatic.rejected
-                            ? rejectionTag(automatic.rejected)
+                          choice &&
+                          (refused
+                            ? rejectionTag(refused)
                             : autoConnectProblem(
-                                automatic.settings,
+                                choice,
                                 marked,
                                 marked ? routingFor(marked) : null,
                                 status,
-                                conflicting,
+                                phone ? null : conflicting,
                               )),
-                        network: automatic.network,
-                        lockdown: status?.lockdown?.enabled === true,
+                        paused: phone && systemStart.state?.paused,
                         pending: connecting || busy,
                         onProfile: (id) => {
                           const profile = profiles.find((p) => p.id === id);
-                          changeAutoConnect(
-                            autoConnect.save(
-                              profile
-                                ? firstChoice(
-                                    profile,
-                                    Boolean(routingFor(profile)?.destinations),
-                                  )
-                                : null,
-                            ),
+                          storeAutoConnect(
+                            profile
+                              ? firstChoice(
+                                  profile,
+                                  mapFits(routingFor(profile)),
+                                )
+                              : null,
                           );
                         },
                         onTraffic: (traffic) =>
@@ -1092,24 +1208,39 @@ export function App() {
                           }),
                         onAllowLan: (allowLan) => saveAutoConnect({ allowLan }),
                         onApproveLookup: () => {
-                          if (automatic.settings)
-                            changeAutoConnect(
-                              autoConnect.approveLookup(automatic.settings),
-                            );
-                        },
-                        onStayOffTrusted: (enabled) =>
+                          if (!choice) return;
                           changeAutoConnect(
-                            autoConnect.setStayOffTrusted(enabled),
-                          ),
-                        onTrustNetwork: () =>
-                          changeAutoConnect(autoConnect.trustNetwork()),
-                        onForgetNetwork: (id) =>
-                          changeAutoConnect(autoConnect.forgetNetwork(id)),
+                            phone
+                              ? systemStart.change(
+                                  backend.approveAutoConnectLookup(
+                                    choice.profileId,
+                                    choice.serverNames,
+                                  ),
+                                )
+                              : autoConnect.approveLookup(choice),
+                          );
+                        },
+                        trusted: phone
+                          ? undefined
+                          : {
+                              network: automatic.network,
+                              lockdown: status?.lockdown?.enabled === true,
+                              onStayOff: (enabled) =>
+                                changeAutoConnect(
+                                  autoConnect.setStayOffTrusted(enabled),
+                                ),
+                              onTrust: () =>
+                                changeAutoConnect(autoConnect.trustNetwork()),
+                              onForget: (id) =>
+                                changeAutoConnect(
+                                  autoConnect.forgetNetwork(id),
+                                ),
+                            },
                       }
                     : undefined
                 }
                 lockdown={
-                  status?.controllerReachable
+                  status?.controllerReachable && !phone
                     ? (status.lockdown ?? null)
                     : undefined
                 }
@@ -1146,6 +1277,7 @@ export function App() {
             status?.controllerAvailable &&
             status.supportedProtocols.includes("OpenVPN"),
           )}
+          supported={status?.supportedProtocols}
           unavailable={
             status?.controllerReachable
               ? status.unavailableProtocols
@@ -1172,7 +1304,7 @@ export function App() {
               current.map((p) => (p.id === profile.id ? profile : p)),
             );
             setSettings(null);
-            void autoConnect.reload().catch(() => {});
+            void (phone ? systemStart : autoConnect).reload().catch(() => {});
             setMessage(
               `Settings saved for ${profile.name}. They apply on the next connection.`,
             );
@@ -1182,7 +1314,12 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
-          routing={connectRouting(routingMap, wireguard.profile, features)}
+          routing={connectRouting(
+            routingMap,
+            wireguard.profile,
+            features,
+            phone,
+          )}
           dns={dnsFor(wireguard.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1208,7 +1345,7 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
-          routing={connectRouting(routingMap, openVpn.profile, features)}
+          routing={connectRouting(routingMap, openVpn.profile, features, phone)}
           dns={dnsFor(openVpn.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1237,7 +1374,7 @@ export function App() {
       {remoteAccess && (
         <RemoteAccessConnect
           options={remoteAccess}
-          routing={connectRouting(routingMap, remoteAccess.profile, features)}
+          routing={routingFor(remoteAccess.profile)}
           dns={dnsFor(remoteAccess.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
@@ -1246,7 +1383,12 @@ export function App() {
               true,
               false,
               remoteAccess.profile.summary.protocol,
-            ).reason || conflict
+            ).reason ||
+            conflict ||
+            (usesSystemClient(remoteAccess.profile.summary.protocol, phone) &&
+            dnsFor(remoteAccess.profile).blockAppDns
+              ? "IKEv2 cannot block app DNS. Allow it on the Routing page to connect."
+              : "")
           }
           onClose={() => setRemoteAccess(null)}
           onConnect={async (input) => {
@@ -1344,4 +1486,5 @@ export function App() {
       )}
     </SidebarProvider>
   );
+  return <PhoneContext value={phone}>{shell}</PhoneContext>;
 }

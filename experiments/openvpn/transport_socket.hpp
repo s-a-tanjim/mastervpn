@@ -2,7 +2,11 @@
 #include "adapter.h"
 #include <cerrno>
 #include <cstring>
-#if defined(__linux__)
+#if defined(MVP_OVPN_PHONE)
+// First: Android also defines __linux__, and iOS __APPLE__.
+#include "phone_transport_socket.hpp"
+using PlatformTransportSocket = PhoneTransportSocket;
+#elif defined(__linux__)
 #include <fcntl.h>
 #include <linux/sockios.h>
 #include <netinet/in.h>

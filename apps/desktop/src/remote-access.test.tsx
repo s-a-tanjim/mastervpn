@@ -5,9 +5,12 @@ import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
 import { RemoteAccessFields } from "./RemoteAccessFields";
 import {
   emptyDraft,
+  offeredProtocols,
+  RemoteAccessForm,
   remoteAccessDocument,
   type RemoteAccessDraft,
 } from "./RemoteAccessForm";
+import { PhoneContext } from "./platform";
 import { isProfileFile, nameFromFile, protocolTags } from "./profile";
 import type {
   OpenConnectSettings,
@@ -74,6 +77,38 @@ it("does not start a map that the controller would not follow", () => {
   expect(html).toContain("DNS routes unsupported");
   expect(html).toMatch(connect);
   expect(render(options("IKEv2"))).not.toMatch(connect);
+});
+
+it("offers for a new server only what a phone's controller runs", () => {
+  const phone = offeredProtocols(true, ["WireGuard", "SSTP"]);
+  expect(phone).toEqual(["SSTP"]);
+  expect(offeredProtocols(true, ["WireGuard"])).toEqual([]);
+  // A desktop's can be saved before their programs are installed.
+  expect(offeredProtocols(false, [])).toHaveLength(7);
+  const html = renderToStaticMarkup(
+    <RemoteAccessForm
+      busy={false}
+      error=""
+      protocols={phone}
+      dtls={false}
+      onBack={() => {}}
+      onContinue={() => {}}
+    />,
+  );
+  expect(html.match(/<option/g)).toHaveLength(1);
+  expect(html).toContain("Certificate SHA-256");
+});
+
+it("gives the apps that alone use the VPN all of it", () => {
+  const html = render(options("SSTP"), "", {
+    destinations: null,
+    domains: null,
+    appRules: "tunnelOnly",
+    apps: ["org.example.maps"],
+  });
+  expect(html).toContain('value="map" selected=""');
+  expect(html).toContain("Apps on the VPN: 1");
+  expect(remoteDestinations("map", false, null, "")).toEqual(["0.0.0.0/0"]);
 });
 
 describe("remote-access documents", () => {
@@ -379,5 +414,60 @@ describe("profile helpers", () => {
     expect(protocolTags({ protocol: "OpenVPN", legacyCrypto: true })).toEqual(
       [],
     );
+  });
+});
+
+describe("IKEv2 settings that a phone's own client does not take", () => {
+  const show = (phone: boolean, field: React.ReactNode) =>
+    renderToStaticMarkup(
+      <PhoneContext.Provider value={phone}>{field}</PhoneContext.Provider>,
+    );
+
+  it("are not in the form for a new server", () => {
+    const form = (
+      <RemoteAccessForm
+        busy={false}
+        error=""
+        protocols={["IKEv2", "SSTP"]}
+        dtls={false}
+        onBack={() => {}}
+        onContinue={() => {}}
+      />
+    );
+    for (const text of [
+      'value="certificate"',
+      "DNS servers",
+      "Legacy algorithms",
+    ]) {
+      expect(show(true, form)).not.toContain(text);
+      expect(show(false, form)).toContain(text);
+    }
+  });
+
+  it("can only be removed from a saved profile", () => {
+    const fields = (dns: string) => (
+      <RemoteAccessFields
+        settings={{
+          remoteProtocol: "IKEv2",
+          server: "vpn.example.com",
+          dnsServers: [],
+          mtu: null,
+          remoteId: null,
+          port: null,
+          certificateSha256: null,
+          openconnect: null,
+        }}
+        dns={dns}
+        busy={false}
+        dtls={false}
+        onChange={() => {}}
+        onDns={() => {}}
+      />
+    );
+    expect(show(true, fields(""))).not.toContain("DNS servers");
+    expect(show(true, fields("10.8.0.1"))).toContain("DNS servers");
+    expect(show(false, fields(""))).toContain("DNS servers");
+    expect(show(true, fields(""))).toContain('min="1280"');
+    expect(show(false, fields(""))).toContain('min="576"');
   });
 });

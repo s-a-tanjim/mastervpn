@@ -11,14 +11,19 @@ use std::{
     future::Future,
     io::ErrorKind,
     net::IpAddr,
+    num::NonZeroUsize,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
     time::Duration,
 };
 use tokio::sync::watch;
-use zbus::{Connection, Proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
+use zbus::{
+    Connection, DBusError, OwnedObjectPath, Proxy, names::ErrorName, proxy::CacheProperties,
+};
 
 const BUS: &str = "/run/dbus/system_bus_socket";
+/// Messages a connection holds until they are read.
+const MAX_QUEUED: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const SERVICE: &str = "org.freedesktop.resolve1";
 const PATH: &str = "/org/freedesktop/resolve1";
 const MANAGER: &str = "org.freedesktop.resolve1.Manager";
@@ -405,9 +410,8 @@ impl Resolved {
     ) -> Result<Proxy<'a>, EngineError> {
         zbus::proxy::Builder::new(&self.connection)
             .destination(self.owner.as_str())
-            .and_then(|builder| builder.path(path))
-            .and_then(|builder| builder.interface(interface))
-            .map_err(|_| EngineError::DnsUnavailable)?
+            .path(path)
+            .interface(interface)
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -417,7 +421,7 @@ impl Resolved {
     /// Every property of `interface` in one round trip.
     async fn properties<T>(&self, path: &str, interface: &str) -> Result<T, EngineError>
     where
-        T: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
+        T: for<'de> serde::Deserialize<'de> + zbus::Type,
     {
         let properties = self.proxy(path, "org.freedesktop.DBus.Properties").await?;
         read_call(properties.call("GetAll", &(interface,))).await
@@ -507,8 +511,9 @@ async fn open_bus(socket: &Path) -> Result<Option<Connection>, EngineError> {
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or(EngineError::DnsUnavailable)?;
         same_namespace(peer_pid, "pid")?;
+        let stream = stream.into_std().map_err(|_| EngineError::DnsUnavailable)?;
         zbus::connection::Builder::unix_stream(stream)
-            .max_queued(16)
+            .max_queued(MAX_QUEUED)
             .build()
             .await
             .map(Some)
@@ -516,6 +521,16 @@ async fn open_bus(socket: &Path) -> Result<Option<Connection>, EngineError> {
     })
     .await
     .map_err(|_| EngineError::DnsUnavailable)?
+}
+
+/// The name of the D-Bus error a service answered with, `None` when `error` is
+/// no answer. zbus keeps the errors D-Bus itself defines apart, as `FDO`.
+pub(crate) fn error_reply(error: &zbus::Error) -> Option<ErrorName<'_>> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.as_ref()),
+        zbus::Error::FDO(error) => Some(error.name()),
+        _ => None,
+    }
 }
 
 pub(crate) fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
@@ -547,26 +562,26 @@ async fn current_owner(connection: &Connection) -> Result<Option<String>, Engine
 }
 
 /// The resolver-wide settings a session depends on.
-#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::DeserializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
 struct ManagerProperties {
-    #[zvariant(rename = "ResolvConfMode")]
+    #[zbus(rename = "ResolvConfMode")]
     mode: String,
-    #[zvariant(rename = "DNSStubListener")]
+    #[zbus(rename = "DNSStubListener")]
     stub: String,
-    #[zvariant(rename = "DNSOverTLS")]
+    #[zbus(rename = "DNSOverTLS")]
     tls: String,
-    #[zvariant(rename = "Domains")]
+    #[zbus(rename = "Domains")]
     domains: Vec<(i32, String, bool)>,
 }
 
 /// Every link's DNS servers and domains, for split DNS.
-#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::DeserializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
 struct OrdinaryProperties {
-    #[zvariant(rename = "DNSEx")]
+    #[zbus(rename = "DNSEx")]
     servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
-    #[zvariant(rename = "Domains")]
+    #[zbus(rename = "Domains")]
     domains: Vec<(i32, String, bool)>,
 }
 
@@ -670,20 +685,20 @@ pub(super) fn interface_name(index: u32) -> Option<String> {
 }
 
 /// One link's resolver settings.
-#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::DeserializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
 struct LinkProperties {
-    #[zvariant(rename = "DNSEx")]
+    #[zbus(rename = "DNSEx")]
     servers: Vec<(i32, Vec<u8>, u16, String)>,
-    #[zvariant(rename = "Domains")]
+    #[zbus(rename = "Domains")]
     domains: Vec<(String, bool)>,
-    #[zvariant(rename = "DefaultRoute")]
+    #[zbus(rename = "DefaultRoute")]
     default_route: bool,
-    #[zvariant(rename = "LLMNR")]
+    #[zbus(rename = "LLMNR")]
     llmnr: String,
-    #[zvariant(rename = "MulticastDNS")]
+    #[zbus(rename = "MulticastDNS")]
     mdns: String,
-    #[zvariant(rename = "DNSOverTLS")]
+    #[zbus(rename = "DNSOverTLS")]
     tls: String,
 }
 
@@ -718,8 +733,9 @@ impl Resolver for Resolved {
         let path: OwnedObjectPath =
             match tokio::time::timeout(DEADLINE, manager.call("GetLink", &(index,))).await {
                 Ok(Ok(path)) => path,
-                Ok(Err(zbus::Error::MethodError(name, _, _)))
-                    if name.as_str() == "org.freedesktop.resolve1.NoSuchLink" =>
+                Ok(Err(error))
+                    if error_reply(&error)
+                        .is_some_and(|name| name == "org.freedesktop.resolve1.NoSuchLink") =>
                 {
                     self.stable_owner().await?;
                     return Ok(None);
@@ -778,8 +794,11 @@ impl Resolver for Resolved {
                 .stable_owner()
                 .await
                 .map_err(|_| EngineError::DnsUncertain),
-            Ok(Err(zbus::Error::MethodError(name, _, _))) => Err(mutation_error(name.as_str())),
-            _ => Err(EngineError::DnsUncertain),
+            Ok(Err(error)) => {
+                Err(error_reply(&error)
+                    .map_or(EngineError::DnsUncertain, |name| mutation_error(&name)))
+            }
+            Err(_) => Err(EngineError::DnsUncertain),
         }
     }
 }

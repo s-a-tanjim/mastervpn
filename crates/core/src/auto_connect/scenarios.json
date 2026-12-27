@@ -1,0 +1,448 @@
+{
+  "refusals": [
+    { "protocol": "SSTP", "failures": ["authenticationRejected"], "stops": "stop" },
+    { "protocol": "SSTP", "failures": ["certificateRejected"], "stops": "stopHere" },
+    {
+      "protocol": "SSTP",
+      "failures": ["certificateRejected", "certificateRejected", "certificateRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "SSTP",
+      "failures": ["authenticationRejected", "certificateRejected"],
+      "stops": "stop"
+    },
+    { "protocol": "SSTP", "failures": ["peerUnreachable"], "stops": "retry" },
+    { "protocol": "WireGuard", "failures": ["endpointResolutionFailed"], "stops": "retry" },
+    {
+      "protocol": "IKEv2",
+      "failures": ["authenticationRejected", "authenticationRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "IKEv2",
+      "failures": ["authenticationRejected", "authenticationRejected", "authenticationRejected"],
+      "stops": "stop"
+    },
+    {
+      "protocol": "OpenVPN",
+      "failures": ["proxyAuthenticationRejected", "certificateRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "SSTP",
+      "failures": ["certificateRejected", "authenticationRejected"],
+      "stops": "stop"
+    },
+    { "protocol": "OpenVPN", "failures": ["proxyAuthenticationRejected"], "stops": "stopHere" },
+    {
+      "protocol": "OpenVPN",
+      "failures": [
+        "proxyAuthenticationRejected",
+        "proxyAuthenticationRejected",
+        "proxyAuthenticationRejected"
+      ],
+      "stops": "stop"
+    },
+    { "protocol": "L2TP", "failures": ["authenticationRejected"], "stops": "stopHere" },
+    {
+      "protocol": "L2TP",
+      "failures": ["authenticationRejected", "authenticationRejected", "authenticationRejected"],
+      "stops": "stop"
+    },
+    { "protocol": "PPTP", "failures": ["authenticationRejected"], "stops": "stopHere" },
+    {
+      "protocol": "PPTP",
+      "failures": [
+        "authenticationRejected",
+        "proxyAuthenticationRejected",
+        "authenticationRejected"
+      ],
+      "stops": "stop"
+    },
+    {
+      "protocol": "IKEv2",
+      "failures": ["authenticationRejected", "certificateRejected", "authenticationRejected"],
+      "stops": "stopHere"
+    },
+    {
+      "protocol": "IKEv2",
+      "failures": [
+        "authenticationRejected",
+        "certificateRejected",
+        "peerUnreachable",
+        "authenticationRejected",
+        "authenticationRejected"
+      ],
+      "stops": "stop"
+    },
+    { "protocol": "AnyConnect", "failures": ["authenticationExpired"], "stops": "stop" },
+    { "protocol": "AnyConnect", "failures": ["signInDisabled"], "stops": "stop" },
+    { "protocol": "AnyConnect", "failures": ["signInUnsupported"], "stops": "stop" },
+    { "protocol": "AnyConnect", "failures": ["signInPageRefused"], "stops": "stop" },
+    { "protocol": "AnyConnect", "failures": ["signInTimedOut"], "stops": "stop" },
+    { "protocol": "AnyConnect", "failures": ["signInRejected"], "stops": "stop" }
+  ],
+  "sessions": [
+    {
+      "phases": [
+        ["preparing", 0],
+        ["failed", 1000]
+      ],
+      "protection": "blocking",
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["failed", 1000]
+      ],
+      "protection": "blocking",
+      "guarded": true
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["failed", 1000]
+      ],
+      "protection": "off",
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["disconnected", 1000],
+        ["preparing", 1100],
+        ["failed", 1200]
+      ],
+      "protection": "blocking",
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["failed", 1000]
+      ],
+      "protection": "degraded",
+      "guarded": true
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["failed", 1000]
+      ],
+      "protection": "enforcing",
+      "guarded": true
+    },
+    {
+      "phases": [
+        ["preparing", 0],
+        ["failed", 1000]
+      ],
+      "protection": "degraded",
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["preparing", 0],
+        ["failed", 1000]
+      ],
+      "protection": "off",
+      "cleanupRequired": true,
+      "guarded": true
+    },
+    {
+      "phases": [
+        ["reconnecting", 0],
+        ["failed", 1000]
+      ],
+      "truncated": true,
+      "protection": "blocking",
+      "guarded": true
+    },
+    {
+      "phases": [
+        ["disconnected", 0],
+        ["preparing", 100],
+        ["failed", 1000]
+      ],
+      "truncated": true,
+      "protection": "blocking",
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["connected", 0],
+        ["failed", 1000]
+      ],
+      "protection": "blocking",
+      "lockdown": true,
+      "guarded": false
+    },
+    {
+      "phases": [
+        ["preparing", 0],
+        ["failed", 1000]
+      ],
+      "protection": "blocking",
+      "cleanupRequired": true,
+      "lockdown": true,
+      "guarded": true
+    }
+  ],
+  "made": [
+    { "phases": [], "made": true },
+    { "phases": [["preparing", 0]], "made": true },
+    {
+      "phases": [
+        ["connected", 0],
+        ["disconnected", 1000],
+        ["preparing", 1100]
+      ],
+      "made": true
+    },
+    {
+      "phases": [
+        ["preparing", 0],
+        ["authenticating", 100]
+      ],
+      "made": false
+    },
+    {
+      "phases": [
+        ["preparing", 0],
+        ["authenticating", 100],
+        ["preparing", 200]
+      ],
+      "made": false
+    },
+    { "phases": [["preparing", 0]], "retryCount": 1, "made": false }
+  ],
+  "runs": [
+    {
+      "name": "a refusal that a later failure hides",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "protectionLost", "earlier": "authenticationRejected" } },
+        { "minutes": 60 },
+        { "expect": "rejected" }
+      ]
+    },
+    {
+      "name": "a refusal outlasts another network and a restart",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        "move",
+        "restart",
+        { "minutes": 60 },
+        { "expect": "rejected" }
+      ]
+    },
+    {
+      "name": "a refusal here ends with another network",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "certificateRejected" } },
+        { "minutes": 60 },
+        { "expect": "rejectedHere" },
+        "move",
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "a refusal here ends with a restart",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "certificateRejected" } },
+        "restart",
+        { "minutes": 60 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "a connection forgives a refusal",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        "connected",
+        { "minutes": 60 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "a connection starts the count of unproven refusals over",
+      "protocol": "IKEv2",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        { "failed": { "failure": "authenticationRejected" } },
+        "connected",
+        { "failed": { "failure": "authenticationRejected" } },
+        { "minutes": 60 },
+        { "expect": "rejectedHere" },
+        { "failed": { "failure": "authenticationRejected" } },
+        { "failed": { "failure": "authenticationRejected" } },
+        { "minutes": 60 },
+        { "expect": "rejected" }
+      ]
+    },
+    {
+      "name": "another network and a restart leave the unproven refusals counted",
+      "protocol": "IKEv2",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        "move",
+        "restart",
+        { "failed": { "failure": "authenticationRejected" } },
+        "move",
+        "restart",
+        { "failed": { "failure": "authenticationRejected" } },
+        "move",
+        { "minutes": 60 },
+        { "expect": "rejected" }
+      ]
+    },
+    {
+      "name": "an edit forgets a refusal",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        "edit",
+        { "minutes": 60 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "an edit starts the count of unproven refusals over",
+      "protocol": "IKEv2",
+      "steps": [
+        { "failed": { "failure": "authenticationRejected" } },
+        { "failed": { "failure": "authenticationRejected" } },
+        "edit",
+        { "failed": { "failure": "authenticationRejected" } },
+        { "minutes": 60 },
+        { "expect": "rejectedHere" }
+      ]
+    },
+    {
+      "name": "an earlier revision's refusal says nothing",
+      "protocol": "SSTP",
+      "steps": [
+        "edit",
+        { "failed": { "failure": "authenticationRejected", "revision": 1 } },
+        { "minutes": 60 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "attempts are limited within an hour",
+      "protocol": "SSTP",
+      "steps": [
+        { "attempts": 11 },
+        { "expect": "ready" },
+        { "attempts": 1 },
+        { "expect": "held" },
+        { "minutes": 59 },
+        { "expect": "held" },
+        { "minutes": 1 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "neither an edit, a connection nor another network renews the attempts",
+      "protocol": "SSTP",
+      "steps": [
+        { "attempts": 12 },
+        "edit",
+        "connected",
+        "move",
+        "restart",
+        { "minutes": 30 },
+        { "expect": "held" }
+      ]
+    },
+    {
+      "name": "a clock set back does not renew the attempts",
+      "protocol": "SSTP",
+      "steps": [
+        { "attempts": 12 },
+        { "minutes": -60 },
+        { "expect": "held" },
+        { "minutes": 59 },
+        { "expect": "held" },
+        { "minutes": 61 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "each failure waits longer, and then for another network",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "peerUnreachable" } },
+        { "expect": "held" },
+        { "minutes": 0.5 },
+        { "expect": "ready" },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "minutes": 1.9 },
+        { "expect": "held" },
+        { "minutes": 0.1 },
+        { "expect": "ready" },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "minutes": 4.9 },
+        { "expect": "held" },
+        { "minutes": 0.1 },
+        { "expect": "ready" },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "minutes": 5 },
+        { "expect": "held" },
+        { "minutes": 60 },
+        { "expect": "held" },
+        "move",
+        { "expect": "ready" },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "expect": "held" },
+        { "minutes": 0.5 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "another network renews the attempts only after a quarter of an hour",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable" } },
+        "move",
+        { "minutes": 14.9 },
+        { "expect": "held" },
+        { "minutes": 0.1 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "a session that lasted starts the waits over",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable", "connectedMillis": 300000 } },
+        { "minutes": 0.5 },
+        { "expect": "ready" }
+      ]
+    },
+    {
+      "name": "a session that did not last does not",
+      "protocol": "SSTP",
+      "steps": [
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable" } },
+        { "failed": { "failure": "peerUnreachable", "connectedMillis": 299999 } },
+        { "minutes": 0.5 },
+        { "expect": "held" },
+        { "minutes": 4.5 },
+        { "expect": "ready" }
+      ]
+    }
+  ]
+}

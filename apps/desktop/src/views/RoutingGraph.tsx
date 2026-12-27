@@ -49,6 +49,7 @@ import {
   vpnConflict,
   type OtherVpn,
 } from "../other-vpns";
+import { usePhone } from "../platform";
 import { serverAssignsDns } from "../profile";
 import {
   BLOCKED,
@@ -199,6 +200,7 @@ export function RoutingGraph({
   onChange: (map: RoutingMap) => void;
   onEditProfile?: (id: string) => void;
 }) {
+  const phone = usePhone();
   const board = useRef<HTMLDivElement>(null);
   const held = useRef<(Drag & { origin: Point }) | null>(null);
   const [geometry, setGeometry] = useState<Geometry | null>(null);
@@ -375,6 +377,7 @@ export function RoutingGraph({
     automatic,
     dns,
     features,
+    phone,
     session: session?.dns,
   });
   const resolverLabel = (resolver: ResolverId) =>

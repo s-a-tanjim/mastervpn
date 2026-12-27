@@ -1,0 +1,1 @@
+What Android prints, for `scripts/android/test_smoke.py`. **Written by hand from Android's source, not taken from a device**: `NetworkAgentInfo`, `LinkProperties`, `RouteInfo` and `NetworkCapabilities` of Android 10 and 14, and the layout of `com.android.vpndialogs`. Replace a file when a device prints something else.

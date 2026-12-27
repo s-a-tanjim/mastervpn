@@ -5,6 +5,11 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Builds src/in_process.rs, the phones' way to the controller, on other
+# systems for their tests. The client there still uses the socket or pipe.
+in-process = []
+
 [dependencies]
 mastervpn-core = { path = "../core" }
 serde.workspace = true
@@ -30,3 +35,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Services",
 ] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

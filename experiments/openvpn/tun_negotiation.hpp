@@ -1,12 +1,17 @@
 #pragma once
 #include "adapter.h"
+#include "review_limit.hpp"
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <mutex>
-#if defined(__linux__)
+#if defined(MVP_OVPN_PHONE)
+#include <fcntl.h>
+#include <openvpn/common/scoped_fd.hpp>
+#include "phone_packets.hpp"
+#elif defined(__linux__)
 #include <fcntl.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
@@ -39,6 +44,10 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
     std::chrono::steady_clock::time_point review_deadline;
 #if defined(MVP_OVPN_TUN_FD)
     openvpn::ScopedFD pending_fd;
+#endif
+#if defined(MVP_OVPN_PHONE)
+    // The descriptor Core uses and never closes; see core_retains_tun.
+    openvpn::ScopedFD retained_fd;
 #endif
 #if defined(_WIN32)
     mvp_wintun_io pending_io{};
@@ -82,7 +91,7 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
         return result;
     }
     static bool valid_prefix(int prefix, bool ipv6) { return prefix >= 0 && prefix <= (ipv6 ? 128 : 32); }
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(MVP_OVPN_PHONE)
     // A read-write utun control socket: Core then reads and writes packets
     // behind the 4-byte address-family header (tun_prefix on macOS).
     static bool utun_device(int fd) {
@@ -112,8 +121,18 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
     bool unsupported() { return edit([&] { return fail(MVP_TUN_UNSUPPORTED); }); }
 
 protected:
-    explicit NegotiatingClient(std::chrono::milliseconds timeout = std::chrono::seconds(10))
+    explicit NegotiatingClient(std::chrono::milliseconds timeout = review_limit)
         : review_timeout(timeout) {}
+#if defined(MVP_OVPN_PHONE)
+    // On iOS Core leaves the descriptor open when it is done with it (retain_sd).
+    // It then stays ours, until a next one or the end of this object, which
+    // comes after the worker has joined.
+#if defined(OPENVPN_PLATFORM_IPHONE)
+    bool core_retains_tun = true;
+#else
+    bool core_retains_tun = false;
+#endif
+#endif
 #ifdef MVP_OVPN_TEST_TRANSPORT
     virtual void test_before_handoff() {} // Deterministic cancellation at the ownership seam.
 #endif
@@ -142,7 +161,7 @@ public:
             finish_locked(MVP_TUN_TIMED_OUT);
             return MVP_INVALID_STATE;
         }
-#if defined(__linux__)
+#if defined(__linux__) || defined(MVP_OVPN_PHONE)
         int duplicate;
         do { duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (duplicate < 0 && errno == EINTR);
         if (duplicate < 0) return errno == EBADF ? MVP_INVALID_ARGUMENT : MVP_ENGINE_ERROR;
@@ -155,6 +174,9 @@ public:
 #else
         (void)test_pipe;
 #endif
+#if defined(MVP_OVPN_PHONE)
+        if (!phone_packet_socket(candidate())) return MVP_UNSUPPORTED;
+#else
         {
             struct ifreq info{};
             const int flags = ::fcntl(candidate(), F_GETFL);
@@ -164,6 +186,7 @@ public:
                 || !linux_tun::raw_ip_device(candidate(), info))
                 return MVP_UNSUPPORTED;
         }
+#endif
         if (std::chrono::steady_clock::now() >= review_deadline) {
             finish_locked(MVP_TUN_TIMED_OUT);
             return MVP_INVALID_STATE;
@@ -350,6 +373,13 @@ public:
         uint64_t generation = 0;
         if (!await_review(lock, generation)) return -1;
 #if defined(MVP_OVPN_TUN_FD)
+#if defined(MVP_OVPN_PHONE)
+        if (core_retains_tun) {
+            retained_fd = std::move(pending_fd);
+            finish_locked(MVP_TUN_HANDED_OFF);
+            return retained_fd();
+        }
+#endif
         const int fd = pending_fd.release();
         finish_locked(MVP_TUN_HANDED_OFF);
         return fd;

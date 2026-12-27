@@ -17,12 +17,16 @@ default = ["network"]
 network = []
 # Former name of `network`, kept for existing lab scripts.
 linux-lab = ["network"]
+# For tests on Linux: a system start against the controller that phones run.
+phone-controller = ["mastervpn-service/mobile"]
+# OpenVPN in a phone app: see crates/service/build.rs.
+openvpn-native = ["mastervpn-mobile/openvpn-native"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.5", features = ["tray-icon"] }
+tauri = { version = "2.12.5", features = [] }
 tokio.workspace = true
 mastervpn-core = { path = "../../../crates/core" }
 mastervpn-ipc = { path = "../../../crates/ipc" }
@@ -32,12 +36,32 @@ zeroize.workspace = true
 base64 = "0.22"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.12.5", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+mastervpn-mobile = { path = "../../../crates/mobile" }
+tauri-plugin-mastervpn = { path = "../../../crates/mobile-plugin" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# What Java calls to start a VPN without a window. The version Tauri uses.
+jni = "0.21"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+core-foundation = { version = "0.10", features = ["mac_os_10_8_features"] }
+
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+# The phones' controller, for a system start without a window.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+mastervpn-service = { path = "../../../crates/service" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

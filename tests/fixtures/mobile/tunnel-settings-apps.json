@@ -1,0 +1,12 @@
+{
+  "addresses": ["198.51.100.7/32"],
+  "routes": ["203.0.113.0/24"],
+  "blocked": ["0.0.0.0/0", "::/0"],
+  "dnsServers": [],
+  "searchDomains": [],
+  "mtu": 1420,
+  "apps": {
+    "mode": "tunnelOnly",
+    "packages": ["org.example.browser", "org.example.maps"]
+  }
+}

@@ -1,4 +1,5 @@
 use mastervpn_core::app_rules::{AppKind, AppMode, AppRefusal, AppRulesStatus, InstalledApp};
+use mastervpn_core::auto_connect::{self, Reach};
 use mastervpn_core::connection::model::*;
 use mastervpn_core::domain::DomainExit;
 use mastervpn_core::host_edit::{self, *};
@@ -78,6 +79,7 @@ fn main() {
         TrustedNetwork::decl(),
         TrustBlock::decl(),
         AutoConnectNotice::decl(),
+        Reach::decl(),
         KnownVpn::decl(),
         NetworkState::decl(),
         DirectNetwork::decl(),
@@ -145,5 +147,67 @@ fn main() {
         other_vpn::MAX_ALLOWED
     );
     println!("/** The highest metric an edit may set. */");
-    println!("export const MAX_METRIC = {};", host_edit::MAX_METRIC);
+    println!("export const MAX_METRIC = {};\n", host_edit::MAX_METRIC);
+    println!(
+        "/** What a failure means for the next automatic attempt, where the server is proven. */"
+    );
+    println!(
+        "export const FAILURE_REACH: Record<FailureCode, Reach> = {};\n",
+        reaches()
+    );
+    println!("/** Where anyone on the network path can refuse a sign-in in the server's name. */");
+    println!(
+        "export const UNPROVEN_REFUSAL: readonly Protocol[] = {};\n",
+        json(&auto_connect::UNPROVEN_REFUSAL)
+    );
+    println!("/** Waits before the second, third and fourth attempt; there is no fifth. */");
+    println!(
+        "export const RETRY_DELAYS = {};\n",
+        json(&auto_connect::RETRY_DELAYS)
+    );
+    println!(
+        "/** A session that was connected this long in all starts the attempts over when it fails. */"
+    );
+    println!(
+        "export const STABLE_MILLIS = {};\n",
+        auto_connect::STABLE_MILLIS
+    );
+    println!(
+        "/** How often attempts start over on another network at most: whoever can disturb the network decides how often it changes. */"
+    );
+    println!(
+        "export const ROUND_MILLIS = {};\n",
+        auto_connect::ROUND_MILLIS
+    );
+    println!("/** Attempts for one profile within an hour, whatever the network does. */");
+    println!(
+        "export const HOURLY_ATTEMPTS = {};\n",
+        auto_connect::HOURLY_ATTEMPTS
+    );
+    println!(
+        "/** Unproven refusals in a row before they stop for good: each sent the saved password once. */"
+    );
+    println!(
+        "export const MAX_UNPROVEN_REFUSALS = {};",
+        auto_connect::MAX_UNPROVEN_REFUSALS
+    );
+}
+
+fn json(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).expect("plain data")
+}
+
+/// [`auto_connect::reach`] of every code, whose names its declaration lists.
+fn reaches() -> String {
+    let reaches: serde_json::Map<_, _> = FailureCode::decl()
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| {
+            let code = serde_json::from_value(name.into()).expect("a code by its name");
+            let reach = serde_json::to_value(auto_connect::reach(code)).expect("plain data");
+            (name.to_owned(), reach)
+        })
+        .collect();
+    json(&reaches)
 }

@@ -21,7 +21,10 @@ pub(super) fn start(app: tauri::AppHandle) {
         loop {
             let result = mastervpn_ipc::client::status().await;
             let observed = Instant::now();
-            let due = wake.observe(Seen::new(&result), observed);
+            #[cfg(mobile)]
+            let goes_on = keeps_reading(&result, has_window(&app));
+            // A hidden phone window is told once it is shown again.
+            let due = can_tell_window() && wake.observe(Seen::new(&result), observed);
             let status: RuntimeStatus = crate::controller_status(result);
             if tray::update(&app, status, observed).await.is_err() {
                 break;
@@ -29,9 +32,51 @@ pub(super) fn start(app: tauri::AppHandle) {
             if due {
                 let _ = app.emit_to(tauri::EventTarget::webview_window("main"), EVENT, ());
             }
+            #[cfg(mobile)]
+            if !goes_on {
+                WAKE.notified().await;
+                continue;
+            }
             tokio::time::sleep(INTERVAL).await;
         }
     });
+}
+
+#[cfg(target_os = "android")]
+fn can_tell_window() -> bool {
+    mastervpn_mobile::android::is_visible()
+}
+#[cfg(not(target_os = "android"))]
+fn can_tell_window() -> bool {
+    true
+}
+
+/// Ends the pause of a phone without a window or a session.
+#[cfg(mobile)]
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A window opened, or a Connect was answered. Not lost while a status is read.
+#[cfg(mobile)]
+pub(super) fn wake() {
+    WAKE.notify_one();
+}
+
+#[cfg(mobile)]
+fn has_window(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.get_webview_window("main").is_some()
+}
+
+/// Whether a phone reads the status again without being woken: a window shows
+/// it, a session moves by itself, and an answer that failed may hide one. A
+/// phone without a controller has none.
+#[cfg(any(mobile, test))]
+fn keeps_reading(result: &Result<ControllerStatus, ClientError>, has_window: bool) -> bool {
+    has_window
+        || match result {
+            Ok(status) => status.connection.session.is_some(),
+            Err(error) => !matches!(error, ClientError::UnsupportedPlatform),
+        }
 }
 
 /// The parts of a status the window acts on by itself: automatic connections
@@ -88,6 +133,39 @@ mod tests {
             lockdown: false,
             network_changes: phase.map(|_| network_changes),
         }
+    }
+
+    #[test]
+    fn a_phone_reads_on_with_a_window_or_a_session() {
+        use mastervpn_core::connection::model::SessionIdentity;
+        let answer = |session: bool| {
+            let mut status = ControllerStatus {
+                network_changes: 0,
+                version: "test".into(),
+                tunnel_available: true,
+                supported_protocols: Vec::new(),
+                unavailable_protocols: Vec::new(),
+                supported_features: Vec::new(),
+                checks: Vec::new(),
+                connection: Default::default(),
+                lockdown: None,
+                app_rules: None,
+            };
+            status.connection.session = session.then(|| SessionIdentity {
+                id: "session".into(),
+                profile_id: "profile".into(),
+                profile_revision: 1,
+            });
+            Ok(status)
+        };
+        assert!(keeps_reading(&answer(false), true));
+        assert!(!keeps_reading(&answer(false), false));
+        assert!(keeps_reading(&answer(true), false));
+        assert!(keeps_reading(&Err(ClientError::Timeout), false));
+        assert!(!keeps_reading(
+            &Err(ClientError::UnsupportedPlatform),
+            false
+        ));
     }
 
     #[test]

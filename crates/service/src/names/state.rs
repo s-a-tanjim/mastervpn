@@ -197,6 +197,14 @@ pub(crate) struct DomainState {
     direct: AtomicU32,
     retired: AtomicU32,
     withheld: AtomicU32,
+    /// What stands for the addresses a phone sends into its tunnel. Here, so
+    /// that it lasts as long as what was learned, and no longer.
+    #[cfg(mobile)]
+    translation: crate::mobile::translation::Translation,
+    /// What a phone's tunnel can carry now. Unlike a desktop's, a session of its
+    /// goes on when the server assigns other addresses to a later attempt.
+    #[cfg(mobile)]
+    carried_now: RwLock<Option<Carriable>>,
 }
 
 /// One change to the learned sets, from recording until its installation (or
@@ -274,11 +282,20 @@ impl DomainState {
             direct: AtomicU32::new(0),
             retired: AtomicU32::new(0),
             withheld: AtomicU32::new(0),
+            #[cfg(mobile)]
+            translation: Default::default(),
+            #[cfg(mobile)]
+            carried_now: RwLock::default(),
         };
         if let Some(carriable) = carriable {
             let _ = state.carriable.set(carriable);
         }
         Arc::new(state)
+    }
+
+    #[cfg(mobile)]
+    pub(crate) fn translation(&self) -> &crate::mobile::translation::Translation {
+        &self.translation
     }
 
     pub fn rules(&self) -> &DomainRules {
@@ -755,6 +772,15 @@ impl DomainState {
         let _ = self.carriable.set(carriable);
     }
 
+    /// For one attempt of a phone's session, in place of an earlier one's.
+    #[cfg(mobile)]
+    pub fn replace_carriable(&self, carriable: Carriable) {
+        *self
+            .carried_now
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(carriable);
+    }
+
     pub fn set_other_vpns(&self, others: Arc<OtherVpns>) {
         let _ = self.other_vpns.set(others);
     }
@@ -827,6 +853,14 @@ impl DomainState {
     /// Until the tunnel's addresses are known nothing can be carried, so
     /// tunnel-ruled answers are withheld rather than sent direct.
     pub fn carriable(&self) -> Carriable {
+        #[cfg(mobile)]
+        if let Some(now) = &*self
+            .carried_now
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return now.clone();
+        }
         self.carriable
             .get()
             .cloned()

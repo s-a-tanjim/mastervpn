@@ -195,6 +195,22 @@ macro_rules! log_debug {
     };
 }
 
+/// Every record kept, which can be more than one `read` returns; for the tests
+/// of the Linux engines.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn everything() -> Vec<mastervpn_core::logs::LogRecord> {
+    let mut records = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = read(after);
+        after = batch.next.parse().ok();
+        records.extend(batch.records);
+        if !batch.more {
+            return records;
+        }
+    }
+}
+
 /// For `map_err`: logs which step of a connection failed and the system's or a
 /// library's own `error`, which the `code` to report does not carry.
 #[cfg(any(windows, target_os = "macos"))]

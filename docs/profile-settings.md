@@ -61,6 +61,7 @@ Connect sends the saved revision to the controller, which keeps that configurati
 | Name, summary, revision, credential reference | SQLite `profiles.db` (schema 5) in the app data directory |
 | Raw configuration and secrets | System keychain, under a credential slot, as `mvpn1:` and Base64 on one line |
 | Owned keychain slots | `credential_slots` table |
+| On Android and iOS, the request for a start by the system, without a sign-in; on Android also how its sign-ins went | `system_start` table; for iOS see [Connect On Demand](ios.md#connect-on-demand) |
 | Session-only profiles | Memory; gone when the app exits |
 
 The one-line form is for gnome-keyring, which writes a keyring without a password as a plain text file and loses multi-line values when it restarts. Values without the prefix are read as they are; Linux rewrites them on the first successful read, other systems on the next save. On Windows a sign-in that would exceed Credential Manager's 2560 bytes in this form is stored unencoded.

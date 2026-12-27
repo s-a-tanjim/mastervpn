@@ -1,12 +1,8 @@
 //! Calls to one service on the system bus, whose name must belong to a root
 //! process.
-use crate::wireguard::dns::{same_namespace, system_bus};
+use crate::wireguard::dns::{error_reply, same_namespace, system_bus};
 use std::{collections::HashMap, time::Duration};
-use zbus::{
-    Connection,
-    proxy::CacheProperties,
-    zvariant::{DynamicType, OwnedValue, Type},
-};
+use zbus::{Connection, DynamicType, OwnedVariant, Type, proxy::CacheProperties};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 
@@ -71,9 +67,9 @@ impl Bus {
     {
         tokio::time::timeout(DEADLINE, async {
             let proxy: zbus::Proxy = zbus::proxy::Builder::new(&self.connection)
-                .destination(self.owner.as_str())?
-                .path(path)?
-                .interface(interface)?
+                .destination(self.owner.as_str())
+                .path(path)
+                .interface(interface)
                 .cache_properties(CacheProperties::No)
                 .build()
                 .await?;
@@ -81,9 +77,9 @@ impl Bus {
         })
         .await
         .map_err(|_| Failure::Unavailable)?
-        .map_err(|error: zbus::Error| match error {
-            zbus::Error::MethodError(name, _, _) => Failure::Refused(name.to_string()),
-            _ => Failure::Unavailable,
+        .map_err(|error: zbus::Error| match error_reply(&error) {
+            Some(name) => Failure::Refused(name.to_string()),
+            None => Failure::Unavailable,
         })
     }
 
@@ -91,7 +87,7 @@ impl Bus {
         &self,
         path: &str,
         interface: &str,
-    ) -> Result<HashMap<String, OwnedValue>, Failure> {
+    ) -> Result<HashMap<String, OwnedVariant>, Failure> {
         self.call(
             path,
             "org.freedesktop.DBus.Properties",
