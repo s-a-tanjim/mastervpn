@@ -1,5 +1,10 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  AutoConnectCandidate,
+  AutoConnectInput,
+  AutoConnectNotice,
+  AutoConnectSettings,
+  NetworkState,
   ImportPreview,
   ImportStep,
   ImportMaterial,
@@ -8,6 +13,7 @@ import type {
   ProfileSettings,
   ProfileEditPreview,
   EditableSettings,
+  EditRefusal,
   OpenVpnConnectionOptions,
   OpenVpnConnectInput,
   RemoteAccessConnectInput,
@@ -18,10 +24,17 @@ import type {
   AuthenticationResponse,
   DirectNetwork,
   DirectStatistics,
+  AppMode,
+  InstalledApp,
+  HostConnectionChange,
+  HostEditPreview,
+  HostEditState,
+  HostNetwork,
+  KnownVpn,
   LogBatch,
 } from "./bindings/models";
 
-/** What Connect sends: OpenVPN has `remote`, IKEv2/L2TP/PPTP `username`. */
+/** What Connect sends: OpenVPN has `remote`, remote access `username`. */
 export type ConnectInput =
   OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
 
@@ -56,6 +69,50 @@ export const backend = {
     isDesktop() ? invoke("close_to_tray") : Promise.resolve(null),
   setCloseToTray: (enabled: boolean): Promise<void> =>
     isDesktop() ? invoke("set_close_to_tray", { enabled }) : desktopOnly(),
+  /** Null outside the desktop app. */
+  openAtLogin: (): Promise<boolean | null> =>
+    isDesktop() ? invoke("open_at_login") : Promise.resolve(null),
+  setOpenAtLogin: (enabled: boolean): Promise<void> =>
+    isDesktop() ? invoke("set_open_at_login", { enabled }) : desktopOnly(),
+  autoConnectSettings: (): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("auto_connect_settings") : Promise.resolve(null),
+  autoConnectCandidates: (): Promise<AutoConnectCandidate[]> =>
+    isDesktop() ? invoke("auto_connect_candidates") : Promise.resolve([]),
+  /** Null turns auto-connect off. */
+  setAutoConnect: (
+    input: AutoConnectInput | null,
+  ): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("set_auto_connect", { input }) : desktopOnly(),
+  /** `names` as shown; refused when the profile has others by now. */
+  approveAutoConnectLookup: (
+    profileId: string,
+    names: string[],
+  ): Promise<AutoConnectSettings | null> =>
+    isDesktop()
+      ? invoke("approve_auto_connect_lookup", { profileId, names })
+      : desktopOnly(),
+  setStayOffTrusted: (enabled: boolean): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("set_stay_off_trusted", { enabled }) : desktopOnly(),
+  networkState: (): Promise<NetworkState> =>
+    isDesktop() ? invoke("network_state") : desktopOnly(),
+  trustCurrentNetwork: (): Promise<NetworkState> =>
+    isDesktop() ? invoke("trust_current_network") : desktopOnly(),
+  forgetNetwork: (id: number): Promise<NetworkState> =>
+    isDesktop() ? invoke("forget_network", { id }) : desktopOnly(),
+  /** One system notification, unless the window is in front. */
+  notifyAutoConnect: (notice: AutoConnectNotice): Promise<void> =>
+    isDesktop() ? invoke("notify_auto_connect", { notice }) : desktopOnly(),
+  windowHidden: (): Promise<boolean> =>
+    isDesktop() ? invoke("window_hidden") : Promise.resolve(false),
+  /** Records VPNs the window shows; returns those it had never shown. */
+  noteOtherVpns: (vpns: KnownVpn[]): Promise<KnownVpn[]> =>
+    isDesktop() ? invoke("note_other_vpns", { vpns }) : Promise.resolve([]),
+  /** Whether automatic connections leave this VPN reachable. */
+  setOtherVpn: (vpn: KnownVpn): Promise<void> =>
+    isDesktop() ? invoke("set_other_vpn", { vpn }) : Promise.resolve(),
+  /** Brings the window up, even one hidden to the tray. */
+  surfaceWindow: (): Promise<void> =>
+    isDesktop() ? invoke("surface_window") : desktopOnly(),
   diagnosticsReport: (): Promise<string> =>
     isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>
@@ -71,6 +128,7 @@ export const backend = {
           controllerReachable: false,
           connection: null,
           lockdown: null,
+          appRules: null,
           checks: [],
           message:
             "This is a preview. Open the desktop app to import and securely store profiles.",
@@ -78,9 +136,52 @@ export const backend = {
   /** The ordinary connection, read from this computer; null when unknown. */
   directNetwork: (): Promise<DirectNetwork | null> =>
     isDesktop() ? invoke("direct_network") : Promise.resolve(null),
+  /** This computer's routes, policy rules and DNS; null when unreadable. */
+  hostNetwork: (): Promise<HostNetwork | null> =>
+    isDesktop() ? invoke("host_network") : Promise.resolve(null),
+  /** Null while editing this computer's connections is locked. */
+  hostEditState: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("host_network_state") : Promise.resolve(null),
+  /** Asks for an administrator's password; null when that is dismissed. */
+  unlockHostNetwork: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("unlock_host_network") : desktopOnly(),
+  lockHostNetwork: (): Promise<void> =>
+    isDesktop() ? invoke("lock_host_network") : desktopOnly(),
+  previewHostNetwork: (
+    connections: HostConnectionChange[],
+  ): Promise<HostEditPreview | null> =>
+    isDesktop()
+      ? invoke("preview_host_network", { connections })
+      : desktopOnly(),
+  /** Applies a preview's review, which reverts unless it is kept. */
+  applyHostNetwork: (review: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("apply_host_network", { review }) : desktopOnly(),
+  keepHostNetwork: (change: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("keep_host_network", { change }) : desktopOnly(),
+  revertHostNetwork: (change: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("revert_host_network", { change }) : desktopOnly(),
+  restoreHostNetwork: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("restore_host_network") : desktopOnly(),
   /** Live rates and gateway latency of that connection; null when unknown. */
   directStatistics: (): Promise<DirectStatistics | null> =>
     isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),
+  /** The apps installed for this user, by name. */
+  apps: (): Promise<InstalledApp[]> =>
+    isDesktop() ? invoke("list_apps") : Promise.resolve([]),
+  /** A data URL. */
+  appIcon: (id: string): Promise<string | null> =>
+    isDesktop() ? invoke("app_icon", { id }) : Promise.resolve(null),
+  /** Those of `ids` that were not started with an exit of their own. */
+  appsOutside: (ids: string[], mode: AppMode): Promise<string[]> =>
+    isDesktop() ? invoke("apps_outside", { ids, mode }) : Promise.resolve([]),
+  /** The saved map's apps; Flatpak and Snap ones start apart from now on. */
+  placeApps: (ids: string[], mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("place_apps", { ids, mode }) : Promise.resolve(),
+  /** Has the controller find the apps' slice again. */
+  holdApps: (mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("hold_apps", { mode }) : Promise.resolve(),
+  openApp: (id: string, mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("open_app", { id, mode }) : desktopOnly(),
   profiles: (): Promise<ProfileRecord[]> =>
     isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
   openVpnOptions: (
@@ -127,6 +228,15 @@ export const backend = {
     input: AuthenticationResponse,
   ): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("answer_authentication", { input }) : desktopOnly(),
+  /** Opens the waiting sign-in page in the browser; `approve` keeps its host. */
+  openSignIn: (
+    sessionId: string,
+    host: string,
+    approve: boolean,
+  ): Promise<void> =>
+    isDesktop()
+      ? invoke("open_sign_in", { sessionId, host, approve })
+      : desktopOnly(),
   preview: (content: string, allowLegacyCrypto = false): Promise<ImportStep> =>
     isDesktop()
       ? invoke("preview_import", { content, allowLegacyCrypto })
@@ -160,6 +270,13 @@ export const backend = {
   delete: (id: string): Promise<void> =>
     isDesktop() ? invoke("delete_profile", { id }) : desktopOnly(),
 };
+
+/** Why an edit was refused; without a field, for the profile as a whole. */
+export function editRefusal(error: unknown): EditRefusal {
+  return typeof error === "object" && error !== null && "field" in error
+    ? (error as EditRefusal)
+    : { message: errorMessage(error), field: null };
+}
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;

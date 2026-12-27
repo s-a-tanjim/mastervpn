@@ -12,10 +12,15 @@ on:
       - crates/ipc/**
       - crates/core/**
       - crates/pptp/**
+      - crates/sstp/**
       - scripts/macos/smoke.py
       - scripts/macos/openvpn-smoke.py
       - scripts/macos/pptp-smoke.py
       - scripts/macos/ikev2-smoke.py
+      - scripts/macos/openconnect-smoke.py
+      - scripts/linux/anyconnect-sso-peer.py
+      - helpers/openconnect/**
+      - packaging/openconnect_payload.py
       - experiments/openvpn/**
       - packaging/macos/**
       - scripts/macos/package-smoke.sh
@@ -32,8 +37,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The smoke test first, then the unsigned package: built, installed with the
-  # system installer, run by launchd, updated over and uninstalled.
+  # The smoke test first, then the OpenConnect helper with its own tests and the
+  # unsigned package around it: built, installed with the system installer, run
+  # by launchd, updated over and uninstalled.
   smoke:
     runs-on: macos-latest
     timeout-minutes: 70
@@ -49,9 +55,44 @@ jobs:
         run: cargo build -p mastervpn-service --bins --examples --locked
       - name: Run the smoke test
         run: python3 scripts/macos/smoke.py
+      # A key of its own: this job builds fewer packages than `protocols`, whose
+      # cache must not be this one.
+      - name: Prepare the vcpkg binary cache
+        id: vcpkg
+        run: |
+          dir="$RUNNER_TEMP/vcpkg-archives"
+          mkdir -p "$dir"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$dir" >> "$GITHUB_ENV"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.vcpkg.outputs.dir }}
+          key: vcpkg-openssl-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh', 'packaging/macos/build-openconnect.sh') }}
+          restore-keys: vcpkg-
+      # openconnect's pinned source archive, checked by SHA-256 on every build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/openconnect-downloads
+          key: openconnect-macos-${{ hashFiles('helpers/openconnect/source.env') }}
+      - name: Build and test the OpenConnect helper
+        id: openconnect
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --only-binary :all: cryptography==51.0.1
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" ./packaging/macos/build-openconnect.sh --test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.openconnect.outcome == 'failure' }}
+        with:
+          name: openconnect-macos-build-logs-${{ github.job }}
+          path: |
+            target/vcpkg/buildtrees/*/*.log
+            target/openconnect-macos/source/config.log
       - name: Build the package
         run: ./packaging/macos/build-pkg.sh
       - name: Install, update and uninstall it
+        env:
+          MASTERVPN_EXPECT_PROTOCOLS: "AnyConnect GlobalProtect Fortinet"
         run: ./scripts/macos/package-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -69,6 +110,8 @@ jobs:
   #   IKEv2: the bundled charon (packaging/macos/build-strongswan.sh), installed
   #     root-owned where the controller expects it, against Homebrew's
   #     strongSwan. One host, so a split selection and one-way data only.
+  #   AnyConnect: the helper (packaging/macos/build-openconnect.sh) under its own
+  #     user, against scripts/linux/anyconnect-sso-peer.py.
   protocols:
     runs-on: macos-latest
     timeout-minutes: 120
@@ -89,7 +132,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.vcpkg.outputs.dir }}
-          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh') }}
+          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh', 'packaging/macos/build-openconnect.sh') }}
           restore-keys: vcpkg-
       # The pinned strongSwan source archives, checked by SHA-256 on every build.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -114,10 +157,35 @@ jobs:
       - name: Load the engine from the service
         run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
       - name: Run the OpenVPN smoke test
+        env:
+          MASTERVPN_EXPECT_FEATURES: webSignIn
         run: python3 scripts/macos/openvpn-smoke.py
       - name: Run the PPTP smoke test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/macos/pptp-smoke.py
+      # openconnect's pinned source archive, checked by SHA-256 on every build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          path: target/openconnect-downloads
+          key: openconnect-macos-${{ hashFiles('helpers/openconnect/source.env') }}
+      - name: Build the OpenConnect helper
+        id: openconnect
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./packaging/macos/build-openconnect.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.openconnect.outcome == 'failure' }}
+        with:
+          name: openconnect-macos-build-logs-${{ github.job }}
+          path: |
+            target/vcpkg/buildtrees/*/*.log
+            target/openconnect-macos/source/config.log
+      - name: Run the OpenConnect smoke test
+        if: ${{ !cancelled() && steps.openconnect.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          MASTERVPN_EXPECT_PROTOCOLS: AnyConnect
+        run: python3 scripts/macos/openconnect-smoke.py
       - name: Build and install the bundled charon
         id: charon
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

@@ -3,28 +3,18 @@ use crate::store::SavedLogin;
 use mastervpn_core::{
     import::ImportedProfile,
     model::{
-        OpenVpnConnectInput, OpenVpnConnectionOptions, OpenVpnRemoteChoice, Protocol,
-        StaticChallengePrompt, StorageMode,
+        OpenVpnConnectInput, OpenVpnConnectionOptions, OpenVpnProxyOptions, OpenVpnRemoteChoice,
+        Protocol, StaticChallengePrompt, StorageMode,
     },
-    openvpn::profile::OpenVpnProfile,
+    openvpn::{profile::OpenVpnProfile, proxy::HttpProxy},
     policy::MAX_DESTINATIONS,
 };
 use mastervpn_ipc::OpenVpnInput;
+use zeroize::Zeroizing;
 
-/// The Linux and Windows controllers have an OpenVPN engine; each reports
+/// Every platform's controller can have an OpenVPN engine; each reports
 /// whether it is available (`supported_protocols`).
-pub(super) const OPENVPN_ENABLED: bool =
-    cfg!(all(any(target_os = "linux", windows), feature = "network"));
-
 pub(super) async fn capable(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
-    if !OPENVPN_ENABLED {
-        return Err(if super::ENABLED {
-            "OpenVPN is not available on this platform."
-        } else {
-            "VPN controls are disabled in this build."
-        }
-        .into());
-    }
     let status = available(client).await?;
     if !status.supported_protocols.contains(&Protocol::OpenVPN) {
         return Err(
@@ -75,23 +65,30 @@ async fn options_using(
     }
     let (record, profile) = load(state.clone(), id, revision).await?;
     // A locked keychain only means the dialog asks for the password.
-    let saved_username = saved(state, &record, &profile)
-        .await
-        .ok()
-        .flatten()
-        .map(|login| login.username.to_string());
+    let saved_username = |login: Result<Option<SavedLogin>, String>| {
+        login.ok().flatten().map(|login| login.username.to_string())
+    };
+    let server_username = saved_username(saved(state.clone(), &record, &profile).await);
+    let proxy_username = saved_username(saved_proxy(state, &record, &profile).await);
     let remotes: Vec<_> = profile
         .remotes()
         .iter()
         .map(|remote| OpenVpnRemoteChoice {
             endpoint: remote.endpoint().to_string(),
             transport: remote.transport().into(),
-            requires_bootstrap_dns: remote.numeric_target().is_none(),
+            // A proxy looks the server up itself.
+            requires_bootstrap_dns: profile.proxy().is_none() && remote.numeric_target().is_none(),
         })
         .collect();
     Ok(OpenVpnConnectionOptions {
         profile: record,
         remotes,
+        proxy: profile.proxy().map(|proxy| OpenVpnProxyOptions {
+            endpoint: proxy.remote().endpoint().to_string(),
+            requires_bootstrap_dns: proxy.remote().numeric_target().is_none(),
+            requires_password: proxy.requires_password(),
+            saved_username: proxy_username,
+        }),
         requires_password: profile.requires_password(),
         static_challenge: profile
             .static_challenge()
@@ -99,7 +96,7 @@ async fn options_using(
                 prompt: challenge.prompt().to_owned().into(),
                 echo: challenge.echo(),
             }),
-        saved_username,
+        saved_username: server_username,
     })
 }
 
@@ -113,7 +110,44 @@ async fn saved(
         return Ok(None);
     }
     let id = record.id.clone();
-    access(state, move |state| state.profiles.saved_login(&id)).await
+    access(state, move |state| Ok(state.profiles.saved_login(&id)?)).await
+}
+
+/// As [`saved`], for the profile's HTTP proxy.
+async fn saved_proxy(
+    state: SharedState,
+    record: &mastervpn_core::model::ProfileRecord,
+    profile: &OpenVpnProfile,
+) -> Result<Option<SavedLogin>, String> {
+    let Some(proxy) = profile.proxy().filter(|proxy| proxy.requires_password()) else {
+        return Ok(None);
+    };
+    if record.storage != StorageMode::Keychain {
+        return Ok(None);
+    }
+    let (id, endpoint) = (record.id.clone(), proxy.remote().endpoint().to_string());
+    access(state, move |state| {
+        Ok(state.profiles.saved_proxy_login(&id, &endpoint)?)
+    })
+    .await
+}
+
+/// Fills a blank password from the saved sign-in, unless another username was
+/// entered. Returns whether it did.
+fn fill(
+    username: &mut Zeroizing<String>,
+    password: &mut Zeroizing<String>,
+    saved: Option<&SavedLogin>,
+) -> bool {
+    let Some(login) = saved else {
+        return false;
+    };
+    if !password.is_empty() || (!username.is_empty() && *username != login.username) {
+        return false;
+    }
+    username.clone_from(&login.username);
+    password.clone_from(&login.password);
+    true
 }
 
 pub(crate) async fn connect(
@@ -141,8 +175,11 @@ async fn connect_using(
     }
     let (record, profile) = load(state.clone(), id, input.expected_revision).await?;
     let mut input = input;
+    let proxy = profile.proxy();
+    let proxy_password = proxy.is_some_and(HttpProxy::requires_password);
     if input.remember_credentials
-        && (!profile.requires_password() || record.storage != StorageMode::Keychain)
+        && ((!profile.requires_password() && !proxy_password)
+            || record.storage != StorageMode::Keychain)
     {
         return Err("Keep this profile in your system keychain to remember its password.".into());
     }
@@ -155,20 +192,29 @@ async fn connect_using(
     } else {
         None
     };
-    let mut from_saved = false;
-    if let Some(login) = &saved
-        && input.password.is_empty()
-        && (input.username.is_empty() || input.username == login.username)
-    {
-        input.username = login.username.clone();
-        input.password = login.password.clone();
-        from_saved = true;
+    let saved_proxy = if input.proxy_password.is_empty() || !input.remember_credentials {
+        saved_proxy(state.clone(), &record, &profile).await?
+    } else {
+        None
+    };
+    let from_saved = fill(&mut input.username, &mut input.password, saved.as_ref());
+    let proxy_from_saved = fill(
+        &mut input.proxy_username,
+        &mut input.proxy_password,
+        saved_proxy.as_ref(),
+    );
+    let servers = match input.remote {
+        Some(index) => profile.remotes().get(index as usize..=index as usize),
+        None => record.summary.random_server.then(|| profile.remotes()),
     }
-    let remote = profile
-        .remotes()
-        .get(input.remote as usize)
-        .ok_or("Choose a server from the reviewed profile.")?;
-    if remote.numeric_target().is_none() && !input.allow_bootstrap_dns {
+    .ok_or("Choose a server from the reviewed profile.")?;
+    // Through a proxy, only the proxy's own name is looked up here.
+    let contacted = proxy.map_or(servers, |proxy| std::slice::from_ref(proxy.remote()));
+    if contacted
+        .iter()
+        .any(|remote| remote.numeric_target().is_none())
+        && !input.allow_bootstrap_dns
+    {
         return Err(
             "Approve system DNS lookup for this connection before using a server name.".into(),
         );
@@ -210,22 +256,48 @@ async fn connect_using(
             "This certificate-only profile does not accept username/password credentials.".into(),
         );
     }
+    match proxy {
+        Some(proxy) if proxy.accepts(&input.proxy_username, &input.proxy_password) => {}
+        None if input.proxy_username.is_empty() && input.proxy_password.is_empty() => {}
+        Some(proxy) if proxy.requires_password() => {
+            return Err("Enter the proxy's username and password, at most 255 bytes each. The username cannot contain a colon, quote or backslash.".into());
+        }
+        _ => return Err("This profile's proxy does not use a password.".into()),
+    }
     if profile.has_static_challenge() == input.response.is_empty() {
         return Err("Enter a response only when this profile requests a challenge, and do not leave a requested response empty.".into());
     }
-    if input.remember_credentials && !from_saved {
+    if input.remember_credentials && profile.requires_password() && !from_saved {
         let (id, username, password) = (
             record.id.clone(),
             input.username.clone(),
             input.password.clone(),
         );
-        access(state, move |state| {
+        access(state.clone(), move |state| {
             state.profiles.remember_login(&id, &username, &password)
         })
         .await?;
     } else if !input.remember_credentials && saved.is_some() {
         let id = record.id.clone();
-        access(state, move |state| state.profiles.forget_login(&id)).await?;
+        access(state.clone(), move |state| state.profiles.forget_login(&id)).await?;
+    }
+    if input.remember_credentials
+        && !proxy_from_saved
+        && let Some(proxy) = proxy
+        && proxy_password
+    {
+        let id = record.id.clone();
+        let endpoint = proxy.remote().endpoint().to_string();
+        let (username, password) = (input.proxy_username.clone(), input.proxy_password.clone());
+        access(state, move |state| {
+            state
+                .profiles
+                .remember_proxy_login(&id, &endpoint, &username, &password)
+        })
+        .await?;
+    } else if !input.remember_credentials && saved_proxy.is_some() {
+        let id = record.id.clone();
+        access(state, move |state| state.profiles.forget_proxy_login(&id)).await?;
     }
     // The controller independently reparses and validates every field.
     let result = client
@@ -237,7 +309,15 @@ async fn connect_using(
                 remote: input.remote,
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
                 allow_legacy_crypto: record.summary.legacy_crypto,
+                allow_proxy_basic: record
+                    .summary
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.basic_auth),
+                web_sign_in: record.summary.web_sign_in,
                 allow_lan: input.allow_lan,
+                other_vpns: input.other_vpns,
+                app_rules: input.app_rules,
                 destinations: routes
                     .destinations()
                     .iter()
@@ -248,6 +328,8 @@ async fn connect_using(
                 username: input.username,
                 password: input.password,
                 response: input.response,
+                proxy_username: input.proxy_username,
+                proxy_password: input.proxy_password,
             },
         })
         .await

@@ -4,6 +4,8 @@
 #
 #   -BuildDir   CMake build directory (default target\openvpn-windows)
 #   -Test       also run ctest (the ABI test)
+#   -VcpkgOnly  only prepare vcpkg at the pinned commit and print its directory
+#               (build-openconnect.ps1 takes its libraries from the same pin)
 #
 # VCPKG_ROOT may name a vcpkg checkout at the pinned commit; otherwise the
 # script clones it into target\vcpkg. The triplet's packages are built from
@@ -11,7 +13,8 @@
 # (VCPKG_DEFAULT_BINARY_CACHE; CI keeps one) when their ABI hash matches.
 param(
     [string] $BuildDir = '',
-    [switch] $Test
+    [switch] $Test,
+    [switch] $VcpkgOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -51,6 +54,7 @@ if (-not (Test-Path $exe)) {
     & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
     if ($LASTEXITCODE -ne 0) { throw 'Bootstrapping vcpkg failed.' }
 }
+if ($VcpkgOnly) { return $vcpkg }
 & $exe install --classic --triplet $Triplet openssl lz4 asio
 if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed.' }
 

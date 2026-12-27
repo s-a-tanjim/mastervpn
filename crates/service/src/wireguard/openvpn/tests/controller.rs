@@ -1,7 +1,13 @@
 use super::super::controller::ControllerPlatform;
 use super::*;
-use crate::{Controller, executor::Executor};
-use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
+use crate::{
+    Controller,
+    executor::{Executor, Platform},
+};
+use mastervpn_core::connection::{
+    Event,
+    model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
+};
 use mastervpn_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request};
 
 fn input(address: &str) -> OpenVpnInput {
@@ -11,14 +17,20 @@ fn input(address: &str) -> OpenVpnInput {
         source: include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
             .replace("198.51.100.1", address)
             .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        allow_proxy_basic: false,
+        web_sign_in: None,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     }
 }
 fn request(command: Command) -> Request {
@@ -85,7 +97,7 @@ fn service_input_validates_numeric_selection_credentials_and_challenge_support()
                     .replace("198.51.100.1", "vpn.example.com")
                     .into()
             }
-            "remote" => value.remote = 1,
+            "remote" => value.remote = Some(1),
             "empty_routes" => value.destinations.clear(),
             "many_routes" => value.destinations = vec!["10.0.0.0/8".into(); 257],
             "route" => value.destinations = vec!["not-a-network".into()],
@@ -178,7 +190,9 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
         })
     };
     let (platform, manager) =
-        ControllerPlatform::new(1000, FakeBackend::default(), journal, factory).unwrap();
+        ControllerPlatform::new(1000, FakeBackend::default(), journal, factory)
+            .await
+            .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
     controller.networks.openvpn = Some(handle);
@@ -204,6 +218,8 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
             allow_bootstrap_dns: false,
             destinations: None,
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
         });
         assert!(matches!(
             controller.handle(1000, wrong).await.result,
@@ -357,11 +373,13 @@ async fn controller_recovers_saved_owner_without_profile_secrets_or_native_creat
     };
     let journal = Journal::open_transport(&directory.path).unwrap();
     assert!(matches!(
-        ControllerPlatform::new(1001, FakeBackend::default(), journal, factory),
+        ControllerPlatform::new(1001, FakeBackend::default(), journal, factory).await,
         Err(EngineError::SessionOwnership)
     ));
     let journal = Journal::open_transport(&directory.path).unwrap();
-    let (platform, manager) = ControllerPlatform::new(1000, backend, journal, factory).unwrap();
+    let (platform, manager) = ControllerPlatform::new(1000, backend, journal, factory)
+        .await
+        .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
     controller.networks.openvpn = Some(handle);
@@ -441,6 +459,7 @@ async fn native_factory_refusal_leaves_no_guard_or_recovery_record() {
         journal,
         |_: &Configuration| -> Result<Engine, EngineError> { Err(EngineError::OpenVpn) },
     )
+    .await
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
@@ -472,4 +491,51 @@ async fn native_factory_refusal_leaves_no_guard_or_recovery_record() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_exit_node_refuses_before_any_name_is_looked_up() {
+    // The server's name, one under a random label, a random one of two, and a proxy's.
+    for (options, random) in [
+        ("", false),
+        ("remote-random-hostname\n", false),
+        ("remote-random\nremote vpn2.example.com 1194\n", true),
+        ("proto tcp\nhttp-proxy proxy.example.com 3128\n", false),
+    ] {
+        let directory = Directory::new();
+        let mut backend = FakeBackend::default();
+        backend.fail_at = Some("pin_other_vpns");
+        let factory = |_: &Configuration| -> Result<Engine, EngineError> {
+            panic!("a refused connection starts nothing")
+        };
+        let journal = Journal::open_transport(&directory.path).unwrap();
+        let (mut platform, mut manager) = ControllerPlatform::new(1000, backend, journal, factory)
+            .await
+            .unwrap();
+        let request = |approved| {
+            let mut input = input("vpn.example.com");
+            if options.starts_with("proto") {
+                input.source = input.source.replace("proto udp\n", "").into();
+            }
+            input.source = format!("{options}{}", *input.source).into();
+            input.remote = (!random).then_some(0);
+            input.allow_bootstrap_dns = approved;
+            Configuration::parse(input)
+        };
+        assert!(request(false).is_err(), "{options}");
+        let config = request(true).unwrap();
+        let effect = manager
+            .connect(1000, profile_ref(), ProtectionMode::WhileActive)
+            .unwrap()
+            .unwrap();
+        // Cancelled, so a lookup would end at once, with another result.
+        let (_cancel, cancelled) = watch::channel(true);
+        assert!(
+            matches!(
+                platform.execute(&effect, Some(&config), cancelled).await,
+                Event::Failed(FailureCode::TailscaleExitNode)
+            ),
+            "{options}"
+        );
+    }
 }

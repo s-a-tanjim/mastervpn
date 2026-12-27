@@ -1,0 +1,3 @@
+# The user openconnect runs as. The session's firewall rule and route to the
+# VPN server name it, so nothing else may use it.
+u mastervpn-openconnect - "MasterVPN openconnect helper"

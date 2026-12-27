@@ -18,6 +18,11 @@ pub struct ChallengeOffer {
 }
 
 impl ConnectionManager {
+    /// Whether `owner` controls the session it names.
+    pub fn check_owner(&self, owner: u32, session_id: &str) -> Result<(), ControlError> {
+        self.authentication_owner(owner, session_id).map(drop)
+    }
+
     fn authentication_owner(&self, owner: u32, session_id: &str) -> Result<&Session, ControlError> {
         let session = self.session.as_ref().ok_or(ControlError::StaleSession)?;
         if session.owner != owner {

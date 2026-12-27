@@ -8,9 +8,7 @@ use x509_cert::{Certificate, der::Decode, ext::pkix::BasicConstraints};
 pub const MAX_SELECTED_FILES: usize = 8;
 
 fn error(message: impl Into<String>) -> ImportError {
-    ImportError {
-        message: message.into(),
-    }
+    ImportError::new(message)
 }
 
 fn label(kind: MaterialKind) -> &'static str {
@@ -20,6 +18,7 @@ fn label(kind: MaterialKind) -> &'static str {
         MaterialKind::PrivateKey => "client private key",
         MaterialKind::TlsAuth => "TLS authentication key",
         MaterialKind::TlsCrypt => "TLS encryption key",
+        MaterialKind::TlsCryptV2 => "TLS client encryption key",
     }
 }
 
@@ -40,6 +39,7 @@ fn classify(content: &str, required: &BTreeMap<MaterialKind, usize>) -> Option<M
                 Some(MaterialKind::TlsAuth)
             }
         }
+        "-----BEGIN OpenVPN tls-crypt-v2 client key-----" => Some(MaterialKind::TlsCryptV2),
         "-----BEGIN PRIVATE KEY-----"
         | "-----BEGIN RSA PRIVATE KEY-----"
         | "-----BEGIN EC PRIVATE KEY-----"

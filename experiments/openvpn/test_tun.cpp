@@ -39,10 +39,12 @@ static void check_linux_sockets();
 #include "test_push_policy.hpp"
 #include "test_auth.hpp"
 #include "test_remote.hpp"
+#include "test_proxy_pin.hpp"
 #include "test_socket_gate.hpp"
 #include "test_socket_linux.hpp"
 #include "test_connection.hpp"
 #include "test_failure.hpp"
+#include "test_refused_sign_in.hpp"
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "--linux-lab") == 0) return tun_lab::run();
@@ -51,9 +53,11 @@ int main(int argc, char **argv) {
     check_connection_observation();
     check_failure_projection();
     check_remote_selection(argv[1]);
+    check_proxy_pin(argv[1]);
     check_socket_gate();
     check_auth_exchange(argv[1]);
     check_control_policy(argv[1]);
+    check_refused_sign_in(argv[1]);
     tun_lab::check_packets();
     check_linux_tun_format();
     check_descriptor_handoff();
@@ -161,6 +165,16 @@ int main(int argc, char **argv) {
     CHECK(net30.mtu == 1500);
     CHECK(mvp_ovpn_tun_reject(&client, net30.generation) == MVP_OK);
     engine.join();
+
+    // The profile's tun-mtu holds only when the server pushes none.
+    for (const auto &[pushed, mtu] : std::vector<std::pair<std::string, uint32_t>>{{"", 1300}, {"tun-mtu 1400\n", 1400}}) {
+        configure_test_tun(client, "ifconfig 10.8.0.6 10.8.0.5\ndhcp-option DNS 10.8.0.1\n" + pushed, 1300);
+        engine = std::thread([&] { CHECK(client.tun_builder_establish() == -1); });
+        const auto sized = review(&client);
+        CHECK(sized.mtu == mtu);
+        CHECK(mvp_ovpn_tun_reject(&client, sized.generation) == MVP_OK);
+        engine.join();
+    }
 
     TimedClient timed;
     configure_test_tun(timed);

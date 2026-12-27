@@ -1,0 +1,28 @@
+Subject: Do not lose a cancel while a connection to the browser
+ sign-in's port is open
+
+What: the loop that waits for the browser ends when a cancel came while it was
+reading from, or answering, one connection.
+Why: upstream takes the command there, then waits for the next connection with
+nothing left to wake it. A program or page that opened a connection and said
+nothing kept the session from being stopped.
+---
+ hpke.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hpke.c b/hpke.c
+index fb9bfb4..5d3c879 100644
+--- a/hpke.c
++++ b/hpke.c
+@@ -181,6 +181,11 @@ int handle_external_browser(struct openconnect_info *vpninfo)
+ 	/* There may be other stray connections. Repeat until we have one
+ 	 * that looks like the actual auth attempt from the browser. */
+ 	while (1) {
++		/* One of those connections may have been open when it came. */
++		if (vpninfo->got_cancel_cmd) {
++			ret = -EINTR;
++			goto out;
++		}
+ 		int accept_fd = cancellable_accept(vpninfo, listen_fd);
+ 		if (accept_fd < 0) {
+ 			ret = accept_fd;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{OpenVpnRemoteSettings, OpenVpnSettings};
+use crate::model::{OpenVpnRemoteSettings, OpenVpnSettings, SettingsField};
 
 impl OpenVpnProfile {
     pub fn settings(&self) -> OpenVpnSettings {
@@ -12,28 +12,29 @@ impl OpenVpnProfile {
                     transport: remote.transport().into(),
                 })
                 .collect(),
+            advanced: self.advanced().clone(),
         }
     }
 
-    /// Only remote selection is editable. Preserve native authentication material
-    /// and reparse the result through the same allowlist used for imports.
+    /// Replace the editable options. Authentication material and every other
+    /// option stay, and the result is reparsed through the allowlist used for
+    /// imports. Legacy algorithms need the consent given at import; choosing
+    /// Basic proxy sign-in or web sign-in is itself the consent to it.
     pub fn with_settings(&self, settings: &OpenVpnSettings) -> Result<Self, ImportError> {
-        let invalid = || {
-            invalid(
-                1,
-                "Use one to eight valid server endpoints with ports and a supported UDP/TCP transport.",
-            )
-        };
         if !(1..=8).contains(&settings.remotes.len()) {
-            return Err(invalid());
+            return Err(ImportError::new("Use one to eight servers."));
         }
         let mut source = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES));
-        for remote in &settings.remotes {
+        for (index, remote) in (0..).zip(&settings.remotes) {
+            let refused = || ImportError {
+                field: Some(SettingsField::Server(index)),
+                ..ImportError::new("Use the server's address or hostname with its port.")
+            };
             if remote.endpoint.len() > 300 || remote.transport.len() > 20 {
-                return Err(invalid());
+                return Err(refused());
             }
-            let endpoint = parse_endpoint(remote.endpoint.trim()).map_err(|_| invalid())?;
-            let transport = protocol(&remote.transport).ok_or_else(invalid)?;
+            let endpoint = parse_endpoint(remote.endpoint.trim()).map_err(|_| refused())?;
+            let transport = protocol(&remote.transport).ok_or_else(refused)?;
             writeln!(
                 &mut *source,
                 "remote {} {} {transport}",
@@ -42,14 +43,35 @@ impl OpenVpnProfile {
             )
             .unwrap();
         }
+        tunables::write(&settings.advanced, &mut source)?;
         let mut material = false;
         for line in self.source.lines() {
             material |= line.starts_with('<');
-            if material || !line.starts_with("remote ") {
+            let name = line.split(' ').next().unwrap_or_default();
+            if material || !tunables::OWNED.contains(&name) {
                 writeln!(&mut *source, "{line}").unwrap();
             }
         }
-        Self::parse_with(source, self.summary.legacy_crypto)
+        Self::parse_with(
+            source,
+            Consents {
+                legacy_crypto: self.summary.legacy_crypto,
+                proxy_basic_auth: settings
+                    .advanced
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.sign_in == ProxySignIn::Basic),
+                web_sign_in: settings.advanced.web_sign_in.clone(),
+            },
+        )
+        // The user sees fields, not these lines. The servers are the first ones.
+        .map_err(|error| ImportError {
+            field: error.field.or(match (error.line, error.option) {
+                (Some(line), Some("remote")) => Some(SettingsField::Server(line as u32 - 1)),
+                (_, option) => option.and_then(tunables::field),
+            }),
+            ..ImportError::new(error.message)
+        })
     }
 }
 
@@ -75,6 +97,7 @@ mod tests {
                     transport: "udp".into(),
                 },
             ],
+            advanced: original.settings().advanced,
         };
         let edited = original.with_settings(&settings).unwrap();
         assert_eq!(
@@ -145,8 +168,11 @@ mod tests {
                     endpoint: endpoint.into(),
                     transport: transport.into(),
                 }],
+                advanced: original.settings().advanced,
             };
-            let error = original.with_settings(&settings).err().unwrap().to_string();
+            let error = original.with_settings(&settings).err().unwrap();
+            assert_eq!(error.field, Some(SettingsField::Server(0)), "{endpoint}");
+            let error = error.to_string();
             assert!(!error.contains("secret") && !error.contains(endpoint));
         }
         let mut settings = original.settings();

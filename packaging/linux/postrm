@@ -1,5 +1,8 @@
 case "${1:-}" in
     remove|purge)
+        # The other MasterVPN package has taken the controller over: its units,
+        # setting and maintenance marker are not this package's any more.
+        if packaged_controller /; then exit 0; fi
         # postrm can run after dependencies have been removed.
         if command -v deb-systemd-helper >/dev/null 2>&1; then
             if [ "$1" = purge ]; then

@@ -7,6 +7,8 @@ use zbus::zvariant::Value;
 
 /// Must match `packaging/linux/app.mastervpn.network-control.policy`.
 pub const ACTION: &str = "app.mastervpn.network-control";
+/// Editing this computer's connections, in the same policy file.
+pub(crate) const HOST_ACTION: &str = "app.mastervpn.host-network";
 const SERVICE: &str = "org.freedesktop.PolicyKit1";
 const PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const INTERFACE: &str = "org.freedesktop.PolicyKit1.Authority";
@@ -29,42 +31,64 @@ pub(crate) fn stamp(pid: u32, uid: u32) -> Option<u64> {
     (parse_effective_uid(&status)? == uid && start_time(pid)? == started).then_some(started)
 }
 
-/// Needs the start time [`stamp`]ed for this connection ([`CALLER_START`]);
-/// without one, or outside its scope, the request is refused.
+/// The process that sent a request. The start time binds a decision to it,
+/// so a reused PID cannot borrow another process's authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Caller {
+    pub(crate) pid: u32,
+    pub(crate) started: u64,
+    pub(crate) uid: u32,
+}
+
+impl Caller {
+    /// Needs the start time [`stamp`]ed for this connection
+    /// ([`CALLER_START`]); there is no caller without one, or outside its
+    /// scope.
+    pub(crate) fn of(peer: Peer) -> Option<Self> {
+        Some(Self {
+            pid: peer.pid?,
+            started: CALLER_START.try_with(|started| *started).ok()??,
+            uid: peer.uid,
+        })
+    }
+
+    pub(crate) fn alive(self) -> bool {
+        start_time(self.pid) == Some(self.started)
+    }
+}
+
+/// Whether the peer may control connections.
 pub async fn authorized(peer: Peer) -> bool {
     if peer.uid == 0 {
         return true;
     }
-    let Some(pid) = peer.pid else {
-        return false;
-    };
-    // The start time binds the decision to this process, so a reused PID
-    // cannot borrow another process's authorization.
-    let Ok(Some(started)) = CALLER_START.try_with(|started| *started) else {
-        return false;
-    };
-    let Ok(uid) = i32::try_from(peer.uid) else {
-        return false;
-    };
-    tokio::time::timeout(DEADLINE, check(pid, started, uid))
-        .await
-        .unwrap_or(false)
-        // The caller still runs: its PID was not reused while polkit decided.
-        && start_time(pid) == Some(started)
+    match Caller::of(peer) {
+        Some(caller) => check(ACTION, caller).await.is_some(),
+        None => false,
+    }
 }
 
-async fn check(pid: u32, start_time: u64, uid: i32) -> bool {
-    let Ok(connection) = system_bus().await else {
-        return false;
-    };
-    let Ok(proxy) = zbus::Proxy::new(&connection, SERVICE, PATH, INTERFACE).await else {
-        return false;
-    };
+/// polkit's details when it allows `action` to the caller now, `None` when it
+/// does not.
+pub(crate) async fn check(action: &str, caller: Caller) -> Option<HashMap<String, String>> {
+    tokio::time::timeout(DEADLINE, ask(action, caller))
+        .await
+        .ok()?
+        // The caller still runs: its PID was not reused while polkit decided.
+        .filter(|_| caller.alive())
+}
+
+async fn ask(action: &str, caller: Caller) -> Option<HashMap<String, String>> {
+    let uid = i32::try_from(caller.uid).ok()?;
+    let connection = system_bus().await.ok()?;
+    let proxy = zbus::Proxy::new(&connection, SERVICE, PATH, INTERFACE)
+        .await
+        .ok()?;
     let subject: (&str, HashMap<&str, Value>) = (
         "unix-process",
         HashMap::from([
-            ("pid", Value::U32(pid)),
-            ("start-time", Value::U64(start_time)),
+            ("pid", Value::U32(caller.pid)),
+            ("start-time", Value::U64(caller.started)),
             ("uid", Value::I32(uid)),
         ]),
     );
@@ -72,9 +96,12 @@ async fn check(pid: u32, start_time: u64, uid: i32) -> bool {
     // No interactive prompt: requests are short and bounded; see the policy file.
     const FLAGS: u32 = 0;
     let reply: zbus::Result<(bool, bool, HashMap<String, String>)> = proxy
-        .call("CheckAuthorization", &(subject, ACTION, details, FLAGS, ""))
+        .call("CheckAuthorization", &(subject, action, details, FLAGS, ""))
         .await;
-    matches!(reply, Ok((true, _, _)))
+    match reply {
+        Ok((true, _, details)) => Some(details),
+        _ => None,
+    }
 }
 
 /// Field 22 of /proc/PID/stat, in clock ticks since boot.

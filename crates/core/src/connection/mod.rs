@@ -21,6 +21,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
+/// Retries in one session that start at once, because its server only changed
+/// its settings. Later ones wait like any other, so no server can spin us.
+const MAX_IMMEDIATE_RETRIES: u32 = 3;
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 /// Active-time measurements and a separate, suspend-inclusive monotonic clock.
@@ -146,6 +149,8 @@ pub struct Verification {
     pub ipv6_verified: bool,
     pub protection: ProtectionState,
     pub statistics: Option<CounterSample>,
+    /// The LUID of the tunnel's interface, where the system has them (Windows).
+    pub interface_luid: Option<u64>,
 }
 
 impl Verification {
@@ -169,8 +174,14 @@ pub enum Event {
     TunnelStarted,
     Verified(Verification),
     Observed(CounterSample),
+    /// The engine lost its server and reconnects by itself, with everything
+    /// else in place. The next `Observed` says that it has.
+    EngineReconnecting(CounterSample),
     StatisticsUnavailable,
     Failed(FailureCode),
+    /// A failed session's guard is not as it should be, and another cleanup
+    /// would not put it back.
+    GuardDegraded(FailureCode),
     Reconciled {
         resources_removed: bool,
         protection: ProtectionState,
@@ -194,7 +205,7 @@ pub enum Event {
 enum AfterCleanup {
     Disconnected,
     Failed,
-    Retry,
+    Retry { delay: Duration },
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +248,7 @@ struct Session {
     challenge: Option<PendingChallenge>,
     answered_challenge: Option<Uuid>,
     challenge_count: u8,
+    immediate_retries: u32,
 }
 
 pub struct ConnectionManager {
@@ -279,6 +291,7 @@ impl ConnectionManager {
                 challenge: None,
                 answered_challenge: None,
                 challenge_count: 0,
+                immediate_retries: 0,
                 attempt: Attempt {
                     session: id,
                     generation: Uuid::new_v4(),
@@ -287,6 +300,8 @@ impl ConnectionManager {
             stage: Stage::Failed,
             snapshot: ConnectionSnapshot {
                 routing: None,
+                web_sign_in: None,
+                interface_luid: None,
                 session: Some(SessionIdentity {
                     id: id.to_string(),
                     profile_id: profile.id(),
@@ -322,7 +337,9 @@ impl ConnectionManager {
     }
 
     /// Retry policy is pinned with the first accepted configuration. Repeated
-    /// Connect cannot change it or restart a failed single-attempt session.
+    /// Connect cannot change it or restart a failed session: that would sign in
+    /// again with the first request's credentials, rejected or not, instead of
+    /// the ones it carries.
     pub fn connect_with_retry(
         &mut self,
         owner: u32,
@@ -342,16 +359,10 @@ impl ConnectionManager {
             }
             match self.stage {
                 Stage::Failed
-                    if self.snapshot.cleanup_required
-                        || session.retry_policy == RetryPolicy::SingleAttempt =>
-                {
-                    return Err(ControlError::RecoveryRequired);
-                }
-                Stage::Failed => {
-                    self.bump_attempt();
-                    self.snapshot.retry_count = 0;
-                    return Ok(Some(self.prepare()));
-                }
+                | Stage::Cleaning {
+                    destination: AfterCleanup::Failed,
+                    ..
+                } => return Err(ControlError::RecoveryRequired),
                 Stage::Cleaning {
                     destination: AfterCleanup::Disconnected,
                     ..
@@ -377,6 +388,7 @@ impl ConnectionManager {
             challenge: None,
             answered_challenge: None,
             challenge_count: 0,
+            immediate_retries: 0,
             attempt: Attempt {
                 session: id,
                 generation: Uuid::new_v4(),
@@ -504,6 +516,8 @@ impl ConnectionManager {
                 self.snapshot.phase = ConnectionPhase::Connected;
                 self.snapshot.protection = verification.protection;
                 self.snapshot.failure = None;
+                self.snapshot.interface_luid =
+                    verification.interface_luid.map(|luid| luid.to_string());
                 let meter = &mut self.session.as_mut().unwrap().meter;
                 meter.start(now);
                 if let Some(sample) = verification.statistics {
@@ -514,10 +528,11 @@ impl ConnectionManager {
                 None
             }
             (Stage::Connected { .. }, Event::Observed(sample)) => {
-                let meter = &mut self.session.as_mut().unwrap().meter;
-                meter.observe(sample, now);
-                self.snapshot.statistics = meter.snapshot();
-                self.changed();
+                self.observed(ConnectionPhase::Connected, sample, now);
+                None
+            }
+            (Stage::Connected { .. }, Event::EngineReconnecting(sample)) => {
+                self.observed(ConnectionPhase::Reconnecting, sample, now);
                 None
             }
             (Stage::Connected { .. }, Event::StatisticsUnavailable) => {
@@ -543,6 +558,13 @@ impl ConnectionManager {
                     code @ (FailureCode::ProtectionLost | FailureCode::ControllerStopped),
                 ),
             ) => self.fail(code, now),
+            (Stage::Failed, Event::GuardDegraded(code)) => {
+                self.snapshot.protection = ProtectionState::Degraded;
+                self.snapshot.cleanup_required = true;
+                self.snapshot.failure = Some(code);
+                self.changed();
+                None
+            }
             (Stage::Cleaning { .. }, Event::Failed(_)) => {
                 self.stage = Stage::Failed;
                 self.snapshot.phase = ConnectionPhase::Failed;
@@ -599,8 +621,7 @@ impl ConnectionManager {
                         self.snapshot.phase = ConnectionPhase::Failed;
                         None
                     }
-                    AfterCleanup::Retry => {
-                        let delay = retry_delay(self.snapshot.retry_count);
+                    AfterCleanup::Retry { delay } => {
                         self.stage = Stage::WaitingRetry {
                             deadline: now + delay,
                         };
@@ -621,6 +642,14 @@ impl ConnectionManager {
             }
             _ => None,
         }
+    }
+
+    fn observed(&mut self, phase: ConnectionPhase, sample: CounterSample, now: Instant) {
+        let meter = &mut self.session.as_mut().unwrap().meter;
+        meter.observe(sample, now);
+        self.snapshot.statistics = meter.snapshot();
+        self.snapshot.phase = phase;
+        self.changed();
     }
 
     fn prepare(&mut self) -> Effect {
@@ -660,7 +689,16 @@ impl ConnectionManager {
         {
             self.snapshot.retry_count += 1;
             self.snapshot.phase = ConnectionPhase::Reconnecting;
-            AfterCleanup::Retry
+            let session = self.session.as_mut().unwrap();
+            let delay = if code == FailureCode::ServerSettingsChanged
+                && session.immediate_retries < MAX_IMMEDIATE_RETRIES
+            {
+                session.immediate_retries += 1;
+                Duration::ZERO
+            } else {
+                retry_delay(self.snapshot.retry_count)
+            };
+            AfterCleanup::Retry { delay }
         } else {
             self.snapshot.phase = ConnectionPhase::Disconnecting;
             AfterCleanup::Failed
@@ -695,6 +733,10 @@ impl ConnectionManager {
     }
 
     fn changed(&mut self) {
+        if !matches!(self.stage, Stage::Connected { .. }) {
+            // From here on Windows may give the LUID to another interface.
+            self.snapshot.interface_luid = None;
+        }
         self.sequence += 1;
         self.snapshot.sequence = self.sequence.to_string();
         self.snapshot.history = self.history.record(&self.snapshot);

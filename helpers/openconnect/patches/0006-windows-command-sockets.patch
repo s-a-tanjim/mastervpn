@@ -1,0 +1,220 @@
+Subject: Windows: a command socket pair that only this process can be
+ part of
+
+What: dumb_socketpair() uses loopback TCP only, with a listener that has its
+port for itself, and takes the connection that comes from its own socket;
+others are closed.
+Why: upstream accepts whoever connects first. Another local program could take
+the place of the end that commands are written to, so that they are lost and a
+stop does not log out. Where upstream falls back to TCP, it could also bind the
+same port, be the end that commands are read from, and end or pause the session.
+The AF_UNIX variant needs a file in a directory that others can use.
+Not compiled for Windows yet; the function was run on Linux with stand-ins for
+the Windows names.
+---
+ compat.c | 177 ++++++++++++++-----------------------------------------
+ 1 file changed, 44 insertions(+), 133 deletions(-)
+
+diff --git a/compat.c b/compat.c
+index dc678a9..98bd5d6 100644
+--- a/compat.c
++++ b/compat.c
+@@ -397,154 +397,65 @@ struct sockaddr_un {
+ 
+ int dumb_socketpair(OPENCONNECT_CMD_SOCKET socks[2], int make_overlapped)
+ {
+-    union {
+-        struct sockaddr_un unaddr;
+-        struct sockaddr_in inaddr;
+-        struct sockaddr addr;
+-    } a;
++    struct sockaddr_in listening = { 0 }, own = { 0 }, peer = { 0 };
+     OPENCONNECT_CMD_SOCKET listener;
+-    int e, ii;
+-    int domain = AF_UNIX;
+-    socklen_t addrlen = sizeof(a.unaddr);
+     DWORD flags = (make_overlapped ? WSA_FLAG_OVERLAPPED : 0);
+-    int reuse = 1;
++    socklen_t len = sizeof(listening);
++    int exclusive = 1;
++    int strangers = 16;
++    int e;
+ 
+     if (socks == 0) {
+         WSASetLastError(WSAEINVAL);
+         return SOCKET_ERROR;
+     }
+-    socks[0] = socks[1] = -1;
++    socks[0] = socks[1] = INVALID_SOCKET;
+ 
+-    /* AF_UNIX/SOCK_STREAM became available in Windows 10
+-     * ( https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows )
+-     *
+-     * We will attempt to use AF_UNIX, but fallback to using AF_INET if
+-     * setting up AF_UNIX socket fails in any other way, which it surely will
+-     * on earlier versions of Windows.
+-     */
+-    for (ii = 0; ii < 2; ii++) {
+-        listener = socket(domain, SOCK_STREAM, domain == AF_INET ? IPPROTO_TCP : 0);
+-        if (listener == INVALID_SOCKET)
+-            goto fallback;
++    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++    if (listener == INVALID_SOCKET)
++        return SOCKET_ERROR;
+ 
+-        memset(&a, 0, sizeof(a));
+-        if (domain == AF_UNIX) {
+-            /* XX: Abstract sockets (filesystem-independent) don't work, contrary to
+-             * the claims of the aforementioned blog post:
+-             * https://github.com/microsoft/WSL/issues/4240#issuecomment-549663217
+-             *
+-             * So we must use a named path, and that comes with all the attendant
+-             * problems of permissions and collisions. Trying various temporary
+-             * directories and putting high-res time and PID in the filename, that
+-             * seems like a less-bad option.
+-             */
+-            LARGE_INTEGER ticks;
+-            DWORD n;
+-            int bind_try = 0, rc;
++    /* Nobody else can listen on this port, so socks[0] reaches this listener. */
++    listening.sin_family = AF_INET;
++    listening.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
++                   (char *) &exclusive, sizeof(exclusive)) == SOCKET_ERROR ||
++        bind(listener, (struct sockaddr *) &listening, sizeof(listening)) == SOCKET_ERROR ||
++        getsockname(listener, (struct sockaddr *) &listening, &len) == SOCKET_ERROR ||
++        listen(listener, 8) == SOCKET_ERROR)
++        goto fail;
+ 
+-            for (;;) {
+-                switch (bind_try++) {
+-                case 0:
+-                    /* "The returned string ends with a backslash" */
+-                    n = GetTempPath(UNIX_PATH_MAX, a.unaddr.sun_path);
+-                    break;
+-                case 1:
+-                    /* Heckuva job with API consistency, Microsoft! Reversed argument order, and
+-                     * "This path does not end with a backslash unless the Windows directory is the root directory.."
+-                     */
+-                    n = GetWindowsDirectory(a.unaddr.sun_path, UNIX_PATH_MAX);
+-                    if (n == 0 || n >= UNIX_PATH_MAX)
+-                        continue;
+-                    rc = snprintf(a.unaddr.sun_path + n, UNIX_PATH_MAX - n, "\\Temp\\");
+-                    if (rc < 0 || rc >= (int)(UNIX_PATH_MAX - n))
+-                        continue;
+-                    n += rc;
+-                    break;
+-                case 2:
+-                    rc = snprintf(a.unaddr.sun_path, UNIX_PATH_MAX, "C:\\Temp\\");
+-                    if (rc < 0 || rc >= UNIX_PATH_MAX)
+-                        continue;
+-                    n = rc;
+-                    break;
+-                case 3:
+-                    n = 0; /* Current directory */
+-                    break;
+-                case 4:
+-                default:
+-                    goto fallback;
+-                }
++    len = sizeof(own);
++    socks[0] = WSASocket(AF_INET, SOCK_STREAM, 0, NULL, 0, flags);
++    if (socks[0] == INVALID_SOCKET ||
++        connect(socks[0], (struct sockaddr *) &listening, sizeof(listening)) == SOCKET_ERROR ||
++        getsockname(socks[0], (struct sockaddr *) &own, &len) == SOCKET_ERROR)
++        goto fail;
+ 
+-                /* GetTempFileName could be used here.
+-                 * (https://docs.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettempfilenamea)
+-                 * However it only adds 16 bits of time-based random bits,
+-                 * fails if there isn't room for a 14-character filename, and
+-                 * seems to offers no other apparent advantages. So we will
+-                 * use high-res timer ticks and PID for filename.
+-                 */
+-                if (n >= UNIX_PATH_MAX)
+-                    continue;
+-                QueryPerformanceCounter(&ticks);
+-                rc = snprintf(a.unaddr.sun_path + n, UNIX_PATH_MAX - n,
+-                              "%"PRIx64"-%lu.$$$", ticks.QuadPart, GetCurrentProcessId());
+-                if (rc < 0 || rc >= (int)(UNIX_PATH_MAX - n))
+-                    continue;
+-                a.unaddr.sun_family = AF_UNIX;
+-
+-                if (bind(listener, &a.addr, addrlen) != SOCKET_ERROR)
+-                    break;
+-            }
+-        } else {
+-            a.inaddr.sin_family = AF_INET;
+-            a.inaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-            a.inaddr.sin_port = 0;
+-
+-            if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+-                           (char *) &reuse, (socklen_t) sizeof(reuse)) == -1)
+-                goto fallback;
+-
+-            if (bind(listener, &a.addr, addrlen) == SOCKET_ERROR)
+-                goto fallback;
+-
+-            memset(&a, 0, sizeof(a));
+-            if (getsockname(listener, &a.addr, &addrlen) == SOCKET_ERROR)
+-                goto fallback;
+-
+-            // win32 getsockname may only set the port number, p=0.0005.
+-            // ( https://docs.microsoft.com/windows/win32/api/winsock/nf-winsock-getsockname ):
+-            a.inaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-            a.inaddr.sin_family = AF_INET;
+-        }
+-
+-        if (listen(listener, 1) == SOCKET_ERROR)
+-            goto fallback;
+-
+-        socks[0] = WSASocket(domain, SOCK_STREAM, 0, NULL, 0, flags);
+-        if (socks[0] == INVALID_SOCKET)
+-            goto fallback;
+-        if (connect(socks[0], &a.addr, addrlen) == SOCKET_ERROR)
+-            goto fallback;
+-        if (domain == AF_UNIX)
+-            DeleteFile(a.unaddr.sun_path);  // Socket file no longer needed
+-
+-        socks[1] = accept(listener, NULL, NULL);
++    /* Another program may have connected first. Only one connection to this
++     * port can come from the address and port of socks[0]. */
++    while (strangers--) {
++        len = sizeof(peer);
++        socks[1] = accept(listener, (struct sockaddr *) &peer, &len);
+         if (socks[1] == INVALID_SOCKET)
+-            goto fallback;
+-
+-        closesocket(listener);
+-        return 0;
+-
+-    fallback:
+-        domain = AF_INET;
+-        addrlen = sizeof(a.inaddr);
+-
+-        e = WSAGetLastError();
+-        closesocket(listener);
+-        closesocket(socks[0]);
++            goto fail;
++        if (peer.sin_family == AF_INET && peer.sin_port == own.sin_port &&
++            peer.sin_addr.s_addr == own.sin_addr.s_addr) {
++            closesocket(listener);
++            return 0;
++        }
+         closesocket(socks[1]);
+-        WSASetLastError(e);
++        socks[1] = INVALID_SOCKET;
+     }
++    WSASetLastError(WSAECONNABORTED);
+ 
+-    socks[0] = socks[1] = -1;
++ fail:
++    e = WSAGetLastError();
++    closesocket(listener);
++    if (socks[0] != INVALID_SOCKET)
++        closesocket(socks[0]);
++    socks[0] = INVALID_SOCKET;
++    WSASetLastError(e);
+     return SOCKET_ERROR;
+ }
+ #endif

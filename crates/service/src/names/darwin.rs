@@ -207,7 +207,7 @@ mod tests {
             ]]
         );
         let many: Vec<IpAddr> = (0..600u32)
-            .map(|n| IpAddr::V4(Ipv4Addr::from(0xc6120000 + n)))
+            .map(|n| ip(&format!("2001:db8::{n:x}")))
             .collect();
         let commands = table_commands("a", TUNNEL_TABLE, TableVerb::Add, &many);
         assert_eq!(
@@ -217,7 +217,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [256, 256, 88]
         );
-        assert_eq!(commands[2].last().unwrap(), "198.18.2.87");
+        assert_eq!(commands[2].last().unwrap(), "2001:db8::257");
         assert_eq!(
             table_file(&[ip("192.0.2.1"), ip("2001:db8::1")]),
             "192.0.2.1\n2001:db8::1\n"
@@ -246,7 +246,7 @@ default            192.0.2.1          UGScg                 en0
 0/1                link#20            UScg                utun4
 127.0.0.1          127.0.0.1          UH                    lo0
 192.0.2/24         link#6             UCS                   en0
-198.18.0.7         link#20            UHS                 utun4
+198.51.100.7       link#20            UHS                 utun4
 198.51.100.9       192.0.2.1          UGHS                  en0
 
 Internet6:
@@ -257,7 +257,7 @@ fe80::1%lo0                             link#1                                  
 ";
         let routes = parse_host_routes(listing);
         assert_eq!(
-            routes.get(&ip("198.18.0.7")).map(String::as_str),
+            routes.get(&ip("198.51.100.7")).map(String::as_str),
             Some("utun4")
         );
         assert_eq!(
@@ -310,8 +310,8 @@ fe80::1%lo0                             link#1                                  
     #[test]
     fn a_batch_protects_before_it_routes_and_holds_without_a_route() {
         let add = [
-            (ip("198.18.0.1"), Placement::Tunnel),
-            (ip("198.18.0.2"), Placement::Held),
+            (ip("203.0.113.1"), Placement::Tunnel),
+            (ip("203.0.113.2"), Placement::Held),
             (ip("198.51.100.3"), Placement::Direct),
             (ip("2001:db8::4"), Placement::Blocked),
             (ip("198.51.100.5"), Placement::Unchanged),
@@ -319,8 +319,8 @@ fe80::1%lo0                             link#1                                  
         assert_eq!(
             additions(&add),
             Additions {
-                protected: vec![ip("198.18.0.1"), ip("198.18.0.2")],
-                routed: vec![ip("198.18.0.1")],
+                protected: vec![ip("203.0.113.1"), ip("203.0.113.2")],
+                routed: vec![ip("203.0.113.1")],
                 direct: vec![ip("198.51.100.3")],
             }
         );

@@ -1,0 +1,1 @@
+{"format":"mastervpn-remote-access","version":1,"protocol":"SSTP","server":"vpn.example.com","dnsServers":["10.8.0.1"],"mtu":1400,"legacyCrypto":false,"sstp":{"port":0}}

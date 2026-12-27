@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WiX v3 fragment for the OpenConnect helper: its files and its own service.
+  build-installer.ps1 adds it to the MSI (openconnect.conf.json) only when
+  build-openconnect.ps1 staged the helper; the MSI is otherwise unchanged.
+
+  The service MasterVPNOpenConnect parses what VPN servers send, so it gets as
+  little as a service can have:
+    account            NT SERVICE\MasterVPNOpenConnect, a virtual account of its
+                       own without a password. The account's SID is the service's
+                       SID, S-1-5-80- and the SHA-1 of its name.
+    start              on demand, by LocalSystem only (DACL below): MasterVPN
+                       for each attempt, and the installer once. No failure
+                       actions: only MasterVPN starts it again.
+    privileges         SeChangeNotifyPrivilege. Without a list the account would
+                       have SeImpersonatePrivilege among others.
+    service SID type   restricted: a write must be allowed to the account's own
+                       SID, Everyone or the logon session, not only to Users or
+                       Authenticated Users, which may create files in many places.
+                       The helper writes to its two pipes, whose DACL names the
+                       account, and to sockets, which Everyone may open.
+
+  Windows Installer's own tables are not used for the last three. Microsoft
+  documents that MsiServiceConfig takes effect only after a restart of Windows,
+  and until then the service would run with every privilege. sc.exe calls
+  ChangeServiceConfig2, which the next start of the service obeys.
+-->
+<?define Service = "MasterVPNOpenConnect" ?>
+<?define ServiceSid = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865" ?>
+<!--
+  The service's DACL. Nobody else is listed: users see no such service, and the
+  account itself needs no right to report its state.
+    SY  LocalSystem, as which MasterVPN and Windows Installer run: every right
+        CC query configuration   DC change configuration   LC query status
+        SW list dependents       RP start                  WP stop
+        DT pause and continue    LO interrogate            CR own control codes
+        SD delete                RC read this list         WD WO change it, take ownership
+    BA  Administrators: CC LC SW RC, reading alone. An administrator can still
+        become LocalSystem; this stops programs that merely run as one.
+-->
+<?define ServiceSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRC;;;BA)" ?>
+<?define Stage = "$(sys.SOURCEFILEDIR)..\..\target\windows-stage\openconnect" ?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Below the controller's directory in Program Files, whose access list it
+         inherits: only administrators and the system write there. -->
+    <DirectoryRef Id="MasterVPNServiceDir">
+      <Directory Id="OpenConnectDir" Name="openconnect" />
+    </DirectoryRef>
+
+    <ComponentGroup Id="OpenConnectComponents" Directory="OpenConnectDir">
+      <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
+      <Component Id="OpenConnectServiceExe" Guid="55FACFA4-DDEA-47E0-8C9F-7076CCAD9101" Win64="yes">
+        <File Id="OpenConnectServiceExeFile" Source="$(var.Stage)\openconnect-helper.exe" KeyPath="yes" />
+        <ServiceInstall Id="OpenConnectServiceInstall"
+                        Name="$(var.Service)"
+                        DisplayName="MasterVPN OpenConnect helper"
+                        Description="Runs one AnyConnect, GlobalProtect or Fortinet connection for MasterVPN, without privileges."
+                        Type="ownProcess"
+                        Start="demand"
+                        ErrorControl="normal"
+                        Account="NT SERVICE\$(var.Service)"
+                        Vital="yes" />
+        <ServiceControl Id="OpenConnectServiceControl" Name="$(var.Service)"
+                        Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+      <Component Id="OpenConnectLibrary" Guid="7FF86FAF-6FBD-45AB-8FE6-2364AA6297F6" Win64="yes">
+        <File Id="OpenConnectLibraryFile" Source="$(var.Stage)\libopenconnect-5.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="OpenConnectNotices" Guid="4421463C-D4A4-4FAF-8559-35EA9AE60C11" Win64="yes">
+        <File Id="OpenConnectSourceFile" Source="$(var.Stage)\SOURCE.txt" KeyPath="yes" />
+        <File Id="OpenConnectLicenseFile" Source="$(var.Stage)\LICENSE-openconnect.txt" />
+        <File Id="OpenConnectOpensslLicenseFile" Source="$(var.Stage)\LICENSE-openssl.txt" />
+        <File Id="OpenConnectLibxml2LicenseFile" Source="$(var.Stage)\LICENSE-libxml2.txt" />
+        <File Id="OpenConnectZlibLicenseFile" Source="$(var.Stage)\LICENSE-zlib.txt" />
+        <File Id="OpenConnectMingwLicenseFile" Source="$(var.Stage)\LICENSE-mingw-w64.txt" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Confine the service in the transaction that creates it, before anything
+         can start it. A failure rolls the install back. -->
+    <CustomAction Id="OpenConnectSidType" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; sidtype $(var.Service) restricted" />
+    <CustomAction Id="OpenConnectPrivileges" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; privs $(var.Service) SeChangeNotifyPrivilege" />
+    <CustomAction Id="OpenConnectAccess" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset $(var.Service) $(var.ServiceSddl)" />
+
+    <!-- Windows checks a new program when it first runs. Microsoft Defender may
+         ask its cloud service then and wait most of a minute for an answer,
+         which the guard of a user's first connection would block. So the helper
+         runs once here. Started without an attempt's id it loads its library,
+         opens nothing and ends with success (platform_windows.c). Nobody waits
+         for it, and no failure of it counts. After StartServices, as Windows may
+         hold up the start of another service meanwhile. The working directory is
+         one that an uninstall does not remove. -->
+    <CustomAction Id="OpenConnectFirstRun" Directory="ProgramFiles64Folder" Execute="deferred" Impersonate="no" Return="asyncNoWait"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; start $(var.Service)" />
+
+    <!-- Windows refuses to stop a service that is still starting, which could
+         fail an uninstall or upgrade right after an install. Written without
+         braces, which Windows Installer reads as its own. -->
+    <CustomAction Id="OpenConnectAwaitStart" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-Service $(var.Service) | Where-Object Status -eq StartPending | ForEach-Object WaitForStatus Stopped '00:00:45'&quot;" />
+
+    <!-- An upgrade removes the old version first. If it then fails, Windows
+         Installer creates the old service again, with what its own tables hold
+         and so without these three. Rollback runs backwards: scheduled before
+         DeleteServices, these run after the service is back. -->
+    <CustomAction Id="OpenConnectSidTypeBack" Directory="OpenConnectDir" Execute="rollback" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; sidtype $(var.Service) restricted" />
+    <CustomAction Id="OpenConnectPrivilegesBack" Directory="OpenConnectDir" Execute="rollback" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; privs $(var.Service) SeChangeNotifyPrivilege" />
+    <CustomAction Id="OpenConnectAccessBack" Directory="OpenConnectDir" Execute="rollback" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset $(var.Service) $(var.ServiceSddl)" />
+
+    <!-- The first start gives the account a user profile, which Windows keeps
+         when the service goes. It holds nothing of ours. Once the helper has
+         run, as it does at the install, Windows keeps the profile loaded until it
+         restarts: this step then fails and the profile stays. It is removed if
+         the helper has not run since Windows started. -->
+    <CustomAction Id="OpenConnectRemoveProfile" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-CimInstance Win32_UserProfile -Filter 'SID=''$(var.ServiceSid)''' | Remove-CimInstance&quot;" />
+
+    <!-- $OpenConnectServiceExe: 3 installs or repairs the component, 2 removes it.
+         ?OpenConnectServiceExe=3: it was installed before. -->
+    <InstallExecuteSequence>
+      <Custom Action="OpenConnectAwaitStart" Before="StopServices"><![CDATA[?OpenConnectServiceExe=3]]></Custom>
+      <Custom Action="OpenConnectSidTypeBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
+      <Custom Action="OpenConnectPrivilegesBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
+      <Custom Action="OpenConnectAccessBack" Before="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
+      <Custom Action="OpenConnectRemoveProfile" After="DeleteServices"><![CDATA[$OpenConnectServiceExe=2]]></Custom>
+      <Custom Action="OpenConnectSidType" After="InstallServices"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
+      <Custom Action="OpenConnectPrivileges" After="OpenConnectSidType"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
+      <Custom Action="OpenConnectAccess" After="OpenConnectPrivileges"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
+      <Custom Action="OpenConnectFirstRun" After="StartServices"><![CDATA[$OpenConnectServiceExe=3]]></Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

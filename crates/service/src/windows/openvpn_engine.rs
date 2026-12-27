@@ -9,9 +9,10 @@ use super::{
     dll::{self, Module},
     wintun,
 };
+use crate::openvpn_server::Pin;
 use mastervpn_core::openvpn::abi::{
-    ABI_VERSION, AuthOffer, FAILURE_REASON_SIZE, Snapshot, TransportOffer, TransportTarget,
-    TunOffer,
+    self, ABI_VERSION, AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, SignInOffer, Snapshot,
+    TransportOffer, TransportTarget, TunOffer,
 };
 use std::{ffi::c_void, io, ptr::NonNull, sync::Arc};
 
@@ -28,11 +29,12 @@ struct Info {
 }
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Create = unsafe extern "C" fn(*const u8, usize, *mut Info, *mut Handle) -> i32;
+type Create = unsafe extern "C" fn(*const u8, usize, u32, *mut Info, *mut Handle) -> i32;
 type Credentials =
     unsafe extern "C" fn(Handle, *const u8, usize, *const u8, usize, *const u8, usize) -> i32;
-type Pin = unsafe extern "C" fn(Handle, *const TransportTarget) -> i32;
+type PinTarget = unsafe extern "C" fn(Handle, *const TransportTarget) -> i32;
 type PinResolved = unsafe extern "C" fn(Handle, u32, *const TransportTarget) -> i32;
+type PinProxy = unsafe extern "C" fn(Handle, *const abi::Proxy<'_>) -> i32;
 type StartEngine = unsafe extern "C" fn(Handle) -> i32;
 type TransportRead = unsafe extern "C" fn(Handle, *mut TransportOffer) -> i32;
 type TransportApproveInterface = unsafe extern "C" fn(Handle, u64, u32) -> i32;
@@ -41,6 +43,7 @@ type TunApproveWintun = unsafe extern "C" fn(Handle, u64, *const wintun::Io) -> 
 type SnapshotRead = unsafe extern "C" fn(Handle, *mut Snapshot) -> i32;
 type FailureReason = unsafe extern "C" fn(Handle, *mut u8, usize) -> i32;
 type AuthRead = unsafe extern "C" fn(Handle, *mut AuthOffer) -> i32;
+type SignInRead = unsafe extern "C" fn(Handle, *mut SignInOffer) -> i32;
 type AuthJoin = unsafe extern "C" fn(Handle, u64) -> i32;
 type AuthReply = unsafe extern "C" fn(Handle, u64, Handle, *const u8, usize) -> i32;
 type Destroy = unsafe extern "C" fn(Handle) -> i32;
@@ -49,8 +52,9 @@ pub struct Library {
     _module: Module,
     create: Create,
     credentials: Credentials,
-    pin: Pin,
+    pin: PinTarget,
     pin_resolved: PinResolved,
+    pin_proxy: PinProxy,
     start: StartEngine,
     transport_read: TransportRead,
     transport_approve_interface: TransportApproveInterface,
@@ -59,6 +63,7 @@ pub struct Library {
     snapshot: SnapshotRead,
     failure_reason: FailureReason,
     auth_read: AuthRead,
+    sign_in_read: SignInRead,
     auth_join: AuthJoin,
     auth_reply: AuthReply,
     destroy: Destroy,
@@ -88,8 +93,9 @@ impl Library {
         Ok(Arc::new(Self {
             create: dll::export!(module, "mvp_ovpn_create", Create),
             credentials: dll::export!(module, "mvp_ovpn_credentials", Credentials),
-            pin: dll::export!(module, "mvp_ovpn_transport_pin", Pin),
+            pin: dll::export!(module, "mvp_ovpn_transport_pin", PinTarget),
             pin_resolved: dll::export!(module, "mvp_ovpn_transport_pin_resolved", PinResolved),
+            pin_proxy: dll::export!(module, "mvp_ovpn_transport_pin_proxy", PinProxy),
             start: dll::export!(module, "mvp_ovpn_start", StartEngine),
             transport_read: dll::export!(module, "mvp_ovpn_transport_read", TransportRead),
             transport_approve_interface: dll::export!(
@@ -106,6 +112,7 @@ impl Library {
             snapshot: dll::export!(module, "mvp_ovpn_snapshot", SnapshotRead),
             failure_reason: dll::export!(module, "mvp_ovpn_failure_reason", FailureReason),
             auth_read: dll::export!(module, "mvp_ovpn_auth_read", AuthRead),
+            sign_in_read: dll::export!(module, "mvp_ovpn_sign_in_read", SignInRead),
             auth_join: dll::export!(module, "mvp_ovpn_auth_join", AuthJoin),
             auth_reply: dll::export!(module, "mvp_ovpn_auth_reply", AuthReply),
             destroy: dll::export!(module, "mvp_ovpn_destroy", Destroy),
@@ -116,7 +123,8 @@ impl Library {
 
 /// Engine calls report only that they failed; the cause comes from the
 /// snapshot's typed failure and [`Engine::failure_reason`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the engine gave no reason")]
 pub struct Refused;
 
 fn checked(result: i32) -> Result<(), Refused> {
@@ -126,13 +134,12 @@ fn checked(result: i32) -> Result<(), Refused> {
 /// The engine's input for one attempt. Secret-bearing; no Debug.
 pub struct Start<'a> {
     pub profile: &'a [u8],
-    pub target: TransportTarget,
-    /// Set when the remote names its server and `target` came from the
-    /// approved lookup; the engine then pins that remote's index.
-    pub resolved_remote: Option<u32>,
+    pub pin: Pin<'a>,
     pub username: &'a str,
     pub password: &'a str,
     pub response: &'a str,
+    /// The server may ask for a web sign-in.
+    pub web_sign_in: bool,
 }
 
 /// One native handle: created, pinned and given credentials, not started.
@@ -166,8 +173,8 @@ impl Engine {
     }
 
     /// A pinned handle without credentials, to take the answer to a joined
-    /// handle's challenge ([`Engine::answer_authentication`]). Only the
-    /// profile, target and remote of `input` are used.
+    /// handle's challenge ([`Engine::answer_authentication`]). The credentials
+    /// of `input` are not used.
     pub fn create_for_answer(library: Arc<Library>, input: &Start<'_>) -> Result<Self, Refused> {
         Self::pinned(library, input).map(|(engine, _)| engine)
     }
@@ -175,11 +182,17 @@ impl Engine {
     fn pinned(library: Arc<Library>, input: &Start<'_>) -> Result<(Self, Info), Refused> {
         let mut handle: Handle = std::ptr::null_mut();
         let mut info = Info::default();
+        let flags = if input.web_sign_in {
+            CREATE_WEB_SIGN_IN
+        } else {
+            0
+        };
         // SAFETY: the profile is borrowed for the call; `handle` and `info` are out-pointers.
         checked(unsafe {
             (library.create)(
                 input.profile.as_ptr(),
                 input.profile.len(),
+                flags,
                 &mut info,
                 &mut handle,
             )
@@ -189,11 +202,15 @@ impl Engine {
             handle: NonNull::new(handle).ok_or(Refused)?,
             reason_logged: false,
         };
-        // SAFETY: live handle; the target is copied by the call.
+        let library = &engine.library;
+        // SAFETY: live handle; the call copies the target and any credentials.
         checked(unsafe {
-            match input.resolved_remote {
-                Some(remote) => (engine.library.pin_resolved)(engine.ptr(), remote, &input.target),
-                None => (engine.library.pin)(engine.ptr(), &input.target),
+            match &input.pin {
+                Pin::Numeric(target) => (library.pin)(engine.ptr(), target),
+                Pin::Resolved(remote, target) => {
+                    (library.pin_resolved)(engine.ptr(), *remote, target)
+                }
+                Pin::Proxy(proxy) => (library.pin_proxy)(engine.ptr(), proxy),
             }
         })?;
         Ok((engine, info))
@@ -273,6 +290,14 @@ impl Engine {
         let mut offer = AuthOffer::default();
         // SAFETY: live handle and out-pointer.
         checked(unsafe { (self.library.auth_read)(self.ptr(), &mut offer) })?;
+        Ok(offer)
+    }
+
+    /// What the server that holds the attempt asks for.
+    pub fn sign_in_offer(&mut self) -> Result<SignInOffer, Refused> {
+        let mut offer = SignInOffer::default();
+        // SAFETY: live handle and out-pointer.
+        checked(unsafe { (self.library.sign_in_read)(self.ptr(), &mut offer) })?;
         Ok(offer)
     }
 

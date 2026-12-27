@@ -7,9 +7,14 @@
 //! four-byte length header, then calls [`identify`], and decides before it
 //! reads the body.
 //!
+//! Until then a connection counts for the user of the process that opened it
+//! ([`connecting_user`]), which Windows tells at once. That decides only whose
+//! share it takes, never what it may do: the process ID could be another
+//! process' by now, and a service can open the pipe while it impersonates.
+//!
 //! The authoritative identity is the client's **impersonation token**, which
 //! the kernel binds to the client end of this pipe instance. The client PID
-//! from `GetNamedPipeClientProcessId` is recorded for logs and for
+//! from `GetNamedPipeClientProcessId` is otherwise recorded for logs and for
 //! [`crate::Peer::pid`] only; a PID is not an identity on Windows either.
 //!
 //! Clients must open the pipe with at least `SECURITY_IDENTIFICATION`
@@ -21,14 +26,18 @@ use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
     Security::{
-        Authorization::ConvertSidToStringSidW, GetSidSubAuthority, GetSidSubAuthorityCount,
-        GetTokenInformation, PSID, RevertToSelf, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-        TokenIntegrityLevel, TokenIsAppContainer, TokenSessionId, TokenUser,
+        Authorization::ConvertSidToStringSidW, GetLengthSid, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, PSID, RevertToSelf, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenIsAppContainer, TokenSessionId,
+        TokenUser,
     },
     System::{
         Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient},
         RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
-        Threading::{GetCurrentThread, OpenThreadToken},
+        Threading::{
+            GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
 
@@ -37,6 +46,7 @@ const NO_CONSOLE_SESSION: u32 = u32::MAX;
 
 pub struct Caller {
     pub facts: CallerFacts,
+    pub sid: crate::Sid,
     pub pid: u32,
     /// Last sub-authority of the user SID. Used only as a log label in
     /// [`crate::Peer::uid`]; it is not unique across domains.
@@ -44,7 +54,7 @@ pub struct Caller {
 }
 
 /// Owned kernel handle.
-struct Handle(HANDLE);
+pub(super) struct Handle(pub(super) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -56,7 +66,7 @@ impl Drop for Handle {
 /// Reverts the current thread to the service's own token when dropped. If
 /// that fails the thread keeps the client's identity: abort rather than run
 /// further service code as the client, as Microsoft's guidance requires.
-struct Impersonation;
+pub(super) struct Impersonation;
 
 impl Drop for Impersonation {
     fn drop(&mut self) {
@@ -71,12 +81,8 @@ impl Drop for Impersonation {
 /// thread that will not be preempted by other tasks between impersonation and
 /// revert: this function is synchronous and does both before returning.
 pub fn identify(pipe: &impl AsRawHandle) -> io::Result<Caller> {
+    let pid = client_process(pipe)?;
     let pipe = pipe.as_raw_handle() as HANDLE;
-    let mut pid = 0;
-    // SAFETY: `pipe` is a live server handle borrowed for this call.
-    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
     let token = {
         // SAFETY: `pipe` is a connected server end from which a header was read.
         if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
@@ -91,18 +97,47 @@ pub fn identify(pipe: &impl AsRawHandle) -> io::Result<Caller> {
         }
         Handle(token)
     };
-    let user_sid = token_user_sid(&token)?;
+    let user = token_user(&token)?;
     let facts = CallerFacts {
-        user_sid: user_sid.0,
+        user_sid: user.text,
         session_id: token_u32(&token, TokenSessionId)?,
         integrity_rid: integrity_rid(&token)?,
         app_container: token_u32(&token, TokenIsAppContainer)? != 0,
     };
     Ok(Caller {
         facts,
+        sid: user.sid,
         pid,
-        rid: user_sid.1,
+        rid: user.rid,
     })
+}
+
+/// The process that opened the client end.
+fn client_process(pipe: &impl AsRawHandle) -> io::Result<u32> {
+    let mut pid = 0;
+    // SAFETY: a live server handle borrowed for this call; the out-pointer is valid.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
+}
+
+/// The user SID, as text, of the process that opened the client end. Works
+/// before the client has written anything. Local calls that wait for nothing.
+pub fn connecting_user(pipe: &impl AsRawHandle) -> io::Result<String> {
+    let pid = client_process(pipe)?;
+    // SAFETY: plain Win32 call; the result is checked.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = Handle(process);
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: a live process handle; the out-pointer is valid.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(token_user(&Handle(token))?.text)
 }
 
 /// The user at the active console session. Requires `SE_TCB_NAME`, which
@@ -119,10 +154,10 @@ pub fn console() -> Option<ConsoleFacts> {
         return None;
     }
     let token = Handle(token);
-    let (user_sid, _) = token_user_sid(&token).ok()?;
+    let user = token_user(&token).ok()?;
     Some(ConsoleFacts {
         session_id,
-        user_sid,
+        user_sid: user.text,
     })
 }
 
@@ -170,12 +205,24 @@ fn token_u32(token: &Handle, class: i32) -> io::Result<u32> {
     Ok(value)
 }
 
-/// The user SID as a string and its last sub-authority.
-fn token_user_sid(token: &Handle) -> io::Result<(String, u32)> {
+/// A token's user: the whole SID, as text too, and its last sub-authority.
+struct User {
+    sid: crate::Sid,
+    text: String,
+    rid: u32,
+}
+
+fn token_user(token: &Handle) -> io::Result<User> {
     let buffer = token_information(token, TokenUser)?;
     // SAFETY: GetTokenInformation(TokenUser) wrote a TOKEN_USER at the start.
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    Ok((sid_string(sid)?, last_sub_authority(sid)))
+    // SAFETY: `sid` is a valid SID of that length inside `buffer`.
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) };
+    Ok(User {
+        sid: crate::Sid::new(bytes).ok_or(io::ErrorKind::InvalidData)?,
+        text: sid_string(sid)?,
+        rid: last_sub_authority(sid),
+    })
 }
 
 fn integrity_rid(token: &Handle) -> io::Result<u32> {

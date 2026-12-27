@@ -1,14 +1,26 @@
+mod apps;
+mod auto_connect;
 mod background;
+mod controller_watch;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod edit_tests;
+mod host_edit;
+mod host_network;
 #[cfg(test)]
 mod import_tests;
 mod links;
 mod network;
+mod network_identity;
 mod quit;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod routing_socket;
 mod store;
+#[cfg(target_os = "linux")]
+mod system_bus;
+mod text;
 mod tray;
 
 #[cfg(test)]
@@ -19,8 +31,8 @@ use mastervpn_core::{
         start_import_with,
     },
     model::{
-        CheckState, DirectNetwork, DirectStatistics, EditableSettings, ImportPreview, ImportStep,
-        ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
+        CheckState, DirectNetwork, DirectStatistics, EditRefusal, EditableSettings, ImportPreview,
+        ImportStep, ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
     },
     readiness::{check, host_checks},
 };
@@ -92,7 +104,9 @@ async fn preview_import(
         };
         match draft {
             ImportDraft::Ready(profile) => {
-                review_import(s, profile).map(|preview| ImportStep::Ready { preview })
+                review_import(s, profile).map(|preview| ImportStep::Ready {
+                    preview: Box::new(preview),
+                })
             }
             ImportDraft::NeedsMaterial(draft) => {
                 let token = Uuid::new_v4().to_string();
@@ -127,6 +141,8 @@ fn review_import(
         token: token.clone(),
         summary,
         server_checks: profile.server_checks(),
+        ignored: profile.ignored_options(),
+        proxy_sign_in: profile.proxy_sign_in(),
     };
     state.pending = Some(PendingImport {
         token,
@@ -247,36 +263,42 @@ async fn preview_profile_edit(
     expected_revision: u32,
     settings: EditableSettings,
     state: State<'_, SharedState>,
-) -> Result<ProfileEditPreview, String> {
+) -> Result<ProfileEditPreview, EditRefusal> {
     access(state.inner().clone(), move |s| {
-        s.pending = None;
-        let record = s.profiles.record(&id)?;
-        if record.revision != expected_revision {
-            return Err("This profile changed. Reopen its settings before editing.".into());
-        }
-        let loaded = s.profiles.load(&record.id)?;
-        let profile = loaded
-            .profile
-            .with_settings(&settings)
-            .map_err(|e| e.to_string())?;
-        profile
-            .validate_at(std::time::SystemTime::now())
-            .map_err(|e| e.to_string())?;
-        let token = Uuid::new_v4().to_string();
-        let preview = ProfileEditPreview {
-            settings: profile.settings(),
-            token: token.clone(),
-            summary: profile.summary().clone(),
-        };
-        s.pending = Some(PendingImport {
-            token,
-            profile: ImportDraft::Ready(profile),
-            created: Instant::now(),
-            edit: Some((record.id, expected_revision)),
-        });
-        Ok(preview)
+        Ok(review_edit(s, &id, expected_revision, &settings))
     })
-    .await
+    .await?
+}
+
+fn review_edit(
+    s: &mut DesktopState,
+    id: &str,
+    expected_revision: u32,
+    settings: &EditableSettings,
+) -> Result<ProfileEditPreview, EditRefusal> {
+    s.pending = None;
+    let record = s.profiles.record(id)?;
+    if record.revision != expected_revision {
+        return Err(EditRefusal::from(
+            "This profile changed. Reopen its settings before editing.".to_string(),
+        ));
+    }
+    let loaded = s.profiles.load(&record.id)?;
+    let profile = loaded.profile.with_settings(settings)?;
+    profile.validate_at(std::time::SystemTime::now())?;
+    let token = Uuid::new_v4().to_string();
+    let preview = ProfileEditPreview {
+        settings: profile.settings(),
+        token: token.clone(),
+        summary: profile.summary().clone(),
+    };
+    s.pending = Some(PendingImport {
+        token,
+        profile: ImportDraft::Ready(profile),
+        created: Instant::now(),
+        edit: Some((record.id, expected_revision)),
+    });
+    Ok(preview)
 }
 
 #[tauri::command]
@@ -356,6 +378,7 @@ async fn connect_profile(
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     if let Some(input) = input {
+        apps::prepare(input.app_rules).await?;
         network::connect_reviewed(state.inner().clone(), id, input).await
     } else {
         network::connect(state.inner().clone(), id).await
@@ -386,6 +409,7 @@ async fn connect_openvpn_profile(
     input: mastervpn_core::model::OpenVpnConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
+    apps::prepare(input.app_rules).await?;
     network::openvpn::connect(state.inner().clone(), id, input).await
 }
 
@@ -404,6 +428,7 @@ async fn connect_remote_access_profile(
     input: mastervpn_core::model::RemoteAccessConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
+    apps::prepare(input.app_rules).await?;
     network::remote_access::connect(state.inner().clone(), id, input).await
 }
 
@@ -458,6 +483,17 @@ async fn answer_authentication(
     network::authentication::answer(input).await
 }
 
+/// Opens the sign-in page a VPN server waits for in the default browser.
+#[tauri::command]
+async fn open_sign_in(
+    session_id: String,
+    host: String,
+    approve: bool,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    network::web_sign_in::open(state.inner().clone(), session_id, host, approve).await
+}
+
 fn controller_status(
     result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
 ) -> RuntimeStatus {
@@ -479,6 +515,7 @@ fn controller_status(
         .as_ref()
         .ok()
         .and_then(|status| status.lockdown.clone());
+    let app_rules = result.as_ref().ok().and_then(|status| status.app_rules);
     let (connection, mut checks, controller_check) = match result {
         Ok(status) => (
             Some(status.connection),
@@ -525,6 +562,7 @@ fn controller_status(
         supported_features,
         connection,
         lockdown,
+        app_rules,
         checks,
         message: if available { "MasterVPN can connect through the system controller." }
             else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
@@ -535,14 +573,22 @@ pub fn run() {
     tauri::Builder::default()
         // First, so a second launch exits before opening the profile store; it
         // brings back the running window instead, even one hidden to the tray.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            tray::show(app)
+        .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
+            if !background::starts_hidden(arguments) {
+                tray::show(app)
+            }
         }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(background::HIDDEN)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .manage(quit::QuitState::default())
         .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
         .manage(direct::SharedMeter::default())
+        .manage(auto_connect::SharedTracker::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
@@ -559,12 +605,29 @@ pub fn run() {
             })));
             background::load(&app.state(), &directory);
             let _ = tray::install(app.handle());
+            controller_watch::start(app.handle().clone());
+            background::reveal(app.handle(), std::env::args());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tray::take_tray_action,
+            tray::notify_auto_connect,
             background::close_to_tray,
             background::set_close_to_tray,
+            background::open_at_login,
+            background::set_open_at_login,
+            auto_connect::auto_connect_candidates,
+            auto_connect::auto_connect_settings,
+            auto_connect::set_auto_connect,
+            auto_connect::approve_auto_connect_lookup,
+            auto_connect::set_stay_off_trusted,
+            auto_connect::network_state,
+            auto_connect::trust_current_network,
+            auto_connect::forget_network,
+            auto_connect::surface_window,
+            auto_connect::window_hidden,
+            auto_connect::note_other_vpns,
+            auto_connect::set_other_vpn,
             quit::request_desktop_quit,
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,
@@ -587,6 +650,15 @@ pub fn run() {
             runtime_status,
             direct_network,
             direct_statistics,
+            host_network::host_network,
+            host_edit::unlock_host_network,
+            host_edit::lock_host_network,
+            host_edit::host_network_state,
+            host_edit::preview_host_network,
+            host_edit::apply_host_network,
+            host_edit::keep_host_network,
+            host_edit::revert_host_network,
+            host_edit::restore_host_network,
             controller_logs,
             connect_profile,
             wireguard_connection_options,
@@ -598,7 +670,14 @@ pub fn run() {
             set_lockdown,
             pause_lockdown,
             authentication_prompt,
-            answer_authentication
+            answer_authentication,
+            open_sign_in,
+            apps::list_apps,
+            apps::app_icon,
+            apps::apps_outside,
+            apps::place_apps,
+            apps::hold_apps,
+            apps::open_app
         ])
         .build(tauri::generate_context!())
         .expect("MasterVPN could not start")
@@ -613,7 +692,7 @@ mod tests {
         state: tauri::State<'_, super::SharedState>,
     ) -> Result<mastervpn_core::model::ImportPreview, String> {
         match super::preview_import(content, None, state).await? {
-            mastervpn_core::model::ImportStep::Ready { preview } => Ok(preview),
+            mastervpn_core::model::ImportStep::Ready { preview } => Ok(*preview),
             mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
                 Err("Select missing certificate/key files.".into())
             }
@@ -630,7 +709,10 @@ mod tests {
             ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
         };
         let reported = ConnectionSnapshot {
+            web_sign_in: None,
+            interface_luid: None,
             routing: Some(mastervpn_core::connection::model::SessionRouting {
+                other_vpns: Vec::new(),
                 dns: None,
                 mode: mastervpn_core::model::RoutingMode::Split,
                 destination_count: 2,
@@ -652,6 +734,7 @@ mod tests {
             failure: Some(FailureCode::CleanupIncomplete),
         };
         let status = controller_status(Ok(mastervpn_ipc::ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
@@ -660,6 +743,7 @@ mod tests {
             checks: vec![],
             connection: reported.clone(),
             lockdown: None,
+            app_rules: None,
         }));
         assert!(status.controller_reachable);
         assert_eq!(

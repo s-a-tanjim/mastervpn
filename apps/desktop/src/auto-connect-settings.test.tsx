@@ -1,0 +1,153 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { trustBlockTag } from "./auto-connect";
+import type {
+  AutoConnectSettings,
+  LockdownStatus,
+  TrustBlock,
+} from "./bindings/models";
+import type { AutoConnectView } from "./views/AutoConnect";
+import { Settings } from "./views/Settings";
+
+const marked: AutoConnectSettings = {
+  profileId: "office",
+  traffic: "full",
+  destinations: [],
+  allowLan: false,
+  serverNames: ["vpn.example.com"],
+  lookupApproved: true,
+  stayOffTrusted: false,
+  knownVpns: [],
+  block: null,
+};
+const noop = () => {};
+const view = (patch: Partial<AutoConnectView> = {}): AutoConnectView => ({
+  settings: marked,
+  candidates: [
+    { id: "office", name: "Office", tag: null },
+    { id: "lab", name: "Lab", tag: "Password not saved" },
+  ],
+  traffic: [{ value: "full", label: "All IPv4 and IPv6 traffic" }],
+  problem: null,
+  network: {
+    generation: 1,
+    name: "Cafe",
+    trustBlock: null,
+    trusted: false,
+    trustedNetworks: [{ id: 4, name: "Home" }],
+  },
+  lockdown: false,
+  pending: false,
+  onProfile: noop,
+  onTraffic: noop,
+  onAllowLan: noop,
+  onApproveLookup: noop,
+  onStayOffTrusted: noop,
+  onTrustNetwork: noop,
+  onForgetNetwork: noop,
+  ...patch,
+});
+const render = (
+  autoConnect?: AutoConnectView,
+  lockdown?: LockdownStatus,
+  openAtLogin?: boolean,
+) =>
+  renderToStaticMarkup(
+    <Settings
+      theme="system"
+      setTheme={noop}
+      lockdown={lockdown}
+      onLockdown={noop}
+      onLockdownLan={noop}
+      openAtLogin={openAtLogin}
+      onOpenAtLogin={noop}
+      autoConnect={autoConnect}
+    />,
+  );
+const on = {
+  enabled: true,
+  allowLan: true,
+  pausedSeconds: null,
+  enforced: true,
+  settingLost: false,
+};
+
+describe("auto-connect settings", () => {
+  it("shows Open at login and the picker only in the desktop app", () => {
+    expect(render()).not.toMatch(/Open at login|Connect automatically/);
+    const html = render(view({ settings: null }), undefined, true);
+    expect(html).toMatch(/Open at login/);
+    expect(html).toMatch(/Connect automatically/);
+    expect(html).not.toMatch(/Local network access|Stay off/);
+  });
+
+  it("disables a profile that needs the user and says why", () => {
+    const html = render(view());
+    expect(html).toMatch(
+      /<option[^>]*disabled=""[^>]*>Lab · Password not saved/,
+    );
+    expect(html).not.toMatch(/<option[^>]*disabled=""[^>]*>Office/);
+  });
+
+  it("shows the standing approval as a fact, and asks when it is missing", () => {
+    const approved = render(view());
+    expect(approved).toContain("vpn.example.com");
+    expect(approved).toContain("Lookup approved");
+    expect(approved).not.toContain("Allow lookup");
+    const dropped = render(
+      view({
+        settings: { ...marked, lookupApproved: false },
+        problem: "Lookup not allowed",
+      }),
+    );
+    expect(dropped).toContain("Allow lookup");
+    expect(dropped).not.toMatch(/Lookup approved|Lookup not allowed/);
+    const numeric = render(
+      view({ settings: { ...marked, serverNames: [], lookupApproved: false } }),
+    );
+    expect(numeric).not.toMatch(/lookup/i);
+  });
+
+  it("names a problem of the marked profile once", () => {
+    const html = render(view({ problem: "Not on the routing map" }));
+    expect(html.split("Not on the routing map")).toHaveLength(2);
+  });
+
+  it("lists trusted networks and offers the current one while the rule is on", () => {
+    expect(render(view())).not.toMatch(/Trusted networks|Trust this network/);
+    const settings = { ...marked, stayOffTrusted: true };
+    const html = render(view({ settings }));
+    expect(html).toContain('aria-label="Remove Home"');
+    expect(html).toContain("Trust this network");
+    expect(html.split("hardware address")).toHaveLength(2);
+    const network = view().network!;
+    expect(
+      render(view({ settings, network: { ...network, trusted: true } })),
+    ).not.toContain("Trust this network");
+    for (const [trustBlock, tag] of Object.entries(trustBlockTag)) {
+      const blocked = { ...network, trustBlock: trustBlock as TrustBlock };
+      const html = render(view({ settings, network: blocked }));
+      expect(html).toContain(tag);
+      expect(html).toMatch(/disabled=""[^>]*>Trust this network/);
+    }
+  });
+
+  it("does not offer trusted networks while lockdown is on", () => {
+    const settings = { ...marked, stayOffTrusted: true };
+    const html = render(view({ settings, lockdown: true }), on);
+    expect(html).toContain("Stay off on trusted networks");
+    expect(html).not.toMatch(/Trust this network|Remove Home/);
+    expect(html.split("Always-on")).toHaveLength(3);
+  });
+
+  it("offers always-on beside lockdown until a profile is marked", () => {
+    expect(render(view({ settings: null, lockdown: true }), on)).toMatch(
+      /<button[^>]*>Make always-on/,
+    );
+    expect(render(view({ lockdown: true }), on)).not.toContain(
+      "Make always-on",
+    );
+    const off = render(view(), { ...on, enabled: false });
+    expect(off).not.toMatch(/always-on/i);
+  });
+});

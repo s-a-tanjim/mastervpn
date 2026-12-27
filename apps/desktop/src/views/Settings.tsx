@@ -1,5 +1,5 @@
 import { Monitor, Moon, Sun } from "lucide-react";
-import { useId } from "react";
+import { useId, useRef } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -8,6 +8,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import type { LockdownStatus } from "../bindings/models";
+import { AutoConnect, type AutoConnectView } from "./AutoConnect";
 export type Theme = "light" | "dark" | "system";
 
 const themes = [
@@ -19,8 +20,6 @@ const themes = [
 export function Settings({
   theme,
   setTheme,
-  blockAppDns,
-  onBlockAppDns,
   lockdown,
   lockdownPending = false,
   onLockdown,
@@ -28,13 +27,12 @@ export function Settings({
   closeToTray,
   trayName = "tray",
   onCloseToTray,
+  openAtLogin,
+  onOpenAtLogin,
+  autoConnect,
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
-  /** Sent with every connection; only names on the routing map need it.
-   * Absent when the controller does not build it. */
-  blockAppDns?: boolean;
-  onBlockAppDns: (value: boolean) => void;
   /** Null when the controller does not build lockdown; absent while unknown. */
   lockdown?: LockdownStatus | null;
   lockdownPending?: boolean;
@@ -44,11 +42,16 @@ export function Settings({
   closeToTray?: boolean;
   trayName?: string;
   onCloseToTray?: (value: boolean) => void;
+  /** Absent outside the desktop app. */
+  openAtLogin?: boolean;
+  onOpenAtLogin?: (value: boolean) => void;
+  autoConnect?: AutoConnectView;
 }) {
-  const blockId = useId();
   const trayId = useId();
   const lockdownId = useId();
   const lanId = useId();
+  const loginId = useId();
+  const picker = useRef<HTMLSelectElement>(null);
   return (
     // One list of rows: each names its own setting, so no section titles.
     <Card>
@@ -79,28 +82,6 @@ export function Settings({
             ))}
           </div>
         </div>
-        {blockAppDns !== undefined && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <div className="grid gap-1">
-                <Label htmlFor={blockId}>Block app DNS</Label>
-                <p
-                  id={`${blockId}-hint`}
-                  className="text-xs text-muted-foreground"
-                >
-                  Keeps browsers on system DNS, so domain rules apply.
-                </p>
-              </div>
-              <Switch
-                id={blockId}
-                aria-describedby={`${blockId}-hint`}
-                checked={blockAppDns}
-                onCheckedChange={onBlockAppDns}
-              />
-            </div>
-          </>
-        )}
         {closeToTray !== undefined && onCloseToTray && (
           <>
             <Separator />
@@ -114,8 +95,25 @@ export function Settings({
             </div>
           </>
         )}
-        <Separator />
-        <PlannedRow title="Auto-connect" />
+        {openAtLogin !== undefined && onOpenAtLogin && (
+          <>
+            <Separator />
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor={loginId}>Open at login</Label>
+              <Switch
+                id={loginId}
+                checked={openAtLogin}
+                onCheckedChange={onOpenAtLogin}
+              />
+            </div>
+          </>
+        )}
+        {autoConnect && (
+          <>
+            <Separator />
+            <AutoConnect view={autoConnect} pickerRef={picker} />
+          </>
+        )}
         {lockdown === null && (
           <>
             <Separator />
@@ -131,6 +129,20 @@ export function Settings({
                 {lockdown.enabled && !lockdown.enforced && (
                   <Badge variant="destructive">Not in place</Badge>
                 )}
+                {lockdown.enabled &&
+                  autoConnect &&
+                  (autoConnect.settings ? (
+                    <Badge variant="secondary">Always-on</Badge>
+                  ) : (
+                    <Badge asChild variant="outline">
+                      <button
+                        type="button"
+                        onClick={() => picker.current?.focus()}
+                      >
+                        Make always-on
+                      </button>
+                    </Badge>
+                  ))}
               </div>
               <Switch
                 id={lockdownId}
@@ -139,6 +151,12 @@ export function Settings({
                 onCheckedChange={onLockdown}
               />
             </div>
+            {lockdown.settingLost && (
+              <p className="text-muted-foreground text-sm">
+                The saved setting was replaced or removed. Turn this off to
+                clear it.
+              </p>
+            )}
             {lockdown.enabled && (
               <div className="flex items-center justify-between gap-4 pl-4">
                 <Label htmlFor={lanId} className="font-normal">

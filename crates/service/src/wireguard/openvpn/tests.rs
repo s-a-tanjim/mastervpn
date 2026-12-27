@@ -8,6 +8,7 @@ mod authentication_ipc;
 mod controller;
 mod failures;
 mod session;
+mod web_sign_in;
 
 #[derive(Default)]
 struct Observed {
@@ -23,6 +24,10 @@ struct Observed {
     snapshot: Snapshot,
     connect_on_tun: bool,
     auth_state: u32,
+    sign_in: SignInOffer,
+    /// The computer sleeps past this sign-in's end while its page is read, and
+    /// the server has withdrawn the page by then.
+    sleeps_through: Option<std::sync::Arc<crate::sign_in::SignIn>>,
     fail_on_offer_read: bool,
     fail_on_tun_read: bool,
     auth_joins: usize,
@@ -77,6 +82,14 @@ impl TransportEngine for Engine {
             offer.response_required = 1;
         }
         Ok(offer)
+    }
+    fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
+        let mut state = self.observed.borrow_mut();
+        if let Some(sign_in) = state.sleeps_through.take() {
+            sign_in.sleep(std::time::Duration::from_secs(3600));
+            state.sign_in = SignInOffer::default();
+        }
+        Ok(state.sign_in.clone())
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         if self.observed.borrow().challenge_on_offer {
@@ -232,14 +245,20 @@ fn configuration() -> Configuration {
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        allow_proxy_basic: false,
+        web_sign_in: None,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     })
     .unwrap()
 }
@@ -256,6 +275,7 @@ async fn startup_stages_preserve_session_ownership_and_never_start_before_verifi
         serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
             .unwrap();
     assert_eq!(record["session"]["sessionId"], session.to_string());
+    assert_eq!(record["guard"]["resolverUser"], 989);
     assert_eq!(host.start().await, Err(EngineError::FirewallVerification));
     assert_eq!(observed.borrow().starts, 0);
     host.arm().await.unwrap();
@@ -502,6 +522,43 @@ async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
 }
 
 #[tokio::test]
+async fn a_server_that_routes_only_ipv6_has_the_selected_ipv4_refused_on_the_tunnel() {
+    let directory = Directory::new();
+    let (host, observed, _cancel) = fixture(&directory);
+    // It assigns an IPv4 address all the same.
+    let mut offer = tun_offer(&host.target);
+    offer.redirect_ipv4 = 0;
+    offer.redirect_ipv6 = 0;
+    offer.redirect_flags = 0;
+    offer.route_count = 1;
+    offer.routes[0] = mastervpn_core::openvpn::abi::Route {
+        network: mastervpn_core::openvpn::abi::Ip {
+            family: 6,
+            ..Default::default()
+        },
+        prefix: 0,
+        metric: -1,
+        exclude: 0,
+    };
+    observed.borrow_mut().tun_offer = offer;
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    host.dns_servers = vec!["2001:db8::53".parse().unwrap()];
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(destinations.iter().all(|route| route.addr().is_ipv6()));
+    assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv4()));
+    // The guard's list is the routes' own, and is durable before the tunnel.
+    let guard = serde_json::to_value(&host.policy).unwrap();
+    assert_eq!(guard["uncarried"], serde_json::json!(blocked));
+    let recorded = host.journal.record().unwrap().guard.clone();
+    assert_eq!(recorded.as_ref(), Some(&host.policy));
+    host.verify().await.unwrap();
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
     let directory = Directory::new();
     let (mut host, observed, _cancel) = fixture(&directory);
@@ -664,10 +721,7 @@ async fn active_tun_rejects_repeated_negotiation_and_retains_cleanup_failures() 
         "renegotiate",
         "block_guard",
         "inspect_tun",
-        "clear_dns",
-        "uncertain_clear_dns",
         "remove_rules",
-        "dns_removed",
         "verify_routes_removed",
         "release_guard",
     ] {
@@ -712,10 +766,7 @@ async fn recovery_refuses_a_live_tun_and_cleans_absent_devices_without_core() {
     assert!(host.tunnel.is_some());
     // Closing all process descriptors removes the nonpersistent device/routes.
     // A reopened host must still clean rules and verify resolver disappearance.
-    host.backend
-        .clear_dns(42, host.policy.dns().unwrap())
-        .await
-        .unwrap();
+    host.backend.clear_dns(42, host.policy.dns().unwrap()).await;
     let device = host.tunnel.take().unwrap().device;
     host.backend.close_tun(device);
     let mut backend = std::mem::take(&mut host.backend);
@@ -906,14 +957,20 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .to_owned()
             .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan,
+        other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        allow_proxy_basic: false,
+        web_sign_in: None,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     };
     let lan: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
     let carried = |configuration: &Configuration, address: &str| {
@@ -931,4 +988,56 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
     assert!(carried(&allowed, "192.168.2.20"));
     assert!(carried(&allowed, "8.8.8.8"));
     assert!(carried(&allowed, "2001:db8::1"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
+    use crate::wireguard::dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    host.approve().await.unwrap();
+    host.negotiate().await.unwrap();
+    let servers = machine.servers();
+    assert!(!servers.is_empty());
+    host.backend.dns_settled();
+    machine.restart();
+    host.verify().await.unwrap();
+    assert_eq!(machine.servers(), servers);
+    machine.stop();
+    host.verify().await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    tokio::time::advance(RESTART_GRACE).await;
+    assert_eq!(host.verify().await, Err(EngineError::DnsUnavailable));
+    host.failed().await.unwrap();
+    host.reconcile(false).await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(None));
+    host.finish().await.unwrap();
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.guard_state, None);
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let (mut host, observed, _cancel) = fixture(&directory);
+        host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+        observed.borrow_mut().tun_offer = tun_offer(&host.target);
+        let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+        host.approve().await.unwrap();
+        host.negotiate().await.unwrap();
+        obstruct(&machine);
+        assert!(host.verify().await.is_err());
+        host.finish().await.unwrap();
+        assert!(!host.backend.has_link());
+        assert_eq!(host.backend.guard_state, None);
+        assert!(host.journal.record().is_none());
+    }
 }

@@ -1,11 +1,11 @@
-//! IKEv2, L2TP and PPTP: connection options and Connect.
+//! The remote-access protocols: connection options and Connect.
 use super::*;
 use crate::store::SavedLogin;
 use mastervpn_core::{
     import::ImportedProfile,
     model::{ProfileRecord, RemoteAccessConnectInput, RemoteAccessConnectionOptions, StorageMode},
     policy::MAX_DESTINATIONS,
-    remote_access::{Platform, RemoteAccessProfile, credential_ok},
+    remote_access::{Platform, RemoteAccessProfile, credential_ok, openconnect::username_ok},
 };
 use mastervpn_ipc::RemoteAccessInput;
 
@@ -35,11 +35,11 @@ async fn load(
             return Err("This profile changed. Reopen the connection options and review the latest revision.".into());
         }
         if !record.summary.protocol.is_remote_access() {
-            return Err("Select an IKEv2, L2TP or PPTP profile for these connection options.".into());
+            return Err("These connection options are not for this profile's protocol.".into());
         }
         let loaded = state.profiles.load(&record.id)?;
         let ImportedProfile::RemoteAccess(profile) = loaded.profile else {
-            return Err("Select an IKEv2, L2TP or PPTP profile.".into());
+            return Err("These connection options are not for this profile's protocol.".into());
         };
         profile
             .validate_at(std::time::SystemTime::now())
@@ -84,6 +84,7 @@ async fn options_using(
     Ok(RemoteAccessConnectionOptions {
         requires_bootstrap_dns: profile.server().address().is_none(),
         requires_password: profile.requires_password(),
+        requires_code: profile.requires_code(),
         saved_username,
         unavailable,
         profile: record,
@@ -99,7 +100,7 @@ async fn saved(
         return Ok(None);
     }
     let id = record.id.clone();
-    access(state, move |state| state.profiles.saved_login(&id)).await
+    access(state, move |state| Ok(state.profiles.saved_login(&id)?)).await
 }
 
 pub(crate) async fn connect(
@@ -191,6 +192,18 @@ async fn connect_using(
     } else if !input.username.is_empty() || !input.password.is_empty() {
         return Err("This profile signs in without a username or password.".into());
     }
+    if profile.requires_code() {
+        if !credential_ok(&input.code) {
+            return Err("Enter the one-time code.".into());
+        }
+    } else if !input.code.is_empty() {
+        return Err("This profile signs in without a one-time code.".into());
+    }
+    if profile.protocol().is_openconnect()
+        && !(input.username.is_empty() || username_ok(&input.username))
+    {
+        return Err("The username must not begin or end with a space.".into());
+    }
     if input.remember_credentials && !from_saved {
         let (id, username, password) = (
             record.id.clone(),
@@ -215,6 +228,8 @@ async fn connect_using(
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
                 allow_legacy_crypto: record.summary.legacy_crypto,
                 allow_lan: input.allow_lan,
+                other_vpns: input.other_vpns,
+                app_rules: input.app_rules,
                 destinations: routes
                     .destinations()
                     .iter()
@@ -224,6 +239,7 @@ async fn connect_using(
                 dns: input.dns,
                 username: input.username,
                 password: input.password,
+                code: input.code,
             },
         })
         .await
@@ -254,6 +270,7 @@ mod tests {
                 ));
             }
             Ok(ControllerStatus {
+                network_changes: 0,
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: self.protocols.clone(),
@@ -262,6 +279,7 @@ mod tests {
                 checks: vec![],
                 connection: Default::default(),
                 lockdown: None,
+                app_rules: None,
             })
         }
     }
@@ -309,10 +327,13 @@ mod tests {
             allow_bootstrap_dns: false,
             destinations: vec!["0.0.0.0/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             domains: None,
             dns: None,
             username: "alice".to_owned().into(),
             password: "secret".to_owned().into(),
+            code: String::new().into(),
             remember_credentials: false,
         }
     }
@@ -355,6 +376,78 @@ mod tests {
                     .unwrap_err()
                     .contains("cannot run L2TP")
             );
+        });
+    }
+
+    #[test]
+    fn a_one_time_code_is_sent_exactly_when_the_profile_needs_one() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let client = Recording {
+                protocols: vec![Protocol::AnyConnect],
+                sent: Mutex::new(vec![]),
+            };
+            for (sign_in, code, sent) in [
+                ("password", "", true),
+                ("password", "123456", false),
+                ("passwordAndCode", "", false),
+                ("passwordAndCode", "12\n34", false),
+                ("passwordAndCode", "123456", true),
+            ] {
+                let source = serde_json::json!({
+                    "format": "mastervpn-remote-access",
+                    "version": 1,
+                    "protocol": "AnyConnect",
+                    "server": "192.0.2.1",
+                    "openconnect": { "port": 443, "signIn": sign_in },
+                });
+                let record = save(&app, source.to_string()).await;
+                let state = app.state::<SharedState>().inner().clone();
+                let options =
+                    options_using(state.clone(), record.id.clone(), record.revision, &client)
+                        .await
+                        .unwrap();
+                assert_eq!(options.requires_code, sign_in == "passwordAndCode");
+                let input = RemoteAccessConnectInput {
+                    code: code.to_owned().into(),
+                    ..input(record.revision)
+                };
+                client.sent.lock().unwrap().clear();
+                let answer = connect_using(state, record.id, input, &client).await;
+                assert_eq!(answer.is_ok(), sent, "{sign_in} with {code:?}");
+                assert_eq!(client.sent.lock().unwrap().len(), usize::from(sent));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_sstp_profile_with_its_own_authority_is_kept_but_not_connected() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let mut pinned: serde_json::Value =
+                serde_json::from_str(&document("SSTP", "192.0.2.1")).unwrap();
+            pinned["sstp"] = serde_json::json!({
+                "port": 443, "certificateSha256": "0a".repeat(32),
+            });
+            let record = save(&app, pinned.to_string()).await;
+            let state = app.state::<SharedState>().inner().clone();
+            // Even a controller that claims the protocol gets no request.
+            let client = Recording {
+                protocols: vec![Protocol::SSTP],
+                sent: Mutex::new(vec![]),
+            };
+            let options = options_using(state.clone(), record.id.clone(), record.revision, &client)
+                .await
+                .unwrap();
+            let reason = options.unavailable.expect("a reason");
+            assert_eq!(
+                connect_using(state, record.id, input(record.revision), &client)
+                    .await
+                    .unwrap_err(),
+                reason
+            );
+            assert!(client.sent.lock().unwrap().is_empty());
         });
     }
 

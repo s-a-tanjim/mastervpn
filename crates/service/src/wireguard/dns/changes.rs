@@ -5,6 +5,8 @@ use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 use zbus::{MatchRule, MessageStream, OwnedMatchRule, message::Message};
 
+/// Between looks for a resolver to watch.
+const RECONNECT: Duration = Duration::from_secs(2);
 const DBUS: &str = "org.freedesktop.DBus";
 
 pub(crate) struct Monitor {
@@ -16,8 +18,11 @@ impl Monitor {
     pub fn start() -> Self {
         let (sender, changes) = watch::channel(());
         let worker = tokio::spawn(async move {
-            // Closing the source requests one final inspection, then polling.
-            let _ = observe(&sender).await;
+            // The heartbeat covers the time without a resolver.
+            loop {
+                let _ = observe(&sender).await;
+                tokio::time::sleep(RECONNECT).await;
+            }
         });
         Self { changes, worker }
     }
@@ -114,7 +119,10 @@ async fn observe(changes: &watch::Sender<()>) -> Result<(), EngineError> {
     .map_err(|_| EngineError::DnsUnavailable)??;
     // Cover changes between the initial read and completed subscriptions.
     changes.send_replace(());
-    forward(stream::select(properties, owner), &rules, changes).await
+    let result = forward(stream::select(properties, owner), &rules, changes).await;
+    // The resolver or the bus went away.
+    changes.send_replace(());
+    result
 }
 
 async fn forward(

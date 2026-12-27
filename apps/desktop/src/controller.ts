@@ -2,6 +2,7 @@ import type {
   DnsChoice,
   DomainRulesInput,
   RuntimeStatus,
+  SessionIdentity,
   AuthenticationPrompt,
   AuthenticationResponse,
 } from "./bindings/models";
@@ -16,7 +17,18 @@ const copyDomains = (domains: DomainRulesInput | null) =>
     fixed: [...domains.fixed],
   };
 const copyDns = (dns: DnsChoice | null) =>
-  dns && { ...dns, servers: [...dns.servers] };
+  dns && {
+    ...dns,
+    servers: [...dns.servers],
+    resolvers: dns.resolvers.map((resolver) => ({
+      ...resolver,
+      addresses: [...resolver.addresses],
+    })),
+    assignments: dns.assignments.map((assignment) => ({
+      ...assignment,
+      patterns: [...assignment.patterns],
+    })),
+  };
 /** Drop application references to secrets; strings cannot be reliably wiped. */
 const wipe = (input: {
   username: string;
@@ -42,6 +54,11 @@ type Transport = {
 
 type State = {
   status: RuntimeStatus | null;
+  /**
+   * The session last reported. Kept while the status cannot be read: it may
+   * still run, or its guard block traffic, and Disconnect needs its ID.
+   */
+  session: SessionIdentity | null;
   loading: boolean;
   pending: boolean;
   error: string;
@@ -57,10 +74,18 @@ const SETTLE_MILLIS = 5000;
 
 const hidden = () => typeof document !== "undefined" && document.hidden;
 
+/** Whether a request has the backend save a password that was typed. */
+const savesLogin = (input: ConnectInput | undefined): boolean =>
+  input !== undefined &&
+  "rememberCredentials" in input &&
+  input.rememberCredentials &&
+  Boolean(input.password || ("proxyPassword" in input && input.proxyPassword));
+
 /** Serializes UI requests and ignores status reads begun before a command. */
 export class ControllerState {
   private state: State = {
     status: null,
+    session: null,
     loading: true,
     pending: false,
     error: "",
@@ -130,7 +155,10 @@ export class ControllerState {
     )
       return;
     this.statusKey = key;
-    this.update({ ...patch, status, loading: false, history });
+    const session = status?.connection
+      ? status.connection.session
+      : this.state.session;
+    this.update({ ...patch, status, session, loading: false, history });
   }
 
   /** A session, enforced or blocking protection, or a recent command may still move. */
@@ -197,25 +225,45 @@ export class ControllerState {
     }
   };
 
-  connect = async (id: string, input?: ConnectInput) => {
+  /**
+   * Told after every connection the user asks for, with the controller's
+   * answer: null when none came or another command was under way.
+   */
+  onUserConnect: (
+    profileId: string,
+    reply: RuntimeStatus | null,
+    loginSaved: boolean,
+  ) => void = () => {};
+  connect = async (id: string, input?: ConnectInput): Promise<void> => {
+    const loginSaved = savesLogin(input);
+    const reply = await this.startAutomatic(id, input);
+    this.onUserConnect(id, reply, loginSaved);
+  };
+  /** Starts a session for auto-connect. Returns the controller's answer. */
+  startAutomatic = async (
+    id: string,
+    input?: ConnectInput,
+  ): Promise<RuntimeStatus | null> => {
     const request: ConnectInput | undefined = input
       ? "username" in input
         ? {
             ...input,
             destinations: [...input.destinations],
+            otherVpns: [...input.otherVpns],
             domains: copyDomains(input.domains),
             dns: copyDns(input.dns),
           }
         : {
             ...input,
             destinations: input.destinations ? [...input.destinations] : null,
+            otherVpns: [...input.otherVpns],
             domains: copyDomains(input.domains),
             dns: copyDns(input.dns),
           }
       : undefined;
     if (input && "username" in input) wipe(input);
     try {
-      await this.command(() =>
+      return await this.command(() =>
         request
           ? this.transport.connect(id, request)
           : this.transport.connect(id),
@@ -225,12 +273,22 @@ export class ControllerState {
       if (request && "username" in request) wipe(request);
     }
   };
-  disconnect = (id: string) =>
-    this.command(() => this.transport.disconnect(id));
-  setLockdown = (enabled: boolean, allowLan: boolean) =>
-    this.command(() => this.transport.setLockdown(enabled, allowLan));
-  pauseLockdown = (seconds: number) =>
-    this.command(() => this.transport.pauseLockdown(seconds));
+  /** Told before every disconnect the user asks for. */
+  onUserDisconnect: () => void = () => {};
+  disconnect = (id: string) => {
+    this.onUserDisconnect();
+    return this.endAutomatic(id);
+  };
+  /** Ends a session auto-connect started, by its own rules. */
+  endAutomatic = async (id: string): Promise<void> => {
+    await this.command(() => this.transport.disconnect(id));
+  };
+  setLockdown = async (enabled: boolean, allowLan: boolean): Promise<void> => {
+    await this.command(() => this.transport.setLockdown(enabled, allowLan));
+  };
+  pauseLockdown = async (seconds: number): Promise<void> => {
+    await this.command(() => this.transport.pauseLockdown(seconds));
+  };
 
   authentication = async (sessionId: string): Promise<AuthenticationPrompt> => {
     const revision = this.revision;
@@ -277,12 +335,17 @@ export class ControllerState {
   };
   clearError = () => this.update({ error: "" });
 
-  private async command(send: () => Promise<RuntimeStatus>) {
-    if (this.state.pending) return;
+  /** Returns the answer to this very command, or null without one. */
+  private async command(
+    send: () => Promise<RuntimeStatus>,
+  ): Promise<RuntimeStatus | null> {
+    if (this.state.pending) return null;
+    let reply: RuntimeStatus | null = null;
     this.revision += 1;
     this.update({ pending: true, error: "" });
     try {
-      this.accept(await send());
+      reply = await send();
+      this.accept(reply);
     } catch (error) {
       // An interrupted reply does not prove whether the controller accepted work.
       this.accept(null, { error: errorMessage(error) });
@@ -295,5 +358,6 @@ export class ControllerState {
     await this.refresh();
     // Resume the active cadence now rather than after an idle wait.
     this.schedule();
+    return reply;
   }
 }

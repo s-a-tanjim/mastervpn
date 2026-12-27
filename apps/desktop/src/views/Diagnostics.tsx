@@ -1,7 +1,7 @@
 import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
-import { installPlan, protectionState } from "../connection";
+import { installPlan, protectionState, unavailableRemedy } from "../connection";
 import type { UnavailableReason } from "../bindings/models";
 import { MissingPackages } from "@/components/app/install-command";
 import { ControllerLog } from "../ControllerLog";
@@ -162,7 +162,9 @@ function protocolDetail(reason: UnavailableReason) {
   if (plan) return <MissingPackages plan={plan} />;
   switch (reason.kind) {
     case "untrustedHelper":
-      return `${reason.path} must be owned by root and not writable by others.`;
+    case "unsuitableHelper":
+    case "missingCapabilities":
+      return unavailableRemedy(reason);
     case "engineNotLoaded":
       return "Engine did not load. Reinstall MasterVPN.";
     default:

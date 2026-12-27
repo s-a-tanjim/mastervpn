@@ -1,8 +1,9 @@
 //! Nonpersistent raw-IP TUN ownership; packet I/O belongs exclusively to Core.
-use super::{Backend, EngineError, LinuxBackend};
+use super::{Backend, EngineError, GuardPolicy, LinuxBackend};
+use crate::sign_in::Sites;
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    LinkUnspec,
+    LinkMessageBuilder, LinkUnspec,
     packet_core::Nla,
     packet_route::link::{
         AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoKind, LinkAttribute, LinkFlags,
@@ -15,6 +16,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -35,6 +37,20 @@ pub(in crate::wireguard) trait TunBackend: Backend {
     fn close_tun(&mut self, device: TunDevice) {
         drop(device);
     }
+    /// Lets `sites` be looked up, and reached over HTTPS, outside the blocking
+    /// guard until `ends` (see [`crate::clock::boot_time`]) or `close_sign_in`.
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError>;
+    /// Puts the blocking guard back, verified, if a window is open.
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
+    /// Ends a window that a stopped controller left open, with the guard the
+    /// journal records.
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy);
 }
 
 pub(in crate::wireguard) fn name(id: Uuid) -> String {
@@ -44,7 +60,8 @@ fn alias(id: Uuid) -> String {
     format!("mastervpn:openvpn:{id}")
 }
 
-fn open(id: Uuid) -> Result<OwnedFd, EngineError> {
+/// Creates the TUN `name`; it lasts as long as the descriptor.
+fn open(name: &str) -> Result<OwnedFd, EngineError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -60,7 +77,6 @@ fn open(id: Uuid) -> Result<OwnedFd, EngineError> {
     }
     // SAFETY: ifreq is a C POD; the name is bounded and the flags select its union arm.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    let name = name(id);
     for (slot, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
         *slot = byte as libc::c_char;
     }
@@ -198,31 +214,33 @@ impl LinuxBackend {
     }
 }
 
-impl TunBackend for LinuxBackend {
-    fn set_cancellation(&mut self, cancellation: tokio::sync::watch::Receiver<bool>) {
-        LinuxBackend::set_cancellation(self, cancellation);
-    }
-    async fn create_tun(&mut self, id: Uuid, mtu: u16) -> Result<TunDevice, EngineError> {
-        let fd = open(id)?;
+impl LinuxBackend {
+    /// A new TUN for another engine, which names it and owns it by its
+    /// descriptor alone. Returns that and the interface index.
+    pub(in crate::wireguard) async fn create_named_tun(
+        &mut self,
+        name: &str,
+        mtu: u16,
+    ) -> Result<(OwnedFd, u32), EngineError> {
+        let fd = open(name)?;
         let index = self
-            .tun_link(id, None)
+            .find(name, None)
             .await?
             .ok_or(EngineError::NotRunning)?
-            .header
             .index;
-        self.netlink(
-            self.handle
-                .link()
-                .set(
-                    LinkUnspec::new_with_index(index)
-                        .alias(alias(id))
-                        .mtu(u32::from(mtu))
-                        .build(),
-                )
-                .execute(),
-            true,
-        )
-        .await?;
+        self.prepare_tun(index, LinkUnspec::new_with_index(index).mtu(u32::from(mtu)))
+            .await?;
+        Ok((fd, index))
+    }
+
+    /// Applies `settings` to a TUN that is still down.
+    async fn prepare_tun(
+        &mut self,
+        index: u32,
+        settings: LinkMessageBuilder<LinkUnspec>,
+    ) -> Result<(), EngineError> {
+        self.netlink(self.handle.link().set(settings.build()).execute(), true)
+            .await?;
         // A raw-IP TUN otherwise gets a kernel link-local address when it comes up,
         // which adds fe80::/64 to the shared main table. Disable that before
         // activation; kernels without IPv6 on the device reject this and also never
@@ -247,6 +265,44 @@ impl TunBackend for LinuxBackend {
         if disabled == Err(EngineError::Cancelled) {
             return Err(EngineError::Cancelled);
         }
+        Ok(())
+    }
+}
+
+impl TunBackend for LinuxBackend {
+    fn set_cancellation(&mut self, cancellation: tokio::sync::watch::Receiver<bool>) {
+        LinuxBackend::set_cancellation(self, cancellation);
+    }
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError> {
+        LinuxBackend::open_sign_in(self, id, policy, sites, ends).await
+    }
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        LinuxBackend::close_sign_in(self, id, policy).await
+    }
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        LinuxBackend::end_left_sign_in(self, id, policy).await
+    }
+    async fn create_tun(&mut self, id: Uuid, mtu: u16) -> Result<TunDevice, EngineError> {
+        let fd = open(&name(id))?;
+        let index = self
+            .tun_link(id, None)
+            .await?
+            .ok_or(EngineError::NotRunning)?
+            .header
+            .index;
+        self.prepare_tun(
+            index,
+            LinkUnspec::new_with_index(index)
+                .alias(alias(id))
+                .mtu(u32::from(mtu)),
+        )
+        .await?;
         if self.inspect_tun(id, Some(index), None).await? != Some(index) {
             return Err(EngineError::OwnershipChanged);
         }

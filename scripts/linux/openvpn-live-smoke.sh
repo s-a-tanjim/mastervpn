@@ -15,6 +15,7 @@ if [[ ${1:-} == --help || $# -lt 2 ]]; then
   [[ ${1:-} == --help ]] && exit 0 || exit 2
 fi
 
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
 . "$root/scripts/linux/lab-namespace.sh"
 

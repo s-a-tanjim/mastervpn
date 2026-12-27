@@ -1,65 +1,75 @@
-//! IKEv2, L2TP/IPsec and PPTP for the macOS controller. PPTP runs in CI
-//! against a test peer; IKEv2 and L2TP have never connected to a server. See
+//! IKEv2, L2TP/IPsec, PPTP, SSTP, AnyConnect, GlobalProtect and Fortinet for
+//! the macOS controller. PPTP runs in CI
+//! against a test peer; the others have never connected to a server. See
 //! the module root and `docs/remote-access.md`.
 //!
 //! [`MacRemote`] implements the executor's `Platform` trait with the same pf
 //! guard, endpoint routes, routes, DNS entry and journal as WireGuard
 //! ([`super::tunnel`]). IKEv2 runs the bundled strongSwan charon
 //! ([`charon`]); L2TP runs a System Configuration L2TP service ([`l2tp`]);
-//! PPTP, which macOS dropped, runs our own client on a utun ([`pptp`]).
+//! PPTP, which macOS dropped, and SSTP, which it never had, run our own
+//! clients on a utun ([`pptp`], [`crate::sstp`]); the last three run the
+//! bundled OpenConnect helper as a user of its own ([`openconnect`]).
 //!
 //! Sequence per attempt:
 //!
 //! 1. `Prepare`: refuse what this controller does not build (names alone
 //!    over IKEv2) and a guard an earlier session left (`cleanupIncomplete`);
-//!    look the server up once when the user approved it, before any guard;
+//!    pin other VPN software ([`super::other_vpns`]); look the server up once when the user approved it, before any guard;
 //!    journal the session with its protocol.
 //! 2. `ArmProtection`: the pf anchor, passing UDP 500 and 4500 to the server,
-//!    for L2TP also UDP 1701 and ESP; for PPTP only TCP 1723 and GRE.
+//!    for L2TP also UDP 1701 and ESP; for PPTP only TCP 1723 and GRE,
+//!    for SSTP only its TCP port, for the OpenConnect protocols theirs, and
+//!    only from the helper's user.
 //! 3. `StartTunnel`: IKEv2 routes the server through the physical default
 //!    route, starts charon, loads credentials and the connection over VICI
 //!    and initiates. L2TP creates the service and starts it with the
 //!    credentials and shared secret as user options. What starts is recorded
-//!    first ([`Leftovers`]). PPTP routes the server like IKEv2 and starts its
-//!    thread; nothing of it outlives the process.
-//! 4. `VerifyPolicy`: once the link is up (IKEv2: the hook's report and the
+//!    first ([`Leftovers`]). PPTP and SSTP route the server like IKEv2 and
+//!    start a thread; nothing of it outlives the process. OpenConnect does
+//!    both and starts the helper, after ending any that is left.
+//! 4. `VerifyPolicy`: AnyConnect may first wait for a web sign-in, whose
+//!    window ([`super::sign_in`]) is closed before anything else here. Once the link is up (IKEv2: the hook's report and the
 //!    utun holding each virtual address; L2TP: the service connected and its
-//!    `State:` entities; PPTP: IPCP done, then the utun addressed), route the
-//!    server around it and the selection into it (L2TP and PPTP; for IKEv2
+//!    `State:` entities; PPTP and SSTP: IPCP done, then the utun addressed), route the
+//!    server around it and the selection into it (all but IKEv2, where
 //!    kernel-libipsec routes what was negotiated), start the DNS forwarder
 //!    for name rules or split DNS, publish DNS, permit the link in the guard
 //!    and check the routes. IKEv2 carries only its selectors, so a
 //!    tunnel-ruled address outside them is held, never routed.
-//! 5. `CancelAndReconcile`: stop charon or the service and remove the
+//! 5. `CancelAndReconcile`: stop charon, the helper or the service and remove the
 //!    service, then the endpoint routes, DNS entry and permit; the guard goes
 //!    only when the state machine asks.
 use super::{
-    commands::is_link,
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
-    net,
+    net, other_vpns,
+    sign_in::{self, Window},
+    steps::Steps,
 };
 use crate::{
     executor::Depth,
-    names::{
-        darwin::LISTEN,
-        forwarder::Forwarder,
-        state::{DomainState, LookupPolicy},
-    },
+    held_sign_in::{Attempt, Held},
+    names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    openconnect_session::{check_sign_in, sign_in_request},
+    other_vpns::{Pace, Yield},
     remote_access::Request,
     remote_access_macos::{self as plan, Leftovers},
+    session_config::FEATURES,
     session_journal::{Journal, Record},
+    sign_in::SignIn,
 };
+use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
-        Action, CounterSample, Effect, Event, ProfileRef, Verification,
+        Action, CounterSample, Effect, Event, ProfileRef, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
     },
     domain::Carriable,
     model::Protocol,
-    policy::RoutePlan,
     remote_access::RemoteProtocol,
 };
+use mastervpn_ipc::ControllerFeature;
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -70,15 +80,17 @@ use tokio::{sync::watch, task::JoinHandle};
 
 mod charon;
 mod l2tp;
+mod openconnect;
 mod pptp;
+mod sstp;
 
 /// How long a link may take to come up.
 const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(250);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
-/// its hook are installed; L2TP (System Configuration) and PPTP (built in)
-/// always.
+/// its hook are installed, the OpenConnect protocols only with their helper;
+/// L2TP (System Configuration), PPTP and SSTP (built in) always.
 pub(super) fn availability() -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
@@ -96,27 +108,58 @@ pub(super) fn availability() -> crate::Availability {
     }
     result.available.push(Protocol::L2TP);
     result.available.push(Protocol::PPTP);
+    result.available.push(Protocol::SSTP);
+    let helped = [
+        Protocol::AnyConnect,
+        Protocol::GlobalProtect,
+        Protocol::Fortinet,
+    ];
+    match openconnect::unavailable() {
+        None => result.available.extend(helped),
+        Some(reason) => result
+            .unavailable
+            .extend(helped.map(|protocol| UnavailableProtocol {
+                protocol,
+                reason: reason.clone(),
+            })),
+    }
     result
 }
 
 /// Removes what a session left outside the guard: a recorded charon (only
 /// if its PID still has the recorded start time), its session directory,
-/// and our L2TP services. For recovery and "restore networking".
+/// our L2TP services and every OpenConnect helper. Every one is tried, and the
+/// record stays until all are gone. For recovery and "restore networking".
 pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
-    let leftovers = Leftovers::read(directory)?;
+    let mut steps = Steps::default();
+    let leftovers = match Leftovers::read(directory) {
+        Ok(leftovers) => leftovers,
+        Err(error) => {
+            steps.note("the record remote-access.json", Err(error));
+            Leftovers::default()
+        }
+    };
     if let Some(record) = leftovers.charon {
-        charon::terminate(record).await?;
+        steps.note("charon", charon::terminate(record).await);
     }
     if let Some(dir) = &leftovers.run_directory {
-        charon::remove_dir(dir)?;
+        steps.note("charon's directory", charon::remove_dir(dir));
     }
     // Services with our name go even without a record.
-    l2tp::remove_services(leftovers.l2tp_service.as_slice())?;
+    let services = l2tp::remove_services(leftovers.l2tp_service.as_slice());
+    steps.note("L2TP service", services);
+    steps.note("OpenConnect helper", end_left_helpers().await);
+    steps.finish()?;
     Leftovers::default().write(directory)
 }
 
+/// Kills every process of the OpenConnect helper's user.
+pub(super) async fn end_left_helpers() -> std::io::Result<()> {
+    openconnect::end_left().await
+}
+
 fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
-    let transport = plan::transport(config.protocol(), server)?;
+    let transport = plan::transport(config.protocol(), server, config.profile.tls_port())?;
     Ok(Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -139,8 +182,10 @@ fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
         // The tunnel always has DNS: without any, the session fails.
         block_dns: true,
         names: config.domains.as_ref().map(|_| Names {
-            split: config.dns.split,
+            split: config.lookup.asks_direct(),
         }),
+        others: other_vpns::guarded(&config.other_vpns)?,
+        dns_only: Vec::new(),
     })
 }
 
@@ -149,10 +194,12 @@ enum Engine {
     L2tp(l2tp::L2tp),
     /// The client, and whether its utun is addressed yet.
     Pptp(pptp::Pptp, bool),
+    Sstp(sstp::Sstp),
+    OpenConnect(Box<openconnect::OpenConnect>),
 }
 
 /// Each tunnel address with the interface that holds it: one ppp link for
-/// L2TP, one utun for PPTP; for IKEv2 the utun of each virtual address,
+/// L2TP, one utun for PPTP, SSTP and OpenConnect; for IKEv2 the utun of each virtual address,
 /// which kernel-pfroute may give a utun of its own.
 type Links = Vec<(String, IpAddr)>;
 
@@ -188,8 +235,9 @@ struct Link {
     /// Ruled names looked up once the link is permitted.
     priming: Option<JoinHandle<()>>,
     links: Links,
-    /// The selection narrowed to the families the link carries.
-    routes: RoutePlan,
+    /// The selection narrowed to the families the link carries, less what
+    /// other VPNs take.
+    routes: Vec<IpNet>,
     /// What is published: the forwarder, else the tunnel's servers.
     dns: Vec<IpAddr>,
 }
@@ -212,6 +260,10 @@ pub struct MacRemote {
     link: Option<Link>,
     /// The session's name rules and lookups, kept across its attempts.
     domains: Option<Arc<DomainState>>,
+    /// The window of a web sign-in, until the ordinary guard is back.
+    window: Option<Window>,
+    /// The web sign-in of this attempt.
+    held: Held,
 }
 
 impl MacRemote {
@@ -225,6 +277,8 @@ impl MacRemote {
             engine: None,
             link: None,
             domains: None,
+            window: None,
+            held: Held::default(),
         }
     }
 
@@ -245,11 +299,10 @@ impl MacRemote {
         if !config.allow_bootstrap_dns {
             return Err(FailureCode::EndpointResolutionFailed);
         }
-        // L2TP servers must have IPv4 addresses.
-        let carries_ipv6 = config.protocol().carries_ipv6();
+        let reaches_ipv6 = config.protocol().reaches_ipv6();
         let address = crate::bootstrap::resolve_host(
             &config.profile.server().host(),
-            |answer| answer.is_ipv4() || carries_ipv6,
+            |answer| answer.is_ipv4() || reaches_ipv6,
             cancel,
         )
         .await?;
@@ -275,6 +328,13 @@ impl MacRemote {
             crate::log_error!("engine", "The bundled strongSwan charon is not installed.");
             return Err(FailureCode::EngineFailed);
         }
+        if config.protocol().is_openconnect() {
+            check_sign_in(
+                &config.profile,
+                FEATURES.contains(&ControllerFeature::WebSignIn),
+            )?;
+            openconnect::check()?;
+        }
         if self.guard.is_none()
             && guard::retained()
                 .await
@@ -284,8 +344,9 @@ impl MacRemote {
             // Disconnect (or "restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
+        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut()).await?;
         let server = self.resolve(config, cancel).await?;
-        plan::transport(config.protocol(), server)?;
+        plan::transport(config.protocol(), server, config.profile.tls_port())?;
         if let Some(journal) = &self.journal {
             let record = Record::for_protocol(session, profile, config.protocol().model())
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
@@ -299,27 +360,30 @@ impl MacRemote {
     async fn arm(&mut self, config: &Request) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
-            let guard = Guard::arm(&policy(config, server)?, &self.directory)
-                .await
-                .map_err(|error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(error) => {
-                        crate::log_error!("guard", "The pf guard could not be loaded: {error}");
-                        FailureCode::ProtectionLost
-                    }
-                })?;
+            let policy = policy(config, server)?;
+            let guard = if config.protocol().is_openconnect() {
+                Guard::arm_for_user(&policy, plan::openconnect::USER, &self.directory).await
+            } else {
+                Guard::arm(&policy, &self.directory).await
+            };
+            let guard = guard.map_err(|error| match error {
+                GuardError::Retained => FailureCode::CleanupIncomplete,
+                GuardError::Platform(error) => {
+                    crate::log_error!("guard", "The pf guard could not be loaded: {error}");
+                    FailureCode::ProtectionLost
+                }
+            })?;
             let guard = self.guard.insert(guard);
             // A fresh session: what the tunnel carries is known once it is up.
             self.domains = config.domains.clone().map(|rules| {
-                DomainState::with_lookup(
+                let state = DomainState::with_lookup(
                     rules,
                     config.routes.clone(),
                     None,
-                    LookupPolicy {
-                        split: config.dns.split,
-                        block_app_dns: config.dns.block_app_dns,
-                    },
-                )
+                    config.lookup.clone(),
+                );
+                state.set_other_vpns(config.other_vpns.clone());
+                state
             });
             if let Some(state) = &self.domains {
                 guard.attach_domains(state.clone()).await.map_err(|error| {
@@ -358,17 +422,11 @@ impl MacRemote {
             crate::log_error!("engine", "Routing the server failed: {error}");
             FailureCode::PolicyVerificationFailed
         };
-        let via = net::default_route(server.is_ipv6())
+        let via = net::physical_default(server.is_ipv6())
             .await
             .map_err(|_| FailureCode::PeerUnreachable)?
-            .filter(|via| !is_link(&via.interface))
             .ok_or(FailureCode::PeerUnreachable)?;
-        let mut record = net::recorded_endpoint_routes(&self.directory);
-        if !record.contains(&server) {
-            record.push(server);
-        }
-        net::record_endpoint_routes(&self.directory, &record).map_err(failed)?;
-        net::add_endpoint_route(server, &via)
+        net::add_endpoint_route(&self.directory, server, &via)
             .await
             .map_err(failed)?;
         self.endpoint_routes.push(server);
@@ -376,14 +434,24 @@ impl MacRemote {
     }
 
     async fn start(&mut self, config: &Request) -> Result<Event, FailureCode> {
-        if self.guard.is_none() {
+        let Some(guard) = self.guard.as_mut() else {
             return Err(FailureCode::ProtectionLost);
-        }
-        // A retained engine from a failed attempt is replaced, never reused.
+        };
+        // A retained engine from a failed attempt is replaced, never reused,
+        // and its link's number may go to another program.
+        guard
+            .revoke_tunnel()
+            .await
+            .map_err(|_| FailureCode::ProtectionLost)?;
         self.stop_engine()
             .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
-        self.link = None;
+        self.close_link().await;
+        // Someone else may have changed it since it was armed.
+        if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
         let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
         let failed = |error: std::io::Error| {
             crate::log_error!("engine", "Starting the link failed: {error}");
@@ -433,6 +501,25 @@ impl MacRemote {
                 )
                 .map_err(failed)?;
                 self.engine = Some(Engine::Pptp(client, false));
+            }
+            RemoteProtocol::Sstp => {
+                let IpAddr::V4(address) = server else {
+                    return Err(FailureCode::UnsupportedConfiguration);
+                };
+                self.route_server(server).await?;
+                self.engine = Some(Engine::Sstp(sstp::Sstp::start(config, address)?));
+            }
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => {
+                // One that hangs would hold the port of a browser sign-in.
+                openconnect::end_left().await.map_err(|error| {
+                    crate::log_error!("engine", "An earlier helper still runs: {error}");
+                    FailureCode::CleanupIncomplete
+                })?;
+                self.route_server(server).await?;
+                let client = openconnect::OpenConnect::start(config, server).await?;
+                self.engine = Some(Engine::OpenConnect(Box::new(client)));
             }
         }
         Ok(Event::TunnelStarted)
@@ -489,7 +576,7 @@ impl MacRemote {
                 };
                 let address = up.link.address;
                 if !*addressed {
-                    let host = ipnet::IpNet::from(IpAddr::V4(address));
+                    let host = IpNet::from(IpAddr::V4(address));
                     net::configure_interface(&up.interface, &[host], up.link.mtu)
                         .await
                         .map_err(|error| {
@@ -507,6 +594,8 @@ impl MacRemote {
                     dns: up.link.dns.into_iter().map(IpAddr::V4).collect(),
                 }))
             }
+            Engine::Sstp(client) => client.poll().await,
+            Engine::OpenConnect(client) => client.poll().await,
         }
     }
 
@@ -533,11 +622,10 @@ impl MacRemote {
         if protocol == RemoteProtocol::Ikev2 {
             // charon tunnels and routes only what it proposed: a resolver
             // outside that is unreachable.
-            let proposed: Vec<ipnet::IpNet> =
-                plan::remote_selectors(&config.routes, config.requested_dns())
-                    .iter()
-                    .filter_map(|selector| selector.parse().ok())
-                    .collect();
+            let proposed: Vec<IpNet> = plan::proposed(config)
+                .iter()
+                .filter_map(|selector| selector.parse().ok())
+                .collect();
             if let Some(server) = dns
                 .iter()
                 .find(|server| !plan::covered(&proposed, **server))
@@ -551,7 +639,7 @@ impl MacRemote {
         }
         if protocol == RemoteProtocol::L2tp {
             // macOS's own host route to the server goes with the link; ours
-            // stays until reconciled. (PPTP routed it before connecting.)
+            // stays until reconciled. (The others routed it before connecting.)
             let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
             self.route_server(server).await?;
         }
@@ -559,6 +647,8 @@ impl MacRemote {
             crate::log_error!("engine", "Setting up the link failed: {error}");
             FailureCode::PolicyVerificationFailed
         };
+        let yielded = Yield::to(&config.other_vpns, &dns, self.domains.as_deref());
+        let routes = yielded.destinations(&routes);
         let permitted = interfaces(&up.links);
         self.link = Some(Link {
             forwarder: None,
@@ -568,31 +658,43 @@ impl MacRemote {
             dns: dns.clone(),
         });
         // kernel-libipsec routes what was negotiated into each utun; the
-        // check below confirms it. The L2TP service and PPTP add no routes.
+        // check below confirms it. The others add no routes.
         if protocol != RemoteProtocol::Ikev2 {
-            for destination in routes.destinations() {
+            for destination in &routes {
                 let interface = interface_for(&up.links, destination.addr().is_ipv4())
                     .ok_or(FailureCode::PolicyVerificationFailed)?;
                 net::add_route(interface, *destination)
                     .await
                     .map_err(failed)?;
             }
+        } else {
+            // Inside a wider selector, so charon gave it no route of its own.
+            for server in yielded.dns_only() {
+                let interface = interface_for(&up.links, server.is_ipv4())
+                    .ok_or(FailureCode::PolicyVerificationFailed)?;
+                net::add_tunnel_host(interface, server, &[])
+                    .await
+                    .map_err(failed)?;
+            }
         }
         let mut published = dns.clone();
         if let Some(state) = &self.domains {
-            let addresses: Vec<ipnet::IpNet> = up
+            let addresses: Vec<IpNet> = up
                 .links
                 .iter()
-                .map(|(_, address)| ipnet::IpNet::from(*address))
+                .map(|(_, address)| IpNet::from(*address))
                 .collect();
             // charon tunnels only what it proposed.
             let authorized = (protocol == RemoteProtocol::Ikev2).then(|| {
-                plan::remote_selectors(&config.routes, config.requested_dns())
+                plan::proposed(config)
                     .iter()
                     .filter_map(|selector| selector.parse().ok())
                     .collect()
             });
             state.set_carriable(Carriable::new(&addresses, authorized));
+            if let Some(Engine::OpenConnect(client)) = &self.engine {
+                state.set_vpn_names(client.domains()?);
+            }
             let host = MacHost::new(
                 interface_for(&up.links, true),
                 interface_for(&up.links, false).filter(|_| carries_v6),
@@ -607,11 +709,11 @@ impl MacRemote {
             link.forwarder = Some(forwarder);
             link.dns = published.clone();
         }
-        net::set_dns(&published, &[]).map_err(failed)?;
+        net::set_dns(&published, &[], &self.claims(), &permitted).map_err(failed)?;
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_links(&permitted)
+            .permit(guard::Tunnel::of_links(&up.links), yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the link: {error}");
@@ -623,31 +725,56 @@ impl MacRemote {
         Ok(())
     }
 
-    async fn verify(&mut self, config: &Request, mut cancel: watch::Receiver<bool>) -> Event {
-        let deadline = tokio::time::Instant::now() + NEGOTIATION;
+    /// Brings the link up. However that ends, a web sign-in is over then and
+    /// its window closed.
+    async fn verify(
+        &mut self,
+        config: &Request,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        let result = self.connect(config, cancel).await;
+        let result = match &self.engine {
+            Some(Engine::OpenConnect(client)) => result.map_err(|code| client.settled(code)),
+            _ => result,
+        };
+        self.attempt(config).end(result).await
+    }
+
+    async fn connect(
+        &mut self,
+        config: &Request,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        let mut deadline = tokio::time::Instant::now() + NEGOTIATION;
+        let mut looks = Pace::start();
         loop {
-            match self.poll().await {
-                Ok(Some(up)) => {
-                    if let Err(code) = self.configure(config, up).await {
-                        return Event::Failed(code);
-                    }
-                    break;
-                }
-                Ok(None) => {}
-                Err(code) => return Event::Failed(code),
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
+            self.review_sign_in(config).await?;
+            if let Some(up) = self.poll().await? {
+                self.configure(config, up).await?;
+                break;
+            }
+            if config
+                .sign_in
+                .as_ref()
+                .is_some_and(|sign_in| sign_in.waiting())
+            {
+                // The user has a time limit of their own.
+                deadline = tokio::time::Instant::now() + NEGOTIATION;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Event::Failed(FailureCode::PeerUnreachable);
+                return Err(FailureCode::PeerUnreachable);
             }
             tokio::select! {
-                _ = cancel.changed() => return Event::Failed(FailureCode::ControllerStopped),
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
                 _ = tokio::time::sleep(POLL) => {}
             }
         }
-        if let Err(code) = self.check().await {
-            return Event::Failed(code);
-        }
-        Event::Verified(Verification {
+        self.check_others(config).await?;
+        self.check().await?;
+        Ok(Event::Verified(Verification {
             tunnel_established: true,
             routes_verified: true,
             // The entry is published and the guard blocks every other
@@ -656,14 +783,41 @@ impl MacRemote {
             ipv6_verified: true,
             protection: ProtectionState::Enforcing,
             statistics: self.sample().await,
-        })
+            interface_luid: None,
+        }))
+    }
+
+    /// One look at whether the server wants the user at a web page, as for
+    /// OpenVPN ([`super::openvpn`]). The page's sites are blocked again
+    /// before anything of the tunnel is set up.
+    async fn review_sign_in(&mut self, config: &Request) -> Result<(), FailureCode> {
+        let Some(Engine::OpenConnect(client)) = &self.engine else {
+            return Ok(());
+        };
+        if client.assigned()? {
+            return self.attempt(config).leave().await;
+        }
+        match client.page() {
+            None => Ok(()),
+            Some(page) => self.attempt(config).wait(sign_in_request(page)).await,
+        }
+    }
+
+    /// The current attempt, as its web sign-in sees it.
+    fn attempt<'a>(&'a mut self, config: &'a Request) -> Attempt<'a, sign_in::Gate<'a>> {
+        Attempt {
+            sign_in: config.sign_in.as_deref(),
+            held: &mut self.held,
+            gate: sign_in::Gate {
+                window: &mut self.window,
+                guard: &mut self.guard,
+                others: &config.other_vpns,
+            },
+        }
     }
 
     async fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify().await,
-            None => guard::retained().await.unwrap_or(false),
-        }
+        guard::intact(self.guard.as_ref()).await
     }
 
     /// Guard, link, routes and DNS, as asked of the live session.
@@ -685,9 +839,8 @@ impl MacRemote {
             }
         }
         for ipv4 in [true, false] {
-            let destinations: Vec<ipnet::IpNet> = link
+            let destinations: Vec<IpNet> = link
                 .routes
-                .destinations()
                 .iter()
                 .filter(|destination| destination.addr().is_ipv4() == ipv4)
                 .copied()
@@ -708,15 +861,27 @@ impl MacRemote {
         if let Some(state) = &self.domains {
             names::check(state, link.forwarder.as_ref()).await?;
         }
-        let published = net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if published != link.dns {
-            crate::log_error!(
-                "engine",
-                "Published DNS {published:?} differs from the session's."
-            );
+        let published = net::dns_published(&link.dns, &self.claims())
+            .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if !published {
+            crate::log_error!("engine", "The published DNS differs from the session's.");
             return Err(FailureCode::PolicyVerificationFailed);
         }
         Ok(())
+    }
+
+    async fn check_others(&mut self, config: &Request) -> Result<(), FailureCode> {
+        let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let links = interfaces(&link.links);
+        other_vpns::check(&config.other_vpns, &links, self.guard.as_mut()).await
+    }
+
+    /// The domains other VPNs claim, sent to the forwarder.
+    fn claims(&self) -> Vec<String> {
+        self.domains
+            .as_ref()
+            .map(|state| state.other_vpn_domains())
+            .unwrap_or_default()
     }
 
     async fn sample(&mut self) -> Option<CounterSample> {
@@ -724,6 +889,8 @@ impl MacRemote {
             Engine::Ikev2(charon) => charon.counters().await?,
             Engine::L2tp(service) => service.counters()?,
             Engine::Pptp(client, _) => client.counters()?,
+            Engine::Sstp(client) => client.counters(),
+            Engine::OpenConnect(client) => client.counters(),
         };
         Some(CounterSample {
             received_bytes,
@@ -752,6 +919,8 @@ impl MacRemote {
                 Some(up) if Some(&up.interface) == interface.as_ref() => Ok(()),
                 _ => Err(FailureCode::Transport),
             },
+            Engine::Sstp(client) => client.alive(),
+            Engine::OpenConnect(client) => client.alive(),
         }
     }
 
@@ -763,10 +932,9 @@ impl MacRemote {
             FailureCode::PolicyVerificationFailed
         };
         for &endpoint in &self.endpoint_routes {
-            let Some(physical) = net::default_route(endpoint.is_ipv6())
+            let Some(physical) = net::physical_default(endpoint.is_ipv6())
                 .await
                 .map_err(failed)?
-                .filter(|physical| !is_link(&physical.interface))
             else {
                 continue;
             };
@@ -776,7 +944,7 @@ impl MacRemote {
                     "The network changed; routing {endpoint} through {} again.",
                     physical.interface
                 );
-                net::add_endpoint_route(endpoint, &physical)
+                net::add_endpoint_route(&self.directory, endpoint, &physical)
                     .await
                     .map_err(failed)?;
             }
@@ -784,28 +952,53 @@ impl MacRemote {
         Ok(())
     }
 
+    /// The forwarder goes first: it relays through the link.
+    async fn close_link(&mut self) {
+        if let Some(mut link) = self.link.take()
+            && let Some(forwarder) = link.forwarder.take()
+        {
+            forwarder.stop().await;
+        }
+    }
+
     async fn stop_engine(&mut self) -> std::io::Result<()> {
         match self.engine.take() {
             Some(Engine::Ikev2(mut charon)) => charon.stop().await,
             Some(Engine::L2tp(mut service)) => service.stop(),
             Some(Engine::Pptp(mut client, _)) => client.stop().await,
+            Some(Engine::Sstp(mut client)) => client.stop().await,
+            Some(Engine::OpenConnect(mut client)) => client.stop().await,
             None => Ok(()),
         }
     }
 
     /// Remove owned link resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
-        self.link = None;
-        self.stop_engine().await?;
-        // Includes what a killed controller recorded before this one started.
-        remove_leftovers(&self.directory).await?;
-        self.endpoint_routes.clear();
-        net::delete_recorded_endpoint_routes(&self.directory).await?;
-        net::remove_dns()?;
-        names::remove_owned(&self.directory).await?;
+        // Before anything that can fail, and before the utun or ppp link closes.
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel().await?;
         }
+        self.close_link().await;
+        let mut steps = Steps::default();
+        steps.note("engine", self.stop_engine().await);
+        if release_protection {
+            // The whole anchor goes below, its tables with it.
+            self.window = None;
+        } else {
+            let closed = sign_in::close_window(&mut self.window, &mut self.guard).await;
+            steps.note("sign-in window", closed.map_err(|_| "it is still open"));
+        }
+        // Includes what a killed controller recorded before this one started.
+        let leftovers = remove_leftovers(&self.directory).await;
+        steps.note("remote-access helpers", leftovers);
+        self.endpoint_routes.clear();
+        let routes = net::delete_recorded_endpoint_routes(&self.directory).await;
+        steps.note("server routes", routes);
+        steps.note("DNS entry", net::remove_dns());
+        let names = names::remove_owned(&self.directory).await;
+        steps.note("name rules", names);
+        // The guard outlives whatever is left.
+        steps.finish()?;
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;
@@ -832,8 +1025,17 @@ impl MacRemote {
 impl crate::executor::Platform for MacRemote {
     type Configuration = Request;
 
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        guard::withdraw_permits(self.guard.as_mut(), &self.directory).await
+    }
+
     fn routing(config: &Request) -> Option<SessionRouting> {
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         routing.dns = Some(SessionDns {
             tunnel: config
                 .requested_dns()
@@ -846,6 +1048,18 @@ impl crate::executor::Platform for MacRemote {
             ..Default::default()
         });
         Some(routing)
+    }
+
+    fn retry_policy(config: &Request) -> RetryPolicy {
+        config.retry_policy()
+    }
+
+    fn sign_in(config: &Request) -> Option<&SignIn> {
+        config.sign_in.as_deref()
+    }
+
+    fn reconnecting(&self) -> bool {
+        matches!(&self.engine, Some(Engine::OpenConnect(client)) if client.reconnecting())
     }
 
     async fn execute(
@@ -876,7 +1090,7 @@ impl crate::executor::Platform for MacRemote {
             }
             Action::ArmProtection => self.arm(config).await,
             Action::StartTunnel => self.start(config).await,
-            Action::VerifyPolicy => return self.verify(config, cancel).await,
+            Action::VerifyPolicy => self.verify(config, cancel).await,
             // The executor owns timers and response dispatch; there are no prompts.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
@@ -894,17 +1108,24 @@ impl crate::executor::Platform for MacRemote {
         &mut self,
         connected: bool,
         depth: Depth,
-        _config: Option<&Request>,
+        config: Option<&Request>,
         _cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         if (depth == Depth::Full || !connected) && !self.guard_intact().await {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             return Ok(None);
         }
         self.alive()?;
         if depth == Depth::Full {
+            // First: a conflict explains whatever else it breaks, and the
+            // server must not be routed through another VPN.
+            self.check_others(config.ok_or(FailureCode::CleanupIncomplete)?)
+                .await?;
             self.keep_endpoint_routes().await?;
             self.check().await?;
         }

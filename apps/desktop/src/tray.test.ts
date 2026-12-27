@@ -52,6 +52,7 @@ function status(active = false): RuntimeStatus {
     supportedProtocols: ["WireGuard", "OpenVPN"],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     checks: [],
     lockdown: null,
     message: "Test",

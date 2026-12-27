@@ -66,6 +66,7 @@ impl ControllerClient for Fake {
             _ => panic!("unexpected command"),
         }
         Ok(ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: self.protocols.clone(),
@@ -74,6 +75,7 @@ impl ControllerClient for Fake {
             checks: vec![],
             connection: self.snapshot.clone(),
             lockdown: None,
+            app_rules: None,
         })
     }
     async fn authentication(
@@ -91,7 +93,7 @@ fn authentication_commands_respect_build_gate_and_use_controller_owned_identity(
     tauri::async_runtime::block_on(async {
         let mut client = Fake::new();
         let result = prompt_using(client.prompt.session_id.clone(), &client).await;
-        if !openvpn::OPENVPN_ENABLED {
+        if !ENABLED {
             assert!(result.is_err());
             assert!(answer_using(client.input(), &client).await.is_err());
             assert!(client.calls.lock().unwrap().is_empty());
@@ -124,7 +126,7 @@ fn authentication_commands_respect_build_gate_and_use_controller_owned_identity(
 #[test]
 fn invalid_identity_metadata_and_response_are_refused_without_secret_replay() {
     tauri::async_runtime::block_on(async {
-        if !openvpn::OPENVPN_ENABLED {
+        if !ENABLED {
             return;
         }
         for change in [

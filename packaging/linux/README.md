@@ -10,8 +10,8 @@ connection, the app is not replaced either.
 `scripts/linux/build_release.py` builds it and an APT repository;
 `scripts/linux/build_controller_package.py` builds the controller alone
 (`mastervpn-controller`), for a headless machine that needs no GUI libraries.
-`mastervpn` conflicts with that package and with the earlier separate desktop
-package (`master-vpn`), so apt replaces them. A read-only
+The two replace each other: installing one removes the other. `mastervpn` also
+replaces the earlier separate desktop package (`master-vpn`). A read-only
 **`mastervpn-controller-dev`** package for development is described at the end.
 
 To install a local build directly:
@@ -79,15 +79,23 @@ This package installs `/usr/lib/mastervpn/mastervpn-service` built with the
 `openvpn-native` feature, the OpenVPN 3 Core adapter
 `/usr/lib/mastervpn/libmastervpn_openvpn.so` beside it, a `mastervpn.service`
 unit that runs `serve-network`, and the polkit action
-`/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`. Connections
+`/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`, which also
+holds `app.mastervpn.host-network`. Connections
 change **this computer's** routes, DNS and firewall. It depends on
 wireguard-tools, nftables, systemd-resolved, dbus, polkitd and iproute2. It
-only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
-pptp-linux, because `charon-systemd` and `xl2tpd` start system daemons on
-installation that MasterVPN does not use. The controller offers IKEv2, L2TP and
-PPTP when they are installed; for the others the app shows the install command
-(see [IKEv2, L2TP and PPTP](../../docs/remote-access.md#linux)).
+only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp,
+pptp-linux and openconnect, because `charon-systemd` and `xl2tpd` start system daemons on
+installation that MasterVPN does not use. The controller offers IKEv2, L2TP,
+PPTP, AnyConnect, GlobalProtect and Fortinet when they are installed; for the others the app shows the install command
+(see [remote access](../../docs/remote-access.md#linux)). SSTP needs none of them.
 `/usr/lib/mastervpn/remote-hook` reports those links to the controller.
+
+`/usr/lib/sysusers.d/mastervpn.conf` creates the system user
+`mastervpn-openconnect`, which `openconnect` runs as
+([why](../../docs/remote-access.md#openconnect)). It has no home and no shell,
+and stays when the package is purged, so its number is never given to another
+user. `/usr/lib/mastervpn/openconnect-report` is a link to the controller's
+binary.
 
 Ubuntu uses systemd-resolved already. A Debian desktop usually does not:
 installing the package there pulls it in, it takes over `/etc/resolv.conf`
@@ -107,9 +115,9 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/linux/build_control
   --openvpn-library target/openvpn-release/libmastervpn_openvpn.so
 ```
 
-The builder requires the controller's build information to list both
-protocols and its runtime search path to be exactly `$ORIGIN`, so it loads only
-the library installed beside it.
+The builder requires the library to have the ABI version the controller expects,
+the controller's build information to list both protocols and its runtime search
+path to be exactly `$ORIGIN`, so it loads only the library installed beside it.
 
 **Who can connect.** There is nothing to configure. polkit decides per request:
 users signed in at the active local session may connect, disconnect and answer
@@ -118,6 +126,8 @@ allowed. Any local user can read status. Any authorized user can disconnect the
 current connection, whoever started it. To allow others, for example a group on
 a headless machine, add a rule as shown in
 [the controller guide](../../docs/linux-controller.md#shared-access-through-polkit).
+Editing this computer's connections takes an administrator's password at the
+active local session; no rule opens it to remote users.
 
 **Install, upgrade, remove.** Installation enables and starts
 `mastervpn.service`; a later `systemctl disable` by an administrator survives
@@ -130,7 +140,26 @@ so `apt` can only reach mirrors the VPN's DNS server resolves. If a connection s
 refused and the controller is started again.
 Upgrades keep "Block traffic without VPN" on, and its guard holds while they run. Removal turns it off
 (`mastervpn-service lockdown off --offline`) and fails, leaving the package in
-place, if that does not work. Purge also deletes `/var/lib/mastervpn`.
+place, if that does not work. Removal leaves [edits of this computer's connections](../../docs/host-network.md)
+in place, except one that nobody kept yet. Purge deletes `/var/lib/mastervpn`,
+but keeps the originals of such edits in `/var/lib/mastervpn/host-network` and
+says so. `sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` undoes
+the edits, before the removal or after installing the package again; a purge
+then leaves nothing.
+
+**Switching between `mastervpn` and `mastervpn-controller`.** Install the other
+package with `apt install` or `dpkg -i`; like an upgrade it is refused while a
+connection owns networking, and an administrator's `systemctl disable`
+survives. "Block traffic without VPN" stays on. With `dpkg -i` its guard holds
+throughout. apt removes the old package completely before it unpacks the new
+one, so traffic is not blocked for those seconds; the new package puts the
+setting and guard back when it is configured in the same apt run. Purging the
+old package afterwards leaves the installed one alone.
+
+A first installation refuses files no MasterVPN package owns: a binary at
+`/usr/lib/mastervpn/mastervpn-service`, `/etc/systemd/system/mastervpn.service`
+(an administrator's mask too) or its `.d` directory. Remove them first.
+
 `mastervpn-lockdown.service` is enabled on installation and puts the saved
 guard back at boot before any network is up.
 
@@ -138,13 +167,19 @@ The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
 marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
 links in `/proc` to prove they serve this namespace), plus
 `CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
-per-session loopback address, allows only
-`/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. A system
-call deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io
-@reboot @swap`, failing with `EPERM`) also binds the helpers it starts:
-charon, pppd, xl2tpd, pptp, nft, ip and wg. Recovery journals live in
-`/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as
-long as the kernel objects they describe. `Restart=on-failure` brings a crashed
+per-session loopback address, `CAP_NET_RAW` for PPTP, `CAP_SETUID`, `CAP_SETGID`
+and `CAP_KILL` to start `openconnect` as its own user and end it, `CAP_BPF` for
+app rules, and `CAP_SETPCAP` to take capabilities from helpers. No unit sets
+`User=`, in a drop-in either: with it systemd takes `CAP_SETUID` from the
+controller, and `openconnect` cannot start. The unit allows only
+`/dev/net/tun`, `/dev/ppp` and pseudo-terminals, and otherwise keeps the
+read-only unit's sandboxing. A system call deny-list (`@clock @cpu-emulation
+@debug @module @mount @obsolete @raw-io @reboot @swap`, failing with `EPERM`)
+also binds the helpers it starts: charon, pppd, xl2tpd, pptp, openconnect, nft,
+ip and wg. Those keep only the capabilities they need and get a further filter
+([helpers](../../docs/linux-controller.md)). Recovery journals live in
+`/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as long
+as the kernel objects they describe. `Restart=on-failure` brings a crashed
 controller back; it reports the saved session as needing cleanup, and a user's
 Disconnect releases protection after verified cleanup. Stopping the service
 while connected removes the tunnel but keeps the blocking guard until the next

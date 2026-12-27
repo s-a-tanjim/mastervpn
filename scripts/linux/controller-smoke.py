@@ -10,6 +10,9 @@ import subprocess
 import sys
 import time
 
+from ipc_client import PROTOCOL_VERSION
+import lab_machine
+
 SOCKET = Path("/run/mastervpn/control.sock")
 ALLOWED_UID = 65534
 OTHER_UID = 65533
@@ -56,10 +59,8 @@ def exact(stream, size):
 
 
 def malformed_messages():
-    bodies = [
-        b'{"protocolVersion":17,"requestId":1,"command":{"type":"shell"}}',
-        b'{"protocolVersion":17,"requestId":1,"command":{"type":"status","uid":0}}',
-    ]
+    bodies = [json.dumps({"protocolVersion": PROTOCOL_VERSION, "requestId": 1, "command": command}).encode()
+              for command in ({"type": "shell"}, {"type": "status", "uid": 0})]
     messages = [struct.pack(">I", len(body)) + body for body in bodies]
     messages += [struct.pack(">I", 0), struct.pack(">I", 16385), struct.pack(">I", 0xFFFFFFFF)]
     for message in messages:
@@ -77,7 +78,7 @@ def malformed_messages():
         body = b'{"protocolVersion":999,"requestId":42,"command":{"type":"status"}}'
         stream.sendall(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(stream, 4))[0]
-        require(0 < length <= 16384, "Response exceeds the protocol bound.")
+        require(0 < length <= 131072, "Response exceeds the protocol bound.")
         response = json.loads(exact(stream, length))
         require(response["requestId"] == 42, "Request ID not preserved.")
         require(response["result"] == {"Err": "unsupportedVersion"}, "Version mismatch was accepted.")
@@ -88,10 +89,10 @@ def malformed_messages():
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(3)
             stream.connect(str(SOCKET))
-            body = json.dumps({"protocolVersion": 26, "requestId": 43, "command": command}).encode()
+            body = json.dumps({"protocolVersion": PROTOCOL_VERSION, "requestId": 43, "command": command}).encode()
             stream.sendall(struct.pack(">I", len(body)) + body)
             length = struct.unpack(">I", exact(stream, 4))[0]
-            require(0 < length <= 16384, "Response exceeds the protocol bound.")
+            require(0 < length <= 131072, "Response exceeds the protocol bound.")
             response = json.loads(exact(stream, length))
             require(response["result"] == {"Err": "networkingUnavailable"}, "Read-only service accepted a networking command.")
 
@@ -190,6 +191,7 @@ def main():
     if sys.argv[1:] == ["--help"]:
         print("Usage: sudo python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service\nRun only on a disposable Linux VM; /run is replaced inside a private mount namespace.")
         return
+    lab_machine.require_vm(__file__)
     require(sys.platform == "linux" and os.geteuid() == 0, "Run as root on a disposable Linux VM.")
     if len(sys.argv) == 2:
         source = str(Path(sys.argv[1]).resolve(strict=True))

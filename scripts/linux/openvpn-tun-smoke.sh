@@ -13,6 +13,7 @@ if [[ ${1:-} == --help ]]; then
   exit 0
 fi
 [[ $(uname -s) == Linux ]] || fail 'This experiment requires Linux.'
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
 for tool in ip unshare readlink timeout; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"

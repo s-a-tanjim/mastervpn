@@ -2,7 +2,7 @@
 use crate::{
     config::{ImportError, ValidatedProfile, parse_profile},
     model::{EditableSettings, MaterialKind, ProfileSummary},
-    openvpn::profile::{OpenVpnDraft, OpenVpnProfile},
+    openvpn::profile::{Consents, OpenVpnDraft, OpenVpnProfile},
     remote_access::{self, RemoteAccessProfile},
 };
 use serde::Deserialize;
@@ -119,9 +119,9 @@ impl ImportedProfile {
             (Self::RemoteAccess(profile), EditableSettings::RemoteAccess(settings)) => profile
                 .with_settings(settings)
                 .map(|profile| Self::RemoteAccess(Box::new(profile))),
-            _ => Err(ImportError {
-                message: "Import a new profile to change its VPN protocol.".into(),
-            }),
+            _ => Err(ImportError::new(
+                "Import a new profile to change its VPN protocol.",
+            )),
         }
     }
     /// Call at preview/save and before a future connection; stored-profile
@@ -144,12 +144,27 @@ impl ImportedProfile {
     /// Notes shown only while reviewing a fresh import, never stored.
     pub fn import_notes(&self) -> Vec<String> {
         match self {
-            Self::WireGuard(_) => vec![],
-            Self::OpenVpn(profile) => profile.import_notes(),
+            Self::WireGuard(_) | Self::OpenVpn(_) => vec![],
             Self::RemoteAccess(profile) => profile
                 .unsupported_on(remote_access::Platform::current())
                 .map(|reason| vec![reason.to_owned()])
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Options this import dropped, each with its reason.
+    pub fn ignored_options(&self) -> Vec<crate::model::IgnoredOption> {
+        match self {
+            Self::WireGuard(_) => vec![],
+            Self::OpenVpn(profile) => profile.ignored_options(),
+            Self::RemoteAccess(profile) => profile.ignored_options().to_vec(),
+        }
+    }
+
+    pub fn proxy_sign_in(&self) -> Option<crate::model::ProxySignIn> {
+        match self {
+            Self::WireGuard(_) | Self::RemoteAccess(_) => None,
+            Self::OpenVpn(profile) => profile.proxy().map(|proxy| proxy.sign_in()),
         }
     }
 
@@ -174,22 +189,28 @@ impl From<ValidatedProfile> for ImportedProfile {
 /// Parse and check static properties. Call `validate_at` before admitting a new
 /// import or starting a connection; successful parsing does not establish trust.
 pub fn parse_import(source: Zeroizing<String>) -> Result<ImportedProfile, ImportError> {
-    parse_import_with(source, false)
+    parse_import_with(source, Consents::default())
 }
 
-/// Reparse stored source. `allow_legacy` comes from the stored record, whose
-/// summary must then still match, so source edits cannot add legacy algorithms.
+/// Reparse stored source. `consents` come from the stored record, whose
+/// summary must then still match, so source edits cannot add what they allow.
 pub fn parse_import_with(
     source: Zeroizing<String>,
-    allow_legacy: bool,
+    consents: Consents,
 ) -> Result<ImportedProfile, ImportError> {
     if is_wireguard(&source) {
         parse_profile(source).map(ImportedProfile::WireGuard)
     } else if remote_access::is_json(&source) {
-        RemoteAccessProfile::parse_with(source, allow_legacy)
-            .map(|profile| ImportedProfile::RemoteAccess(Box::new(profile)))
+        let mut profile = RemoteAccessProfile::parse_with(source, consents.legacy_crypto)?;
+        // A site approved while signing in is kept with the consents only.
+        if let Some(web) = &consents.web_sign_in
+            && profile.summary().web_sign_in.as_ref() != Some(web)
+        {
+            profile = profile.with_sign_in_sites(&web.sites)?;
+        }
+        Ok(ImportedProfile::RemoteAccess(Box::new(profile)))
     } else {
-        OpenVpnProfile::parse_with(source, allow_legacy).map(ImportedProfile::OpenVpn)
+        OpenVpnProfile::parse_with(source, consents).map(ImportedProfile::OpenVpn)
     }
 }
 
@@ -211,6 +232,6 @@ fn remote_access_import(
     if canonical {
         RemoteAccessProfile::parse_with(Zeroizing::new(source.to_owned()), allow_legacy)
     } else {
-        RemoteAccessProfile::from_document(remote_access::from_sswan(source)?, allow_legacy)
+        RemoteAccessProfile::from_sswan(source, allow_legacy)
     }
 }

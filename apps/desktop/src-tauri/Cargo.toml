@@ -29,9 +29,11 @@ mastervpn-ipc = { path = "../../../crates/ipc" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+base64 = "0.22"
+rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 
 [dev-dependencies]
@@ -42,10 +44,18 @@ libc = "0.2"
 libloading = "0.8"
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
 gio = "0.18"
+# Routes and policy rules from the kernel. The version the controller uses.
+rtnetlink = "0.24"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# COM interfaces, which windows-sys does not have. The version Tauri uses.
+windows = { version = "0.62", features = ["Win32_Networking_NetworkListManager", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+libc = "0.2"
+# DNS from the dynamic store. The versions the controller uses.
+system-configuration = "0.8"
+core-foundation = "0.10"

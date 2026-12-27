@@ -2,14 +2,16 @@
 mod model;
 mod notice;
 
-use mastervpn_core::model::{CheckState, ReadinessCheck, TrayAction};
+use mastervpn_core::model::{
+    AutoConnectNotice, CheckState, ReadinessCheck, RuntimeStatus, TrayAction,
+};
 use model::{Layout, Model};
 use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tauri::{
     Emitter, Manager,
@@ -21,6 +23,8 @@ use tauri::{
 pub(super) struct TrayState {
     ready: AtomicBool,
     model: Mutex<Model>,
+    menu: Mutex<Option<Menu<tauri::Wry>>>,
+    notice: Mutex<notice::BlockingNotice>,
 }
 
 pub(super) fn show<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
@@ -168,72 +172,77 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .build(app)?;
-    app.state::<TrayState>()
-        .ready
-        .store(true, Ordering::Relaxed);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut notice = notice::BlockingNotice::default();
-        loop {
-            let status = super::controller_status(mastervpn_ipc::client::status().await);
-            let observed = Instant::now();
-            if notice.observe(&status) {
-                notify_blocking(&app);
-            }
-            let profiles = app.state::<super::SharedState>().inner().clone();
-            let records = tauri::async_runtime::spawn_blocking(move || {
-                profiles
-                    .try_lock()
-                    .ok()
-                    .and_then(|state| state.profiles.list().ok())
-            })
-            .await
-            .unwrap_or_default();
-            let app_for_update = app.clone();
-            let menu = menu.clone();
-            if app
-                .run_on_main_thread(move || {
-                    let state = app_for_update.state::<TrayState>();
-                    // All menu callbacks and updates run on the main thread. Do not
-                    // hold this lock while calling native menu APIs.
-                    let layout = match state.model.lock() {
-                        Ok(mut model) => model.layout(Some(&status), records.as_deref()),
-                        Err(_) => return,
-                    };
-                    let changed = state
-                        .model
-                        .lock()
-                        .is_ok_and(|model| model.layout.as_ref() != Some(&layout));
-                    let rendered = !changed || render(&app_for_update, &menu, &layout).is_ok();
-                    if let Ok(mut model) = state.model.lock() {
-                        model.layout = rendered.then_some(layout);
-                        model.updated = rendered.then_some(observed);
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    let state = app.state::<TrayState>();
+    if let Ok(mut installed) = state.menu.lock() {
+        *installed = Some(menu);
+    }
+    state.ready.store(true, Ordering::Relaxed);
     Ok(())
 }
 
-/// The window, when in front, already shows the Blocking tag.
-fn notify_blocking(app: &tauri::AppHandle) {
+/// Shows a newly read status. Fails once the app is shutting down.
+pub(super) async fn update(
+    app: &tauri::AppHandle,
+    status: RuntimeStatus,
+    observed: Instant,
+) -> tauri::Result<()> {
+    let state = app.state::<TrayState>();
+    let Some(menu) = state.menu.lock().ok().and_then(|menu| menu.clone()) else {
+        return Ok(());
+    };
+    if state
+        .notice
+        .lock()
+        .is_ok_and(|mut notice| notice.observe(&status))
+    {
+        notify(app, notice::SESSION_ENDED);
+    }
+    let profiles = app.state::<super::SharedState>().inner().clone();
+    let records = tauri::async_runtime::spawn_blocking(move || {
+        profiles
+            .try_lock()
+            .ok()
+            .and_then(|state| state.profiles.list().ok())
+    })
+    .await
+    .unwrap_or_default();
+    let app_for_update = app.clone();
+    app.run_on_main_thread(move || {
+        let state = app_for_update.state::<TrayState>();
+        // All menu callbacks and updates run on the main thread. Do not
+        // hold this lock while calling native menu APIs.
+        let layout = match state.model.lock() {
+            Ok(mut model) => model.layout(Some(&status), records.as_deref()),
+            Err(_) => return,
+        };
+        let changed = state
+            .model
+            .lock()
+            .is_ok_and(|model| model.layout.as_ref() != Some(&layout));
+        let rendered = !changed || render(&app_for_update, &menu, &layout).is_ok();
+        if let Ok(mut model) = state.model.lock() {
+            model.layout = rendered.then_some(layout);
+            model.updated = rendered.then_some(observed);
+        }
+    })
+}
+
+/// The window, when in front, already shows the state.
+fn notify(app: &tauri::AppHandle, (title, body): notice::Text) {
     use tauri_plugin_notification::NotificationExt;
     let in_front = app.get_webview_window("main").is_some_and(|window| {
         window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false)
     });
     if !in_front {
-        let _ = app
-            .notification()
-            .builder()
-            .title("Traffic blocked")
-            .body("No VPN connection.")
-            .show();
+        let _ = app.notification().builder().title(title).body(body).show();
     }
+}
+
+/// The window calls this once for each thing auto-connect has to tell. Takes
+/// no text from the window. Async, so D-Bus does not hold the main thread.
+#[tauri::command]
+pub(super) async fn notify_auto_connect(app: tauri::AppHandle, notice: AutoConnectNotice) {
+    notify(&app, notice::auto_connect(notice));
 }
 
 pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {

@@ -8,11 +8,12 @@ if [[ ${1:-} == --help ]]; then
   printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-session-smoke.sh [openvpn_guard_lab] [mastervpn-service]' \
     'Run on a disposable Linux VM with OpenVPN 2.6+, OpenSSL, TUN, nftables, iproute2, util-linux, iputils-ping, procps, dbus, systemd-resolved and Python 3.' \
     'Creates fresh network/mount namespaces and private /run and resolver configuration before any mutation.' \
-    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, DNS blocking, cancellation and recovery.'
+    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, web sign-in, DNS blocking, cancellation and recovery.'
   exit 0
 fi
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
-for tool in unshare mount umount readlink mktemp timeout python3 nft ip ping sysctl dbus-daemon busctl resolvectl openssl openvpn; do
+for tool in unshare mount umount readlink mktemp timeout python3 nft ip ping setpriv sysctl dbus-daemon busctl resolvectl openssl openvpn; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"
 done
 [[ -c /dev/net/tun && -x /usr/lib/systemd/systemd-resolved ]] || fail 'TUN and systemd-resolved are required.'
@@ -21,6 +22,8 @@ if [[ ${1:-} != --isolated ]]; then
   binary=$(readlink -f -- "${1:-target/openvpn/openvpn_guard_lab}")
   service=$(readlink -f -- "${2:-target/debug/mastervpn-service}")
   [[ -x $binary && -x $service ]] || fail 'Build the OpenVPN lab and ordinary service first.'
+  # A packaged build finds its engine only beside itself.
+  problem=$("$service" --build-info 2>&1 >/dev/null) || fail "$service does not start here: ${problem:-no reason given}. See docs/development.md for the build to pass."
   script=$(readlink -f -- "${BASH_SOURCE[0]}")
   exec unshare --net --mount --propagation private --fork /bin/bash "$script" \
     --isolated "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$binary" "$service"
@@ -29,7 +32,7 @@ fi
 [[ $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] || fail 'Network namespace isolation failed.'
 [[ $(readlink /proc/self/ns/mnt) != "$3" && $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] || fail 'Mount namespace isolation failed.'
 binary=$4 service=$5
-root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
+scripts=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755,nosuid,nodev,noexec mastervpn-openvpn-session /run
 workdir=$(mktemp -d /run/mastervpn-openvpn-session.XXXXXX)
@@ -69,6 +72,9 @@ ip -n mvovpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
 # Learned only by looking up deep.ruled.mastervpn.test (domain-rule cases).
 ip -n mvovpn-server address add 203.0.113.10/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
+# The HTTP proxy, beside the VPN server it reaches.
+ip -n mvovpn-server address add 198.51.100.8/32 dev lo
+ip -n mvovpn-client route add 198.51.100.8/32 via 192.0.2.2 dev lan0
 # Plaintext fallback routes make the retained-guard checks distinguish blocking
 # from mere lack of a route after the nonpersistent TUN disappears.
 for address in 10.200.0.1 203.0.113.9 203.0.113.10; do
@@ -90,6 +96,12 @@ mkdir "$workdir/etc-upper" "$workdir/etc-work"
 chmod 0755 "$workdir/etc-upper"
 mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
+# The controller's own mode saves its lockdown setting here.
+mkdir "$workdir/lib-upper" "$workdir/lib-work"
+chmod 0755 "$workdir/lib-upper"
+mount_owned -t overlay -o "lowerdir=/var/lib,upperdir=$workdir/lib-upper,workdir=$workdir/lib-work" mastervpn-lib /var/lib
+mkdir -p /var/lib/mastervpn
+mount_owned -t tmpfs -o mode=0700,nosuid,nodev,noexec mastervpn-state /var/lib/mastervpn
 mkdir "$workdir/systemd" "$workdir/empty"
 chmod 0755 "$workdir/systemd" "$workdir/empty"
 cat > "$workdir/systemd/resolved.conf" <<'RESOLVED'
@@ -150,7 +162,7 @@ for _ in {1..100}; do
 done
 [[ $resolver_ready == true ]] || fail 'The private resolver did not become ready.'
 
-ip netns exec mvovpn-server python3 "$root/scripts/linux/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" > "$workdir/dns.log" 2>&1 &
+ip netns exec mvovpn-server python3 "$scripts/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" --names "$workdir/dns.names" > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
   [[ -f $workdir/dns.ready ]] && break
@@ -158,7 +170,7 @@ for _ in {1..100}; do
   sleep 0.1
 done
 [[ -f $workdir/dns.ready ]] || fail 'The private DNS fixture did not become ready.'
-python3 "$root/scripts/linux/openvpn-session-smoke.py" "$binary" "$service" "$workdir" &
+python3 "$scripts/openvpn-session-smoke.py" "$binary" "$service" "$workdir" &
 runner_pid=$!
 wait "$runner_pid"
 runner_pid=

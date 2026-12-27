@@ -1,23 +1,32 @@
-//! Remote Access Service calls for the IKEv2, L2TP and PPTP engine
+//! Remote Access Service calls for the IKEv2, L2TP, PPTP and SSTP engine
 //! ([`super::remote`]), and the hosts-file pin.
 //!
 //! The service keeps one private phonebook, `%ProgramData%\MasterVPN\ras\
 //! session.pbk`, with one entry, [`plan::ENTRY`]. It is written afresh for
 //! every attempt and deleted at cleanup, with the entry's pre-shared key.
 //! Connections are found again after a restart by that phonebook's path
-//! (`RasEnumConnectionsW`), never by entry name alone.
-use crate::remote_access_windows::{self as plan, AdapterView, EntryPlan, flags};
+//! (`RasEnumConnectionsW`), never by entry name alone. The interface of the
+//! one that was dialled is told by its handle and that path ([`Dial::entry_guid`]).
+use super::public_files;
+use crate::{
+    hosts_windows::{self, HostsFile, patiently},
+    remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult},
+};
+use mastervpn_ipc::ras_connections;
 use std::{
     ffi::c_void,
     fs, io, mem,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     ptr,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
-    time::Instant,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
+    Foundation::{self, ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
             GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_PPP,
@@ -27,7 +36,7 @@ use windows_sys::Win32::{
         Rras::{
             ERROR_BUFFER_TOO_SMALL, ET_RequireMax, HRASCONN, PROJECTION_INFO_TYPE_IKEv2,
             PROJECTION_INFO_TYPE_PPP, RAS_PROJECTION_INFO, RAS_STATS, RASAPIVERSION_601,
-            RASCM_PreSharedKey, RASCONNSTATE, RASCONNSTATUSW, RASCONNW, RASCREDENTIALSW,
+            RASCM_PreSharedKey, RASCONNSTATE, RASCONNSTATUSW, RASCREDENTIALSW,
             RASCS_PasswordExpired, RASCS_RetryAuthentication, RASDEVINFOW, RASDIALPARAMSW,
             RASENTRYW, RASEO_RemoteDefaultGateway, RASEO_RequireDataEncryption, RASEO_RequireEAP,
             RASEO_RequireMsCHAP2, RASEO2_DisableClassBasedStaticRoute,
@@ -35,9 +44,9 @@ use windows_sys::Win32::{
             RASEO2_DontNegotiateMultilink, RASEO2_DontUseRasCredentials, RASEO2_IPv4ExplicitMetric,
             RASEO2_IPv6ExplicitMetric, RASEO2_IPv6RemoteDefaultGateway, RASEO2_UsePreSharedKey,
             RASET_Vpn, RASFP_Ppp, RASIDS_Disabled, RASNP_Ip, RASNP_Ipv6, RasDeleteEntryW, RasDialW,
-            RasEnumConnectionsW, RasEnumDevicesW, RasGetConnectStatusW, RasGetConnectionStatistics,
+            RasEnumDevicesW, RasGetConnectStatusW, RasGetConnectionStatistics,
             RasGetProjectionInfoEx, RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW,
-            VS_Ikev2Only, VS_L2tpOnly, VS_PptpOnly,
+            VS_Ikev2Only, VS_L2tpOnly, VS_PptpOnly, VS_SstpOnly,
         },
     },
     Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6},
@@ -62,12 +71,38 @@ const _: () = {
     assert!(flags::RASEO2_DISABLE_MOBILITY == RASEO2_DisableMobility);
     assert!(flags::VS_PPTP_ONLY == VS_PptpOnly);
     assert!(flags::VS_L2TP_ONLY == VS_L2tpOnly);
+    assert!(flags::VS_SSTP_ONLY == VS_SstpOnly);
     assert!(flags::VS_IKEV2_ONLY == VS_Ikev2Only);
     assert!(flags::ET_REQUIRE_MAX == ET_RequireMax);
     assert!(flags::RASNP_IP == RASNP_Ip);
     assert!(flags::RASNP_IPV6 == RASNP_Ipv6);
     assert!(flags::RASCS_RETRY_AUTHENTICATION == RASCS_RetryAuthentication);
     assert!(flags::RASCS_PASSWORD_EXPIRED == RASCS_PasswordExpired);
+};
+
+// And its copies of winerror.h.
+const _: () = {
+    assert!(hresult::CERT_E_UNTRUSTEDROOT == Foundation::CERT_E_UNTRUSTEDROOT as u32);
+    assert!(hresult::CERT_E_CN_NO_MATCH == Foundation::CERT_E_CN_NO_MATCH as u32);
+    assert!(hresult::CERT_E_EXPIRED == Foundation::CERT_E_EXPIRED as u32);
+    assert!(hresult::CERT_E_CHAINING == Foundation::CERT_E_CHAINING as u32);
+    assert!(hresult::CERT_E_WRONG_USAGE == Foundation::CERT_E_WRONG_USAGE as u32);
+    assert!(hresult::CERT_E_REVOKED == Foundation::CERT_E_REVOKED as u32);
+    assert!(hresult::CRYPT_E_REVOKED == Foundation::CRYPT_E_REVOKED as u32);
+    assert!(hresult::CRYPT_E_NO_REVOCATION_CHECK == Foundation::CRYPT_E_NO_REVOCATION_CHECK as u32);
+    assert!(hresult::CRYPT_E_REVOCATION_OFFLINE == Foundation::CRYPT_E_REVOCATION_OFFLINE as u32);
+    assert!(hresult::SEC_E_UNTRUSTED_ROOT == Foundation::SEC_E_UNTRUSTED_ROOT as u32);
+    assert!(hresult::SEC_E_WRONG_PRINCIPAL == Foundation::SEC_E_WRONG_PRINCIPAL as u32);
+    assert!(hresult::SEC_E_CERT_EXPIRED == Foundation::SEC_E_CERT_EXPIRED as u32);
+    assert!(hresult::WININET_E_DECODING_FAILED == Foundation::WININET_E_DECODING_FAILED as u32);
+    assert!(hresult::WININET_E_NAME_NOT_RESOLVED == Foundation::WININET_E_NAME_NOT_RESOLVED as u32);
+    assert!(hresult::WININET_E_TIMEOUT == Foundation::WININET_E_TIMEOUT as u32);
+    assert!(hresult::WININET_E_CANNOT_CONNECT == Foundation::WININET_E_CANNOT_CONNECT as u32);
+    assert!(
+        hresult::WININET_E_CONNECTION_ABORTED == Foundation::WININET_E_CONNECTION_ABORTED as u32
+    );
+    assert!(hresult::WININET_E_CONNECTION_RESET == Foundation::WININET_E_CONNECTION_RESET as u32);
+    assert!(hresult::CONNECTION_REFUSED == 0x8007_0000 | Foundation::ERROR_CONNECTION_REFUSED);
 };
 
 /// `ERROR_CANNOT_OPEN_PHONEBOOK`, `ERROR_CANNOT_FIND_PHONEBOOK_ENTRY`.
@@ -116,12 +151,9 @@ fn read(field: &[u16]) -> String {
     String::from_utf16_lossy(&field[..end])
 }
 
-/// `%ProgramData%\MasterVPN\ras\session.pbk`, inside the service's protected
-/// directory.
-pub fn phonebook() -> PathBuf {
-    super::store::directory_path()
-        .join("ras")
-        .join("session.pbk")
+/// The phonebook in the service's protected data directory.
+pub fn phonebook(directory: &Path) -> PathBuf {
+    directory.join("ras").join("session.pbk")
 }
 
 /// The VPN devices RAS offers, as (type, name).
@@ -349,6 +381,34 @@ impl Dial {
         ((value >> 32) as u32 == self.number && value as u32 != 0).then_some(value as u32)
     }
 
+    /// The GUID of the entry this connection was dialled from, which Windows
+    /// gives its interface too. RAS may list a connection a moment after it is up.
+    pub fn entry_guid(&self, phonebook: &Path) -> io::Result<String> {
+        const WAIT: Duration = Duration::from_millis(500);
+        let asked = Instant::now();
+        loop {
+            let listed = ras_connections::read()?;
+            let dialled: Vec<_> = listed
+                .iter()
+                .map(|one| plan::Dialled {
+                    handle: one.handle as usize,
+                    phonebook: &one.phonebook,
+                    guid: &one.connection.entry,
+                })
+                .collect();
+            let phonebook = phonebook.to_string_lossy();
+            if let Some(guid) = plan::own_entry(&dialled, self.handle as usize, &phonebook) {
+                return Ok(guid.to_owned());
+            }
+            if asked.elapsed() >= WAIT {
+                return Err(io::Error::other(
+                    "RAS does not list it, or lists another with its GUID",
+                ));
+            }
+            std::thread::sleep(SETTLE_STEP);
+        }
+    }
+
     /// The addresses RAS negotiated for this computer.
     pub fn addresses(&self) -> io::Result<Vec<IpAddr>> {
         let mut size = 4096u32;
@@ -435,32 +495,11 @@ pub fn gone(handle: HRASCONN) -> bool {
 /// earlier one.
 pub fn owned_connections(phonebook: &Path) -> io::Result<Vec<HRASCONN>> {
     let wanted = phonebook.to_string_lossy().to_lowercase();
-    let mut size = (4 * mem::size_of::<RASCONNW>()) as u32;
-    for _ in 0..3 {
-        let entries = (size as usize).div_ceil(mem::size_of::<RASCONNW>()).max(1);
-        // SAFETY: an all-zero RASCONNW is valid; the first carries dwSize.
-        let mut list: Vec<RASCONNW> = vec![unsafe { mem::zeroed() }; entries];
-        list[0].dwSize = mem::size_of::<RASCONNW>() as u32;
-        size = (entries * mem::size_of::<RASCONNW>()) as u32;
-        let mut count = 0u32;
-        // SAFETY: `list` holds `size` bytes.
-        match unsafe { RasEnumConnectionsW(list.as_mut_ptr(), &mut size, &mut count) } {
-            NO_ERROR => {
-                return Ok(list
-                    .iter()
-                    .take(count as usize)
-                    .filter(|connection| {
-                        read(&connection.szEntryName) == plan::ENTRY
-                            && read(&connection.szPhonebook).to_lowercase() == wanted
-                    })
-                    .map(|connection| connection.hrasconn)
-                    .collect());
-            }
-            ERROR_BUFFER_TOO_SMALL => continue,
-            code => return Err(io::Error::from_raw_os_error(code as i32)),
-        }
-    }
-    Err(io::Error::other("the RAS connection list did not fit"))
+    Ok(ras_connections::read()?
+        .into_iter()
+        .filter(|listed| listed.entry == plan::ENTRY && listed.phonebook.to_lowercase() == wanted)
+        .map(|listed| listed.handle)
+        .collect())
 }
 
 /// An interface as the pure plan sees it, with its DNS servers.
@@ -471,6 +510,10 @@ pub struct Adapter {
     pub index: u32,
     /// Its connection-specific DNS suffix, if any.
     pub suffix: String,
+    /// Its GUID in braces.
+    pub guid: String,
+    /// Its `IfType`.
+    pub kind: u32,
 }
 
 impl Adapter {
@@ -568,6 +611,11 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
                     dns,
                     index,
                     suffix: text(row.DnsSuffix),
+                    // SAFETY: a NUL-terminated ANSI string of the list.
+                    guid: std::ffi::CStr::from_ptr(row.AdapterName.cast())
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: row.IfType,
                 });
                 current = row.Next;
             }
@@ -577,51 +625,152 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
     Err(io::Error::other("the adapter list did not fit"))
 }
 
-/// `%SystemRoot%\System32\drivers\etc\hosts`.
-pub(super) fn hosts_path() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\drivers\etc\hosts")
+/// How long an interface may take to show its DNS servers, or to go.
+const SETTLE: Duration = Duration::from_secs(3);
+const SETTLE_STEP: Duration = Duration::from_millis(50);
+
+/// The DNS servers a session put on its tunnel's interface.
+pub struct PublishedDns {
+    luid: u64,
+    servers: Vec<IpAddr>,
 }
 
-/// Replaces the hosts file through a file beside it, so a crash never
-/// leaves half a file.
-fn write_hosts(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("mastervpn");
-    let result = (|| {
-        let mut file = fs::File::create(&temporary)?;
-        io::Write::write_all(&mut file, contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+impl PublishedDns {
+    pub fn set(luid: NET_LUID_LH, servers: &[IpAddr]) -> io::Result<Self> {
+        super::net::set_dns(luid, servers)?;
+        Ok(Self {
+            // SAFETY: reading the integer view of the LUID union.
+            luid: unsafe { luid.Value },
+            servers: servers.to_vec(),
+        })
     }
-    result
+
+    /// The interface lists every server of a family it has an address of.
+    pub async fn confirm(&self) -> io::Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        while !adapters()?.iter().any(|adapter| self.listed_on(adapter)) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("the DNS servers did not take effect"));
+            }
+            tokio::time::sleep(SETTLE_STEP).await;
+        }
+        Ok(())
+    }
+
+    fn listed_on(&self, adapter: &Adapter) -> bool {
+        let has = |ipv6| {
+            adapter
+                .view
+                .addresses
+                .iter()
+                .any(|address| address.is_ipv6() == ipv6)
+        };
+        adapter.view.luid == self.luid
+            && self
+                .servers
+                .iter()
+                .filter(|server| has(server.is_ipv6()))
+                .all(|server| adapter.dns.contains(server))
+    }
+
+    /// Once the interface was closed: no interface with its LUID still lists
+    /// one of the servers.
+    pub fn confirm_gone(&self) -> io::Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        while adapters()?.iter().any(|adapter| self.left_on(adapter)) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("the tunnel's DNS servers are still set"));
+            }
+            std::thread::sleep(SETTLE_STEP);
+        }
+        Ok(())
+    }
+
+    fn left_on(&self, adapter: &Adapter) -> bool {
+        adapter.view.luid == self.luid
+            && self
+                .servers
+                .iter()
+                .any(|server| adapter.dns.contains(server))
+    }
 }
 
-/// Pins `name` to `address` for the session (see `remote_access_windows::hosts_with_pin`).
-pub fn pin_hosts(address: IpAddr, name: &str) -> io::Result<()> {
-    let path = hosts_path();
-    let text = match fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    write_hosts(&path, &plan::hosts_with_pin(&text, address, name))
+/// Windows' `System32`, as the system names it, never as the environment does.
+pub(super) fn system_directory() -> io::Result<PathBuf> {
+    Ok(super::system_folders::windows()?.join("System32"))
 }
 
-/// Removes MasterVPN's hosts lines, if any.
+/// The hosts file in [`system_directory`].
+pub(super) fn hosts_path() -> io::Result<PathBuf> {
+    Ok(system_directory()?.join(r"drivers\etc\hosts"))
+}
+
+/// The longest a change of the hosts file may take.
+const HOSTS_LIMIT: Duration = Duration::from_secs(5);
+/// Held by the change under way.
+static HOSTS_TURN: Mutex<()> = Mutex::new(());
+
+struct Hosts {
+    path: PathBuf,
+    /// No call begins after this.
+    until: Instant,
+}
+
+impl HostsFile for Hosts {
+    fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        match public_files::read(&self.path, u64::MAX, self.until) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    /// Through a file beside it, so a crash never leaves half a file. Whoever
+    /// has the hosts file open keeps the old one; if they do not share its
+    /// deletion, it cannot be replaced.
+    fn replace(&self, contents: &[u8]) -> io::Result<()> {
+        let temporary = self.path.with_extension("mastervpn");
+        let result = (|| {
+            let mut file = fs::File::create(&temporary)?;
+            io::Write::write_all(&mut file, contents)?;
+            file.sync_all()?;
+            drop(file);
+            patiently(self.until, public_files::irreplaceable, || {
+                fs::rename(&temporary, &self.path)
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+fn change_hosts(work: impl FnOnce(&Hosts) -> io::Result<()> + Send + 'static) -> io::Result<()> {
+    hosts_windows::change(
+        &HOSTS_TURN,
+        HOSTS_LIMIT,
+        super::store::interrupt,
+        move |until| {
+            work(&Hosts {
+                path: hosts_path()?,
+                until,
+            })
+        },
+    )
+}
+
+/// Pins `name` to `address` for the session. Waits for [`HOSTS_LIMIT`] at most;
+/// after an error the line may still appear.
+pub fn pin_hosts(address: IpAddr, name: String) -> io::Result<()> {
+    change_hosts(move |hosts| hosts_windows::pin(hosts, address, &name))
+}
+
+/// Removes MasterVPN's hosts lines, if any, within the same time.
 pub fn unpin_hosts() -> io::Result<()> {
-    let path = hosts_path();
-    let text = match fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    match plan::hosts_without_pin(&text) {
-        Some(contents) => write_hosts(&path, &contents),
-        None => Ok(()),
-    }
+    change_hosts(hosts_windows::unpin)
+}
+
+/// The hosts file at `path`, for a lookup of the service's own.
+pub(super) fn read_hosts(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    public_files::read(path, limit, Instant::now() + HOSTS_LIMIT)
 }

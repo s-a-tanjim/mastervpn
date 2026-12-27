@@ -6,6 +6,7 @@ The default package is the read-only development controller. With
 computer's routes, DNS and firewall for connections its configured user starts.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -22,14 +23,18 @@ PACKAGE = 'mastervpn-controller-dev'
 REVISION = 'dev4'
 NETWORK_PACKAGE = 'mastervpn-controller'
 NETWORK_REVISION = 'net2'
+# The packages that install the same controller; dpkg replaces one with another.
+REPLACED = f'mastervpn, {PACKAGE}'
 NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
-# IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp. The
-# controller offers each protocol whose helpers are installed and names the
+# IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp;
+# AnyConnect, GlobalProtect and Fortinet openconnect. The controller offers each protocol whose helpers are installed and names the
 # packages of the others. Suggested, not recommended: charon-systemd and xl2tpd
 # start system daemons on installation that MasterVPN does not use.
 NETWORK_SUGGESTS = ('charon-systemd, libstrongswan-standard-plugins, libstrongswan-extra-plugins, '
-                    'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux')
+                    'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux, openconnect')
 REMOTE_HOOK_LINKS = ('remote-ip-up', 'remote-ip-down')
+# The controller under the name openconnect runs it by, to report a tunnel.
+OPENCONNECT_REPORT = 'openconnect-report'
 POLICY = 'app.mastervpn.network-control.policy'
 SCRIPTS = ('preinst', 'prerm', 'postinst', 'postrm')
 
@@ -60,7 +65,20 @@ def runpaths(path):
     return re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath): \[(.*)\]', dynamic)
 
 
-def build(binary, output, epoch, openvpn_library=None):
+def expected_engine_abi():
+    source = (ROOT / 'crates/core/src/openvpn/abi.rs').read_text()
+    found = re.search(r'^pub const ABI_VERSION: u32 = (\d+);', source, re.MULTILINE)
+    require(found is not None, 'crates/core/src/openvpn/abi.rs names no ABI_VERSION.')
+    return int(found[1])
+
+
+def package_version(version, revision, build_id=None):
+    """`build_id` tells builds of one version apart; a release has none."""
+    require(build_id is None or re.fullmatch(r'[0-9a-z.]+', build_id), 'A build ID has digits, small letters and dots only.')
+    return f'{version}~{revision}' + (f'+{build_id}' if build_id else '')
+
+
+def build(binary, output, epoch, openvpn_library=None, build_id=None):
     network = openvpn_library is not None
     package_name = NETWORK_PACKAGE if network else PACKAGE
     require(0 <= epoch <= 2**32 - 1, 'SOURCE_DATE_EPOCH must be an unsigned 32-bit timestamp.')
@@ -74,6 +92,9 @@ def build(binary, output, epoch, openvpn_library=None):
         openvpn_library = openvpn_library.resolve(strict=True)
         require(openvpn_library.is_file() and elf(openvpn_library, architecture, (3,)),
                 'Expected the native libmastervpn_openvpn.so built for this architecture.')
+        abi, expected = ctypes.CDLL(str(openvpn_library)).mvp_ovpn_abi_version(), expected_engine_abi()
+        require(abi == expected,
+                f'{openvpn_library} has ABI version {abi}, but the controller expects {expected}. Build it again.')
         # The library is installed beside the controller, never on the system path.
         require(runpaths(binary) == ['$ORIGIN'],
                 'Build the networking controller with MASTERVPN_OPENVPN_RPATH=$ORIGIN.')
@@ -124,6 +145,8 @@ def build(binary, output, epoch, openvpn_library=None):
             write('usr/lib/mastervpn/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
             for name in REMOTE_HOOK_LINKS:
                 (root / 'usr/lib/mastervpn' / name).symlink_to('remote-hook')
+            (root / 'usr/lib/mastervpn' / OPENCONNECT_REPORT).symlink_to(installed.name)
+            write('usr/lib/sysusers.d/mastervpn.conf', (sources / 'mastervpn.sysusers').read_text())
         else:
             write('etc/mastervpn/controller.env', (sources / 'controller.env.example').read_text(), 0o600)
             write('DEBIAN/conffiles', '/etc/mastervpn/controller.env\n')
@@ -156,10 +179,11 @@ def build(binary, output, epoch, openvpn_library=None):
         size = sum(path.stat().st_size for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents)
         if network:
             depends += ', ' + NETWORK_DEPENDS
-            relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
+            relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {REPLACED}\nReplaces: {REPLACED}\n'
             description = '''MasterVPN connection controller
- Runs the WireGuard, OpenVPN, IKEv2, L2TP and PPTP connection controller as a system
- service, enabled and started on installation. Users signed in at this
+ Runs the WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP, AnyConnect,
+ GlobalProtect and Fortinet connection controller as a system service,
+ enabled and started on installation. Users signed in at this
  computer (polkit action app.mastervpn.network-control) can connect and
  disconnect; connections change this computer's routes, DNS and firewall.
  Upgrades and removal are refused while a connection owns networking.
@@ -172,7 +196,7 @@ def build(binary, output, epoch, openvpn_library=None):
  Administrator UID configuration and explicit service start are required.
 '''
         write('DEBIAN/control', f'''Package: {package_name}
-Version: {version}~{NETWORK_REVISION if network else REVISION}
+Version: {package_version(version, NETWORK_REVISION if network else REVISION, build_id)}
 Section: net
 Priority: optional
 Architecture: {architecture}
@@ -209,10 +233,12 @@ def main():
     parser.add_argument('output', type=Path, help='new .deb path; existing files are refused')
     parser.add_argument('--openvpn-library', type=Path,
                         help='libmastervpn_openvpn.so; builds the networking controller package')
+    parser.add_argument('--build-id',
+                        help='added to the package version, so that a newer build upgrades an older one of the same version')
     args = parser.parse_args()
     try:
         build(args.binary, args.output.absolute(), int(os.environ.get('SOURCE_DATE_EPOCH', '0')),
-              args.openvpn_library)
+              args.openvpn_library, args.build_id)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Controller package build failed: {error}\n')
     print(f'Built {args.output}; nothing was installed or started.')

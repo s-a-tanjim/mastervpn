@@ -13,7 +13,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
     profile: Zeroizing<String>,
     destinations: Vec<String>,
@@ -28,6 +28,16 @@ struct Input {
     /// Domain rules; honoured only by `--session`.
     #[serde(default)]
     domains: Option<mastervpn_ipc::DomainSelection>,
+    /// The next fields are honoured only by `--session`. Overrides `remote`:
+    /// the profile's `remote-random` chooses.
+    #[serde(default)]
+    random_remote: bool,
+    #[serde(default)]
+    allow_proxy_basic: bool,
+    #[serde(default)]
+    proxy_username: Zeroizing<String>,
+    #[serde(default)]
+    proxy_password: Zeroizing<String>,
 }
 use mastervpn_service::openvpn::native;
 use native::Native;
@@ -74,15 +84,25 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         let config = openvpn::Configuration::parse(mastervpn_ipc::OpenVpnInput {
             dns: None,
             source: input.profile,
-            remote: input.remote.try_into()?,
+            remote: if input.random_remote {
+                None
+            } else {
+                Some(input.remote.try_into()?)
+            },
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: input.destinations,
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             username: input.username,
             password: input.password,
             response: input.response,
             domains: input.domains,
+            allow_proxy_basic: input.allow_proxy_basic,
+            web_sign_in: None,
+            proxy_username: input.proxy_username,
+            proxy_password: input.proxy_password,
         })?;
         return openvpn::run_session_lab(owner, profile_ref, config, Native::configured).await;
     }

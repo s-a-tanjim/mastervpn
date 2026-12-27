@@ -30,6 +30,7 @@ const on: LockdownStatus = {
   allowLan: true,
   pausedSeconds: null,
   enforced: true,
+  settingLost: false,
 };
 
 function status(
@@ -44,6 +45,7 @@ function status(
     supportedProtocols: ["WireGuard"],
     unavailableProtocols: [],
     supportedFeatures: ["lockdown"],
+    appRules: null,
     controllerReachable: true,
     checks: [],
     lockdown,
@@ -136,7 +138,6 @@ describe("lockdown", () => {
         <Settings
           theme="system"
           setTheme={() => {}}
-          onBlockAppDns={() => {}}
           lockdown={lockdown}
           onLockdown={() => {}}
           onLockdownLan={() => {}}
@@ -147,6 +148,10 @@ describe("lockdown", () => {
     expect(off).not.toContain("Allow local network");
     expect(render(on)).toContain("Allow local network");
     expect(render({ ...on, enforced: false })).toContain("Not in place");
+    expect(render(on)).not.toContain("Turn this off to clear it");
+    expect(render({ ...on, settingLost: true }).replace(/\s+/g, " ")).toContain(
+      "Turn this off to clear it",
+    );
     // Not built by this controller: named as coming; unknown: not shown.
     expect(render(null)).toContain("Soon");
     expect(render(undefined)).not.toContain("Block traffic without VPN");

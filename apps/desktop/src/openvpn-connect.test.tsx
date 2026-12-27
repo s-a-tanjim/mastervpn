@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { OpenVpnConnect } from "./OpenVpnConnect";
@@ -34,12 +35,34 @@ const options: OpenVpnConnectionOptions = {
       requiresBootstrapDns: false,
     },
   ],
+  proxy: null,
   requiresPassword: true,
   staticChallenge: null,
   savedUsername: null,
 };
 
 describe("OpenVPN connection review", () => {
+  it("does not start a map that the controller would not follow", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={options}
+        routing={{
+          destinations: null,
+          domains: null,
+          unsupported: "dnsRoutes",
+        }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain('value="map" selected=""');
+    expect(html).toContain("DNS routes unsupported");
+    expect(buttonTag(html, "Connect")).toContain('disabled=""');
+  });
+
   it("labels and escapes the profile prompt, obeys echo, and explains single-attempt cleanup", () => {
     for (const echo of [true, false]) {
       const html = renderToStaticMarkup(
@@ -52,7 +75,13 @@ describe("OpenVPN connection review", () => {
               echo,
             },
           }}
-          dns={{ split: true, blockAppDns: true, servers: [] }}
+          dns={{
+            split: true,
+            blockAppDns: true,
+            servers: [],
+            ...NO_DNS_ROUTES,
+          }}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}
@@ -71,7 +100,8 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -108,7 +138,8 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, remotes: options.remotes.slice(1) }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -124,7 +155,8 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, requiresPassword: false }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
@@ -149,7 +181,8 @@ describe("OpenVPN remembered credentials", () => {
     const session = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -159,7 +192,8 @@ describe("OpenVPN remembered credentials", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={kept}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -176,7 +210,8 @@ describe("OpenVPN remembered credentials", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...kept, savedUsername: "synthetic-user" }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -188,6 +223,68 @@ describe("OpenVPN remembered credentials", () => {
     expect(password).not.toContain("required");
     const [, remember] = roleTags(html, "checkbox");
     expect(remember).toContain('aria-checked="true"');
+  });
+});
+
+describe("OpenVPN servers and proxy", () => {
+  const render = (changed: Partial<OpenVpnConnectionOptions>) =>
+    renderToStaticMarkup(
+      <OpenVpnConnect
+        options={{ ...options, ...changed }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+  const profile = (
+    summary: Partial<OpenVpnConnectionOptions["profile"]["summary"]>,
+  ) => ({
+    ...options.profile,
+    storage: "keychain" as const,
+    summary: { ...options.profile.summary, ...summary },
+  });
+  it("leaves a random server to the controller, with the lookup any of them can need", () => {
+    const html = render({ profile: profile({ randomServer: true }) });
+    expect(html).toContain('value="random" selected="">Random');
+    expect(html).toContain("Allow system DNS lookup for this connection");
+    expect(render({})).not.toContain('value="random"');
+  });
+  it("asks for the proxy's own sign-in and the lookup of its name alone", () => {
+    const proxy = {
+      endpoint: "proxy.example.com:3128",
+      requiresBootstrapDns: true,
+      requiresPassword: true,
+      savedUsername: "proxy-user",
+    };
+    const html = render({
+      profile: profile({
+        proxy: { endpoint: proxy.endpoint, basicAuth: true },
+      }),
+      remotes: options.remotes.slice(1),
+      proxy,
+      requiresPassword: false,
+    });
+    expect(html).toContain("The proxy name is looked up");
+    expect(html).toContain("Basic proxy auth");
+    expect(html).toContain("Proxy password");
+    expect(html).toContain('value="proxy-user"');
+    expect(html.match(/type="password"/g)).toHaveLength(1);
+    expect(html).toContain("Remember username and password");
+    const open = render({
+      proxy: {
+        ...proxy,
+        requiresBootstrapDns: false,
+        requiresPassword: false,
+        savedUsername: null,
+      },
+      remotes: options.remotes.slice(1),
+      requiresPassword: false,
+    });
+    expect(open).toContain("proxy.example.com:3128");
+    expect(open).not.toContain("Credentials");
+    expect(open).not.toContain("Allow system DNS lookup");
   });
 });
 
@@ -203,7 +300,13 @@ describe("OpenVPN legacy encryption reminder", () => {
               summary: { ...options.profile.summary, legacyCrypto },
             },
           }}
-          dns={{ split: true, blockAppDns: true, servers: [] }}
+          dns={{
+            split: true,
+            blockAppDns: true,
+            servers: [],
+            ...NO_DNS_ROUTES,
+          }}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

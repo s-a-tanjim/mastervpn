@@ -14,7 +14,7 @@ use crate::{
         self as plan, CHARON, CONNECTION, HOOK, Leftovers, PID_FILE, ProcessRecord, RUN_ROOT,
         Report,
     },
-    strongswan_vici::{Vici, classify},
+    strongswan_vici::{Vici, initiate},
 };
 use mastervpn_core::{connection::model::FailureCode, remote_access::vici::Message};
 use std::{
@@ -159,9 +159,9 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The trusted authorities when a profile names none.
-fn system_authorities() -> Result<Vec<Vec<u8>>, FailureCode> {
+pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, FailureCode> {
     let text = fs::read_to_string(plan::SYSTEM_CAS).map_err(|_| FailureCode::EngineFailed)?;
-    let found = plan::bundle_certificates(&text);
+    let found = mastervpn_core::remote_access::pem::bundle(&text);
     if found.is_empty() {
         return Err(FailureCode::EngineFailed);
     }
@@ -261,7 +261,11 @@ impl Charon {
                 return Err(FailureCode::UnsupportedConfiguration);
             }
         }
-        let selectors = plan::remote_selectors(&config.routes, config.requested_dns());
+        let selectors = plan::proposed(config);
+        if selectors.is_empty() {
+            crate::log_error!("engine", "Another VPN takes every selected destination.");
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
         let connection = plan::connection(
             &config.profile,
             server,
@@ -274,11 +278,7 @@ impl Charon {
             .await
             .map_err(|_| FailureCode::EngineFailed)?;
         if !answer.succeeded() {
-            crate::log_error!(
-                "engine",
-                "charon refused the connection: {}",
-                answer.str("errmsg").unwrap_or_default()
-            );
+            crate::log_error!("engine", "charon refused the connection's settings.");
             return Err(FailureCode::UnsupportedConfiguration);
         }
         vici.register("control-log")
@@ -287,33 +287,7 @@ impl Charon {
         let (sender, receiver) = oneshot::channel();
         self.initiated = Some(receiver);
         tokio::spawn(async move {
-            let mut log = Vec::new();
-            let request = Message::new()
-                .text("child", CONNECTION)
-                .text("ike", CONNECTION)
-                .text("timeout", "40000")
-                .text("loglevel", "1");
-            let answer = vici
-                .request("initiate", &request, |name, event| {
-                    if name == "control-log"
-                        && let Some(line) = event.str("msg")
-                        && log.len() < 256
-                    {
-                        log.push(line.to_owned());
-                    }
-                })
-                .await;
-            let result = match answer {
-                Ok(answer) if answer.succeeded() => Ok(()),
-                Ok(_) => {
-                    for line in log.iter().rev().take(4) {
-                        crate::log_warn!("engine", "charon: {line}");
-                    }
-                    Err(classify(&log))
-                }
-                Err(_) => Err(FailureCode::EngineFailed),
-            };
-            let _ = sender.send(result);
+            let _ = sender.send(initiate(vici, CONNECTION).await);
         });
         Ok(())
     }

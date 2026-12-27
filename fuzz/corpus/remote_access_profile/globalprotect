@@ -1,0 +1,1 @@
+{"format":"mastervpn-remote-access","version":1,"protocol":"GlobalProtect","server":"192.0.2.1","openconnect":{"port":443,"signIn":"password"}}

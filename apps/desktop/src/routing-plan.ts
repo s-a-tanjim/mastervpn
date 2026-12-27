@@ -1,9 +1,13 @@
 import type {
+  AppMode,
+  ControllerFeature,
+  DnsChoice,
   DomainRulesInput,
   ProfileRecord,
   ProfileSummary,
 } from "./bindings/models";
 import catalog from "./domain-groups.json";
+import { carriesIpv6 } from "./profile";
 
 /**
  * A routing map is a small longest-prefix routing table drawn as a graph:
@@ -40,6 +44,27 @@ export type BuiltinGroup = {
 };
 export const BUILTIN = "builtin:";
 
+/** This computer's own DNS servers. */
+export const NETWORK_DNS = "network";
+/** Nobody: the name does not exist. */
+export const BLOCKED = "blocked";
+/**
+ * Who answers names: TUNNEL (the DNS of the VPN that is connected),
+ * NETWORK_DNS, BLOCKED or a `MapResolver` id. The controller's ids.
+ */
+export type ResolverRef = string;
+/** DNS servers the user added, asked through the tunnel or around it. */
+export type MapResolver = {
+  id: string;
+  name: string;
+  /** IP addresses, as `readResolverServers` returns them. */
+  servers: string[];
+  exit: Exit;
+};
+
+/** An installed app, by its desktop entry's ID; the name is what it was called. */
+export type MapApp = { id: string; name: string };
+
 export type MapRule = {
   id: string;
   name: string;
@@ -47,12 +72,20 @@ export type MapRule = {
   exit: ExitId | null;
   /** Attached group ids, custom or built-in; omitted when there are none. */
   groups?: string[];
+  /** Who answers its names; omitted when that follows their traffic. */
+  resolver?: ResolverRef;
 };
 export type RoutingMap = {
   fallback: ExitId;
   rules: MapRule[];
   /** Custom groups; omitted when there are none. */
   groups?: MapGroup[];
+  /** Added resolvers; omitted when there are none. */
+  resolvers?: MapResolver[];
+  /** Who answers every other name; omitted when that follows its traffic. */
+  fallbackResolver?: ResolverRef;
+  /** Apps that leave the other way than everything else; see `appMode`. */
+  apps?: MapApp[];
 };
 
 export type RoutingRule = {
@@ -63,21 +96,28 @@ export type RoutingRule = {
   /** Null while the destination is not wired to an exit. */
   exit: Exit | null;
   groups?: string[];
+  resolver?: ResolverRef;
 };
 
 export type RoutingPlan = {
   fallback: Exit;
   rules: RoutingRule[];
   groups?: MapGroup[];
+  resolvers?: MapResolver[];
+  fallbackResolver?: ResolverRef;
 };
 
 export type RoutingFix =
   | { kind: "directFamily"; family: 4 | 6; label: string }
+  /** Lets the names of a rule, or of FALLBACK, follow their traffic again. */
+  | { kind: "followTraffic"; target: string; label: string }
+  /** Asks an added resolver the other way. */
+  | { kind: "resolverExit"; resolver: string; exit: Exit; label: string }
   /** Changes the profile, not the map: `applyFix` leaves the map as it is. */
   | { kind: "editProfile"; label: string };
 
 export type RoutingIssue = {
-  /** A rule id, "fallback", "tunnel", "plan", or "group:<id>". */
+  /** A rule id, "fallback", "tunnel", "plan", "group:<id>" or "resolver:<id>". */
   target: string;
   message: string;
   /** Blocking issues keep the map from being saved or offered on connect. */
@@ -87,12 +127,20 @@ export type RoutingIssue = {
   fix?: RoutingFix;
   /** About whether the profile can carry the map, rather than the map itself. */
   fit?: true;
+  /** About where traffic goes; it says nothing about who answers names. */
+  traffic?: true;
 };
 
 /** Where an entry was placed: a destination, and the group it came from. */
 export type Placed = { rule: string; group?: string; exit: Exit };
 /** The same entry on both exits, settled for `applied`; see `compileRouting`. */
 export type Override = { entry: string; applied: Placed; ignored: Placed };
+
+/** Where a name was wired to a resolver. */
+export type Looked = { rule: string; group?: string; resolver: ResolverRef };
+
+/** A wired network or name, and the destination it is listed in. */
+export type WiredEntry = Placed & { value: string };
 
 export type CompiledRouting = {
   destinations: string[];
@@ -102,21 +150,59 @@ export type CompiledRouting = {
   domains: DomainRulesInput | null;
   /** Where "everything else" goes for each family, after whole-family rules. */
   defaults: { ipv4: Exit; ipv6: Exit };
+  /** Every entry as wired, in map order. */
+  wired: { networks: WiredEntry[]; names: WiredEntry[] };
+  /** Every hostname pattern sent, and where it was placed; see `matchName`. */
+  patterns: ReadonlyMap<string, Placed>;
+  /** Hostname patterns wired to a resolver; the others follow their traffic. */
+  looked: ReadonlyMap<string, Looked>;
+  fallbackResolver?: ResolverRef;
+  /** The added resolvers something is wired to. */
+  resolvers: MapResolver[];
   /** Group entries left out because an earlier placement took the other exit. */
   overrides: Override[];
   full: boolean;
   /** IPv6 outside the tunnel is blocked while connected; see `ipv6Blocked`. */
   ipv6Blocked: boolean;
+  /**
+   * Names no rule matches are looked up through the tunnel. Mirrors
+   * RoutePlan::everything_else_tunneled in crates/core/src/policy.rs.
+   */
+  restTunneled: boolean;
   issues: RoutingIssue[];
   valid: boolean;
+};
+
+/** The part of a connection's DNS choice that the map decides. */
+export type DnsLookups = Pick<
+  DnsChoice,
+  "split" | "resolvers" | "assignments" | "fallback"
+>;
+
+/** Lookups that follow their traffic. */
+export const NO_DNS_ROUTES: Omit<DnsLookups, "split"> = {
+  resolvers: [],
+  assignments: [],
+  fallback: null,
 };
 
 /** What a connection review needs; null destinations mean the saved map no longer fits. */
 export type ConnectRouting = {
   destinations: string[] | null;
   domains: DomainRulesInput | null;
-  /** Set when the map is not offered because it needs name rules. */
-  unsupported?: "nameRules";
+  /** Absent when every lookup follows its traffic. */
+  lookups?: DnsLookups;
+  /** Set when the map sets apps apart from everything else. */
+  appRules?: AppMode;
+  /** Set when the map is not offered because it needs this feature. */
+  unsupported?: "nameRules" | "dnsRoutes" | "appRules";
+};
+
+/** What a map needs and the controller does not build. */
+export const UNSUPPORTED = {
+  nameRules: "Name rules unsupported",
+  dnsRoutes: "DNS routes unsupported",
+  appRules: "App rules unsupported",
 };
 
 export const FALLBACK = "fallback";
@@ -130,9 +216,14 @@ export const MAX_PATTERNS = 8192;
 export const MAX_GROUPS = 32;
 export const MAX_GROUP_TEXT = 16384;
 export const MAX_RULE_GROUPS = 32;
+/** The controller's limits, as in crates/core/src/domain/lookup.rs. */
+export const MAX_RESOLVERS = 8;
+export const MAX_RESOLVER_SERVERS = 16;
+/** As in apps/desktop/src-tauri/src/apps.rs. */
+export const MAX_APPS = 64;
 
-type Family = 4 | 6;
-type Prefix = { family: Family; bits: bigint; length: number };
+export type Family = 4 | 6;
+export type Prefix = { family: Family; bits: bigint; length: number };
 
 const width = (family: Family) => (family === 4 ? 32 : 128);
 
@@ -177,7 +268,7 @@ function parseV6(text: string): bigint | null {
 }
 
 /** A bare address is read as a single host; host bits are cleared. */
-function parsePrefix(text: string): Prefix | null {
+export function parsePrefix(text: string): Prefix | null {
   const parts = text.split("/");
   if (parts.length > 2 || text.length > 49) return null;
   const family: Family = parts[0].includes(":") ? 6 : 4;
@@ -193,7 +284,7 @@ function parsePrefix(text: string): Prefix | null {
   return truncate({ family, bits, length }, length);
 }
 
-function truncate(prefix: Prefix, length: number): Prefix {
+export function truncate(prefix: Prefix, length: number): Prefix {
   const shift = BigInt(width(prefix.family) - length);
   return {
     family: prefix.family,
@@ -202,7 +293,7 @@ function truncate(prefix: Prefix, length: number): Prefix {
   };
 }
 
-function formatPrefix(prefix: Prefix): string {
+export function formatPrefix(prefix: Prefix): string {
   if (prefix.family === 4) {
     const octets = [24n, 16n, 8n, 0n].map((shift) =>
       String((prefix.bits >> shift) & 0xffn),
@@ -235,7 +326,7 @@ function formatPrefix(prefix: Prefix): string {
 const key = (prefix: Prefix) =>
   `${prefix.family}/${prefix.length}/${prefix.bits}`;
 
-function contains(outer: Prefix, inner: Prefix): boolean {
+export function contains(outer: Prefix, inner: Prefix): boolean {
   return (
     outer.family === inner.family &&
     outer.length <= inner.length &&
@@ -382,6 +473,44 @@ export type DestinationEntry =
   | { kind: "name"; value: string; from?: string }
   | { kind: "invalid"; value: string; error: PatternError | "network" };
 
+/** The hostname of a URL or of a host with a port; other text as it is. */
+export const typedHost = (text: string): string =>
+  URL_LIKE.test(text) ? (URL_HOST.exec(text)?.[1] ?? "") : text;
+
+/**
+ * A hostname as an application asks for it, or null when no rule can match
+ * it. Mirrors normalize_query_name in crates/core/src/domain.rs, after the
+ * conversion to ASCII that the application does.
+ */
+export function queryName(text: string): string | null {
+  const name = asciiName(text.replace(/\.$/, ""));
+  return name !== null && validName(name) ? name : null;
+}
+
+/**
+ * The longest pattern that covers `name` (from `queryName`). Mirrors
+ * DomainRules::exit_for in crates/core/src/domain.rs: the name itself, then
+ * each shorter suffix, which either kind of pattern covers. A single label
+ * matches nothing.
+ */
+export function matchName<T>(
+  patterns: ReadonlyMap<string, T>,
+  name: string,
+): { name: string; value: T } | null {
+  const whole = name.includes(".") ? patterns.get(name) : undefined;
+  if (whole !== undefined) return { name, value: whole };
+  for (
+    let dot = name.indexOf(".");
+    dot >= 0;
+    dot = name.indexOf(".", dot + 1)
+  ) {
+    const suffix = name.slice(dot + 1);
+    const value = patterns.get(suffix) ?? patterns.get(`*.${suffix}`);
+    if (value !== undefined) return { name: suffix, value };
+  }
+  return null;
+}
+
 /** One typed entry: a network, a hostname pattern (URLs reduce to their host), or neither. */
 export function readEntry(token: string): DestinationEntry {
   const prefix = parsePrefix(token);
@@ -389,7 +518,7 @@ export function readEntry(token: string): DestinationEntry {
   if (networkLike(token))
     return { kind: "invalid", value: token, error: "network" };
   const url = URL_LIKE.test(token);
-  const host = url ? (URL_HOST.exec(token)?.[1] ?? "") : token;
+  const host = typedHost(token);
   const pattern = host ? parsePattern(host) : "invalid";
   if (typeof pattern === "string")
     return { kind: "invalid", value: token, error: pattern };
@@ -513,7 +642,27 @@ export function groupSize(
   return parsed && parsed.names.length + parsed.networks.length;
 }
 
+/** Whether a destination holds hostnames, and whether it holds networks. */
+export function ruleHolds(
+  map: Pick<RoutingMap, "groups">,
+  rule: MapRule,
+): { names: boolean; networks: boolean } {
+  const groups = groupIndex(map.groups);
+  const typed = networkList(rule.networks).map(
+    (token) => readEntry(token).kind,
+  );
+  const attached = (rule.groups ?? []).flatMap((id) => groups(id) ?? []);
+  return {
+    names:
+      typed.includes("name") || attached.some(({ names }) => names.length > 0),
+    networks:
+      typed.includes("network") ||
+      attached.some(({ networks }) => networks.length > 0),
+  };
+}
+
 export const groupTarget = (id: string) => `group:${id}`;
+export const resolverTarget = (id: string) => `resolver:${id}`;
 
 /** Problems in custom groups' text, reported once per group, attached or not. */
 function groupIssues(
@@ -603,11 +752,17 @@ function readRule(
       message: "A group it uses no longer exists, so it is skipped.",
       blocking: false,
     });
-  if (!rule.exit && (tokens.length > 0 || attached.length > 0) && !reported)
+  if (
+    !rule.exit &&
+    !rule.resolver &&
+    (tokens.length > 0 || attached.length > 0) &&
+    !reported
+  )
     issues.push({
       target: rule.id,
       message: "Not connected, so it has no effect. Drag its dot to an exit.",
       blocking: false,
+      traffic: true,
     });
 }
 
@@ -622,23 +777,49 @@ type Piece = { prefix: Prefix; source: string; origin: Prefix };
 export function compileRouting(
   plan: RoutingPlan,
   summary: ProfileSummary,
+  /** DNS servers that replace the ones the VPN assigns. */
+  replacements: string[] = [],
 ): CompiledRouting {
   const issues: RoutingIssue[] = [];
   const entries = new Map<string, Entry>();
   /** Keyed by normalized name: one name may not take both exits. */
   const named = new Map<string, NameEntry>();
-  const patterns: Record<Exit, Set<string>> = {
-    tunnel: new Set(),
-    direct: new Set(),
+  const patterns = new Map<string, Placed>();
+  const addPattern = (text: string, place: Placed) => {
+    if (!patterns.has(text)) patterns.set(text, place);
   };
   const names = new Map(plan.rules.map((rule) => [rule.id, rule.name]));
   const groups = groupIndex(plan.groups);
   const withNames = new Set<string>();
+  const looked = new Map<string, Looked>();
+  /** Keyed by normalized name: one name has one resolver. */
+  const lookedNames = new Map<string, Looked>();
+  /** Wires a name to its rule's resolver, or returns where it has another. */
+  const lookUp = (
+    { id: rule, resolver }: RoutingRule,
+    text: string,
+    group?: string,
+  ): Looked | null => {
+    if (!resolver) return null;
+    const name = text.replace(/^\*\./, "");
+    const existing = lookedNames.get(name);
+    if (existing && existing.resolver !== resolver) return existing;
+    const wire: Looked =
+      group === undefined ? { rule, resolver } : { rule, group, resolver };
+    if (!existing) lookedNames.set(name, wire);
+    if (!looked.has(text)) looked.set(text, wire);
+    return null;
+  };
 
   // Typed entries first: the same entry typed on both exits is a problem.
   for (const rule of plan.rules) {
     const exit = rule.exit;
     readRule(rule, issues, groups, (read) => {
+      if (read.kind === "name") {
+        const other = lookUp(rule, read.value);
+        if (other)
+          return `${read.value} is looked up by another DNS server in “${names.get(other.rule)}”. Keep it in one destination.`;
+      }
       if (!exit) return null;
       if (read.kind === "name") {
         withNames.add(rule.id);
@@ -648,7 +829,7 @@ export function compileRouting(
           return `${read.value} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”${existing.text === read.value ? "" : ` as ${existing.text}`}. Keep it in one destination.`;
         if (!existing)
           named.set(name, { exit, source: rule.id, text: read.value });
-        patterns[exit].add(read.value);
+        addPattern(read.value, placed(rule.id, exit));
         return null;
       }
       const prefix = parsePrefix(read.value)!;
@@ -666,10 +847,13 @@ export function compileRouting(
   const overrides: Override[] = [];
   for (const rule of plan.rules) {
     const exit = rule.exit;
-    if (!exit) continue;
     for (const group of rule.groups ?? []) {
       const parsed = groups(group);
       if (!parsed) continue;
+      if (!exit) {
+        for (const value of parsed.names) lookUp(rule, value, group);
+        continue;
+      }
       for (const value of parsed.names) {
         const name = value.startsWith("*.") ? value.slice(2) : value;
         const existing = named.get(name);
@@ -681,9 +865,10 @@ export function compileRouting(
           });
           continue;
         }
+        lookUp(rule, value, group);
         if (!existing)
           named.set(name, { exit, source: rule.id, text: value, group });
-        patterns[exit].add(value);
+        addPattern(value, placed(rule.id, exit, group));
         withNames.add(rule.id);
       }
       for (const prefix of parsed.networks) {
@@ -704,11 +889,16 @@ export function compileRouting(
   issues.push(...overrideIssues(overrides, plan, names));
   groupIssues(plan.groups, groups, issues);
   const namedRules = plan.rules.filter((rule) => withNames.has(rule.id));
-  const patternCount = patterns.tunnel.size + patterns.direct.size;
-  if (patternCount > MAX_PATTERNS)
+  const patternsOn = (exit: Exit) =>
+    [...patterns.keys()]
+      .filter((text) => patterns.get(text)!.exit === exit)
+      .sort();
+  const tunnelPatterns = patternsOn("tunnel");
+  const listed = Math.max(patterns.size, looked.size);
+  if (listed > MAX_PATTERNS)
     issues.push({
       target: "plan",
-      message: `This map lists ${patternCount} domain patterns. Keep it to ${MAX_PATTERNS} or fewer.`,
+      message: `This map lists ${listed} domain patterns. Keep it to ${MAX_PATTERNS} or fewer.`,
       blocking: true,
     });
   if (entries.size > MAX_DESTINATIONS)
@@ -731,11 +921,16 @@ export function compileRouting(
   };
   // Domain rules only move addresses that "everything else" governs.
   for (const rule of namedRules)
-    if (defaults.ipv4 === rule.exit && defaults.ipv6 === rule.exit)
+    if (
+      !rule.resolver &&
+      defaults.ipv4 === rule.exit &&
+      defaults.ipv6 === rule.exit
+    )
       issues.push({
         target: rule.id,
         message: `Its names change nothing: everything else already goes ${exitPhrase(rule.exit)}.`,
         blocking: false,
+        traffic: true,
       });
   const emit = (
     region: Prefix,
@@ -800,6 +995,7 @@ export function compileRouting(
           message: `This profile has no ${familyName(family)} tunnel address, so ${familyName(family)} destinations cannot use the tunnel.`,
           blocking: true,
           fit: true,
+          traffic: true,
           fix:
             piece.source === FALLBACK
               ? {
@@ -825,6 +1021,7 @@ export function compileRouting(
               : `${formatPrefix(piece.origin)} is outside the networks this profile's peers allow (AllowedIPs). Wire it to Direct, or widen AllowedIPs in the profile's settings.`,
           blocking: true,
           fit: true,
+          traffic: true,
         });
       flagged.add(`${piece.source}/allowed`);
       continue;
@@ -837,7 +1034,7 @@ export function compileRouting(
   // tunnel's DNS servers through it by itself.
   if (
     destinations.length === 0 &&
-    patterns.tunnel.size === 0 &&
+    tunnelPatterns.length === 0 &&
     !issues.some((issue) => issue.blocking)
   )
     issues.push({
@@ -855,6 +1052,39 @@ export function compileRouting(
     });
   if (wireguard)
     issues.push(...resolverIssues(summary, addressFamilies, authorized));
+  const looking = new Set([...looked.values()].map(({ rule }) => rule));
+  const wires = [
+    ...plan.rules
+      .filter((rule) => rule.resolver && looking.has(rule.id))
+      .map((rule) => [rule.id, rule.resolver!] as const),
+    ...(plan.fallbackResolver
+      ? [[FALLBACK, plan.fallbackResolver] as const]
+      : []),
+  ];
+  const resolvers = (plan.resolvers ?? []).filter(({ id }) =>
+    wires.some(([, resolver]) => resolver === id),
+  );
+  for (const [target, resolver] of wires)
+    if (
+      ![TUNNEL, NETWORK_DNS, BLOCKED].includes(resolver) &&
+      !resolvers.some(({ id }) => id === resolver)
+    )
+      issues.push({
+        target,
+        message: "Its DNS server was removed. Wire it to another.",
+        blocking: true,
+        fix: { kind: "followTraffic", target, label: "Follow traffic" },
+      });
+  const fixed = [...entries.values()].map(({ prefix }) => prefix);
+  issues.push(
+    ...addedResolverIssues(
+      resolvers,
+      summary,
+      wireguard ? summary.dnsServers : replacements,
+      fixed,
+      destinations,
+    ),
+  );
   const sorted = (prefixes: Prefix[]) => [...prefixes].sort(byAddress);
   return {
     destinations: destinations.map(formatPrefix),
@@ -862,24 +1092,43 @@ export function compileRouting(
       formatPrefix,
     ),
     domains:
-      patternCount === 0
+      // Without names only added resolvers are checked against the networks.
+      patterns.size === 0 && resolvers.length === 0
         ? null
         : {
-            tunnel: [...patterns.tunnel].sort(),
-            direct: [...patterns.direct].sort(),
+            tunnel: tunnelPatterns,
+            direct: patternsOn("direct"),
             // A /0 entry is "everything else", which names exist to override.
-            fixed: sorted(
-              [...entries.values()]
-                .map((entry) => entry.prefix)
-                .filter((prefix) => prefix.length > 0),
-            ).map(formatPrefix),
+            fixed: sorted(fixed.filter((prefix) => prefix.length > 0)).map(
+              formatPrefix,
+            ),
           },
     defaults,
+    wired: {
+      networks: [...entries.values()].map(
+        ({ prefix, exit, source, group }) => ({
+          value: formatPrefix(prefix),
+          ...placed(source, exit, group),
+        }),
+      ),
+      names: [...named.values()].map(({ text, exit, source, group }) => ({
+        value: text,
+        ...placed(source, exit, group),
+      })),
+    },
+    patterns,
+    looked,
+    fallbackResolver: plan.fallbackResolver,
+    resolvers,
     overrides,
     full:
       destinations.length === 2 &&
       destinations.every((prefix) => prefix.length === 0),
     ipv6Blocked: ipv6Blocked(destinations),
+    restTunneled:
+      destinations.some((prefix) => prefix.length === 0) ||
+      carriesIpv4Internet(destinations) ||
+      carriesIpv6Internet(destinations),
     issues,
     valid: !issues.some((issue) => issue.blocking),
   };
@@ -979,6 +1228,160 @@ function resolverIssues(
   return issues;
 }
 
+/**
+ * Mirrors LookupRoutes in crates/core/src/domain/lookup.rs: a resolver asked
+ * through the tunnel must be an address the tunnel carries, one asked around
+ * it neither the VPN's own server nor in a network wired to the tunnel.
+ */
+function addedResolverIssues(
+  resolvers: MapResolver[],
+  summary: ProfileSummary,
+  /** The VPN's own DNS servers, as far as they are known. */
+  dnsServers: string[],
+  fixed: Prefix[],
+  destinations: Prefix[],
+): RoutingIssue[] {
+  const issues: RoutingIssue[] = [];
+  const parsed = (values: string[]) =>
+    values.flatMap((value) => parsePrefix(value.trim()) ?? []);
+  const own = parsed(dnsServers).map(key);
+  const authorized = parsed(summary.routes);
+  const families = new Set(
+    parsed(summary.addresses).map((address) => address.family),
+  );
+  const carriesFamily = (family: Family) =>
+    summary.protocol === "WireGuard"
+      ? families.size === 0 || families.has(family)
+      : family === 4 || carriesIpv6(summary.protocol);
+  const within = (networks: Prefix[], host: Prefix) =>
+    networks.some((network) => contains(network, host));
+  const seen = new Map<string, MapResolver>();
+  for (const resolver of resolvers) {
+    const target = resolverTarget(resolver.id);
+    const turn = (exit: Exit): RoutingFix => ({
+      kind: "resolverExit",
+      resolver: resolver.id,
+      exit,
+      label: exit === "tunnel" ? "Ask through the tunnel" : "Ask directly",
+    });
+    for (const server of resolver.servers) {
+      const host = parsePrefix(server)!;
+      const other = seen.get(key(host));
+      if (other && other.exit !== resolver.exit) {
+        issues.push({
+          target,
+          message: `${server} is also in “${other.name}”, which is asked ${exitPhrase(other.exit)}.`,
+          blocking: true,
+          fix: turn(other.exit),
+        });
+        break;
+      }
+      seen.set(key(host), resolver);
+      const wired = within(
+        fixed.filter((prefix) => prefix.length > 0),
+        host,
+      );
+      const tunneled = within(destinations, host);
+      const problem =
+        resolver.exit === "direct"
+          ? own.includes(key(host))
+            ? `${server} is this profile's own DNS server.`
+            : wired && tunneled
+              ? `${server} is in a network wired to the tunnel.`
+              : null
+          : !carriesFamily(host.family)
+            ? `${server} is ${familyName(host.family)}, which this VPN does not carry.`
+            : summary.protocol === "WireGuard" && !within(authorized, host)
+              ? `${server} is outside the networks this profile's peers allow (AllowedIPs).`
+              : wired && !tunneled
+                ? `${server} is in a network wired to Direct.`
+                : null;
+      if (!problem) continue;
+      issues.push({
+        target,
+        message: problem,
+        blocking: true,
+        fit: true,
+        fix: turn(resolver.exit === "direct" ? "tunnel" : "direct"),
+      });
+      break;
+    }
+  }
+  return issues;
+}
+
+/**
+ * What a session is sent for the map's resolver wires, or null when every
+ * lookup follows its traffic. A map that sends every name to the VPN's DNS
+ * needs no routes for it: that is a session without split DNS.
+ */
+export function sentLookups(
+  { patterns, looked, fallbackResolver, resolvers }: CompiledRouting,
+  splitDns: boolean,
+): DnsLookups | null {
+  const assigned = new Map<ResolverRef, string[]>();
+  for (const [text, { resolver }] of looked) {
+    // Names in the tunnel use the VPN's DNS anyway.
+    if (resolver === TUNNEL && patterns.get(text)?.exit === "tunnel") continue;
+    const list = assigned.get(resolver);
+    if (list) list.push(text);
+    else assigned.set(resolver, [text]);
+  }
+  if (assigned.size === 0 && !fallbackResolver) return null;
+  if (
+    fallbackResolver === TUNNEL &&
+    [...assigned.keys()].every((resolver) => resolver === TUNNEL) &&
+    [...patterns].every(
+      ([text, { exit }]) => exit === "tunnel" || looked.has(text),
+    )
+  )
+    return { split: false, ...NO_DNS_ROUTES };
+  return {
+    split: splitDns,
+    resolvers: resolvers.map(({ id, servers, exit }) => ({
+      id,
+      addresses: [...servers],
+      exit,
+    })),
+    assignments: [...assigned]
+      .map(([resolver, names]) => ({ resolver, patterns: names.sort() }))
+      .sort((a, b) => (a.resolver < b.resolver ? -1 : 1)),
+    fallback: fallbackResolver ?? null,
+  };
+}
+
+/** Whether the controller must build DNS routes for these lookups. */
+export const needsDnsRoutes = (lookups: DnsLookups | null | undefined) =>
+  Boolean(
+    lookups &&
+    (lookups.resolvers.length > 0 ||
+      lookups.assignments.length > 0 ||
+      lookups.fallback !== null),
+  );
+
+/** Addresses no DNS server outside this computer has, as in usable_unicast. */
+const UNUSABLE = [
+  "0.0.0.0/32",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "224.0.0.0/4",
+  "255.255.255.255/32",
+  "::/128",
+  "::1/128",
+  "::ffff:0:0/96",
+  "fe80::/10",
+  "ff00::/8",
+].map((text) => parsePrefix(text)!);
+
+/** One added resolver's server in canonical text, or null when unusable. */
+export function resolverServer(text: string): string | null {
+  const address = normalizeAddress(text);
+  return address &&
+    !UNUSABLE.some((prefix) => contains(prefix, parsePrefix(address)!))
+    ? address
+    : null;
+}
+
 /** Canonical text for one IP address (no prefix length), or null. */
 export function normalizeAddress(text: string): string | null {
   const trimmed = text.trim();
@@ -1007,25 +1410,34 @@ const overlap = (a: Prefix, b: Prefix) =>
 const sum = (values: bigint[]) =>
   values.reduce((total, value) => total + value, 0n);
 
+/** At least half of public IPv4; `destinations` must be aggregated. */
+function carriesIpv4Internet(destinations: Prefix[]): boolean {
+  const all = (1n << 32n) - sum(LOCAL_IPV4.map(size));
+  const covered = destinations
+    .filter((prefix) => prefix.family === 4)
+    .map(
+      (prefix) =>
+        size(prefix) - sum(LOCAL_IPV4.map((local) => overlap(prefix, local))),
+    );
+  return sum(covered) * 2n >= all;
+}
+
+/** At least half of global IPv6; `destinations` must be aggregated. */
+function carriesIpv6Internet(destinations: Prefix[]): boolean {
+  const covered = destinations
+    .filter((prefix) => prefix.family === 6)
+    .map((prefix) => overlap(prefix, GLOBAL_IPV6));
+  return sum(covered) * 2n >= size(GLOBAL_IPV6);
+}
+
 /**
  * Mirrors the controller's RoutePlan::blocked (crates/core/src/policy.rs):
  * when the tunnel carries at least half of public IPv4 but less than half of
  * global IPv6, the controller blocks unselected IPv6 so it cannot bypass the
- * VPN. `destinations` must be aggregated.
+ * VPN.
  */
-function ipv6Blocked(destinations: Prefix[]): boolean {
-  const v4 = destinations.filter((prefix) => prefix.family === 4);
-  const v6 = destinations.filter((prefix) => prefix.family === 6);
-  const publicV4 = (1n << 32n) - sum(LOCAL_IPV4.map(size));
-  const coveredV4 = sum(
-    v4.map(
-      (prefix) =>
-        size(prefix) - sum(LOCAL_IPV4.map((local) => overlap(prefix, local))),
-    ),
-  );
-  const coveredV6 = sum(v6.map((prefix) => overlap(prefix, GLOBAL_IPV6)));
-  return coveredV4 * 2n >= publicV4 && coveredV6 * 2n < size(GLOBAL_IPV6);
-}
+const ipv6Blocked = (destinations: Prefix[]): boolean =>
+  carriesIpv4Internet(destinations) && !carriesIpv6Internet(destinations);
 
 let nextRule = 0;
 export function newRule(
@@ -1121,6 +1533,10 @@ export function projectMap(
       fallback: map.fallback === tunnel ? "tunnel" : "direct",
       rules,
       ...(map.groups ? { groups: map.groups } : {}),
+      ...(map.resolvers ? { resolvers: map.resolvers } : {}),
+      ...(map.fallbackResolver
+        ? { fallbackResolver: map.fallbackResolver }
+        : {}),
     },
   };
 }
@@ -1150,7 +1566,12 @@ const fits = (compiled: CompiledRouting) =>
  * fit; Tunnel must fit at least one of the profiles that take it, and the
  * others connect with their own routing.
  */
-export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
+export function checkMap(
+  map: RoutingMap,
+  profiles: ProfileRecord[],
+  /** Replacement DNS servers by profile id. */
+  replacements: Record<string, string[]> = {},
+): MapCheck {
   const uses: Record<string, ProfileUse> = {};
   for (const profile of profiles) {
     const projected = projectMap(map, profile.id);
@@ -1158,7 +1579,11 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
       ? {
           kind: "map",
           ...projected,
-          compiled: compileRouting(projected.plan, profile.summary),
+          compiled: compileRouting(
+            projected.plan,
+            profile.summary,
+            replacements[profile.id],
+          ),
         }
       : { kind: "own" };
   }
@@ -1229,6 +1654,7 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
       target: "tunnel",
       message: "No VPN uses this. Each one has its own wires.",
       blocking: false,
+      traffic: true,
     });
   // A map no VPN takes would only stand in for every profile's own routing.
   if (profiles.length > 0 && onMap.length === 0)
@@ -1243,6 +1669,11 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
 
 /** The map with a fix applied; a fix to the profile leaves it as it is. */
 export function applyFix(map: RoutingMap, fix: RoutingFix): RoutingMap {
+  if (fix.kind === "followTraffic") return withLookup(map, fix.target, null);
+  if (fix.kind === "resolverExit") {
+    const resolver = map.resolvers?.find(({ id }) => id === fix.resolver);
+    return resolver ? withResolver(map, { ...resolver, exit: fix.exit }) : map;
+  }
   if (fix.kind === "editProfile" || map.rules.length >= MAX_RULES) return map;
   const rule = newRule(
     `All ${familyName(fix.family)}`,
@@ -1319,6 +1750,93 @@ export function withoutGroup(map: RoutingMap, id: string): RoutingMap {
   return next;
 }
 
+let nextResolver = 0;
+export function newResolver(name: string): MapResolver {
+  nextResolver += 1;
+  return {
+    id: `resolver-${Date.now().toString(36)}-${nextResolver}`,
+    name,
+    servers: [],
+    exit: "tunnel",
+  };
+}
+
+/** The map with a resolver added, or replaced when its id is known. */
+export function withResolver(
+  map: RoutingMap,
+  resolver: MapResolver,
+): RoutingMap {
+  const resolvers = map.resolvers ?? [];
+  return {
+    ...map,
+    resolvers: resolvers.some(({ id }) => id === resolver.id)
+      ? resolvers.map((item) => (item.id === resolver.id ? resolver : item))
+      : [...resolvers, resolver],
+  };
+}
+
+/**
+ * Who answers the names of one destination, or of FALLBACK; null lets them
+ * follow their traffic, which leaves no key, so maps compare equal.
+ */
+export function withLookup(
+  map: RoutingMap,
+  target: string,
+  resolver: ResolverRef | null,
+): RoutingMap {
+  if (target === FALLBACK) {
+    const next = { ...map };
+    delete next.fallbackResolver;
+    return resolver ? { ...next, fallbackResolver: resolver } : next;
+  }
+  return {
+    ...map,
+    rules: map.rules.map((rule) => {
+      if (rule.id !== target) return rule;
+      const next = { ...rule };
+      delete next.resolver;
+      return resolver ? { ...next, resolver } : next;
+    }),
+  };
+}
+
+/** The map without an added resolver; what it answered follows its traffic. */
+export function withoutResolver(map: RoutingMap, id: string): RoutingMap {
+  let next = { ...map };
+  const resolvers = (map.resolvers ?? []).filter((item) => item.id !== id);
+  delete next.resolvers;
+  if (resolvers.length > 0) next.resolvers = resolvers;
+  if (map.fallbackResolver === id) next = withLookup(next, FALLBACK, null);
+  for (const rule of map.rules)
+    if (rule.resolver === id) next = withLookup(next, rule.id, null);
+  return next;
+}
+
+/**
+ * The map that keeps every lookup in the tunnel, as "Names sent direct:
+ * Through the tunnel" did: its wires, and the names now sent direct.
+ */
+export function lookedUpThroughTunnel(map: RoutingMap): RoutingMap {
+  let next = withLookup(map, FALLBACK, TUNNEL);
+  for (const rule of map.rules)
+    if (rule.exit === DIRECT && ruleHolds(map, rule).names)
+      next = withLookup(next, rule.id, TUNNEL);
+  return next;
+}
+
+/**
+ * Which way the map's apps go: around the tunnel when everything else uses
+ * one, through it when everything else goes direct.
+ */
+export const appMode = (map: RoutingMap): AppMode =>
+  map.fallback === DIRECT ? "tunnelOnly" : "direct";
+
+/** The map with these apps; none leaves no `apps` key, so maps compare equal. */
+export function withApps(map: RoutingMap, apps: MapApp[]): RoutingMap {
+  const { apps: _, ...rest } = map;
+  return apps.length > 0 ? { ...rest, apps } : rest;
+}
+
 /** Moves a destination one place; higher destinations win between groups. */
 export function moveRule(map: RoutingMap, id: string, by: -1 | 1): RoutingMap {
   const from = map.rules.findIndex((rule) => rule.id === id);
@@ -1330,7 +1848,36 @@ export function moveRule(map: RoutingMap, id: string, by: -1 | 1): RoutingMap {
 }
 
 export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  // Optional keys come and go while editing, so their order says nothing.
+  const text = ({
+    fallback,
+    rules,
+    groups,
+    resolvers,
+    fallbackResolver,
+    apps,
+  }: RoutingMap) =>
+    JSON.stringify([
+      fallback,
+      rules.map(({ id, name, networks, exit, groups, resolver }) => [
+        id,
+        name,
+        networks,
+        exit,
+        groups,
+        resolver,
+      ]),
+      groups,
+      resolvers?.map(({ id, name, servers, exit }) => [
+        id,
+        name,
+        servers,
+        exit,
+      ]),
+      fallbackResolver,
+      apps?.map(({ id }) => id),
+    ]);
+  return text(a) === text(b);
 }
 
 const counted = (count: number, noun: string) =>
@@ -1339,7 +1886,7 @@ const counted = (count: number, noun: string) =>
 export function domainSentence(
   domains: DomainRulesInput | null,
 ): string | null {
-  if (!domains) return null;
+  if (!domains || !hasNames(domains)) return null;
   const parts = [
     domains.tunnel.length > 0 &&
       `${counted(domains.tunnel.length, "pattern")} through the tunnel`,
@@ -1349,27 +1896,55 @@ export function domainSentence(
   return `Domain rules: ${parts.join(", ")}.`;
 }
 
-/** What the saved map offers a profile on connect; null when it is not on the map. */
 /** Whether compiled rules name any domain (fixed networks alone do not). */
 export const hasNames = (domains: DomainRulesInput | null) =>
   Boolean(domains && (domains.tunnel.length > 0 || domains.direct.length > 0));
 
+/** What a map needs and the controller does not build, if anything. */
+export function unsupportedFeature(
+  map: RoutingMap,
+  compiled: CompiledRouting,
+  features: readonly ControllerFeature[],
+): keyof typeof UNSUPPORTED | null {
+  if (map.apps && !features.includes("appRules")) return "appRules";
+  if (!features.includes("nameRules") && hasNames(compiled.domains))
+    return "nameRules";
+  return !features.includes("dnsRoutes") &&
+    needsDnsRoutes(sentLookups(compiled, features.includes("splitDns")))
+    ? "dnsRoutes"
+    : null;
+}
+
 /**
- * What the map sends for `profile`. A map with names is not offered when the
- * controller lacks name rules: sending it without them would move traffic.
+ * What the map sends for `profile`, or null when it is not on the map. A map
+ * with names is not offered when the controller lacks name rules, nor one
+ * with resolver wires when it lacks DNS routes, nor one with apps when it lacks
+ * app rules: sending it without them would move traffic, or show names to a
+ * resolver the map does not choose.
  */
 export function connectRouting(
   map: RoutingMap | null,
   profile: ProfileRecord,
-  nameRules: boolean,
+  features: readonly ControllerFeature[],
 ): ConnectRouting | null {
   const projected = map && projectMap(map, profile.id);
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
   if (!compiled.valid) return { destinations: null, domains: null };
-  if (!nameRules && hasNames(compiled.domains))
-    return { destinations: null, domains: null, unsupported: "nameRules" };
-  return { destinations: compiled.destinations, domains: compiled.domains };
+  const unsupported = unsupportedFeature(map, compiled, features);
+  if (unsupported) return { destinations: null, domains: null, unsupported };
+  const lookups = sentLookups(compiled, features.includes("splitDns"));
+  // Where another profile takes everything else, this one's apps already go
+  // the way of the rest.
+  const mode = appMode(map);
+  const apart =
+    map.apps && (mode === "direct") === (projected.plan.fallback === "tunnel");
+  return {
+    destinations: compiled.destinations,
+    domains: compiled.domains,
+    ...(lookups ? { lookups } : {}),
+    ...(apart ? { appRules: mode } : {}),
+  };
 }
 
 const STORAGE_KEY = "mastervpn-routing-map";
@@ -1402,6 +1977,53 @@ function readGroups(value: unknown): MapGroup[] | null {
   return unique(read.map((group) => group.id)) ? read : null;
 }
 
+function readResolvers(value: unknown): MapResolver[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_RESOLVERS) return null;
+  const read: MapResolver[] = [];
+  for (const resolver of value as Array<Record<string, unknown> | null>) {
+    if (
+      typeof resolver?.id !== "string" ||
+      !/^[A-Za-z0-9-]{1,64}$/.test(resolver.id) ||
+      [TUNNEL, NETWORK_DNS, BLOCKED].includes(resolver.id) ||
+      typeof resolver.name !== "string" ||
+      resolver.name.length > MAX_NAME ||
+      !isExit(resolver.exit) ||
+      !isList(resolver.servers) ||
+      resolver.servers.length === 0 ||
+      resolver.servers.length > MAX_RESOLVER_SERVERS ||
+      !unique(resolver.servers) ||
+      !resolver.servers.every((server) => resolverServer(server) === server)
+    )
+      return null;
+    read.push({
+      id: resolver.id,
+      name: resolver.name,
+      servers: [...resolver.servers],
+      exit: resolver.exit,
+    });
+  }
+  return unique(read.map(({ id }) => id)) ? read : null;
+}
+
+function readApps(value: unknown): MapApp[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_APPS) return null;
+  const read: MapApp[] = [];
+  for (const app of value as Array<Record<string, unknown> | null>) {
+    if (
+      typeof app?.id !== "string" ||
+      typeof app.name !== "string" ||
+      app.id.length === 0 ||
+      app.id.length > 255 ||
+      app.name.length > 255
+    )
+      return null;
+    read.push({ id: app.id, name: app.name });
+  }
+  return unique(read.map(({ id }) => id)) ? read : null;
+}
+
 function readMap<T extends ExitId>(
   value: unknown,
   exitOk: (exit: unknown) => exit is T,
@@ -1409,13 +2031,24 @@ function readMap<T extends ExitId>(
   fallback: T;
   rules: Array<MapRule & { exit: T | null }>;
   groups?: MapGroup[];
+  resolvers?: MapResolver[];
+  fallbackResolver?: ResolverRef;
+  apps?: MapApp[];
 } | null {
   if (typeof value !== "object" || value === null) return null;
-  const { fallback, rules, groups } = value as Record<string, unknown>;
+  const { fallback, rules, groups, resolvers, fallbackResolver, apps } =
+    value as Record<string, unknown>;
   if (!exitOk(fallback) || !Array.isArray(rules) || rules.length > MAX_RULES)
     return null;
   const custom = readGroups(groups);
-  if (!custom) return null;
+  const added = readResolvers(resolvers);
+  const apart = readApps(apps);
+  const wireOk = (resolver: unknown): resolver is ResolverRef | undefined =>
+    resolver === undefined ||
+    (typeof resolver === "string" &&
+      resolver.length > 0 &&
+      resolver.length <= 64);
+  if (!custom || !added || !apart || !wireOk(fallbackResolver)) return null;
   const read: Array<MapRule & { exit: T | null }> = [];
   for (const rule of rules as Array<Record<string, unknown> | null>) {
     const attached = rule?.groups;
@@ -1427,6 +2060,7 @@ function readMap<T extends ExitId>(
       rule.name.length > MAX_NAME ||
       rule.networks.length > MAX_NETWORKS_TEXT ||
       !(rule.exit === null || exitOk(rule.exit)) ||
+      !wireOk(rule.resolver) ||
       !(
         attached === undefined ||
         (isList(attached) &&
@@ -1442,12 +2076,18 @@ function readMap<T extends ExitId>(
       networks: rule.networks,
       exit: rule.exit,
       ...(attached?.length ? { groups: [...attached] } : {}),
+      ...(rule.resolver ? { resolver: rule.resolver } : {}),
     });
   }
   if (!unique(read.map((rule) => rule.id))) return null;
-  return custom.length > 0
-    ? { fallback, rules: read, groups: custom }
-    : { fallback, rules: read };
+  return {
+    fallback,
+    rules: read,
+    ...(custom.length > 0 ? { groups: custom } : {}),
+    ...(added.length > 0 ? { resolvers: added } : {}),
+    ...(fallbackResolver ? { fallbackResolver } : {}),
+    ...(apart.length > 0 ? { apps: apart } : {}),
+  };
 }
 
 /**
@@ -1518,15 +2158,49 @@ const APPLIED_KEY = "mastervpn-routing-applied";
 const isList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
+const isLookups = (value: unknown): value is DnsLookups => {
+  const { resolvers, assignments } = (value ?? {}) as Record<string, unknown>;
+  return Array.isArray(resolvers) && Array.isArray(assignments);
+};
+
+/** The lookups a connection was started with, when they differ from none. */
+export function appliedLookups(
+  dns: DnsChoice | null,
+  features: readonly ControllerFeature[],
+): Pick<ConnectRouting, "lookups"> {
+  if (!dns) return {};
+  const { split, resolvers, assignments, fallback } = dns;
+  const lookups = { split, resolvers, assignments, fallback };
+  return needsDnsRoutes(lookups) || (!split && features.includes("splitDns"))
+    ? { lookups }
+    : {};
+}
+
 /** Whether two connections would be routed alike. */
 export function sameRouting(
   left: ConnectRouting,
   right: ConnectRouting,
 ): boolean {
-  const text = ({ destinations, domains }: ConnectRouting) =>
+  const text = ({ destinations, domains, lookups, appRules }: ConnectRouting) =>
     JSON.stringify([
       destinations,
       domains && [domains.tunnel, domains.direct, domains.fixed],
+      lookups
+        ? [
+            lookups.split,
+            lookups.resolvers.map(({ id, addresses, exit }) => [
+              id,
+              addresses,
+              exit,
+            ]),
+            lookups.assignments.map(({ resolver, patterns }) => [
+              resolver,
+              patterns,
+            ]),
+            lookups.fallback,
+          ]
+        : null,
+      appRules ?? null,
     ]);
   return text(left) === text(right);
 }
@@ -1539,7 +2213,8 @@ export function loadApplied(): AppliedRouting | null {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(APPLIED_KEY) ?? "");
     if (typeof value !== "object" || value === null) return null;
-    const { session, destinations, domains } = value as Record<string, unknown>;
+    const { session, destinations, domains, lookups, appRules } =
+      value as Record<string, unknown>;
     const rules = domains as Record<string, unknown> | null;
     if (
       typeof session !== "string" ||
@@ -1561,6 +2236,11 @@ export function loadApplied(): AppliedRouting | null {
         direct: rules.direct as string[],
         fixed: rules.fixed as string[],
       },
+      // Only ever compared with what the map would send now.
+      ...(isLookups(lookups) ? { lookups } : {}),
+      ...(appRules === "direct" || appRules === "tunnelOnly"
+        ? { appRules }
+        : {}),
     };
   } catch {
     return null;

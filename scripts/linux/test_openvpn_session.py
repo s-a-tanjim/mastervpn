@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Offline checks for the live harness: real certificates, Core parser and OpenVPN options."""
+import base64
 import ctypes
+import hashlib
 import importlib.util
+import io
 import ipaddress
 import json
 import os
 from pathlib import Path
 import sys
 import signal
+import socket
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
+import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
+import openvpn_proxy_fixture as proxy_fixture
+import openvpn_sign_in_cases as sign_in
 from dns_counters import Counts
 
 spec = importlib.util.spec_from_file_location('session', Path(__file__).with_name('openvpn-session-smoke.py'))
@@ -42,9 +49,9 @@ class Harness(unittest.TestCase):
         session.certificates(cls.directory)
         cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
         cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 13:
-            raise RuntimeError('Fixture check requires native ABI 13.')
-        cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
+        if cls.native.mvp_ovpn_abi_version() != 16:
+            raise RuntimeError('Fixture check requires native ABI 16.')
+        cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
         cls.native.mvp_ovpn_create.restype = ctypes.c_int
         cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]
         cls.native.mvp_ovpn_destroy.restype = ctypes.c_int
@@ -73,7 +80,7 @@ class Harness(unittest.TestCase):
                 source = request['profile'].encode()
                 self.assertEqual(request['destinations'], ['0.0.0.0/0', '::/0'] if full else session.SPLIT)
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertTrue(handle.value)
                     self.assertEqual(info.requires_password, 0)
@@ -98,7 +105,7 @@ class Harness(unittest.TestCase):
                 self.assertIn('remote endpoint.mastervpn.test 1194', request['profile'])
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     address = ipaddress.ip_address(protocol[2])
                     raw = (ctypes.c_uint8 * 16)(*address.packed)
@@ -250,7 +257,7 @@ class Harness(unittest.TestCase):
                 request = session.profile(self.directory, session.PROTOCOLS[0], False, authentication=mode)
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertEqual(info.requires_password, 1)
                     self.assertEqual(info.static_challenge, mode == 'static')
@@ -263,6 +270,79 @@ class Harness(unittest.TestCase):
                 self.assertIn('remote-cert-tls client', config.read_text())
                 self.assertNotIn('verify-client-cert none', config.read_text())
                 session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_option_profiles_and_server_options_use_actual_parsers(self):
+        for name in advanced.OPTIONS:
+            with self.subTest(name=name):
+                request, extra = advanced.option_request(session, self.directory, name)
+                source = request['profile'].encode()
+                info, handle = ProfileInfo(), ctypes.c_void_p()
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                config = self.directory / 'option-server.conf'
+                config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], False) + extra)
+                session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_the_sign_in_server_starts_with_a_management_socket(self):
+        path = self.directory / 'management.sock'
+        config = self.directory / 'sign-in-server.conf'
+        config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], True) + sign_in.server_options(path))
+        session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_management_holds_and_answers_the_client_that_connected(self):
+        path = self.directory / 'fake-management.sock'
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            with sign_in.Management(path) as management:
+                server, _ = listener.accept()
+                with server:
+                    server.settimeout(5)
+                    server.sendall(b'>INFO:ready\n>CLIENT:CONNECT,4,1\n>CLIENT:ENV,END\nSUCCESS: held\nERROR: refused\n')
+                    client = management.client()
+                    management.hold(client, f'WEB_AUTH::{sign_in.URL}', 60)
+                    with self.assertRaises(RuntimeError):
+                        management.approve(client)
+                    self.assertEqual(server.recv(4096).decode(),
+                                     f'client-pending-auth 4 1 "WEB_AUTH::{sign_in.URL}" 60\nclient-auth-nt 4 1\n')
+
+    def test_revocation_list_revokes_only_when_asked(self):
+        for revoked, version in advanced.REVOCATION_LISTS.values():
+            path = advanced.revocation_list(session, self.directory, revoked, version)
+            text = session.run('openssl', 'crl', '-in', str(path), '-noout', '-text').stdout
+            self.assertIn(f'Version {version} ', text)
+            result = session.run('openssl', 'verify', '-crl_check', '-CAfile', str(self.directory / 'ca.crt'),
+                                 '-CRLfile', str(path), str(self.directory / 'server.crt'), check=False)
+            self.assertEqual(result.returncode == 0, not revoked)
+
+    def test_proxy_profiles_name_the_server_only_to_the_proxy(self):
+        for mode in proxy_fixture.MODES:
+            request = advanced.proxy_request(session, self.directory, mode)
+            self.assertIn(f'remote {proxy_fixture.SERVER_NAME} 1194', request['profile'])
+            self.assertEqual('proxyPassword' in request, mode != 'none')
+            self.assertEqual(request.get('allowProxyBasic', False), mode == 'basic')
+
+    def test_only_lookups_of_the_server_behind_the_proxy_count(self):
+        name = proxy_fixture.SERVER_NAME
+        queries = [f'any {name}', f'any 0123456789ab.{name}', 'any .', f'any x{name}', 'any endpoint.mastervpn.test']
+        self.assertEqual(advanced.looked_up(queries, name), queries[:2])
+
+    def test_proxy_fixture_accepts_only_its_own_credentials(self):
+        target = f'{proxy_fixture.SERVER_NAME}:1194'
+        md5 = lambda text: hashlib.md5(text.encode()).hexdigest()
+        def digest(password):
+            proof = md5(':'.join((md5(f'{proxy_fixture.USERNAME}:{proxy_fixture.REALM}:{password}'),
+                                  'n1', '00000001', 'c1', 'auth', md5(f'CONNECT:{target}'))))
+            return (f'Digest username="{proxy_fixture.USERNAME}", realm="{proxy_fixture.REALM}", nonce="n1", '
+                    f'uri="{target}", qop=auth, nc=00000001, cnonce="c1", response="{proof}"')
+        basic = lambda password: 'Basic ' + base64.b64encode(f'{proxy_fixture.USERNAME}:{password}'.encode()).decode()
+        for mode, value in (('digest', digest), ('basic', basic)):
+            self.assertTrue(proxy_fixture.accepts(mode, value(proxy_fixture.PASSWORD), target, 'n1'))
+            for wrong in (None, value('wrong'), 'Digest', 'Basic'):
+                self.assertFalse(proxy_fixture.accepts(mode, wrong, target, 'n1'))
+        self.assertFalse(proxy_fixture.accepts('digest', digest(proxy_fixture.PASSWORD), target, 'n2'))
+        self.assertTrue(proxy_fixture.accepts('none', None, target, 'n1'))
+        self.assertFalse(proxy_fixture.accepts('none', basic(proxy_fixture.PASSWORD), target, 'n1'))
 
     def invoke_hook(self, directory, mode, password, username=auth_fixture.USERNAME):
         credentials, reason = directory / 'credentials', directory / 'reason'
@@ -374,6 +454,18 @@ class Harness(unittest.TestCase):
              mock.patch.object(session, 'no_plaintext'), \
              self.assertRaisesRegex(RuntimeError, 'underlay traffic onto lan0'):
             session.verify_live_tunnel(mock.Mock(), [[], [], [], []], True, dns_before=7)
+
+    def test_a_failed_tunnel_check_keeps_its_own_error(self):
+        failure = RuntimeError('the check failed')
+        for work, saved in ((None, 0), (self.directory, 1)):
+            with self.subTest(work=work), mock.patch.object(session, 'check_live_tunnel', side_effect=failure), \
+                 mock.patch.object(session.lab_evidence, 'save', side_effect=LookupError('no evidence')) as save, \
+                 mock.patch('sys.stderr', new_callable=io.StringIO) as printed:
+                with self.assertRaises(RuntimeError) as raised:
+                    session.verify_live_tunnel(mock.Mock(), [], True, work=work)
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(save.call_count, saved)
+                self.assertEqual('no evidence' in printed.getvalue(), bool(saved))
 
     def test_private_ipc_driver_handles_new_rounds_and_cancellation(self):
         session_id = '00000000-0000-0000-0000-000000000010'

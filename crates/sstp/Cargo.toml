@@ -1,0 +1,21 @@
+[package]
+name = "mastervpn-sstp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Sans-IO SSTP client (MS-SSTP) with its crypto binding and TLS settings"
+
+[features]
+# The server role, for tests. Never in a product build.
+test-peer = ["mastervpn-pptp/test-peer"]
+
+[dependencies]
+mastervpn-pptp = { path = "../pptp" }
+zeroize.workspace = true
+# rustls' own provider, for the crypto binding's SHA-256 and HMAC.
+aws-lc-rs = { version = "1", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+
+[dev-dependencies]
+mastervpn-pptp = { path = "../pptp", features = ["test-peer"] }

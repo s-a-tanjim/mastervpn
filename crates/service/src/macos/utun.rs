@@ -1,5 +1,5 @@
 //! A utun device the controller creates and owns, for engines that move
-//! packets themselves (OpenVPN 3 Core, PPTP). UNVERIFIED on a real Mac: see
+//! packets themselves (OpenVPN 3 Core, PPTP, SSTP). UNVERIFIED on a real Mac: see
 //! the module root. `scripts/macos/openvpn-smoke.py` and `pptp-smoke.py` exercise it in CI.
 //!
 //! The device exists while its control socket is open: closing the last

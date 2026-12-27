@@ -27,11 +27,34 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Fragment>
-    <!-- Tauri defines INSTALLDIR for the app; the service lives beside it so
-         that wireguard.dll is loaded from an administrator-only directory. -->
-    <DirectoryRef Id="INSTALLDIR">
-      <Directory Id="MasterVPNServiceDir" Name="service" />
+    <!-- What runs as LocalSystem is in Program Files, whoever installs, repairs
+         or upgrades. Tauri's INSTALLDIR would not do: it is a public property,
+         which its template reads from HKCU, and which a command line or a
+         dialog may set. These directories have private names (lower-case letters
+         in them), which Windows Installer takes from neither, nor from the
+         process that shows the dialogs. ProgramFiles64Folder it sets itself, and
+         to a directory of the user's own in an install for one user, which the
+         launch conditions below refuse.
+         The service checks the place too (crates/service/src/windows/installation.rs). -->
+    <DirectoryRef Id="ProgramFiles64Folder">
+      <Directory Id="MasterVPNProgramDir" Name="MasterVPN">
+        <Directory Id="MasterVPNServiceDir" Name="service" />
+      </Directory>
     </DirectoryRef>
+
+    <!-- The app, which every user of this computer starts, goes to the same
+         place: whatever INSTALLDIR was is replaced before Windows Installer
+         resolves the directories, in the elevated sequence too. So the dialog
+         that asks for a directory is skipped. -->
+    <CustomAction Id="MasterVPNFixedInstallDir" Property="INSTALLDIR" Value="[ProgramFiles64Folder]MasterVPN\" />
+    <InstallUISequence>
+      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
+    </InstallUISequence>
+    <UI>
+      <!-- Of several NewDialog events the last counts; Tauri's has the order 2. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3">NOT Installed</Publish>
+    </UI>
 
     <ComponentGroup Id="MasterVPNServiceComponents" Directory="MasterVPNServiceDir">
       <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
@@ -74,6 +97,17 @@
       <Component Id="WintunDll" Guid="E47C0D25-61B9-4A3F-8E72-1F5B9C3A60D4" Win64="yes">
         <File Id="WintunDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wintun.dll" KeyPath="yes" />
       </Component>
+      <!-- The service's source in the Application event log, removed with the
+           product. The key inherits the hive's access list: only
+           administrators and LocalSystem write to it. EventCreate.exe is part
+           of Windows; its messages are a lone %1, so event text is never read
+           as a format (see crates/service/src/windows/event_log.rs). -->
+      <Component Id="MasterVPNEventSource" Guid="E04523D2-3532-4F50-810E-D3DC70FA4D73" Win64="yes">
+        <util:EventSource Log="Application" Name="MasterVPN"
+                          EventMessageFile="%SystemRoot%\System32\EventCreate.exe"
+                          SupportsInformationals="yes" SupportsWarnings="yes" SupportsErrors="yes"
+                          KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <!-- Same fragment as the component group: WiX links a fragment only when
@@ -88,14 +122,36 @@
       <![CDATA[Installed OR NOT MASTERVPN_SESSION]]>
     </Condition>
 
+    <!-- Only for all users of this computer: for one user, Windows Installer
+         would put what runs as LocalSystem below that user's own profile. The
+         package says ALLUSERS=1, but a command line may say otherwise. Compared
+         as text, so only the one value for all users passes: Windows Installer
+         turns a 2 into 1 or nothing when it decides, and an undecided 2 is refused
+         too. The second condition asks for the result, Program Files as HKLM
+         names it, which is where the service looks for itself. Secure, because
+         the elevated sequence does not search again what the dialogs' found.
+         msiexec /x always passes. -->
+    <Property Id="MASTERVPN_PROGRAM_FILES" Secure="yes">
+      <RegistrySearch Id="MasterVPNProgramFilesSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion"
+                      Name="ProgramFilesDir" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="MasterVPN can only be installed for all users of this computer.">
+      <![CDATA[Installed OR ALLUSERS="1"]]>
+    </Condition>
+    <Condition Message="MasterVPN can only be installed for all users of this computer.">
+      <![CDATA[(Installed AND REMOVE="ALL") OR (MASTERVPN_PROGRAM_FILES AND ProgramFiles64Folder ~<< MASTERVPN_PROGRAM_FILES)]]>
+    </Condition>
+
     <!-- Uninstall must never strand the machine behind retained filters. Runs
          as LocalSystem after the service has stopped and before its files are
-         removed; a major upgrade keeps the guard. Return="check" rolls the
+         removed, and takes the service's own registry key with it; a major upgrade
+         keeps the guard and the key. Return="check" rolls the
          uninstall back if the filters could not be released. -->
     <CustomAction Id="MasterVPNRestoreNetworking" FileKey="MasterVPNServiceExeFile"
-                  ExeCommand="windows-restore-networking" Execute="deferred"
+                  ExeCommand="windows-restore-networking --uninstall" Execute="deferred"
                   Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
       <Custom Action="MasterVPNRestoreNetworking" After="StopServices">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>

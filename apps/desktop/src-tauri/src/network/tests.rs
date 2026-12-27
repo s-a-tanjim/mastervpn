@@ -7,6 +7,7 @@ use crate::{
     any(target_os = "linux", target_os = "macos", windows),
     feature = "network"
 ))]
+use mastervpn_core::app_rules::AppMode;
 use mastervpn_core::import::ProfileSource;
 use mastervpn_core::{
     config::parse_profile,
@@ -17,9 +18,13 @@ use std::sync::{Arc, Mutex};
 struct Fake {
     snapshot: Mutex<ConnectionSnapshot>,
     calls: Mutex<Vec<&'static str>>,
+    /// Its replies to Status cannot be read.
+    unreadable: bool,
     available: bool,
     protocols: Vec<mastervpn_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
+    other_vpns: Mutex<Vec<String>>,
+    app_rules: Mutex<Option<AppMode>>,
     domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
@@ -28,8 +33,11 @@ impl Fake {
         Self {
             snapshot: Mutex::new(ConnectionSnapshot::default()),
             calls: Mutex::new(vec![]),
+            unreadable: false,
             available,
             destinations: Mutex::new(None),
+            other_vpns: Mutex::default(),
+            app_rules: Mutex::default(),
             domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
@@ -42,6 +50,9 @@ impl Fake {
 
 impl ControllerClient for Fake {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        if self.unreadable && matches!(command, Command::Status {}) {
+            return Err(ClientError::InvalidResponse);
+        }
         let mut snapshot = self.snapshot.lock().unwrap();
         self.calls.lock().unwrap().push(match command {
             Command::Authentication { .. } | Command::AnswerAuthentication { .. } => {
@@ -50,7 +61,10 @@ impl ControllerClient for Fake {
             Command::ConnectOpenVpn { .. } | Command::ConnectRemoteAccess { .. } => {
                 panic!("non-WireGuard input reached the WireGuard-only test controller")
             }
+            Command::OpenSignIn { .. } => panic!("WireGuard has no web sign-in"),
             Command::Logs { .. } => panic!("log reads do not go through request"),
+            Command::HostNetwork { .. } => panic!("edits do not go through request"),
+            Command::EnsureAppRules {} => panic!("connecting names the apps' mode itself"),
             Command::SetLockdown { .. } | Command::PauseLockdown { .. } => {
                 panic!("lockdown is not part of connecting")
             }
@@ -62,11 +76,15 @@ impl ControllerClient for Fake {
                 allow_bootstrap_dns,
                 destinations,
                 allow_lan: _,
+                other_vpns,
                 domains,
                 dns: _,
+                app_rules,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
+                *self.other_vpns.lock().unwrap() = other_vpns;
+                *self.app_rules.lock().unwrap() = app_rules;
                 *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
@@ -82,12 +100,15 @@ impl ControllerClient for Fake {
                 }
             }
             Command::Disconnect { session_id } => {
-                assert_eq!(snapshot.session.as_ref().unwrap().id, session_id);
+                if snapshot.session.as_ref().map(|session| &session.id) != Some(&session_id) {
+                    return Err(ClientError::StaleSession);
+                }
                 *snapshot = ConnectionSnapshot::default();
                 "disconnect"
             }
         });
         Ok(ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),
@@ -96,6 +117,7 @@ impl ControllerClient for Fake {
             checks: vec![],
             connection: snapshot.clone(),
             lockdown: None,
+            app_rules: None,
         })
     }
 }
@@ -155,6 +177,8 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                         allow_bootstrap_dns: false,
                         destinations: Some(destinations),
                         allow_lan: false,
+                        other_vpns: Vec::new(),
+                        app_rules: None,
                         domains: None,
                     }),
                     &client
@@ -178,12 +202,16 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
             allow_lan: false,
+            other_vpns: vec!["wg0".into()],
+            app_rules: Some(AppMode::TunnelOnly),
             domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
             .await
             .unwrap();
         assert_eq!(*client.destinations.lock().unwrap(), Some(selected.clone()));
+        assert_eq!(*client.other_vpns.lock().unwrap(), ["wg0"]);
+        assert_eq!(*client.app_rules.lock().unwrap(), Some(AppMode::TunnelOnly));
         // A repeated Connect cannot replace a live session's reviewed choices.
         connect_with_input(
             state.clone(),
@@ -194,6 +222,8 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
                 domains: None,
             }),
             &client,
@@ -247,6 +277,8 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             allow_bootstrap_dns: false,
             destinations,
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             domains: Some(domains),
         };
         let map = || Some(strings(&["10.8.0.0/24"]));
@@ -532,6 +564,8 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         allow_bootstrap_dns: allow,
                         destinations: None,
                         allow_lan: false,
+                        other_vpns: Vec::new(),
+                        app_rules: None,
                         domains: None,
                     }),
                     &client
@@ -557,6 +591,8 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 allow_bootstrap_dns: true,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
+                app_rules: None,
                 domains: None,
             }),
             &client,
@@ -702,9 +738,27 @@ fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
             profile_revision: 1,
         });
         disconnect_using(id, &client).await.unwrap();
-        assert_eq!(
-            *client.calls.lock().unwrap(),
-            ["status", "status", "disconnect"]
-        );
+        assert_eq!(*client.calls.lock().unwrap(), ["status", "disconnect"]);
+    });
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "network"
+))]
+#[test]
+fn an_unreadable_status_never_keeps_a_session_up() {
+    tauri::async_runtime::block_on(async {
+        let mut client = Fake::new(true);
+        client.unreadable = true;
+        let id = Uuid::new_v4().to_string();
+        client.snapshot.lock().unwrap().session = Some(SessionIdentity {
+            id: id.clone(),
+            profile_id: Uuid::new_v4().to_string(),
+            profile_revision: 1,
+        });
+        disconnect_using(id, &client).await.unwrap();
+        assert_eq!(*client.calls.lock().unwrap(), ["disconnect"]);
+        assert!(client.snapshot.lock().unwrap().session.is_none());
     });
 }

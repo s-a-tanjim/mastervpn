@@ -16,6 +16,7 @@ fn edits() -> EditableSettings {
             endpoint: "[2001:db8::4]:443".into(),
             transport: "tcp6-client".into(),
         }],
+        advanced: Default::default(),
     })
 }
 
@@ -112,6 +113,7 @@ fn openvpn_review_save_preserves_native_material_and_rejects_stale_or_replayed_e
             preview_profile_edit(record.id, 3, wrong, app.state())
                 .await
                 .unwrap_err()
+                .message
                 .contains("protocol")
         );
     });
@@ -138,7 +140,8 @@ fn openvpn_edit_rechecks_certificate_dates_at_both_review_and_save() {
         );
         let error = preview_profile_edit(record.id.clone(), 1, edits(), app.state())
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .message;
         assert!(error.contains("expired") && !error.contains("BEGIN"));
         access(app.state::<SharedState>().inner().clone(), move |state| {
             state.pending = Some(PendingImport {

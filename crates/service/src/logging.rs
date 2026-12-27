@@ -1,10 +1,13 @@
 //! The controller's log. Every record goes into a bounded buffer that
 //! authorized users read over IPC (`Command::Logs`), and either to stderr,
 //! which systemd sends to the journal with the record's priority, or, once
-//! [`log_to_file`] has opened one, to a rotated log file instead.
+//! [`log_to_file`] has opened one, to a rotated log file instead. The Windows
+//! service also copies them to the Event Log (`windows::event_log`).
 //!
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
+#[cfg(any(windows, target_os = "macos"))]
+use mastervpn_core::connection::model::FailureCode;
 use mastervpn_core::logs::{LogBatch, LogBuffer, LogLevel, Pushed};
 use std::{
     fs::{self, File, OpenOptions},
@@ -131,6 +134,8 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
             message,
         } = pushed
         {
+            #[cfg(windows)]
+            crate::windows::event_log::report(level, source, &message);
             if let Ok(mut slot) = file_sink().lock()
                 && let Some(sink) = slot.as_mut()
             {
@@ -188,6 +193,19 @@ macro_rules! log_debug {
         $crate::logging::record(
             mastervpn_core::logs::LogLevel::Debug, $source, &format!($($message)+))
     };
+}
+
+/// For `map_err`: logs which step of a connection failed and the system's or a
+/// library's own `error`, which the `code` to report does not carry.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn step_failed<E: std::fmt::Display>(
+    step: &'static str,
+    code: FailureCode,
+) -> impl Fn(E) -> FailureCode {
+    move |error| {
+        crate::log_error!("engine", "{step} failed: {error}");
+        code
+    }
 }
 
 #[cfg(test)]

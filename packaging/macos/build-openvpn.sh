@@ -7,6 +7,9 @@
 # then runs its portable ABI test when asked. Prints the dylib's path last.
 #
 #   build-openvpn.sh [--test] [build-dir]   (default target/openvpn-macos)
+#   build-openvpn.sh --vcpkg-only           only prepares vcpkg at the pinned commit
+#                                           and prints its directory last
+#                                           (build-openconnect.sh uses the same pin)
 #
 # VCPKG_ROOT may name a vcpkg checkout at the pinned commit; otherwise the
 # script clones it into target/vcpkg. Packages come from vcpkg's binary cache
@@ -18,10 +21,11 @@ VCPKG_COMMIT=9eec002df1cd109f8f104cd966a763daf9751489
 TRIPLET=arm64-osx
 
 run_tests=0
-if [ "${1:-}" = "--test" ]; then
-    run_tests=1
-    shift
-fi
+vcpkg_only=0
+case "${1:-}" in
+--test) run_tests=1; shift ;;
+--vcpkg-only) vcpkg_only=1; shift ;;
+esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
 build=${1:-"$root/target/openvpn-macos"}
 
@@ -45,6 +49,10 @@ git -C "$vcpkg" checkout --quiet --detach "$VCPKG_COMMIT"
 head=$(git -C "$vcpkg" rev-parse HEAD)
 [ "$head" = "$VCPKG_COMMIT" ] || { echo "vcpkg is at $head, not the pinned $VCPKG_COMMIT." >&2; exit 1; }
 [ -x "$vcpkg/vcpkg" ] || "$vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+if [ "$vcpkg_only" = 1 ]; then
+    echo "$vcpkg"
+    exit 0
+fi
 "$vcpkg/vcpkg" install --classic --triplet "$TRIPLET" openssl lz4 asio
 
 cmake -S "$root/experiments/openvpn" -B "$build" -DCMAKE_BUILD_TYPE=Release \

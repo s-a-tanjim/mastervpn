@@ -16,7 +16,7 @@ async fn exchange(controller: &Controller, uid: u32, version: u16, command: Comm
     let request = frame::read(&mut message.as_slice()).await.unwrap();
     let reply = controller.handle(uid, request).await;
     let encoded = frame::encode(&reply).unwrap();
-    let reply: Response = frame::read_bounded(&mut encoded.as_slice(), frame::MAX_STATUS_BYTES)
+    let reply: Response = frame::read_bounded(&mut encoded.as_slice(), frame::MAX_REPLY_BYTES)
         .await
         .unwrap();
     assert_eq!(
@@ -71,6 +71,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
         Journal::open_transport(&directory.path).unwrap(),
         move |_: &Configuration| Ok(source.take().expect("never replay initial credentials")),
     )
+    .await
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
@@ -82,14 +83,20 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             dns: None,
             domains: None,
             source: config.profile().source().as_str().to_owned().into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         };
         let accepted = exchange(
             &controller,

@@ -1,0 +1,1 @@
+{"format":"mastervpn-remote-access","version":1,"protocol":"SSTP","server":"vpn.example.com","sstp":{"port":443,"certificateSha256":"0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2:d3:0A:b1:C2"}}

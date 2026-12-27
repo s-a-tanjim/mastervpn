@@ -1,0 +1,1 @@
+{"type": "ikev2-eap", "remote": {"addr": "vpn.example.com", "certreq": false, "revocation": {"crl": false}}, "split-tunneling": {"subnets": ["192.0.2.0/24"]}, "local": {"eap_id": "user"}}

@@ -14,73 +14,49 @@
 //! Lockdown ("Block traffic without VPN") is a second anchor after this one
 //! ([`standing`]).
 use super::{
-    commands::{self, PFCTL, run},
-    store::write_private,
+    commands::{self, PFCTL, feed, run},
+    store::{remove_file, write_private},
 };
+use crate::guard_macos::{
+    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, holds_rules, hosts_with_state,
+    left::{self, LeftGuard},
+    normalise, passed_links, render,
+    sign_in::Passes,
+    write_basic_rules, write_bonjour_rules,
+};
+pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::names::{
     darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
     state::{DomainState, GuardSets, guard_sets},
 };
-use ipnet::IpNet;
+use crate::other_vpns::OtherVpn;
 use std::{
     collections::BTreeSet,
-    fmt::Write as _,
     io,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(super) mod standing;
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
 pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
+/// The session's ordinary anchor, also while a web sign-in's is loaded. pf
+/// never reads it: it tells the next daemon what a killed one had loaded. It
+/// may let through more than pf does, never less ([`Change`]).
 const RULES_FILE: &str = "guard.rules";
+/// The anchor of a sign-in window. It is there from before the window opens
+/// until nothing of it is left, its DNS entry included.
+const SIGN_IN_FILE: &str = "sign-in.rules";
 const TOKEN_FILE: &str = "pf-token";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Scope {
-    /// Everything not carried by the tunnel is blocked.
-    Full,
-    /// Only the selected destinations are blocked off-tunnel.
-    Protected(Vec<IpNet>),
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Policy {
-    pub scope: Scope,
-    /// Peer endpoints, reachable on the physical network over UDP.
-    pub endpoints: Vec<SocketAddr>,
-    /// Servers reached over TCP: OpenVPN over TCP, PPTP's control channel.
-    pub tcp_endpoints: Vec<SocketAddr>,
-    /// Hosts that GRE may reach (a PPTP server's data channel).
-    pub gre: Vec<IpAddr>,
-    /// Hosts that ESP may reach unencapsulated (an L2TP server's IPsec).
-    pub esp: Vec<IpAddr>,
-    /// Local networks the user left off the tunnel.
-    pub local: Vec<IpNet>,
-    /// Resolver ports are blocked off the tunnel, before the local networks
-    /// are passed, so a LAN resolver cannot answer: the tunnel has DNS.
-    pub block_dns: bool,
-    /// Learned addresses kept in pf tables, for name rules and split DNS.
-    pub names: Option<Names>,
-}
-
-/// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
-/// direct-ruled ones pass outside it, and with split DNS root (the
-/// controller's forwarder) may ask this computer's own DNS servers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Names {
-    pub split: bool,
-}
-
-/// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and
-/// Windows. Only Bonjour's own groups are passed, and only with local access.
-const DNS_PORTS: &str = "{ 53 853 5353 5355 }";
-
-/// Bonjour's link-local multicast groups (mDNS).
-const MDNS_V4: &str = "224.0.0.251";
-const MDNS_V6: &str = "ff02::fb";
+/// The reference on record was taken by this run for a guard it found. One of
+/// an earlier run may be from before a reboot and name nothing.
+static HAS_REFERENCE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub(super) enum GuardError {
@@ -95,129 +71,38 @@ impl From<io::Error> for GuardError {
     }
 }
 
-fn family(network: &IpNet) -> &'static str {
-    if network.addr().is_ipv4() {
-        "inet"
-    } else {
-        "inet6"
+/// The guard as armed; without a guard object (a restarted daemon), that its
+/// rules remain and pf enforces them.
+pub(super) async fn intact(guard: Option<&Guard>) -> bool {
+    match guard {
+        Some(guard) => guard.verify().await,
+        None => retained().await.unwrap_or(false) && enforced().await.is_ok(),
     }
 }
 
-/// Loopback, DHCP and IPv6 neighbour discovery: always allowed.
-fn write_basic_rules(rules: &mut String) {
-    let _ = writeln!(rules, "pass quick on lo0 all no state");
-    // Without DHCP the lease lapses and the physical link is lost.
-    let _ = writeln!(
-        rules,
-        "pass out quick inet proto udp from any port 68 to any port 67 no state"
-    );
-    let _ = writeln!(
-        rules,
-        "pass out quick inet6 proto udp from any port 546 to any port 547 no state"
-    );
-    // IPv6 needs neighbour and router discovery on the link to work at all.
-    let _ = writeln!(
-        rules,
-        "pass out quick inet6 proto icmp6 icmp6-type {{ routersol, neighbrsol, neighbradv }} no state"
-    );
-}
-
-/// With local network access the user wants the LAN, which on a Mac means
-/// Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
-/// passes, for each family `local` has; unicast DNS, DoT and LLMNR stay
-/// blocked. Without local access, discovered services would be unreachable,
-/// so mDNS stays blocked.
-fn write_bonjour_rules(rules: &mut String, local: &[IpNet]) {
-    for (ipv4, group) in [(true, MDNS_V4), (false, MDNS_V6)] {
-        if local.iter().any(|network| network.addr().is_ipv4() == ipv4) {
-            let family = if ipv4 { "inet" } else { "inet6" };
-            let _ = writeln!(
-                rules,
-                "pass out quick {family} proto udp to {group} port 5353 no state"
-            );
-        }
+/// What pf lists for our anchor; empty without rules. An error when pf does
+/// not say.
+async fn listing() -> io::Result<String> {
+    let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
+    match holds_rules(shown.success, &shown.stdout, &shown.stderr) {
+        Some(_) => Ok(shown.stdout),
+        None => Err(commands::failed("pfctl -sr", &shown)),
     }
-}
-
-/// The complete anchor text. Pure, so it is tested without a Mac.
-///
-/// `quick` rules decide at the first match, so order is the policy: what is
-/// always allowed, then the tunnel, then the block.
-pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
-    let mut rules = String::new();
-    write_basic_rules(&mut rules);
-    for endpoint in &policy.endpoints {
-        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(
-            rules,
-            "pass out quick {family} proto udp to {} port {}",
-            endpoint.ip(),
-            endpoint.port()
-        );
-    }
-    for endpoint in &policy.tcp_endpoints {
-        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(
-            rules,
-            "pass out quick {family} proto tcp to {} port {}",
-            endpoint.ip(),
-            endpoint.port()
-        );
-    }
-    for (protocol, hosts) in [("esp", &policy.esp), ("gre", &policy.gre)] {
-        for host in hosts {
-            let family = if host.is_ipv4() { "inet" } else { "inet6" };
-            let _ = writeln!(rules, "pass out quick {family} proto {protocol} to {host}");
-        }
-    }
-    for tunnel in tunnels {
-        let _ = writeln!(rules, "pass out quick on {tunnel} all");
-    }
-    // Tables are not declared: pf creates them when a rule names them, and a
-    // reload must not empty them. [`Guard`] re-asserts their contents.
-    if policy.names.is_some() {
-        let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
-    }
-    write_bonjour_rules(&mut rules, &policy.local);
-    if policy.names.is_some_and(|names| names.split) {
-        let _ = writeln!(
-            rules,
-            "pass out quick proto {{ udp tcp }} to <{DNS_TABLE}> port 53 user 0"
-        );
-    }
-    if policy.block_dns {
-        let _ = writeln!(
-            rules,
-            "block drop out quick proto {{ udp tcp }} to any port {DNS_PORTS}"
-        );
-    }
-    if policy.names.is_some() {
-        let _ = writeln!(rules, "pass out quick to <{DIRECT_TABLE}>");
-    }
-    for network in &policy.local {
-        let _ = writeln!(rules, "pass out quick {} to {network}", family(network));
-    }
-    match &policy.scope {
-        Scope::Full => {
-            let _ = writeln!(rules, "block drop out quick all");
-        }
-        Scope::Protected(destinations) => {
-            for network in destinations {
-                let _ = writeln!(
-                    rules,
-                    "block drop out quick {} to {network}",
-                    family(network)
-                );
-            }
-        }
-    }
-    rules
 }
 
 /// pf is armed for us when the anchor holds rules.
 pub(super) async fn retained() -> io::Result<bool> {
-    let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-    Ok(shown.success && !shown.stdout.trim().is_empty())
+    Ok(!listing().await?.trim().is_empty())
+}
+
+/// Whether an earlier run's guard is loaded, or may be ([`left::may_stand`]).
+pub(super) async fn left(directory: &Path) -> bool {
+    let listing = listing().await;
+    if let Err(error) = &listing {
+        crate::log_warn!("guard", "pf did not list the traffic guard: {error}");
+    }
+    let recorded = directory.join(RULES_FILE).try_exists().unwrap_or(true);
+    left::may_stand(&listing, recorded)
 }
 
 /// The main ruleset still evaluates `com.apple/*`, and no earlier rule decides
@@ -228,18 +113,6 @@ pub(super) async fn anchor_evaluated() -> io::Result<bool> {
     Ok(shown.success && evaluates_anchor(&shown.stdout))
 }
 
-fn evaluates_anchor(listing: &str) -> bool {
-    for line in listing.lines().map(str::trim) {
-        if line.starts_with("anchor \"com.apple/*\"") {
-            return true;
-        }
-        if line.split_whitespace().any(|word| word == "quick") {
-            return false;
-        }
-    }
-    false
-}
-
 async fn pf_enabled() -> io::Result<bool> {
     let info = run(PFCTL, &["-s", "info"]).await?;
     Ok(info
@@ -248,59 +121,141 @@ async fn pf_enabled() -> io::Result<bool> {
         .any(|line| line.trim_start().starts_with("Status:") && line.contains("Enabled")))
 }
 
+/// pf is on, and its main ruleset reaches the anchor: without either, rules
+/// that are listed block nothing.
+async fn enforced() -> io::Result<()> {
+    if !pf_enabled().await? {
+        return Err(io::Error::other("pf is off"));
+    }
+    if !anchor_evaluated().await? {
+        return Err(io::Error::other(
+            "pf's main ruleset does not evaluate the com.apple anchors",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct Guard {
     directory: PathBuf,
     policy: Policy,
-    /// The links permitted: one utun or ppp link, or a utun per address
-    /// family when charon's virtual addresses each have one.
-    tunnels: Vec<String>,
+    /// The only user who reaches the policy's TCP servers, if not everyone.
+    user: Option<&'static str>,
+    /// The links permitted.
+    tunnels: Vec<Tunnel>,
+    /// Every link this session was permitted, for the states left on them.
+    used: BTreeSet<String>,
     /// What pf reported for the anchor right after we loaded it. pf expands
     /// and normalises rules, so the listing is compared with itself, never with
     /// the text we wrote.
     loaded: String,
     /// The session's learned addresses, which the tables must hold.
     domains: Option<Arc<DomainState>>,
+    /// What an open sign-in window lets through.
+    sign_in: Option<Arc<Passes>>,
+}
+
+/// What a load does to what the guard lets through, which decides whether it
+/// waits for the record: the record never lags behind an opening, and a disk
+/// that is full never keeps the guard open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Opens,
+    Closes,
 }
 
 impl Guard {
     pub(super) async fn arm(policy: &Policy, directory: &Path) -> Result<Self, GuardError> {
+        Self::arm_with(policy, None, directory).await
+    }
+
+    /// [`Self::arm`] for an engine whose unprivileged helper runs as `user`
+    /// and alone connects to the policy's TCP servers, and to nothing else
+    /// outside loopback.
+    pub(super) async fn arm_for_user(
+        policy: &Policy,
+        user: &'static str,
+        directory: &Path,
+    ) -> Result<Self, GuardError> {
+        Self::arm_with(policy, Some(user), directory).await
+    }
+
+    async fn arm_with(
+        policy: &Policy,
+        user: Option<&'static str>,
+        directory: &Path,
+    ) -> Result<Self, GuardError> {
         if retained().await? {
             return Err(GuardError::Retained);
         }
         let mut guard = Self {
             directory: directory.to_path_buf(),
             policy: policy.clone(),
+            user,
             tunnels: Vec::new(),
+            used: BTreeSet::new(),
             loaded: String::new(),
             domains: None,
+            sign_in: None,
         };
         if !anchor_evaluated().await? {
             return Err(GuardError::Platform(io::Error::other(
                 "pf's main ruleset does not evaluate the com.apple anchors",
             )));
         }
-        take_pf_reference(&guard.directory.join(TOKEN_FILE)).await?;
-        if let Err(error) = guard.load().await {
+        if let Some(token) = take_pf_reference().await?
+            && let Err(error) = write_private(&guard.directory.join(TOKEN_FILE), &token)
+        {
+            return_pf_reference(&token).await;
+            return Err(error.into());
+        }
+        if let Err(error) = guard.load(Change::Opens).await {
             let _ = guard.release().await;
             return Err(error.into());
         }
         Ok(guard)
     }
 
-    async fn load(&mut self) -> io::Result<()> {
-        let path = self.directory.join(RULES_FILE);
-        write_private(&path, &render(&self.policy, &self.tunnels))?;
-        let path = path.to_string_lossy().into_owned();
-        let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path]).await?;
-        if !loaded.success {
-            return Err(commands::failed("pfctl -f", &loaded));
+    /// The session's anchor without a sign-in window.
+    fn ordinary(&self) -> Anchor<'_> {
+        Anchor {
+            policy: &self.policy,
+            user: self.user,
+            tunnels: &self.tunnels,
+            sign_in: false,
         }
-        let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
-        if !shown.success || shown.stdout.trim().is_empty() {
-            return Err(io::Error::other("pf did not report the rules it loaded"));
+    }
+
+    /// The anchor as it is to be now.
+    fn current(&self) -> Anchor<'_> {
+        Anchor {
+            sign_in: self.sign_in.is_some(),
+            ..self.ordinary()
         }
-        self.loaded = normalise(&shown.stdout);
-        self.reassert().await
+    }
+
+    async fn load(&mut self, change: Change) -> io::Result<()> {
+        if change == Change::Opens {
+            self.record()?;
+        }
+        self.loaded = normalise(&load_rules(ANCHOR, &render(self.current())).await?);
+        self.reassert().await?;
+        if change == Change::Closes
+            && let Err(error) = self.record()
+        {
+            // The next daemon takes the passes of the older record out.
+            crate::log_warn!("guard", "The guard is loaded but not recorded: {error}");
+        }
+        Ok(())
+    }
+
+    /// Records the anchor for a daemon that finds it.
+    fn record(&self) -> io::Result<()> {
+        write_private(&self.directory.join(RULES_FILE), &render(self.ordinary()))?;
+        if self.sign_in.is_some() {
+            let window = self.directory.join(SIGN_IN_FILE);
+            write_private(&window, &render(self.current()))?;
+        }
+        Ok(())
     }
 
     /// Ties the tables to the session's learned addresses and fills them.
@@ -316,38 +271,100 @@ impl Guard {
     /// settled lock so no answer changes them meanwhile.
     async fn reassert(&self) -> io::Result<()> {
         let Some(state) = &self.domains else {
+            if self.sign_in.is_some() {
+                self.replace_table(DNS_TABLE, &self.lookup_servers(&[]))
+                    .await?;
+            }
             return Ok(());
         };
         let learned = state.lock().await;
-        let sets = guard_sets(&learned, state);
+        let mut sets = guard_sets(&learned, state);
+        sets.resolvers = self.lookup_servers(&sets.resolvers);
         for (table, addresses) in tables(&sets) {
-            let path = self.directory.join(format!("table-{table}"));
-            write_private(&path, &table_file(addresses))?;
-            let file = path.to_string_lossy().into_owned();
-            let replaced = run(
-                PFCTL,
-                &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", &file],
-            )
-            .await;
-            let _ = std::fs::remove_file(&path);
-            let replaced = replaced?;
-            if !replaced.success {
-                return Err(commands::failed("pfctl -T replace", &replaced));
-            }
+            self.replace_table(table, addresses).await?;
         }
         Ok(())
+    }
+
+    async fn replace_table(&self, table: &str, addresses: &[IpAddr]) -> io::Result<()> {
+        let replaced = feed(
+            PFCTL,
+            &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", "-"],
+            &table_file(addresses),
+        )
+        .await?;
+        if replaced.success {
+            Ok(())
+        } else {
+            Err(commands::failed("pfctl -T replace", &replaced))
+        }
+    }
+
+    /// The DNS servers root may ask outside the tunnel: the session's, and
+    /// those of an open sign-in window.
+    fn lookup_servers(&self, session: &[IpAddr]) -> Vec<IpAddr> {
+        let window = self.sign_in.iter().flat_map(|passes| passes.servers());
+        let servers: BTreeSet<IpAddr> = session.iter().chain(window).copied().collect();
+        servers.into_iter().collect()
+    }
+
+    /// Loads the anchor of a sign-in window, which admits no address yet.
+    /// After a failure [`Self::close_sign_in`] ends what there is of it.
+    pub(super) async fn open_sign_in(&mut self, passes: Arc<Passes>) -> io::Result<()> {
+        // pf keeps a table's entries when no rule names it any more.
+        self.replace_table(SIGN_IN_TABLE, &[]).await?;
+        self.sign_in = Some(passes);
+        self.load(Change::Opens).await
+    }
+
+    /// Loads the ordinary anchor again. After a failure the next call tries
+    /// again.
+    pub(super) async fn close_sign_in(&mut self) -> io::Result<()> {
+        let Some(passes) = self.sign_in.take() else {
+            return Ok(());
+        };
+        let closed = match self.load(Change::Closes).await {
+            // Without names no rule and no check looks at this table.
+            Ok(()) if self.domains.is_none() => self.replace_table(DNS_TABLE, &[]).await,
+            loaded => loaded,
+        };
+        if closed.is_err() {
+            self.sign_in = Some(passes);
+        }
+        closed
+    }
+
+    /// The window is closed and its DNS entry gone.
+    pub(super) fn forget_sign_in(&self) -> io::Result<()> {
+        forget_window(&self.directory)
+    }
+
+    /// The tables of an open sign-in window hold nothing it did not admit.
+    async fn window_matches(&self) -> bool {
+        let Some(passes) = &self.sign_in else {
+            return true;
+        };
+        let lookups = match &self.domains {
+            // Compared with the session's own.
+            Some(_) => true,
+            None => shown(DNS_TABLE).await == Some(passes.servers().iter().copied().collect()),
+        };
+        lookups
+            && shown(SIGN_IN_TABLE)
+                .await
+                .is_some_and(|addresses| passes.cover(&addresses))
     }
 
     /// Each table holds exactly the learned sets.
     async fn tables_match(&self, state: &DomainState) -> bool {
         state
             .read_consistent(|learned| {
-                let sets = guard_sets(&learned, state);
+                let mut sets = guard_sets(&learned, state);
+                sets.resolvers = self.lookup_servers(&sets.resolvers);
                 async move {
                     for (table, addresses) in tables(&sets) {
-                        let shown = run(PFCTL, &["-a", ANCHOR, "-t", table, "-T", "show"]).await?;
                         let wanted: BTreeSet<IpAddr> = addresses.iter().copied().collect();
-                        if !shown.success || parse_table(&shown.stdout) != Some(wanted) {
+                        if shown(table).await != Some(wanted) {
                             return Ok(false);
                         }
                     }
@@ -358,24 +375,123 @@ impl Guard {
             .unwrap_or(false)
     }
 
-    pub(super) async fn permit_tunnel(&mut self, interface: &str) -> io::Result<()> {
-        self.permit_links(&[interface.to_owned()]).await
-    }
-
-    /// Passes everything out of `interfaces`: utuns, or the ppp link of an
-    /// L2TP service.
-    pub(super) async fn permit_links(&mut self, interfaces: &[String]) -> io::Result<()> {
-        if interfaces.is_empty() || !interfaces.iter().all(|name| commands::is_link(name)) {
-            return Err(io::Error::other("not a tunnel interface"));
+    /// Passes everything out of `tunnels`, but only DNS to the `dns_only`
+    /// resolvers, and drops packets for their addresses on any other link.
+    pub(super) async fn permit(
+        &mut self,
+        tunnels: Vec<Tunnel>,
+        dns_only: Vec<IpAddr>,
+    ) -> io::Result<()> {
+        if tunnels.is_empty()
+            || !tunnels
+                .iter()
+                .all(|tunnel| commands::is_link(&tunnel.interface) && !tunnel.addresses.is_empty())
+        {
+            return Err(io::Error::other("not a tunnel with an address"));
         }
-        self.tunnels = interfaces.to_vec();
-        self.load().await
+        self.used
+            .extend(tunnels.iter().map(|tunnel| tunnel.interface.clone()));
+        self.tunnels = tunnels;
+        self.policy.dns_only = dns_only;
+        self.load(Change::Opens).await
     }
 
+    /// Blocks other VPNs' tunnels that were not there at connect. After a
+    /// failure the next call tries again.
+    pub(super) async fn block_new(&mut self, tunnels: Vec<OtherVpn>) -> io::Result<()> {
+        let known = self.policy.others.len();
+        for tunnel in tunnels {
+            if !self
+                .policy
+                .others
+                .iter()
+                .any(|vpn| vpn.interface == tunnel.interface)
+            {
+                self.policy.others.push(OtherVpn {
+                    reachable: None,
+                    ..tunnel
+                });
+            }
+        }
+        if self.policy.others.len() == known {
+            return Ok(());
+        }
+        let blocked = self.load(Change::Closes).await;
+        if blocked.is_err() {
+            self.policy.others.truncate(known);
+        }
+        blocked
+    }
+
+    /// Whether anything passes on another VPN's link.
+    pub(super) fn permits(&self, interface: &str) -> bool {
+        self.policy
+            .others
+            .iter()
+            .any(|vpn| vpn.interface == interface && vpn.reachable.is_some())
+    }
+
+    /// Takes the passes on other VPNs' `links` out for the rest of the session
+    /// and reads back that they are gone. The links stay blocked, so nothing
+    /// passes on one that gets such a name. After a failure the next call tries
+    /// again.
+    pub(super) async fn withdraw(&mut self, links: &BTreeSet<String>) -> io::Result<()> {
+        let others = self.policy.others.clone();
+        let hosts = hosts_with_state(&render(self.ordinary()));
+        if !self.policy.close(links) {
+            return Ok(());
+        }
+        let closed = match self.load(Change::Closes).await {
+            Ok(()) if passed_links(&self.loaded).is_disjoint(links) && self.verify().await => {
+                Ok(())
+            }
+            Ok(()) => Err(io::Error::other("the guard differs after the change")),
+            Err(error) => Err(error),
+        };
+        if closed.is_err() {
+            self.policy.others = others;
+            return closed;
+        }
+        // Root's lookups of those VPNs' DNS servers kept a state on any link.
+        let kept = hosts_with_state(&render(self.ordinary()));
+        end_host_states(hosts.difference(&kept)).await;
+        Ok(())
+    }
+
+    /// Before a link is closed: pf matches it by name, and the next program
+    /// that asks for a tunnel may be given the same one. After a failure the
+    /// link is still permitted, and the next call tries again.
     pub(super) async fn revoke_tunnel(&mut self) -> io::Result<()> {
-        if !std::mem::take(&mut self.tunnels).is_empty() {
-            self.load().await?;
+        if self.tunnels.is_empty() {
+            return Ok(());
         }
+        let tunnels = std::mem::take(&mut self.tunnels);
+        let revoked = self.load(Change::Closes).await;
+        if revoked.is_err() {
+            self.tunnels = tunnels;
+        }
+        revoked
+    }
+
+    /// Takes the passes on every link out in one load: the session's own and
+    /// other VPNs', for good. After a failure the next call tries again: pf
+    /// listed them last.
+    async fn close_links(&mut self) -> io::Result<()> {
+        if passed_links(&self.loaded).is_empty() {
+            return Ok(());
+        }
+        let hosts = hosts_with_state(&render(self.ordinary()));
+        self.tunnels.clear();
+        for vpn in &mut self.policy.others {
+            vpn.reachable = None;
+        }
+        self.load(Change::Closes).await?;
+        if !passed_links(&self.loaded).is_empty() {
+            return Err(io::Error::other("a tunnel is still passed"));
+        }
+        let kept = hosts_with_state(&render(self.ordinary()));
+        end_link_states(&self.used).await;
+        end_host_states(hosts.difference(&kept)).await;
         Ok(())
     }
 
@@ -388,17 +504,157 @@ impl Guard {
         shown.success
             && !self.loaded.is_empty()
             && normalise(&shown.stdout) == self.loaded
-            && pf_enabled().await.unwrap_or(false)
-            && anchor_evaluated().await.unwrap_or(false)
+            && enforced().await.is_ok()
             && match &self.domains {
                 Some(state) => self.tables_match(state).await,
                 None => true,
             }
+            && self.window_matches().await
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
-        remove_owned(&self.directory).await
+        remove_owned(&self.directory).await?;
+        end_link_states(&self.used).await;
+        Ok(())
     }
+}
+
+/// A table's addresses; `None` if pf does not list it, or lists anything else.
+async fn shown(table: &str) -> Option<BTreeSet<IpAddr>> {
+    let listed = run(PFCTL, &["-a", ANCHOR, "-t", table, "-T", "show"])
+        .await
+        .ok()?;
+    listed
+        .success
+        .then(|| parse_table(&listed.stdout))
+        .flatten()
+}
+
+/// Replaces the rules of `anchor` in one step, from memory, and returns what
+/// pf lists for them.
+async fn load_rules(anchor: &str, rules: &str) -> io::Result<String> {
+    let loaded = feed(PFCTL, &["-a", anchor, "-f", "-"], rules).await?;
+    if !loaded.success {
+        return Err(commands::failed("pfctl -f", &loaded));
+    }
+    let shown = run(PFCTL, &["-a", anchor, "-sr"]).await?;
+    if !shown.success || shown.stdout.trim().is_empty() {
+        return Err(io::Error::other("pf did not report the rules it loaded"));
+    }
+    Ok(shown.stdout)
+}
+
+/// Nothing is left of a sign-in window.
+pub(super) fn forget_window(directory: &Path) -> io::Result<()> {
+    remove_file(&directory.join(SIGN_IN_FILE))
+}
+
+/// Loads the ordinary anchor of a session whose daemon was killed.
+pub(super) async fn reload_ordinary(directory: &Path) -> io::Result<()> {
+    let recorded = std::fs::read_to_string(directory.join(RULES_FILE));
+    load_rules(ANCHOR, &left::ordinary(recorded).0).await?;
+    Ok(())
+}
+
+/// The guard an earlier run left, or one whose own object cannot change it.
+struct Left<'a>(&'a Path);
+
+impl LeftGuard for Left<'_> {
+    async fn enforce(&mut self) -> io::Result<()> {
+        if !HAS_REFERENCE.load(Ordering::Relaxed) || !pf_enabled().await.unwrap_or(false) {
+            renew_reference(&self.0.join(TOKEN_FILE)).await?;
+            HAS_REFERENCE.store(true, Ordering::Relaxed);
+        }
+        enforced().await
+    }
+
+    async fn end_window(&mut self) -> io::Result<()> {
+        if self.0.join(SIGN_IN_FILE).try_exists().unwrap_or(true) {
+            super::sign_in::end_left(self.0).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn listing(&mut self) -> io::Result<String> {
+        listing().await
+    }
+
+    async fn load(&mut self, rules: &str) -> io::Result<String> {
+        load_rules(ANCHOR, rules).await
+    }
+
+    async fn end_states(&mut self, links: &BTreeSet<String>, hosts: &BTreeSet<IpAddr>) {
+        end_link_states(links).await;
+        end_host_states(hosts).await;
+    }
+
+    fn recorded(&self) -> io::Result<String> {
+        std::fs::read_to_string(self.0.join(RULES_FILE))
+    }
+
+    fn record(&mut self, rules: &str) -> io::Result<()> {
+        write_private(&self.0.join(RULES_FILE), rules)
+    }
+}
+
+/// Closes the guard that a stopped daemon left and has pf enforce it
+/// ([`left::revoke`]).
+pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
+    left::revoke(&mut Left(directory)).await
+}
+
+/// Takes the passes on every link out of the guard of a session that nobody
+/// watches any more. If that fails, or without a guard object (a restarted
+/// daemon), out of whatever rules pf holds.
+pub(super) async fn withdraw_permits(
+    guard: Option<&mut Guard>,
+    directory: &Path,
+) -> io::Result<()> {
+    let first = match guard {
+        Some(guard) => match guard.close_links().await {
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
+        },
+        None => None,
+    };
+    if !retained().await? {
+        return Ok(());
+    }
+    revoke_left(directory).await.map_err(|error| match first {
+        Some(first) => io::Error::other(format!("{first}; then {error}")),
+        None => error,
+    })
+}
+
+/// Ends the states bound to the session's own links. `pfctl -F states` does
+/// not look at an anchor: only the interface keeps it to these.
+async fn end_link_states(links: &BTreeSet<String>) {
+    for link in links {
+        log_left_states(run(PFCTL, &["-i", link, "-F", "states"]).await);
+    }
+}
+
+/// Ends the states to `hosts`, whichever rule made them: pf on a Mac ends
+/// states by address only.
+async fn end_host_states(hosts: impl IntoIterator<Item = &IpAddr>) {
+    for host in hosts {
+        let anywhere = if host.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
+        log_left_states(run(PFCTL, &["-k", anywhere, "-k", &host.to_string()]).await);
+    }
+}
+
+/// The rules are gone either way; a state that stays ends by its timeout.
+fn log_left_states(ended: io::Result<commands::Output>) {
+    let error = match ended {
+        Ok(output) if output.success => return,
+        Ok(output) => commands::failed("pfctl", &output),
+        Err(error) => error,
+    };
+    crate::log_warn!(
+        "firewall",
+        "Connections of the last session could not be ended in pf: {error}"
+    );
 }
 
 fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
@@ -409,45 +665,71 @@ fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
     ]
 }
 
-/// Takes a pf reference (`pfctl -E`) and keeps its token at `token_path`
-/// for [`return_pf_reference`].
-async fn take_pf_reference(token_path: &Path) -> io::Result<()> {
+/// Takes a pf reference (`pfctl -E`), which keeps pf on, and returns its token.
+/// None when pf gave none, so that there is nothing to give back.
+async fn take_pf_reference() -> io::Result<Option<String>> {
     let enabled = run(PFCTL, &["-E"]).await?;
     // The token is printed on stderr as "Token : <number>".
     let text = format!("{}\n{}", enabled.stderr, enabled.stdout);
     let token = text
         .lines()
         .find_map(|line| line.split_once("Token").map(|(_, rest)| rest))
-        .map(|rest| rest.trim_start_matches([' ', ':']).trim().to_owned())
-        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
-    match token {
-        Some(token) => write_private(token_path, &token),
-        // Already enabled by someone else: nothing of ours to give back.
-        None if enabled.success => Ok(()),
-        None => Err(commands::failed("pfctl -E", &enabled)),
+        .and_then(|rest| plain_token(rest.trim_start_matches([' ', ':'])));
+    if token.is_none() && !enabled.success {
+        return Err(commands::failed("pfctl -E", &enabled));
     }
+    Ok(token)
 }
 
-/// Gives back the pf reference whose token is at `token_path`, if any: pf
-/// turns off when nobody else holds one.
-async fn return_pf_reference(token_path: &Path) {
-    if let Ok(token) = std::fs::read_to_string(token_path) {
-        let token = token.trim();
-        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
-            let _ = run(PFCTL, &["-X", token]).await;
-        }
-        let _ = std::fs::remove_file(token_path);
-    }
+fn plain_token(text: &str) -> Option<String> {
+    let token = text.trim();
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())).then(|| token.to_owned())
 }
 
-/// A listing without blank lines or trailing space.
-fn normalise(listing: &str) -> String {
-    listing
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The token an earlier run recorded.
+fn recorded_token(path: &Path) -> Option<String> {
+    plain_token(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Puts a new pf reference on record in place of the one of an earlier run.
+async fn renew_reference(path: &Path) -> io::Result<()> {
+    // The new one first, so pf never turns off in between.
+    let Some(token) = take_pf_reference().await? else {
+        return Ok(());
+    };
+    let earlier = recorded_token(path);
+    if let Err(error) = write_private(path, &token) {
+        crate::log_warn!(
+            "guard",
+            "pf's reference is not recorded, so pf stays on after Disconnect: {error}"
+        );
+    }
+    if let Some(earlier) = earlier
+        && earlier != token
+    {
+        return_pf_reference(&earlier).await;
+    }
+    Ok(())
+}
+
+/// Gives a pf reference back: pf turns off when nobody else holds one.
+async fn return_pf_reference(token: &str) {
+    let _ = run(PFCTL, &["-X", token]).await;
+}
+
+/// Gives back the pf reference recorded at `path`, if any.
+async fn return_recorded_reference(path: &Path) {
+    if let Some(token) = recorded_token(path) {
+        return_pf_reference(&token).await;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Removes the records of a guard that pf does not hold. One of them would be
+/// loaded when pf does not answer at a later start.
+pub(super) fn forget_records(directory: &Path) -> io::Result<()> {
+    let rules = remove_file(&directory.join(RULES_FILE));
+    rules.and(forget_window(directory))
 }
 
 /// Flush the session anchor and return its pf reference. Touches nothing
@@ -457,207 +739,10 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     if !flushed.success {
         return Err(commands::failed("pfctl -F", &flushed));
     }
-    return_pf_reference(&directory.join(TOKEN_FILE)).await;
-    let _ = std::fs::remove_file(directory.join(RULES_FILE));
-    for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE] {
-        let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
+    if let Ok(rules) = std::fs::read_to_string(directory.join(RULES_FILE)) {
+        end_host_states(&hosts_with_state(&rules)).await;
     }
+    return_recorded_reference(&directory.join(TOKEN_FILE)).await;
+    let _ = forget_records(directory);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn policy(scope: Scope) -> Policy {
-        Policy {
-            scope,
-            endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
-            tcp_endpoints: Vec::new(),
-            esp: Vec::new(),
-            gre: Vec::new(),
-            local: vec!["198.51.100.0/24".parse().unwrap()],
-            block_dns: true,
-            names: None,
-        }
-    }
-
-    #[test]
-    fn name_tables_block_tunnel_addresses_and_pass_direct_ones_in_order() {
-        let tunnel_block = "block drop out quick to <mvpn_tunnel>";
-        let direct_pass = "pass out quick to <mvpn_direct>";
-        let resolvers = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
-        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
-
-        // No name rules: no tables.
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        assert!(!text.contains('<'));
-
-        let mut named = policy(Scope::Full);
-        named.names = Some(Names { split: false });
-        let text = render(&named, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at(tunnel_block));
-        assert!(at(tunnel_block) < at(dns_block));
-        assert!(at(dns_block) < at(direct_pass));
-        assert!(at(direct_pass) < at("pass out quick inet to 198.51.100.0/24"));
-        assert!(at(direct_pass) < at("block drop out quick all"));
-        assert!(!text.contains("mvpn_dns"));
-
-        // Split DNS: root may ask this computer's servers, before the block.
-        named.names = Some(Names { split: true });
-        let text = render(&named, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at(tunnel_block) < at(resolvers) && at(resolvers) < at(dns_block));
-
-        // Before the tunnel exists the tables are already in force.
-        let text = render(&named, &[]);
-        assert!(text.contains(tunnel_block) && text.contains(direct_pass));
-    }
-
-    #[test]
-    fn a_full_guard_passes_the_basics_then_blocks_everything() {
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.last(), Some(&"block drop out quick all"));
-        let position = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
-        assert!(position("pass out quick on utun4 all") < lines.len() - 1);
-        assert!(text.contains("pass out quick inet proto udp to 192.0.2.2 port 51820"));
-        assert!(text.contains("pass out quick inet to 198.51.100.0/24"));
-        assert!(text.contains("port 68 to any port 67"));
-        // The tunnel is permitted only once it exists.
-        assert!(!render(&policy(Scope::Full), &[]).contains("utun"));
-    }
-
-    #[test]
-    fn off_tunnel_dns_is_blocked_before_local_networks_pass() {
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at("port { 53 853 5353 5355 }"));
-        assert!(at("port { 53 853 5353 5355 }") < at("pass out quick inet to 198.51.100.0/24"));
-        let mut without = policy(Scope::Full);
-        without.block_dns = false;
-        assert!(!render(&without, &[]).contains("port { 53"));
-    }
-
-    #[test]
-    fn bonjour_passes_only_to_its_groups_and_only_with_local_access() {
-        let mdns_v4 = "pass out quick inet proto udp to 224.0.0.251 port 5353 no state";
-        let mdns_v6 = "pass out quick inet6 proto udp to ff02::fb port 5353 no state";
-        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
-
-        // An IPv4 local network: the IPv4 group, after the tunnel and before the DNS block.
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at(mdns_v4));
-        assert!(at(mdns_v4) < at(dns_block));
-        assert!(!text.contains("ff02::fb"));
-
-        // An IPv6 local network adds the IPv6 group.
-        let mut both = policy(Scope::Full);
-        both.local.push("fd00:db8::/64".parse().unwrap());
-        assert!(render(&both, &[]).contains(mdns_v6));
-
-        // No local access: no group, in either scope.
-        for scope in [
-            Scope::Full,
-            Scope::Protected(vec!["10.8.0.0/24".parse().unwrap()]),
-        ] {
-            let mut tunneled = policy(scope);
-            tunneled.local.clear();
-            let text = render(&tunneled, &[]);
-            assert!(!text.contains("224.0.0.251") && !text.contains("ff02::fb"));
-        }
-
-        // LLMNR never passes, and the DNS block is unchanged.
-        assert!(!text.contains("224.0.0.252") && !text.contains("ff02::1:3"));
-        assert!(text.contains(dns_block));
-
-        // Without tunnel DNS the pass is still there.
-        let mut no_dns = policy(Scope::Full);
-        no_dns.block_dns = false;
-        assert!(render(&no_dns, &[]).contains(mdns_v4));
-    }
-
-    #[test]
-    fn the_main_ruleset_must_reach_the_anchor_before_any_quick_rule() {
-        let stock =
-            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
-        assert!(evaluates_anchor(stock));
-        assert!(!evaluates_anchor(
-            "pass out quick all\nanchor \"com.apple/*\" all\n"
-        ));
-        assert!(!evaluates_anchor("block drop all\n"));
-        assert!(!evaluates_anchor(""));
-    }
-
-    #[test]
-    fn a_split_guard_blocks_only_the_protected_destinations() {
-        let scope = Scope::Protected(vec![
-            "10.8.0.0/24".parse().unwrap(),
-            "2001:db8::/32".parse().unwrap(),
-        ]);
-        let text = render(&policy(scope), &["utun4".to_owned()]);
-        assert!(text.contains("block drop out quick inet to 10.8.0.0/24"));
-        assert!(text.contains("block drop out quick inet6 to 2001:db8::/32"));
-        assert!(!text.contains("block drop out quick all"));
-    }
-
-    #[test]
-    fn an_l2tp_guard_passes_ike_l2tp_and_esp_to_the_server_and_its_ppp_link() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints = ["192.0.2.1:500", "192.0.2.1:4500", "192.0.2.1:1701"]
-            .iter()
-            .map(|text| text.parse().unwrap())
-            .collect();
-        policy.esp = vec!["192.0.2.1".parse().unwrap()];
-        let text = render(&policy, &["ppp0".to_owned()]);
-        for port in [500, 4500, 1701] {
-            assert!(text.contains(&format!(
-                "pass out quick inet proto udp to 192.0.2.1 port {port}"
-            )));
-        }
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick inet proto esp to 192.0.2.1") < at("block drop out quick all"));
-        assert!(at("pass out quick on ppp0 all") < at("block drop out quick all"));
-        assert!(!render(&policy, &[]).contains("ppp0"));
-    }
-
-    #[test]
-    fn a_utun_per_family_is_passed_on_each() {
-        let links = ["utun4".to_owned(), "utun5".to_owned()];
-        let text = render(&policy(Scope::Full), &links);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at("block drop out quick all"));
-        assert!(at("pass out quick on utun5 all") < at("block drop out quick all"));
-    }
-
-    #[test]
-    fn endpoints_of_both_families_are_passed_with_their_ports() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints.push("[2001:db8::2]:443".parse().unwrap());
-        let text = render(&policy, &[]);
-        assert!(text.contains("pass out quick inet6 proto udp to 2001:db8::2 port 443"));
-    }
-
-    #[test]
-    fn tcp_servers_and_gre_hosts_pass_before_the_block_and_only_when_listed() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints.clear();
-        policy.tcp_endpoints = vec![
-            "192.0.2.1:1723".parse().unwrap(),
-            "[2001:db8::1]:443".parse().unwrap(),
-        ];
-        policy.gre = vec!["192.0.2.1".parse().unwrap()];
-        let text = render(&policy, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        let block = at("block drop out quick all");
-        assert!(at("pass out quick inet proto tcp to 192.0.2.1 port 1723") < block);
-        assert!(at("pass out quick inet6 proto tcp to 2001:db8::1 port 443") < block);
-        assert!(at("pass out quick inet proto gre to 192.0.2.1") < block);
-        assert!(!text.contains("proto udp to 192.0.2"));
-
-        let plain = render(&super::tests::policy(Scope::Full), &[]);
-        assert!(!plain.contains("proto tcp to") && !plain.contains("proto gre"));
-    }
 }

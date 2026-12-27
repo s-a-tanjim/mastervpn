@@ -1,0 +1,1 @@
+{"format":"mastervpn-remote-access","version":1,"protocol":"AnyConnect","server":"vpn.example.com","openconnect":{"port":443,"signIn":"password","authGroup":"a\nservercert=ACCEPT"}}

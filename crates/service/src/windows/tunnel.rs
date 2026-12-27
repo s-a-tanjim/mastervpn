@@ -6,17 +6,19 @@
 //!
 //! Sequence per attempt, as on Linux:
 //!
-//! 1. `Prepare`: refuse if filters from an earlier session remain
-//!    (`cleanupIncomplete`), look up hostname endpoints through the system
-//!    resolver when the user approved it (no guard exists yet, exactly as on
-//!    Linux), journal the session, load the signed `wireguard.dll`.
+//! 1. `Prepare`: pin other VPN software ([`super::other_vpns`]), refuse if
+//!    filters from an earlier session remain (`cleanupIncomplete`), look up
+//!    hostname endpoints through the system resolver when the user approved it
+//!    (no guard exists yet, exactly as on Linux), journal the session, load the
+//!    signed `wireguard.dll`.
 //! 2. `ArmProtection`: install the WFP guard **before** any adapter exists.
 //! 3. `StartTunnel`: create the adapter, set keys/peers, addresses, metric,
 //!    routes and DNS, bring it up, then permit its LUID in the guard.
-//! 4. `VerifyPolicy`: wait for a handshake and check routes and the guard.
-//! 5. `CancelAndReconcile`: close the adapter (Windows removes its addresses
-//!    and routes), withdraw the tunnel permit, and release the guard only when
-//!    the state machine asks (explicit Disconnect).
+//! 4. `VerifyPolicy`: wait for a handshake and check routes, that Windows
+//!    follows them, and the guard.
+//! 5. `CancelAndReconcile`: withdraw the tunnel permit, close the adapter
+//!    (Windows removes its addresses and routes), and release the guard only
+//!    when the state machine asks (explicit Disconnect).
 //!
 //! With name rules, split DNS or blocking app DNS the forwarder
 //! ([`crate::names::forwarder`], host [`super::names`]) is the only published
@@ -29,23 +31,30 @@
 
 use super::{
     names::{self, WinHost},
-    net,
+    net, other_vpns,
+    ras::PublishedDns,
+    route_check,
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope},
+    wfp::{self, Endpoint, Guard, Others, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
 };
 use crate::{
     executor::Depth,
+    interface_end,
+    latency::Probe,
     liveness::{Counters, Liveness},
+    logging::step_failed,
     names::{forwarder::Forwarder, state::DomainState},
+    other_vpns::{Pace, Yield},
 };
+use ipnet::IpNet;
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
     model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
 };
 use std::{
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -63,7 +72,7 @@ const ADAPTER_NAME: &str = "MasterVPN";
 pub type Configuration = crate::session_config::Session;
 
 impl Configuration {
-    fn policy(&self) -> Policy {
+    fn policy(&self, others: Others) -> Policy {
         Policy {
             scope: if self.routes.is_full_tunnel() {
                 Scope::Full
@@ -82,7 +91,13 @@ impl Configuration {
                 .map(|endpoints| endpoints.iter().copied().map(Endpoint::wireguard).collect())
                 .unwrap_or_default(),
             local: self.local.clone(),
+            others,
         }
+    }
+
+    /// What the tunnel's routes leave to other VPNs.
+    fn yielded(&self) -> Yield {
+        Yield::to(&self.other_vpns, &self.dns, self.domains.as_deref())
     }
 
     /// What is published as the tunnel's DNS: the forwarder, else the
@@ -127,11 +142,17 @@ pub struct WindowsTunnel {
     persistence: Persistence,
     library: Option<Arc<Library>>,
     adapter: Option<Adapter>,
+    /// The routes made on `adapter`.
+    routes: Vec<IpNet>,
     guard: Option<Guard>,
-    journal: Option<Journal>,
+    /// The DNS servers set on the tunnel's interface, until they are gone.
+    dns: Option<PublishedDns>,
+    journal: Journal,
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
+    /// Measures latency to the profile's DNS servers while the adapter is up.
+    latency: Option<Probe>,
     /// The DNS forwarder, with name rules, split DNS or blocking app DNS.
     forwarder: Option<Forwarder<WinHost>>,
     /// Flushing the system's cache and looking up ruled names at connect.
@@ -141,30 +162,35 @@ pub struct WindowsTunnel {
 }
 
 impl WindowsTunnel {
-    /// `journal` is absent only in tests that have no data directory.
-    pub fn new(journal: Option<Journal>) -> Self {
+    /// `directory` is the service's data directory.
+    pub fn new(directory: &Path) -> Self {
         Self {
             // Mirrors the Linux guard surviving a controller crash. See wfp.rs.
             persistence: Persistence::UntilReboot,
             library: None,
             adapter: None,
+            routes: Vec::new(),
             guard: None,
-            journal,
+            dns: None,
+            journal: Journal::in_directory(directory),
             handshake: None,
             liveness: Liveness::default(),
+            latency: None,
             forwarder: None,
             priming: None,
-            directory: super::store::directory_path(),
+            directory: directory.to_owned(),
         }
     }
 
     /// Stops the forwarder (its upstream sockets use the adapter) and the
     /// lookups at connect.
-    fn stop_names(&mut self) {
+    async fn stop_names(&mut self) {
         if let Some(priming) = self.priming.take() {
             priming.abort();
         }
-        self.forwarder = None;
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
+        }
     }
 
     fn prepare(
@@ -173,24 +199,32 @@ impl WindowsTunnel {
         profile: &ProfileRef,
         config: &Configuration,
     ) -> Result<(), FailureCode> {
-        if self.guard.is_none() && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+        if self.guard.is_none()
+            && wfp::retained().map_err(step_failed(
+                "Looking for an earlier session's guard",
+                FailureCode::EngineFailed,
+            ))?
+        {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
-        if let Some(journal) = &self.journal {
-            let record =
-                Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
-            journal
-                .write(&record)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            // Before any filter exists: the installer refuses to replace the
-            // service while it is set.
-            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
-        }
+        let record = Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal.write(&record).map_err(step_failed(
+            "Writing the session journal",
+            FailureCode::CleanupIncomplete,
+        ))?;
+        // Before any filter exists: the installer refuses to replace the
+        // service while it is set.
+        super::store::set_session_flag(true).map_err(step_failed(
+            "Marking the session for the installer",
+            FailureCode::CleanupIncomplete,
+        ))?;
         if self.library.is_none() {
-            let library =
-                Library::load_beside_executable().map_err(|_| FailureCode::EngineFailed)?;
+            let library = Library::load_beside_executable().map_err(|error| {
+                crate::log_error!("engine", "WireGuardNT could not be loaded: {error}");
+                FailureCode::EngineFailed
+            })?;
             self.library = Some(library);
         }
         let _ = config;
@@ -220,11 +254,9 @@ impl WindowsTunnel {
 
     fn arm(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
-            super::lockdown::arm_session(&config.policy(), self.persistence, &mut self.guard)
-                .map_err(|error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(_) => FailureCode::ProtectionLost,
-                })?;
+            let policy = config.policy(other_vpns::guarded(&config.other_vpns)?);
+            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard)
+                .map_err(wfp::not_armed)?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -235,32 +267,45 @@ impl WindowsTunnel {
         }
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
-        self.stop_names();
-        self.adapter = None;
+        let ended = interface_end::end(self).await;
+        wfp::begin_attempt(ended, || self.guard.as_ref().is_some_and(Guard::verify))?;
         self.liveness = Liveness::default();
         self.handshake = None;
-        let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID).map_err(
+            step_failed("Creating the tunnel adapter", FailureCode::EngineFailed),
+        )?;
         adapter
             .configure(&config.interface()?)
-            .map_err(|_| FailureCode::EngineFailed)?;
+            .map_err(step_failed(
+                "Configuring WireGuard on the tunnel adapter",
+                FailureCode::EngineFailed,
+            ))?;
         let luid = adapter.luid();
-        let failed = |_| FailureCode::PolicyVerificationFailed;
         for address in config.wireguard.addresses() {
-            net::add_address(luid, *address).map_err(failed)?;
+            net::add_address(luid, *address).map_err(step_failed(
+                "Setting the tunnel's addresses",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
         }
-        net::set_interface_metric(luid, AF_INET, 0).map_err(failed)?;
+        let metric_failed = step_failed(
+            "Setting the tunnel's interface metric",
+            FailureCode::PolicyVerificationFailed,
+        );
+        net::set_interface_metric(luid, AF_INET, 0).map_err(&metric_failed)?;
         if config
             .wireguard
             .addresses()
             .iter()
             .any(|a| a.addr().is_ipv6())
         {
-            net::set_interface_metric(luid, AF_INET6, 0).map_err(failed)?;
+            net::set_interface_metric(luid, AF_INET6, 0).map_err(&metric_failed)?;
         }
-        for destination in config.routes.destinations() {
-            net::add_route(luid, *destination).map_err(failed)?;
-        }
+        let yielded = config.yielded();
+        self.routes =
+            net::add_routes(luid, &yielded.destinations(&config.routes)).map_err(step_failed(
+                "Adding the tunnel's routes",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
         if let Some(state) = &config.domains {
             let logged = |error: std::io::Error| {
                 crate::log_error!("tunnel", "The DNS forwarder could not start: {error}");
@@ -285,16 +330,39 @@ impl WindowsTunnel {
                     .map_err(logged)?,
             );
         }
-        net::set_dns(luid, &config.published()).map_err(failed)?;
-        adapter
-            .set_up(true)
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let dns =
+            self.dns.insert(
+                PublishedDns::set(luid, &config.published()).map_err(step_failed(
+                    "Setting the tunnel's DNS servers",
+                    FailureCode::PolicyVerificationFailed,
+                ))?,
+            );
+        adapter.set_up(true).map_err(step_failed(
+            "Bringing the tunnel adapter up",
+            FailureCode::EngineFailed,
+        ))?;
+        dns.confirm().await.map_err(step_failed(
+            "Confirming the tunnel's DNS servers",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
+        let addresses: Vec<IpAddr> = config
+            .wireguard
+            .addresses()
+            .iter()
+            .map(|address| address.addr())
+            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid)
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .permit_tunnel(luid, &addresses, &yielded.dns_only())
+            .map_err(step_failed(
+                "Permitting the tunnel in the guard",
+                FailureCode::ProtectionLost,
+            ))?;
         self.adapter = Some(adapter);
+        self.latency = net::index_of(luid)
+            .ok()
+            .and_then(|index| Probe::start(index, &config.dns));
         if let Some(state) = &config.domains {
             self.priming = Some(names::prime(state.clone()));
         }
@@ -303,7 +371,13 @@ impl WindowsTunnel {
 
     async fn verify(&mut self, config: &Configuration, mut cancel: watch::Receiver<bool>) -> Event {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut looks = Pace::start();
         loop {
+            if looks.due()
+                && let Err(code) = other_vpns::recheck(&config.other_vpns, self.guard.as_mut())
+            {
+                return Event::Failed(code);
+            }
             match self.check(config) {
                 Ok(Some(statistics)) => {
                     if let Some(state) = &config.domains
@@ -311,18 +385,27 @@ impl WindowsTunnel {
                     {
                         return Event::Failed(code);
                     }
+                    if let Err(code) = self.check_others(config) {
+                        return Event::Failed(code);
+                    }
+                    if let Err(code) = self.routes_followed().await {
+                        return Event::Failed(code);
+                    }
                     self.liveness = Liveness::default();
                     self.handshake = statistics.handshake;
                     return Event::Verified(Verification {
                         tunnel_established: true,
                         routes_verified: true,
-                        // DNS is set on the adapter and off-tunnel DNS is
-                        // blocked by the guard; reading resolver state back is
-                        // future work, so this asserts configuration only.
+                        // Read back when it was set; off-tunnel DNS is
+                        // blocked by the guard.
                         dns_verified: true,
                         ipv6_verified: true,
                         protection: ProtectionState::Enforcing,
                         statistics: Some(statistics),
+                        interface_luid: self
+                            .adapter
+                            .as_ref()
+                            .map(|adapter| net::luid_value(adapter.luid())),
                     });
                 }
                 Ok(None) => {}
@@ -338,13 +421,36 @@ impl WindowsTunnel {
         }
     }
 
-    /// Every filter we installed is still there. After a service restart the
-    /// guard object is gone, so only the presence of our filters can be read.
     fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify(),
-            None => wfp::retained().unwrap_or(false),
+        wfp::intact(self.guard.as_ref())
+    }
+
+    fn check_others(&mut self, config: &Configuration) -> Result<(), FailureCode> {
+        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
+        other_vpns::check(
+            &config.other_vpns,
+            adapter.luid(),
+            self.guard.as_mut(),
+            config.domains.as_deref(),
+        )
+    }
+
+    /// The routes made for the session are still on its adapter.
+    fn check_routes(&self, adapter: &Adapter) -> Result<(), FailureCode> {
+        let present = net::routes_on(adapter.luid()).map_err(step_failed(
+            "Reading the tunnel's routes",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
+        if self.routes.iter().all(|route| present.contains(route)) {
+            Ok(())
+        } else {
+            Err(FailureCode::PolicyVerificationFailed)
         }
+    }
+
+    async fn routes_followed(&self) -> Result<(), FailureCode> {
+        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
+        route_check::followed(adapter.luid(), &self.routes).await
     }
 
     /// `Ok(None)` until the first handshake.
@@ -353,16 +459,7 @@ impl WindowsTunnel {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
-        let routes =
-            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if !config
-            .routes
-            .destinations()
-            .iter()
-            .all(|destination| routes.contains(destination))
-        {
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
+        self.check_routes(adapter)?;
         let sample = self.sample(config)?;
         Ok(sample
             .handshake
@@ -372,9 +469,10 @@ impl WindowsTunnel {
 
     fn sample(&self, config: &Configuration) -> Result<CounterSample, FailureCode> {
         let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let peers = adapter
-            .statistics()
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let peers = adapter.statistics().map_err(step_failed(
+            "Reading WireGuard's statistics",
+            FailureCode::EngineFailed,
+        ))?;
         let handshaken = peers.iter().filter(|p| p.last_handshake.is_some()).count();
         Ok(CounterSample {
             received_bytes: peers.iter().map(|p| p.rx_bytes).sum(),
@@ -384,22 +482,21 @@ impl WindowsTunnel {
                 peer_count: config.wireguard.peers().len() as u32,
                 latest_unix_seconds: peers.iter().filter_map(|p| p.last_handshake).max(),
             }),
-            latency: None,
+            latency: self.latency.as_ref().and_then(Probe::latest),
             direct: None,
         })
     }
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
-    fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
-        self.stop_names();
-        // Closing the adapter removes its addresses, routes and DNS settings.
-        self.adapter = None;
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        interface_end::end(self).await?;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.handshake = None;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel()?;
-        }
         if release_protection {
             // Without a guard object (a restarted service), only filters remain.
             super::lockdown::release_session(self.guard.take())?;
@@ -417,23 +514,42 @@ impl WindowsTunnel {
     /// No filters and no adapter remain: nothing is left to recover or to block
     /// an upgrade.
     fn forget_session(&self) -> std::io::Result<()> {
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
+        self.journal.clear()?;
         super::store::set_session_flag(false)
+    }
+}
+
+impl interface_end::Engine for WindowsTunnel {
+    fn withdraw_permits(&mut self) -> std::io::Result<()> {
+        self.guard.as_mut().map_or(Ok(()), Guard::revoke_tunnel)
+    }
+
+    async fn remove_interface(&mut self) -> std::io::Result<()> {
+        self.stop_names().await;
+        self.latency = None;
+        // Closing the adapter removes its addresses, routes and DNS settings.
+        self.adapter = None;
+        Ok(())
     }
 }
 
 impl crate::executor::Platform for WindowsTunnel {
     type Configuration = Configuration;
 
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        wfp::withdraw_permits(self.guard.as_mut()).await
+    }
+
     fn routing(config: &Configuration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
-            return Some(DomainState::session_routing(
-                &config.routes,
-                Some(state),
-                &config.dns,
-            ));
+            return Some(SessionRouting {
+                other_vpns: config.other_vpns.summary(),
+                ..DomainState::session_routing(&config.routes, Some(state), &config.dns)
+            });
         }
         let mut routing = config.routes.summary();
         routing.dns = Some(SessionDns {
@@ -448,6 +564,7 @@ impl crate::executor::Platform for WindowsTunnel {
             vpn_names: config.wireguard.dns_search_domains().to_vec(),
             ..Default::default()
         });
+        routing.other_vpns = config.other_vpns.summary();
         Some(routing)
     }
 
@@ -458,24 +575,32 @@ impl crate::executor::Platform for WindowsTunnel {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         if let Action::CancelAndReconcile { release_protection } = effect.action {
-            return match self.reconcile(release_protection) {
+            return match self.reconcile(release_protection).await {
                 Ok(protection) => Event::Reconciled {
                     resources_removed: true,
                     protection,
                 },
-                Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+                Err(error) => {
+                    crate::log_error!("tunnel", "Cleaning up the session failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
             };
         }
         let Some(config) = config else {
             return Event::Failed(FailureCode::UnsupportedConfiguration);
         };
         let result = match &effect.action {
-            Action::Prepare { profile } => match self.resolve(config, &cancel).await {
-                Ok(()) => self
-                    .prepare(effect.attempt.session_id(), profile, config)
-                    .map(|()| Event::Prepared),
-                Err(code) => Err(code),
-            },
+            Action::Prepare { profile } => {
+                async {
+                    // Before any lookup: beside a conflict nothing is asked.
+                    let link = self.adapter.as_ref().map(Adapter::luid);
+                    other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
+                    self.resolve(config, &cancel).await?;
+                    self.prepare(effect.attempt.session_id(), profile, config)?;
+                    Ok(Event::Prepared)
+                }
+                .await
+            }
             Action::ArmProtection => self.arm(config),
             Action::StartTunnel => self.start(config).await,
             Action::VerifyPolicy => return self.verify(config, cancel).await,
@@ -503,6 +628,9 @@ impl crate::executor::Platform for WindowsTunnel {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
@@ -511,17 +639,10 @@ impl crate::executor::Platform for WindowsTunnel {
             sample.handshake = self.handshake;
             return Ok(Some(sample));
         }
-        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let routes =
-            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if !config
-            .routes
-            .destinations()
-            .iter()
-            .all(|destination| routes.contains(destination))
-        {
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
+        // First: a conflict explains whatever else it breaks.
+        self.check_others(config)?;
+        self.check_routes(self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?)?;
+        self.routes_followed().await?;
         if let Some(state) = &config.domains {
             names::check(state, self.forwarder.as_ref()).await?;
         }
@@ -560,7 +681,10 @@ mod tests {
         let full =
             Configuration::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
                 .unwrap();
-        assert!(matches!(full.policy().scope, Scope::Full) == full.routes.is_full_tunnel());
+        assert!(
+            matches!(full.policy(Others::default()).scope, Scope::Full)
+                == full.routes.is_full_tunnel()
+        );
         let split = Configuration::parse_excluding(
             source("192.0.2.2"),
             false,
@@ -570,7 +694,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(split.policy().scope, Scope::Protected(_)));
-        assert_eq!(split.policy().endpoints.len(), 1);
+        assert!(matches!(
+            split.policy(Others::default()).scope,
+            Scope::Protected(_)
+        ));
+        assert_eq!(split.policy(Others::default()).endpoints.len(), 1);
     }
 }

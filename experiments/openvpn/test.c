@@ -40,13 +40,13 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     mvp_profile_info info;
     uint8_t *borrowed_profile = malloc(length); CHECK(borrowed_profile);
     memcpy(borrowed_profile, profile, length);
-    CHECK(mvp_ovpn_create(borrowed_profile, length, &info, &client) == MVP_OK);
+    CHECK(mvp_ovpn_create(borrowed_profile, length, 0, &info, &client) == MVP_OK);
     memset(borrowed_profile, 0, length); free(borrowed_profile);
     CHECK(client && info.requires_password && !info.static_challenge);
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 13);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 16);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);
@@ -54,10 +54,11 @@ int main(int argc, char **argv) {
     profile[length] = 0;
     mvp_profile_info info;
     mvp_ovpn *client = (mvp_ovpn *)(uintptr_t)1;
-    CHECK(mvp_ovpn_create(NULL, 1, &info, &client) == MVP_INVALID_ARGUMENT && !client);
-    CHECK(mvp_ovpn_create(profile, 262145, &info, &client) == MVP_INVALID_ARGUMENT && !client);
-    CHECK(mvp_ovpn_create(profile, length+1, &info, &client) == MVP_INVALID_ARGUMENT && !client);
-    CHECK(mvp_ovpn_create(profile, length, &info, NULL) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_create(NULL, 1, 0, &info, &client) == MVP_INVALID_ARGUMENT && !client);
+    CHECK(mvp_ovpn_create(profile, length, 2, &info, &client) == MVP_INVALID_ARGUMENT && !client);
+    CHECK(mvp_ovpn_create(profile, 262145, 0, &info, &client) == MVP_INVALID_ARGUMENT && !client);
+    CHECK(mvp_ovpn_create(profile, length+1, 0, &info, &client) == MVP_INVALID_ARGUMENT && !client);
+    CHECK(mvp_ovpn_create(profile, length, 0, &info, NULL) == MVP_INVALID_ARGUMENT);
     const char *rejected[] = {"up /tmp/must-not-run\n", "plugin /tmp/must-not-load\n",
         "config /tmp/must-not-read\n", "auth-user-pass /tmp/passwords\n", "dev tap\n",
         "ca /tmp/certificate\n", "remote bad_name.example 1194\n", "compress lz4\n",
@@ -65,31 +66,46 @@ int main(int argc, char **argv) {
         "auth MD5\n", "data-ciphers AES-256-GCM:BF-CBC\n", "data-ciphers AES-256-GCM::AES-128-CBC\n",
         "tun-mtu 1279\n", "tun-mtu 1501\n", "tun-mtu 01400\n", "tun-mtu\n", "mssfix\n", "mssfix 0\n",
         "mssfix 575\n", "mssfix 1501\n", "mssfix 1400 both\n", "tun-mtu-max 1400\n",
-        "tun-mtu 1400\ntun-mtu 1400\n"};
+        "tun-mtu 1400\ntun-mtu 1400\n",
+        "comp-lzo\n", "comp-lzo yes\n", "comp-lzo adaptive\n", "compress lzo\n", "compress stub extra\n",
+        "comp-lzo no\ncompress stub\n", "reneg-sec 299\n", "reneg-sec 86401\n", "reneg-sec\n",
+        "ping-restart 19\n", "ping-restart 601\n", "server-poll-timeout 4\n", "server-poll-timeout 121\n",
+        "push-peer-info extra\n", "crl-verify /tmp/list\n", "tls-crypt-v2 /tmp/key\n", "pull-filter ignore route\n",
+        // The controller does these itself and takes them out first.
+        "remote-random\n", "remote-random-hostname\n", "http-proxy 192.0.2.8 3128\n", "socks-proxy 192.0.2.8 1080\n"};
     uint8_t altered[262145];
     for (size_t i=0; i<sizeof(rejected)/sizeof(rejected[0]); ++i) {
         size_t prefix = strlen(rejected[i]);
         memcpy(altered, rejected[i], prefix); memcpy(altered+prefix, profile, length);
-        CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) != MVP_OK && !client);
+        CHECK(mvp_ovpn_create(altered, prefix+length, 0, &info, &client) != MVP_OK && !client);
     }
     // Rust admits AES-CBC/SHA1 only with per-profile consent; the engine accepts it.
     const char *legacy_option = "cipher AES-128-CBC\ndata-ciphers AES-128-CBC:AES-256-GCM\nauth SHA1\n";
     size_t prefix = strlen(legacy_option);
     memcpy(altered, legacy_option, prefix); memcpy(altered+prefix, profile, length);
-    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+    CHECK(mvp_ovpn_create(altered, prefix+length, 0, &info, &client) == MVP_OK && client);
     CHECK(mvp_ovpn_destroy(client) == MVP_OK);
     client = NULL;
     // Packet-size options in the canonical form the Rust importer stores.
     const char *packet_options = "tun-mtu \"1400\"\nmssfix \"1360\" \"mtu\"\n";
     prefix = strlen(packet_options);
     memcpy(altered, packet_options, prefix); memcpy(altered+prefix, profile, length);
-    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+    CHECK(mvp_ovpn_create(altered, prefix+length, 0, &info, &client) == MVP_OK && client);
     CHECK(mvp_ovpn_destroy(client) == MVP_OK);
     client = NULL;
+    const char *tuned[] = {"comp-lzo \"no\"\n", "compress\n", "compress \"stub\"\n", "compress \"stub-v2\"\n",
+        "reneg-sec \"0\"\nping-restart \"60\"\nserver-poll-timeout \"120\"\npush-peer-info\n", "reneg-sec \"300\"\n"};
+    for (size_t i=0; i<sizeof(tuned)/sizeof(tuned[0]); ++i) {
+        prefix = strlen(tuned[i]);
+        memcpy(altered, tuned[i], prefix); memcpy(altered+prefix, profile, length);
+        CHECK(mvp_ovpn_create(altered, prefix+length, 0, &info, &client) == MVP_OK && client);
+        CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+        client = NULL;
+    }
     const char *challenge_option = "static-challenge \"One-time test code\" 1\n";
     prefix = strlen(challenge_option);
     memcpy(altered, challenge_option, prefix); memcpy(altered+prefix, profile, length);
-    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK);
+    CHECK(mvp_ovpn_create(altered, prefix+length, 0, &info, &client) == MVP_OK);
     CHECK(info.static_challenge && info.challenge_echo && info.requires_password);
     mvp_auth_offer auth;
     CHECK(mvp_ovpn_auth_read(client, &auth) == MVP_OK);
@@ -109,6 +125,13 @@ int main(int argc, char **argv) {
     mvp_transport_target target = {{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_OK);
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_INVALID_STATE);
+    // A proxy needs a TCP remote, and one selection stands.
+    mvp_proxy proxy; memset(&proxy, 0, sizeof(proxy));
+    proxy.target.remote.family = 4; proxy.target.remote.bytes[0] = 192; proxy.target.remote.bytes[2] = 2;
+    proxy.target.remote.bytes[3] = 8; proxy.target.port = 3128; proxy.target.protocol = MVP_TRANSPORT_TCP;
+    CHECK(mvp_ovpn_transport_pin_proxy(NULL, &proxy) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_pin_proxy(client, NULL) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_pin_proxy(client, &proxy) == MVP_INVALID_STATE);
     // Each platform has exactly one socket and one TUN approval path.
     mvp_wintun_io no_session; memset(&no_session, 0, sizeof(no_session));
     no_session.size = sizeof(no_session);

@@ -1,7 +1,7 @@
 use super::*;
 use mastervpn_core::model::{AuthenticationPrompt, AuthenticationResponse};
 
-fn session(status: &ControllerStatus, id: &str) -> Result<(), String> {
+pub(super) fn session(status: &ControllerStatus, id: &str) -> Result<(), String> {
     if !Uuid::parse_str(id).is_ok_and(|id| !id.is_nil())
         || status
             .connection

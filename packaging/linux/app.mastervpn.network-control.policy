@@ -17,4 +17,17 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
+  <!-- Checked by mastervpn.service for every request that reads or changes
+       this computer's own connections. The desktop asks for the password; the
+       controller also ends the unlock after five minutes, binds it to one
+       process and refuses remote sessions whatever a rule says. -->
+  <action id="app.mastervpn.host-network">
+    <description>Edit this computer's routes and DNS</description>
+    <message>Authentication is required to edit this computer's network connections</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

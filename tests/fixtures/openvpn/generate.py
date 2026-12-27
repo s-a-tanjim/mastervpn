@@ -69,6 +69,13 @@ for name, bits in [('rsa', 2048), ('rsa-weak', 1024)]:
 certificate('client-ca', issuer_key, ca=True, eku=EKU.CLIENT_AUTH)
 certificate('server-ca', issuer_key, ca=True, eku=EKU.SERVER_AUTH)
 
+# Revocation lists from the same issuer; `expired.crl` ended in 2021.
+for name, end in [('current', END), ('expired', datetime(2021, 1, 1, tzinfo=timezone.utc))]:
+    revoked = (x509.RevokedCertificateBuilder().serial_number(42).revocation_date(START).build())
+    crl = (x509.CertificateRevocationListBuilder().issuer_name(issuer).last_update(START)
+           .next_update(end).add_revoked_certificate(revoked).sign(issuer_key, algorithm=None))
+    (ROOT / (name + '.crl')).write_bytes(crl.public_bytes(ser.Encoding.PEM))
+
 # Preserve well-formed DER while adding a duplicate extension. This changes the
 # signature too; import checks extensions, while trust-path signatures belong to
 # connection-time verification. This helper only operates on generated fixtures.
@@ -98,9 +105,9 @@ extensions = split(split(tbs[-1][1])[0][1])
 extensions.append(extensions[0])
 tbs[-1] = (0xa3, tlv(0x30, b''.join(tlv(*part) for part in extensions)))
 outer[0] = (0x30, b''.join(tlv(*part) for part in tbs))
-def write_pem(name, der):
+def write_pem(name, der, label=b'CERTIFICATE'):
     encoded = b64encode(der)
-    (ROOT / name).write_bytes(b'-----BEGIN CERTIFICATE-----\n' + b'\n'.join(encoded[i:i+64] for i in range(0, len(encoded), 64)) + b'\n-----END CERTIFICATE-----\n')
+    (ROOT / name).write_bytes(b'-----BEGIN ' + label + b'-----\n' + b'\n'.join(encoded[i:i+64] for i in range(0, len(encoded), 64)) + b'\n-----END ' + label + b'-----\n')
 
 
 write_pem('duplicate-extension.crt', tlv(0x30, b''.join(tlv(*part) for part in outer)))
@@ -120,4 +127,12 @@ tbs = split(outer[0][1])
 assert tbs[0][0] == 0xa0 and all(tag != 0xa3 for tag, _ in tbs)
 body = tlv(0x30, b''.join(tlv(*part) for part in tbs[1:]))
 write_pem('v1.crt', tlv(0x30, body + tlv(*outer[1]) + tlv(0x03, b'\x00' + issuer_key.sign(body))))
+
+# A v1 revocation list, as `openssl ca -gencrl` writes without `crlnumber`:
+# `current.crl` without its version, signed again.
+outer = split(split(x509.load_pem_x509_crl((ROOT / 'current.crl').read_bytes()).public_bytes(ser.Encoding.DER))[0][1])
+tbs = split(outer[0][1])
+assert tbs[0] == (0x02, b'\x01') and all(tag != 0xa0 for tag, _ in tbs)
+body = tlv(0x30, b''.join(tlv(*part) for part in tbs[1:]))
+write_pem('v1.crl', tlv(0x30, body + tlv(*outer[1]) + tlv(0x03, b'\x00' + issuer_key.sign(body))), b'X509 CRL')
 print('Generated public test certificates and intentionally disclosed test keys.')

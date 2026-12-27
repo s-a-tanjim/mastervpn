@@ -9,21 +9,26 @@
 //! seqlock-style counter or [`DomainState::lock`], which only returns once
 //! nothing is in flight, so a check never sees an address recorded but not
 //! yet installed (or removed from the sets but still in the kernel).
+use crate::other_vpns::OtherVpns;
 use mastervpn_core::{
-    connection::model::{DomainActivity, ResolverActivity, SessionDns},
+    connection::model::{AddedResolverActivity, DomainActivity, ResolverActivity, SessionDns},
     domain::{
-        Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, reverse_network,
+        Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, RememberedNames,
+        lookup::{LookupError, LookupRoutes, LookupTarget},
+        reverse_network,
     },
+    model::DnsChoice,
+    other_vpn::registry_name,
     policy::RoutePlan,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, MutexGuard, watch};
 
@@ -32,13 +37,64 @@ use tokio::sync::{Mutex, MutexGuard, watch};
 /// intended state, and a mismatch fails verification (fail closed).
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
 
-/// How a session looks up names (split DNS), fixed when it starts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How a session looks up names, fixed when it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LookupPolicy {
     /// Names whose traffic goes direct use this computer's own DNS servers.
     pub split: bool,
     /// Refuse well-known DNS-over-HTTPS hosts.
     pub block_app_dns: bool,
+    /// Resolvers the user added, and the names wired to a resolver.
+    pub routes: LookupRoutes,
+}
+
+impl LookupPolicy {
+    pub fn from_choice(choice: &DnsChoice) -> Result<Self, LookupError> {
+        Ok(Self {
+            split: choice.split,
+            block_app_dns: choice.block_app_dns,
+            routes: LookupRoutes::compile(choice)?,
+        })
+    }
+
+    /// Whether lookups need the forwarder even without domain rules.
+    pub fn needs_forwarder(&self) -> bool {
+        self.split || self.block_app_dns || !self.routes.is_empty()
+    }
+
+    /// Whether the forwarder may ask any DNS server around the tunnel, so
+    /// the guard needs its set of them.
+    pub fn asks_direct(&self) -> bool {
+        self.split || self.routes.servers(DomainExit::Direct).next().is_some()
+    }
+}
+
+/// Domains the tunnel's link takes besides the root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkDomains {
+    /// In the order they are kept when there are too many.
+    pub names: Vec<String>,
+    /// Those of this computer's search domains that may complete a single
+    /// word on the tunnel's link: this computer's own DNS servers answer it.
+    pub completing: Vec<String>,
+}
+
+/// Why a resolver answers a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    /// The name's traffic decides.
+    Traffic,
+    /// The map wires the name, or a name that led to it.
+    Wire,
+    /// The map wires everything else.
+    Fallback,
+}
+
+/// Who answers one query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lookup {
+    pub target: LookupTarget,
+    pub chosen: Chosen,
 }
 
 /// The exit ruling a name's answers.
@@ -89,11 +145,22 @@ pub(crate) struct DirectServer {
     pub interface: String,
 }
 
-/// Answered and failed queries per DNS server, for status.
+/// Answered and failed queries, for status: per DNS server of the VPN and of
+/// this computer, and per resolver the user added.
 #[derive(Default)]
 struct Counters {
     tunnel: BTreeMap<IpAddr, (u32, u32)>,
     direct: BTreeMap<IpAddr, (u32, u32)>,
+    added: BTreeMap<usize, (u32, u32)>,
+    blocked: u32,
+}
+
+/// What a refresh of the servers asked around the tunnel changes in the
+/// guard: `add` before the new servers are used, `remove` after.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectChange {
+    pub add: Vec<IpAddr>,
+    pub remove: Vec<IpAddr>,
 }
 
 pub(crate) struct DomainState {
@@ -109,8 +176,15 @@ pub(crate) struct DomainState {
     tunnel_servers: RwLock<Vec<IpAddr>>,
     /// This computer's own DNS servers; empty when none were found.
     direct_servers: RwLock<Vec<DirectServer>>,
+    /// The added direct resolvers' servers that are reachable now, each with
+    /// the physical interface that leads to it.
+    added_direct: RwLock<Vec<(IpAddr, u32)>>,
+    /// CNAME targets of names wired to a resolver inside the tunnel, which
+    /// answers them too: a caching system resolver may ask for them by name.
+    tied: std::sync::Mutex<RememberedNames<LookupTarget>>,
     counters: std::sync::Mutex<Counters>,
     carriable: OnceLock<Carriable>,
+    other_vpns: OnceLock<Arc<OtherVpns>>,
     learned: Mutex<Learned>,
     /// Never held across an await, so unruled queries do not wait behind an
     /// address being installed or verified.
@@ -121,6 +195,7 @@ pub(crate) struct DomainState {
     active: std::sync::Mutex<usize>,
     tunnel: AtomicU32,
     direct: AtomicU32,
+    retired: AtomicU32,
     withheld: AtomicU32,
 }
 
@@ -156,6 +231,13 @@ pub(crate) struct LearnedRoutes {
     pub direct: Vec<IpAddr>,
 }
 
+/// Whether `name` is `domain`, which is in lower case, or below it.
+fn lies_in(name: &str, domain: &str) -> bool {
+    name.to_ascii_lowercase()
+        .strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 impl DomainState {
     /// `carriable` is known up front for WireGuard; OpenVPN sets it once the
     /// server assigns tunnel addresses.
@@ -179,14 +261,18 @@ impl DomainState {
             automatic_sources: std::sync::Mutex::default(),
             tunnel_servers: RwLock::default(),
             direct_servers: RwLock::default(),
+            added_direct: RwLock::default(),
+            tied: std::sync::Mutex::default(),
             counters: std::sync::Mutex::default(),
             carriable: OnceLock::new(),
+            other_vpns: OnceLock::new(),
             learned: Mutex::new(Learned::default()),
             aliases: std::sync::Mutex::default(),
             generation: watch::Sender::new(0),
             active: std::sync::Mutex::new(0),
             tunnel: AtomicU32::new(0),
             direct: AtomicU32::new(0),
+            retired: AtomicU32::new(0),
             withheld: AtomicU32::new(0),
         };
         if let Some(carriable) = carriable {
@@ -231,39 +317,88 @@ impl DomainState {
             .ruling(name)
     }
 
-    pub fn lookup(&self) -> LookupPolicy {
-        self.lookup
+    pub fn lookup(&self) -> &LookupPolicy {
+        &self.lookup
     }
 
-    /// Which exit's DNS server answers a query for `name` (normalized; `None`
-    /// for names no rule can match) of `qtype`. Without split DNS, always the
-    /// tunnel. The first match wins: a user pattern, an automatic domain, a
-    /// ruled name's CNAME target, the route of a reverse lookup's address,
-    /// then "everything else".
-    pub async fn lookup_exit(&self, name: Option<&str>) -> DomainExit {
-        if !self.lookup.split {
-            return DomainExit::Tunnel;
-        }
+    /// Who answers a query for `name` (lowercase; `None` when it has no text
+    /// form). The first match wins: the longest name on the map, an automatic
+    /// domain, a wired or ruled name's CNAME target, the route of a reverse
+    /// lookup's address, then "everything else". What the map does not wire
+    /// to a resolver follows its traffic; without split DNS that is always
+    /// the tunnel's DNS.
+    pub async fn lookup_for(&self, name: Option<&str>) -> Lookup {
+        let follow = |exit: DomainExit| Lookup {
+            target: match exit {
+                DomainExit::Direct if self.lookup.split => LookupTarget::Network,
+                _ => LookupTarget::Tunnel,
+            },
+            chosen: Chosen::Traffic,
+        };
+        let wire = |target| Lookup {
+            target,
+            chosen: Chosen::Wire,
+        };
+        let fallback = self.lookup.routes.fallback();
         if let Some(name) = name {
-            let ruled = self.rules.exit_for(name).or_else(|| {
-                self.automatic
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .exit_for(name)
-            });
-            if let Some(exit) = ruled.or_else(|| self.alias_ruling(name).map(|ruling| ruling.exit))
-            {
-                return exit;
+            match self.lookup.routes.wired(&self.rules, name) {
+                Some(Some(target)) => return wire(target),
+                Some(None) => {
+                    return follow(self.rules.exit_for(name).unwrap_or(DomainExit::Tunnel));
+                }
+                None => {}
+            }
+            let automatic = self
+                .automatic
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .exit_for(name);
+            if let Some(exit) = automatic {
+                return follow(exit);
+            }
+            if let Some(target) = self.tied().get(name) {
+                return wire(target);
+            }
+            if let Some(ruling) = self.alias_ruling(name) {
+                return follow(ruling.exit);
             }
             if let Some(network) = reverse_network(name) {
-                return self.reverse_exit(network).await;
+                let exit = self.reverse_exit(network).await;
+                if exit == DomainExit::Tunnel || fallback.is_none() {
+                    return follow(exit);
+                }
             }
         }
-        if self.routes.everything_else_tunneled() {
-            DomainExit::Tunnel
-        } else {
-            DomainExit::Direct
+        match fallback {
+            Some(target) => Lookup {
+                target,
+                chosen: Chosen::Fallback,
+            },
+            None if self.routes.everything_else_tunneled() => follow(DomainExit::Tunnel),
+            None => follow(DomainExit::Direct),
         }
+    }
+
+    fn tied(&self) -> std::sync::MutexGuard<'_, RememberedNames<LookupTarget>> {
+        self.tied.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ties the CNAME targets of a wired name to its resolver until at least
+    /// `deadline`, unless the map holds them itself. Only for resolvers inside the tunnel: one outside
+    /// it could claim any name by answering with it. `false` when a target
+    /// did not fit.
+    pub fn tie(&self, target: LookupTarget, names: &[String], deadline: Instant) -> bool {
+        let now = Instant::now();
+        let mut tied = self.tied();
+        for name in names {
+            if self.lookup.routes.wired(&self.rules, name).is_some() {
+                continue;
+            }
+            if !tied.insert(name, target, deadline, now) {
+                return false;
+            }
+        }
+        true
     }
 
     /// A reverse lookup follows its address: the tunnel when any of it is
@@ -314,20 +449,72 @@ impl DomainState {
             .unwrap_or_else(PoisonError::into_inner) = AutomaticNames::new(&sources.0, &sources.1);
     }
 
-    /// This computer's search domains the forwarder accepts, for the tunnel
-    /// link's routing domains (empty without split DNS).
+    /// The domains the forwarder accepts besides the root, for the tunnel's
+    /// link: those other VPNs claim, then under split DNS this computer's
+    /// search domains.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn link_domains(&self) -> Vec<String> {
+    pub async fn link_domains(&self) -> LinkDomains {
+        let mut names: Vec<String> = self
+            .other_vpns
+            .get()
+            .iter()
+            .flat_map(|others| others.link_domains())
+            .cloned()
+            .collect();
         if !self.lookup.split {
-            return Vec::new();
+            return LinkDomains {
+                names,
+                completing: Vec::new(),
+            };
         }
-        self.automatic
+        let network = self
+            .automatic
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .network()
             .iter()
             .map(|pattern| pattern.name().to_owned())
-            .collect()
+            .collect::<Vec<_>>();
+        let mut completing = Vec::new();
+        for name in &network {
+            if self.left_to_the_network(name).await {
+                completing.push(name.clone());
+            }
+        }
+        names.extend(network);
+        LinkDomains { names, completing }
+    }
+
+    /// Whether every name under `domain`, one of this computer's search
+    /// domains, is asked of this computer's own DNS servers: nothing in it is
+    /// the VPN's, another VPN's, ruled into the tunnel or wired to another
+    /// resolver, and it is no registry's.
+    async fn left_to_the_network(&self, domain: &str) -> bool {
+        // No hostname has this label, so no pattern names it.
+        let any_name = format!("_.{domain}");
+        if registry_name(domain)
+            || self.other_vpn_servers(&any_name).is_some()
+            || self.lookup_for(Some(&any_name)).await.target != LookupTarget::Network
+        {
+            return false;
+        }
+        let within = |name: &str| lies_in(name, domain);
+        let automatic = self
+            .automatic
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut elsewhere = self
+            .rules
+            .tunnel()
+            .iter()
+            .chain(automatic.vpn())
+            .chain(self.lookup.routes.wired_elsewhere());
+        let mut others = self
+            .other_vpns
+            .get()
+            .into_iter()
+            .flat_map(|others| others.link_domains());
+        !elsewhere.any(|pattern| within(pattern.name())) && !others.any(|name| within(name))
     }
 
     /// This computer's own search domains; their names go direct. Ignored
@@ -365,6 +552,14 @@ impl DomainState {
             .clone()
     }
 
+    /// Every resolver asked through a tunnel whose own servers are `own`.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn tunnel_resolvers(&self, own: &[IpAddr]) -> Vec<IpAddr> {
+        let mut servers = own.to_vec();
+        servers.extend(self.lookup.routes.servers(DomainExit::Tunnel));
+        servers
+    }
+
     /// Replaces this computer's own DNS servers. The caller updates the
     /// guard's set first, so no query reaches a server it does not allow.
     pub fn set_direct_servers(&self, servers: Vec<DirectServer>) {
@@ -381,19 +576,71 @@ impl DomainState {
             .clone()
     }
 
-    /// Counts one query's outcome at `server`.
-    pub fn count(&self, exit: DomainExit, server: IpAddr, answered: bool) {
+    /// Replaces the interfaces the added direct resolvers are reached
+    /// through; ordered like [`set_direct_servers`](Self::set_direct_servers).
+    pub fn set_added_direct(&self, servers: Vec<(IpAddr, u32)>) {
+        *self
+            .added_direct
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = servers;
+    }
+
+    pub fn added_direct(&self) -> Vec<(IpAddr, u32)> {
+        self.added_direct
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every DNS server the forwarder may ask around the tunnel now.
+    pub fn direct_addresses(&self) -> BTreeSet<IpAddr> {
+        let network = self.direct_servers();
+        network
+            .iter()
+            .map(|server| server.address)
+            .chain(self.added_direct().iter().map(|(address, _)| *address))
+            .collect()
+    }
+
+    /// What the guard's set of those servers changes when they become
+    /// `servers` and `added`. One listed by both leaves with the last.
+    pub fn direct_change(&self, servers: &[DirectServer], added: &[(IpAddr, u32)]) -> DirectChange {
+        let now: BTreeSet<IpAddr> = servers
+            .iter()
+            .map(|server| server.address)
+            .chain(added.iter().map(|(address, _)| *address))
+            .collect();
+        let before = self.direct_addresses();
+        DirectChange {
+            add: now.difference(&before).copied().collect(),
+            remove: before.difference(&now).copied().collect(),
+        }
+    }
+
+    /// Counts a lookup answered "no such name" by the map or the options.
+    pub fn count_blocked(&self) {
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-        let table = match exit {
-            DomainExit::Tunnel => &mut counters.tunnel,
-            DomainExit::Direct => &mut counters.direct,
-        };
+        counters.blocked = counters.blocked.saturating_add(1);
+    }
+
+    /// Counts one query's outcome at `server`.
+    pub fn count(&self, target: LookupTarget, server: IpAddr, answered: bool) {
+        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         // Bounded by the servers a session can have (16 per list, plus the
         // direct servers seen across network changes, cut at 64).
-        if table.len() >= 64 && !table.contains_key(&server) {
-            return;
-        }
-        let entry = table.entry(server).or_default();
+        let full = |table: &BTreeMap<IpAddr, (u32, u32)>| {
+            table.len() >= 64 && !table.contains_key(&server)
+        };
+        let entry = match target {
+            LookupTarget::Tunnel if !full(&counters.tunnel) => {
+                counters.tunnel.entry(server).or_default()
+            }
+            LookupTarget::Network if !full(&counters.direct) => {
+                counters.direct.entry(server).or_default()
+            }
+            LookupTarget::Custom(position) => counters.added.entry(position).or_default(),
+            _ => return,
+        };
         if answered {
             entry.0 = entry.0.saturating_add(1);
         } else {
@@ -444,6 +691,23 @@ impl DomainState {
             } else {
                 Vec::new()
             },
+            added: self
+                .lookup
+                .routes
+                .resolvers()
+                .iter()
+                .enumerate()
+                .map(|(position, resolver)| {
+                    let (answered, failed) =
+                        counters.added.get(&position).copied().unwrap_or_default();
+                    AddedResolverActivity {
+                        id: resolver.id.clone(),
+                        answered,
+                        failed,
+                    }
+                })
+                .collect(),
+            blocked: counters.blocked,
         }
     }
 
@@ -474,20 +738,90 @@ impl DomainState {
         summary
     }
 
-    /// Ties an answer's CNAME targets to `ruling`; `false` when one did not
-    /// fit.
-    pub fn remember(&self, ruling: Ruling, names: &[String]) -> bool {
+    /// Ties an answer's CNAME targets to `ruling` until at least `deadline`;
+    /// `false` when one did not fit.
+    pub fn remember(&self, ruling: Ruling, names: &[String], deadline: Instant) -> bool {
+        let now = Instant::now();
         let mut aliases = self.aliases.lock().unwrap_or_else(PoisonError::into_inner);
         if ruling.local_only {
-            aliases.pushed.record(ruling.exit, names)
+            aliases.pushed.record(ruling.exit, names, deadline, now)
         } else {
-            aliases.ruled.record(ruling.exit, names)
+            aliases.ruled.record(ruling.exit, names, deadline, now)
         }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_carriable(&self, carriable: Carriable) {
         let _ = self.carriable.set(carriable);
+    }
+
+    pub fn set_other_vpns(&self, others: Arc<OtherVpns>) {
+        let _ = self.other_vpns.set(others);
+    }
+
+    /// Every domain the other VPNs claim.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn other_vpn_domains(&self) -> Vec<String> {
+        self.other_vpns
+            .get()
+            .into_iter()
+            .flat_map(|others| others.link_domains())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether another VPN the session keeps reachable takes `address`.
+    pub fn other_vpn_takes(&self, address: IpAddr) -> bool {
+        self.other_vpns
+            .get()
+            .is_some_and(|others| others.takes(address))
+    }
+
+    /// The other VPN `name` belongs to: its interface and the servers that
+    /// may be asked, none while it is blocked. A name on the user's map comes
+    /// first, then one the profile or our server assigned: another VPN's
+    /// administrator cannot claim it.
+    pub fn other_vpn_servers(&self, name: &str) -> Option<(u32, &[IpAddr])> {
+        let ours = || {
+            self.automatic
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .vpn()
+                .iter()
+                .any(|pattern| pattern.matches(name))
+        };
+        if self.lookup.routes.wired(&self.rules, name).is_some() || ours() {
+            return None;
+        }
+        self.other_vpns.get()?.resolvers_for(name)
+    }
+
+    /// Whether every name under `domain` (normalized) is asked of the reachable
+    /// VPN on `index` alone: none is on the user's map, the session's own or
+    /// claimed by a third VPN.
+    #[cfg(any(windows, test))]
+    pub fn left_to_other_vpn(&self, domain: &str, index: u32) -> bool {
+        let within = |name: &str| lies_in(name, domain);
+        // No hostname has this label, so no pattern names it.
+        self.other_vpn_servers(&format!("_.{domain}"))
+            .is_some_and(|(owner, servers)| owner == index && !servers.is_empty())
+            && !self
+                .rules
+                .tunnel()
+                .iter()
+                .chain(self.rules.direct())
+                .chain(self.lookup.routes.wired_names())
+                .chain(
+                    self.automatic
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .vpn(),
+                )
+                .any(|pattern| within(pattern.name()))
+            && !self
+                .other_vpns
+                .get()
+                .is_some_and(|others| others.claimed_beside(index, within))
     }
 
     /// Until the tunnel's addresses are known nothing can be carried, so
@@ -592,10 +926,17 @@ impl DomainState {
             .store(count(learned.tunnel().len()), Ordering::Relaxed);
         self.direct
             .store(count(learned.direct().len()), Ordering::Relaxed);
+        self.retired
+            .store(count(learned.retired().len()), Ordering::Relaxed);
         self.withheld.store(
             u32::try_from(learned.refused()).unwrap_or(u32::MAX),
             Ordering::Relaxed,
         );
+    }
+
+    /// Whether any protected address has no route (see [`Learned::retire`]).
+    pub fn has_retired(&self) -> bool {
+        self.retired.load(Ordering::Relaxed) > 0
     }
 
     pub fn activity(&self) -> DomainActivity {
@@ -610,22 +951,14 @@ impl DomainState {
 }
 
 /// The guard's sets for the learned addresses: protected (tunnel-ruled),
-/// direct, and this computer's own DNS servers when lookups split. The
+/// direct, and the DNS servers the forwarder asks around the tunnel. The
 /// Windows host keeps its own sets, changed one address at a time.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn guard_sets(learned: &Learned, state: &DomainState) -> GuardSets {
     GuardSets {
         tunnel: learned.protected().copied().collect(),
         direct: learned.direct().iter().copied().collect(),
-        resolvers: if state.lookup.split {
-            state
-                .direct_servers()
-                .iter()
-                .map(|server| server.address)
-                .collect()
-        } else {
-            Vec::new()
-        },
+        resolvers: state.direct_addresses().into_iter().collect(),
     }
 }
 
@@ -647,7 +980,7 @@ pub(crate) fn learned_routes(learned: &Learned) -> LearnedRoutes {
 
 /// Loopback addresses a forwarder may use; never resolved's own 127.0.0.53/54.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const FORWARDER_RANGE: [u8; 2] = [127, 77];
+pub(crate) use mastervpn_core::other_vpn::FORWARDER_RANGE;
 
 /// A fresh per-session loopback address for the forwarder. Nothing off this
 /// computer can reach 127.0.0.0/8, and systemd-resolved accepts it as a
@@ -670,4 +1003,18 @@ pub(crate) fn forwarder_address() -> IpAddr {
 pub(crate) fn is_forwarder_address(address: IpAddr) -> bool {
     matches!(address, IpAddr::V4(value)
         if value.octets()[..2] == FORWARDER_RANGE && !matches!(value.octets()[3], 0 | 255))
+}
+
+/// Everything else wired to one added resolver.
+#[cfg(test)]
+pub(crate) fn resolver_choice(address: &str, exit: DomainExit) -> DnsChoice {
+    DnsChoice {
+        resolvers: vec![mastervpn_core::model::DnsResolver {
+            id: "added".into(),
+            addresses: vec![address.into()],
+            exit,
+        }],
+        fallback: Some("added".into()),
+        ..Default::default()
+    }
 }

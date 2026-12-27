@@ -2,7 +2,10 @@ import type { ResolverActivity } from "../../bindings/models";
 import { cn } from "@/lib/utils";
 
 /** `10.8.0.1` or `192.168.1.1 (wlan0)`. */
-export function resolverName(resolver: ResolverActivity): string {
+export function resolverName(resolver: {
+  address: string;
+  interface?: string | null;
+}): string {
   return resolver.interface
     ? `${resolver.address} (${resolver.interface})`
     : resolver.address;
@@ -29,8 +32,10 @@ export function ResolverLookups({
           <span className="network-value text-foreground">
             {resolverName(resolver)}
           </span>{" "}
-          {resolver.answered} answered
-          {resolver.failed > 0 && `, ${resolver.failed} failed`}
+          <span className="whitespace-nowrap">
+            {resolver.answered} answered
+            {resolver.failed > 0 && `, ${resolver.failed} failed`}
+          </span>
         </li>
       ))}
     </ul>

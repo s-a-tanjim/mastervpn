@@ -151,33 +151,6 @@ async fn uncertain_dns_cannot_be_cleared_by_automatic_retry() {
 }
 
 #[tokio::test]
-async fn uncertain_dns_revert_also_requires_explicit_recovery() {
-    let directory = Directory::new();
-    let mut device = Device::new(FakeBackend::default(), directory.open());
-    let config = config();
-    let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
-    device
-        .start(&config, &endpoints(), Some(&routes))
-        .await
-        .unwrap();
-    device.backend.fail_at = Some("uncertain_clear_dns");
-    assert_eq!(
-        device.reconcile(false).await,
-        Err(EngineError::DnsUncertain)
-    );
-    assert!(device.backend.link.is_some());
-    let steps = device.backend.history.len();
-    device.backend.fail_at = None;
-    assert_eq!(
-        device.reconcile(false).await,
-        Err(EngineError::DnsUncertain)
-    );
-    assert_eq!(device.backend.history.len(), steps);
-    device.stop().await.unwrap();
-    assert!(device.journal.record().is_none());
-}
-
-#[tokio::test]
 async fn reopened_retry_records_recover_the_new_identity_but_cannot_resume_automatically() {
     for create_link in [false, true] {
         let directory = Directory::new();

@@ -9,22 +9,26 @@
 //!   gateway. Direct routes outlive the tunnel, so they are recorded in the
 //!   data directory before they exist and removed by [`remove_owned`] after a
 //!   crash or on "Restore networking".
+//! - The names other VPNs claim are sent to the forwarder by name rules
+//!   ([`super::name_rules`]), which come before any interface's servers.
 //! - Upstream sockets are bound to their interface (`IP_UNICAST_IF`). Under
 //!   split DNS this computer's own servers are asked outside the tunnel,
 //!   which the name sets permit to the service only.
 use super::{
     net::{self, HostRoute},
-    ras,
+    ras, uplink,
     wfp::{NameSets, Persistence},
 };
 use crate::names::{
     forwarder::{Apply, Context, Forwarder, Host, RawSock, Upstream, Work, primed_names},
+    host_routes::{Step, plan},
     state::{DirectServer, DomainState, GuardSets},
 };
+use crate::{bounded::within, store_windows::LEARNED_ROUTES};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
-    domain::{Learned, Placement},
+    domain::{DomainExit, Learned, Placement},
 };
 use std::{
     collections::BTreeSet,
@@ -46,13 +50,15 @@ use windows_sys::Win32::{
 /// [`FORWARDER_RANGE`](crate::names::state::FORWARDER_RANGE), as on macOS.
 pub(super) const LISTEN: Ipv4Addr = Ipv4Addr::new(127, 77, 77, 53);
 
-/// Direct host routes, recorded so a restarted service removes them.
-const LEARNED_ROUTES: &str = "learned-routes";
-
 /// At most this many of this computer's own DNS servers, as on Linux.
 const MAX_SERVERS: usize = 16;
 /// At most this many of this computer's search domains, as on Linux.
 const MAX_NAMES: usize = 256;
+
+/// Each command of Windows' own that the service runs ends at once.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
+/// How long [`listener_gone`] waits.
+const LISTENER_LIMIT: Duration = Duration::from_secs(3);
 
 /// What the name sets hold, kept whole: each change replaces the filters.
 #[derive(Default)]
@@ -78,13 +84,13 @@ pub(super) struct WinHost {
     luid: u64,
     ipv4: bool,
     ipv6: bool,
-    /// LUID values that are not this computer's physical network: the
-    /// tunnel and MasterVPN's other adapters.
-    exclude: Vec<u64>,
     directory: PathBuf,
     sets: Mutex<(NameSets, Sets)>,
-    /// Direct host routes installed this session.
+    /// Direct host routes this session made; one of another program's that
+    /// leads the same way is not among them.
     routes: Mutex<Vec<HostRoute>>,
+    /// Tunnel-ruled addresses without a route: they were this computer's own.
+    unrouted: Mutex<BTreeSet<IpAddr>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,17 +113,15 @@ impl WinHost {
         }
         // SAFETY: reading the integer view of the LUID union.
         let luid = unsafe { luid.Value };
-        let mut exclude = vec![luid];
-        exclude.extend(own_adapters());
         Ok(Self {
             index,
             luid,
             ipv4,
             ipv6,
-            exclude,
             directory: directory.to_path_buf(),
             sets: Mutex::new((NameSets::open(persistence, application)?, Sets::default())),
             routes: Mutex::default(),
+            unrouted: Mutex::default(),
         })
     }
 
@@ -137,11 +141,8 @@ impl WinHost {
         filters.replace(&sets.guard_sets())
     }
 
-    fn record(&self) -> io::Result<()> {
-        record(&self.directory, &lock(&self.routes))
-    }
-
     fn install(&self, add: &[(IpAddr, Placement)]) -> io::Result<()> {
+        let planned = self.plan_direct(add)?;
         self.change_sets(|sets| {
             for (address, placement) in add {
                 match placement {
@@ -158,30 +159,55 @@ impl WinHost {
             }
         })?;
         let tunnel = NET_LUID_LH { Value: self.luid };
-        let mut direct = Vec::new();
+        let own = net::addresses_beside(tunnel)?;
         for (address, placement) in add {
-            match placement {
-                Placement::Tunnel => {
-                    // A family the tunnel lacks is never placed in it (it is
-                    // not carriable), so this is only a backstop.
-                    if !self.carries(*address) {
-                        return Err(io::Error::other("the tunnel does not carry this family"));
-                    }
-                    net::add_route(tunnel, IpNet::from(*address))?;
+            if *placement == Placement::Tunnel {
+                // A family the tunnel lacks is never placed in it (it is
+                // not carriable), so this is only a backstop.
+                if !self.carries(*address) {
+                    return Err(io::Error::other("the tunnel does not carry this family"));
                 }
-                Placement::Direct => direct.push(*address),
-                _ => {}
+                // As in `net::add_routes`: any server can name this address.
+                if own.contains(address) {
+                    lock(&self.unrouted).insert(*address);
+                    continue;
+                }
+                net::add_route(tunnel, IpNet::from(*address))?;
+                lock(&self.unrouted).remove(address);
             }
         }
-        if direct.is_empty() {
+        if planned.is_empty() {
             return Ok(());
         }
+        // Recorded before they exist, so a crash never leaves one unrecorded.
+        let mut routes = lock(&self.routes);
+        routes.extend(&planned);
+        record(&self.directory, &routes)?;
+        for route in &planned {
+            if !net::add_host_route(route)? {
+                // Another program made it meanwhile: it stays that program's.
+                routes.retain(|known| known != route);
+                record(&self.directory, &routes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The routes to make for the direct addresses of `add`, before anything
+    /// changes: an address another program routes elsewhere is an error, and
+    /// one it routes the same way needs no route of ours.
+    fn plan_direct(&self, add: &[(IpAddr, Placement)]) -> io::Result<Vec<HostRoute>> {
+        let direct: Vec<IpAddr> = add
+            .iter()
+            .filter(|(_, placement)| *placement == Placement::Direct)
+            .map(|(address, _)| *address)
+            .collect();
         let mut planned = Vec::new();
         for ipv6 in [false, true] {
             if !direct.iter().any(|address| address.is_ipv6() == ipv6) {
                 continue;
             }
-            let (interface, next_hop) = net::physical_default(ipv6, &self.exclude)?
+            let (interface, next_hop) = uplink::default_route(ipv6, Some(self.luid))?
                 .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
             planned.extend(
                 direct
@@ -194,35 +220,32 @@ impl WinHost {
                     }),
             );
         }
-        // Recorded before they exist, so a crash never leaves one unrecorded.
-        {
-            let mut routes = lock(&self.routes);
-            for route in &planned {
-                routes.retain(|known| known.destination != route.destination);
-                routes.push(*route);
-            }
+        if planned.is_empty() {
+            return Ok(planned);
         }
-        self.record()?;
-        for route in &planned {
-            net::add_host_route(route)?;
-        }
-        Ok(())
+        let existing: Vec<HostRoute> = net::host_routes()?
+            .into_iter()
+            .filter(|route| route.interface != self.luid)
+            .collect();
+        missing_routes(planned, &existing, &lock(&self.routes))
     }
 
     /// The reverse of [`Self::install`] for expired direct addresses: the
     /// route first, so the address falls back into the tunnel while the
     /// guard still permits it, then the set entry.
     fn remove_expired(&self, addresses: &[IpAddr]) -> io::Result<()> {
-        let gone: Vec<HostRoute> = lock(&self.routes)
-            .iter()
-            .filter(|route| addresses.contains(&route.destination))
-            .copied()
-            .collect();
-        for route in &gone {
-            net::delete_host_route(route)?;
+        {
+            // Held throughout, so `follow_default` never replaces a route
+            // that is being removed.
+            let mut routes = lock(&self.routes);
+            for route in routes.iter() {
+                if addresses.contains(&route.destination) {
+                    net::delete_host_route(route)?;
+                }
+            }
+            routes.retain(|route| !addresses.contains(&route.destination));
+            record(&self.directory, &routes)?;
         }
-        lock(&self.routes).retain(|route| !addresses.contains(&route.destination));
-        self.record()?;
         self.change_sets(|sets| {
             for address in addresses {
                 sets.direct.remove(address);
@@ -230,7 +253,53 @@ impl WinHost {
         })
     }
 
-    /// This computer's own DNS servers in the name sets (split DNS).
+    /// Moves the direct routes to the physical default route of now, after a
+    /// change of gateway or network.
+    fn follow_default(&self) -> io::Result<()> {
+        let mut routes = lock(&self.routes);
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let moved = moved_routes(
+            &routes,
+            uplink::default_route(false, Some(self.luid))?,
+            uplink::default_route(true, Some(self.luid))?,
+        );
+        if moved.is_empty() {
+            return Ok(());
+        }
+        // Old and new are both recorded while both may exist.
+        let known = routes.clone();
+        routes.extend(moved.iter().map(|(_, new)| *new));
+        record(&self.directory, &routes)?;
+        for (old, new) in &moved {
+            // One that was there already is another program's, unless recorded.
+            if !net::add_host_route(new)? && !known.contains(new) {
+                routes.retain(|route| route != new);
+            }
+            net::delete_host_route(old)?;
+        }
+        routes.retain(|route| !moved.iter().any(|(old, _)| old == route));
+        record(&self.directory, &routes)?;
+        crate::log_info!(
+            "tunnel",
+            "Moved {} direct routes to this network's gateway.",
+            moved.len()
+        );
+        Ok(())
+    }
+
+    /// Removes the routes of retired tunnel addresses. The name sets keep
+    /// blocking them outside the tunnel.
+    fn remove_retired(&self, addresses: &[IpAddr]) -> io::Result<()> {
+        let tunnel = NET_LUID_LH { Value: self.luid };
+        for address in addresses {
+            net::delete_route(tunnel, IpNet::from(*address))?;
+        }
+        Ok(())
+    }
+
+    /// The DNS servers asked around the tunnel in the name sets.
     fn set_resolvers(&self, resolvers: Vec<IpAddr>) -> io::Result<()> {
         if lock(&self.sets).1.resolvers == resolvers {
             return Ok(());
@@ -239,26 +308,80 @@ impl WinHost {
     }
 
     /// The name sets are intact and learned routes leave where they should:
-    /// tunnel-ruled ones by the tunnel, direct ones by anything else.
+    /// tunnel-ruled ones by the tunnel unless they were this computer's own,
+    /// direct ones by anything else.
     fn routes_match(&self, learned: &Learned) -> io::Result<bool> {
         if !lock(&self.sets).0.verify() {
             return Ok(false);
         }
         let routes = net::host_routes()?;
         let on = |address: &IpAddr, tunnel: bool| {
-            routes
-                .iter()
-                .any(|(destination, luid)| destination == address && (*luid == self.luid) == tunnel)
+            routes.iter().any(|route| {
+                route.destination == *address && (route.interface == self.luid) == tunnel
+            })
         };
-        Ok(learned.tunnel().iter().all(|address| on(address, true))
+        let unrouted = lock(&self.unrouted);
+        Ok(learned
+            .tunnel()
+            .iter()
+            .all(|address| on(address, true) || unrouted.contains(address))
             && learned.direct().iter().all(|address| on(address, false)))
     }
+}
+
+/// Those of `wanted` that are not there yet. `recorded` are the session's own.
+fn missing_routes(
+    wanted: Vec<HostRoute>,
+    existing: &[HostRoute],
+    recorded: &[HostRoute],
+) -> io::Result<Vec<HostRoute>> {
+    let mut missing = Vec::new();
+    for route in wanted {
+        let there: Vec<HostRoute> = existing
+            .iter()
+            .filter(|other| other.destination == route.destination)
+            .copied()
+            .collect();
+        // One of ours that leads elsewhere is moved by `follow_default`.
+        if plan(&route, &there, |other| recorded.contains(other))? != Step::Present {
+            missing.push(route);
+        }
+    }
+    Ok(missing)
+}
+
+/// The routes that do not leave by their family's default route, each with
+/// its replacement. Without a default route there is nowhere to move them.
+fn moved_routes(
+    routes: &[HostRoute],
+    ipv4: Option<(u64, IpAddr)>,
+    ipv6: Option<(u64, IpAddr)>,
+) -> Vec<(HostRoute, HostRoute)> {
+    routes
+        .iter()
+        .filter_map(|old| {
+            let (interface, next_hop) = if old.destination.is_ipv6() {
+                ipv6
+            } else {
+                ipv4
+            }?;
+            let new = HostRoute {
+                destination: old.destination,
+                interface,
+                next_hop,
+            };
+            (new != *old).then_some((*old, new))
+        })
+        .collect()
 }
 
 impl Apply for WinHost {
     async fn apply(&self, work: &Work) -> bool {
         if !work.expire.is_empty() {
             let _ = self.remove_expired(&work.expire);
+        }
+        if !work.retire.is_empty() {
+            let _ = self.remove_retired(&work.retire);
         }
         work.add.is_empty() || self.install(&work.add).is_ok()
     }
@@ -277,7 +400,7 @@ impl Host for WinHost {
 
 /// Binds a socket's outgoing traffic to one interface. IPv4 takes the index
 /// in network byte order, IPv6 in host order.
-pub(super) fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
+pub(crate) fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
     let (level, option, value) = if ipv6 {
         (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
     } else {
@@ -307,7 +430,7 @@ pub(super) fn application_id() -> io::Result<Vec<u8>> {
 }
 
 /// LUID values of MasterVPN's own adapters that exist now.
-fn own_adapters() -> Vec<u64> {
+pub(super) fn own_adapters() -> Vec<u64> {
     [super::tunnel::ADAPTER_GUID, super::openvpn::ADAPTER_GUID]
         .iter()
         .filter_map(|guid| net::luid_of(guid).ok())
@@ -329,6 +452,7 @@ pub(super) async fn start_forwarder(
         learned
             .protected()
             .map(|address| {
+                // A retired one is protected without a route, like a held one.
                 let placement = if learned.tunnel().contains(address) {
                     Placement::Tunnel
                 } else {
@@ -346,7 +470,7 @@ pub(super) async fn start_forwarder(
     };
     host.install(&learned)?;
     let index = host.index;
-    Forwarder::start(Context {
+    let forwarder = Forwarder::start(Context {
         state: state.clone(),
         upstream: upstream.to_vec(),
         listen: IpAddr::V4(LISTEN),
@@ -354,11 +478,17 @@ pub(super) async fn start_forwarder(
         host,
     })
     .await
-    .map_err(|error| io::Error::other(format!("the DNS forwarder did not start: {error:?}")))
+    .map_err(|error| io::Error::other(format!("the DNS forwarder did not start: {error:?}")))?;
+    if let Err(error) = super::name_rules::claim(&state.other_vpn_domains()) {
+        forwarder.stop().await;
+        return Err(error);
+    }
+    Ok(forwarder)
 }
 
-/// The forwarder runs, this computer's own DNS servers are current, and every
-/// learned address is filtered and routed where its rule says.
+/// The forwarder runs, this computer's own DNS servers are current, other
+/// VPNs' names are sent to the forwarder, direct routes follow the default
+/// route, and every learned address is filtered and routed where its rule says.
 pub(super) async fn check(
     state: &DomainState,
     forwarder: Option<&Forwarder<WinHost>>,
@@ -371,6 +501,16 @@ pub(super) async fn check(
     if let Err(error) = refresh_direct(state, forwarder.host()) {
         return Err(failed(&format!(
             "This computer's own DNS servers could not be read: {error}"
+        )));
+    }
+    if !super::name_rules::verify(&state.other_vpn_domains())
+        .map_err(|error| failed(&format!("Reading the name rules failed: {error}")))?
+    {
+        return Err(failed("The rules for other VPNs' names are not in place."));
+    }
+    if let Err(error) = forwarder.host().follow_default() {
+        return Err(failed(&format!(
+            "Direct routes could not follow the default route: {error}"
         )));
     }
     let routed = state
@@ -387,11 +527,12 @@ pub(super) async fn check(
 }
 
 /// This computer's own DNS servers and search domains: those of the
-/// interface that holds the physical default route, IPv4's first.
-fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
+/// interface that holds the physical default route, IPv4's first. `session` is
+/// the LUID value of the session's own interface.
+pub(super) fn ordinary(session: Option<u64>) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
     let adapters = ras::adapters()?;
     for ipv6 in [false, true] {
-        let Some((luid, _)) = net::physical_default(ipv6, exclude)? else {
+        let Some((luid, _)) = uplink::default_route(ipv6, session)? else {
             continue;
         };
         let Some(adapter) = adapters.iter().find(|adapter| adapter.view.luid == luid) else {
@@ -406,10 +547,11 @@ fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
 /// default route first: what lockdown lets the service ask for a server's
 /// name while no tunnel exists.
 pub(super) fn host_servers() -> io::Result<Vec<DirectServer>> {
-    let own = own_adapters();
-    let (mut servers, _) = ordinary(&own)?;
-    for adapter in ras::adapters()? {
-        if own.contains(&adapter.view.luid) {
+    let (mut servers, _) = ordinary(None)?;
+    let adapters = ras::adapters()?;
+    let interfaces = uplink::interfaces(None)?;
+    for adapter in adapters {
+        if !interfaces.contains(&adapter.view.luid) {
             continue;
         }
         for server in servers_of(&adapter).0 {
@@ -451,26 +593,41 @@ fn servers_of(adapter: &ras::Adapter) -> (Vec<DirectServer>, Vec<String>) {
     (found, names)
 }
 
-/// Re-reads this computer's own DNS servers under split DNS: new ones are
+/// Re-reads the DNS servers asked around the tunnel, this computer's own
+/// under split DNS and those of resolvers the user added: new ones are
 /// permitted before they are used, gone ones withdrawn after.
 fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
-    if !state.lookup().split {
+    if !state.lookup().asks_direct() {
         return Ok(());
     }
-    let (servers, names) = ordinary(&host.exclude)?;
-    let old = state.direct_servers();
-    if servers != old {
-        let union: Vec<IpAddr> = servers
-            .iter()
-            .chain(&old)
-            .map(|server| server.address)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        host.set_resolvers(union)?;
-        state.set_direct_servers(servers.clone());
-        host.set_resolvers(servers.iter().map(|server| server.address).collect())?;
+    let (servers, names) = if state.lookup().split {
+        ordinary(Some(host.luid))?
+    } else {
+        Default::default()
+    };
+    let mut added = Vec::new();
+    for ipv6 in [false, true] {
+        let mut resolvers = state
+            .lookup()
+            .routes
+            .servers(DomainExit::Direct)
+            .filter(|address| address.is_ipv6() == ipv6)
+            .peekable();
+        if resolvers.peek().is_none() {
+            continue;
+        }
+        if let Some((luid, _)) = uplink::default_route(ipv6, Some(host.luid))? {
+            let index = net::index_of(NET_LUID_LH { Value: luid })?;
+            added.extend(resolvers.map(|address| (address, index)));
+        }
     }
+    let change = state.direct_change(&servers, &added);
+    let mut allowed = state.direct_addresses();
+    allowed.extend(change.add);
+    host.set_resolvers(allowed.into_iter().collect())?;
+    state.set_direct_servers(servers);
+    state.set_added_direct(added);
+    host.set_resolvers(state.direct_addresses().into_iter().collect())?;
     state.set_network_names(names);
     Ok(())
 }
@@ -478,18 +635,66 @@ fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
 /// Drops cached answers, so names looked up before the session are resolved
 /// again under its rules.
 fn flush_caches() -> io::Result<()> {
-    let system = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let status = std::process::Command::new(system.join(r"System32\ipconfig.exe"))
-        .arg("/flushdns")
+    run("ipconfig.exe", &["/flushdns"])
+}
+
+/// Runs one of Windows' own programs to its end, for at most [`COMMAND_LIMIT`].
+fn run(program: &'static str, arguments: &'static [&'static str]) -> io::Result<()> {
+    within(COMMAND_LIMIT, super::store::interrupt, move || {
+        run_unbounded(program, arguments)
+    })
+}
+
+fn run_unbounded(program: &str, arguments: &[&str]) -> io::Result<()> {
+    let path = super::system_folders::windows()?
+        .join("System32")
+        .join(program);
+    let _kept = super::public_files::keep(&path)?;
+    let status = std::process::Command::new(&path)
+        .args(arguments)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other("ipconfig /flushdns failed"))
+        Err(io::Error::other(format!(
+            "{program} {} failed",
+            arguments.join(" ")
+        )))
+    }
+}
+
+/// Makes Windows read the name rules again and forget what it looked up
+/// under the earlier ones.
+pub(super) async fn reread_rules() -> io::Result<()> {
+    tokio::task::spawn_blocking(|| {
+        if let Err(error) = run("sc.exe", &["control", "Dnscache", "paramchange"]) {
+            crate::log_warn!(
+                "dns",
+                "Windows was not told that the name rules changed: {error}"
+            );
+        }
+        flush_caches()
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// Waits until [`LISTEN`]'s DNS port is free: a dropped listener's sockets
+/// close only when its tasks have ended.
+pub(super) async fn listener_gone() -> io::Result<()> {
+    let limit = tokio::time::Instant::now() + LISTENER_LIMIT;
+    loop {
+        match tokio::net::UdpSocket::bind((LISTEN, 53)).await {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < limit =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            bound => return bound.map(drop),
+        }
     }
 }
 
@@ -503,7 +708,7 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
         {
             return;
         }
-        for name in primed_names(state.rules()) {
+        for name in primed_names(state.rules(), &state.lookup().routes) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((name, 0)))
                     .await;
@@ -536,9 +741,17 @@ fn record(directory: &Path, routes: &[HostRoute]) -> io::Result<()> {
 }
 
 fn recorded(directory: &Path) -> Vec<HostRoute> {
-    std::fs::read_to_string(directory.join(LEARNED_ROUTES))
-        .map(|text| text.lines().filter_map(parse_route).collect())
+    std::fs::read(directory.join(LEARNED_ROUTES))
+        .map(|record| parse_routes(&record))
         .unwrap_or_default()
+}
+
+/// Lines that are not understood are left out.
+fn parse_routes(record: &[u8]) -> Vec<HostRoute> {
+    String::from_utf8_lossy(record)
+        .lines()
+        .filter_map(parse_route)
+        .collect()
 }
 
 fn parse_route(line: &str) -> Option<HostRoute> {
@@ -552,13 +765,21 @@ fn parse_route(line: &str) -> Option<HostRoute> {
 }
 
 /// Removes what a session's names left outside the tunnel: the recorded
-/// direct routes. The name sets go with the guard. Removing what is already
-/// gone is success.
+/// direct routes and our name rules. The name sets go with the guard.
+/// Removing what is already gone is success.
 pub(super) fn remove_owned(directory: &Path) -> io::Result<()> {
-    for route in recorded(directory) {
-        net::delete_host_route(&route)?;
-    }
+    super::name_rules::remove()?;
+    delete_routes(&recorded(directory))?;
     record(directory, &[])
+}
+
+/// Removes the direct routes that the content of a record lists.
+pub(super) fn remove_recorded(record: &[u8]) -> io::Result<()> {
+    delete_routes(&parse_routes(record))
+}
+
+fn delete_routes(routes: &[HostRoute]) -> io::Result<()> {
+    routes.iter().try_for_each(net::delete_host_route)
 }
 
 #[cfg(test)]
@@ -582,6 +803,50 @@ mod tests {
     }
 
     #[test]
+    fn another_programs_host_route_is_neither_recorded_nor_overruled() {
+        let route = |interface, next_hop: &str| HostRoute {
+            destination: "203.0.113.7".parse().unwrap(),
+            interface,
+            next_hop: next_hop.parse().unwrap(),
+        };
+        let (wanted, elsewhere) = (route(1, "192.0.2.1"), route(2, "198.51.100.1"));
+        let missing = |existing: &[HostRoute], recorded: &[HostRoute]| {
+            missing_routes(vec![wanted], existing, recorded)
+        };
+        assert_eq!(missing(&[], &[]).unwrap(), [wanted]);
+        assert_eq!(missing(&[wanted], &[]).unwrap(), []);
+        assert!(missing(&[elsewhere], &[]).is_err());
+        // Our own from before a network change.
+        assert_eq!(missing(&[elsewhere], &[elsewhere]).unwrap(), [wanted]);
+    }
+
+    #[test]
+    fn direct_routes_follow_the_default_route_of_their_family() {
+        let route = |destination: &str, interface, next_hop: &str| HostRoute {
+            destination: destination.parse().unwrap(),
+            interface,
+            next_hop: next_hop.parse().unwrap(),
+        };
+        let routes = [
+            route("203.0.113.7", 1, "192.0.2.1"),
+            route("2001:db8::7", 1, "fe80::1"),
+        ];
+        let same = Some((1, "192.0.2.1".parse().unwrap()));
+        let same6 = Some((1, "fe80::1".parse().unwrap()));
+        assert_eq!(moved_routes(&routes, same, same6), []);
+        // Another gateway on the same interface, and another interface.
+        assert_eq!(
+            moved_routes(&routes, Some((1, "192.0.2.254".parse().unwrap())), same6),
+            [(routes[0], route("203.0.113.7", 1, "192.0.2.254"))]
+        );
+        assert_eq!(
+            moved_routes(&routes, same, Some((2, "fe80::1".parse().unwrap()))),
+            [(routes[1], route("2001:db8::7", 2, "fe80::1"))]
+        );
+        assert_eq!(moved_routes(&routes, None, None), []);
+    }
+
+    #[test]
     fn own_servers_skip_placeholders_and_keep_the_suffix() {
         let adapter = ras::Adapter {
             view: crate::remote_access_windows::AdapterView {
@@ -597,6 +862,8 @@ mod tests {
                 .collect(),
             index: 4,
             suffix: "Corp.Example.".into(),
+            guid: String::new(),
+            kind: 6,
         };
         let (servers, names) = servers_of(&adapter);
         assert_eq!(servers.len(), 1);

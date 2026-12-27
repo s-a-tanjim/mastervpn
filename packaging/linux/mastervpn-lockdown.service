@@ -4,6 +4,11 @@ Documentation=file:/usr/share/doc/mastervpn-controller/README
 # Lockdown blocks traffic outside a VPN session from boot, before any network
 # comes up; the controller takes over once it starts. Does nothing while
 # lockdown is off. To turn it off: mastervpn-service lockdown off
+#
+# The network waits for this unit but does not require it. It tries for a while,
+# then fails, and the network comes up open until the controller blocks it.
+# FailureAction= or a requirement of the network managers would keep it closed,
+# and also leave a computer without lockdown offline over a damaged package.
 DefaultDependencies=no
 After=local-fs.target
 Before=network-pre.target shutdown.target
@@ -13,9 +18,12 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-User=root
 ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore
+# A oneshot has no limit of its own, and the boot waits for this one.
+TimeoutStartSec=90
 UMask=0077
+# No core dumps: 1 also stops those handed to a program, which 0 does not.
+LimitCORE=1
 NoNewPrivileges=yes
 # NET_ADMIN: the nftables table that blocks traffic.
 CapabilityBoundingSet=CAP_NET_ADMIN

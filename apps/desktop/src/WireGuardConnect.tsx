@@ -36,6 +36,7 @@ export function WireGuardConnect({
   options,
   routing = null,
   dns,
+  otherVpns,
   unavailable,
   onClose,
   onConnect,
@@ -45,6 +46,8 @@ export function WireGuardConnect({
   routing?: ConnectRouting | null;
   /** The DNS choices from Routing and Settings, sent with every connection. */
   dns: DnsChoice;
+  /** Interfaces of other VPN software to keep reachable. */
+  otherVpns: string[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: WireGuardConnectInput) => Promise<string | null>;
@@ -55,13 +58,15 @@ export function WireGuardConnect({
     loadAllowLan(options.profile.id),
   );
   const mapped = routing?.destinations ?? null;
+  const onMap = mapped !== null || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(options.profile.id, ["profile", "selected"] as const),
   );
   const [mode, setMode] = useState<"profile" | "selected" | "map">(
-    mapped ? "map" : (last?.mode ?? "profile"),
+    onMap ? "map" : (last?.mode ?? "profile"),
   );
+  const unsent = mode === "map" && !mapped;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -92,6 +97,7 @@ export function WireGuardConnect({
             (options.requiresBootstrapDns && !allowed) ||
             busy ||
             working.current ||
+            unsent ||
             unavailable
           )
             return;
@@ -102,6 +108,7 @@ export function WireGuardConnect({
             expectedRevision: options.profile.revision,
             allowBootstrapDns: options.requiresBootstrapDns && allowed,
             allowLan,
+            otherVpns,
             destinations:
               mode === "map"
                 ? mapped
@@ -109,7 +116,12 @@ export function WireGuardConnect({
                   ? settingsList(destinations)
                   : null,
             domains: mode === "map" ? (routing?.domains ?? null) : null,
-            dns: { ...dns, servers: [] },
+            appRules: mode === "map" ? (routing?.appRules ?? null) : null,
+            dns: {
+              ...dns,
+              ...(mode === "map" ? routing?.lookups : null),
+              servers: [],
+            },
           })
             .then((message) => {
               // Kept once a connection is accepted with it, not for a rejected one.
@@ -141,7 +153,7 @@ export function WireGuardConnect({
               disabled={busy || !!unavailable}
               onChange={(event) =>
                 setMode(
-                  event.target.value === "map" && mapped
+                  event.target.value === "map" && onMap
                     ? "map"
                     : event.target.value === "selected"
                       ? "selected"
@@ -149,7 +161,7 @@ export function WireGuardConnect({
                 )
               }
             >
-              {mapped && (
+              {onMap && (
                 <NativeSelectOption value="map">
                   Saved routing map
                 </NativeSelectOption>
@@ -224,6 +236,7 @@ export function WireGuardConnect({
             disabled={
               (options.requiresBootstrapDns && !allowed) ||
               busy ||
+              unsent ||
               !!unavailable
             }
           >

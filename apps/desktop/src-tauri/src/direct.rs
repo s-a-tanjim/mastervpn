@@ -251,7 +251,7 @@ fn is_echo_reply(packet: &[u8], sequence: u16) -> bool {
 
 /// The lowest-metric IPv4 default route of `/proc/net/route`.
 #[cfg(any(target_os = "linux", test))]
-fn default_route(table: &str) -> Option<(String, Option<std::net::Ipv4Addr>)> {
+pub(crate) fn default_route(table: &str) -> Option<(String, Option<std::net::Ipv4Addr>)> {
     const UP: u16 = 0x1;
     const GATEWAY: u16 = 0x2;
     table

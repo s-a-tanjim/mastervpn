@@ -15,8 +15,9 @@
 //! pf rules do not survive a reboot: the daemon loads the anchor when launchd
 //! starts it. Until then, nothing of ours is enforced.
 use super::{
-    anchor_evaluated, family, normalise, pf_enabled, return_pf_reference, take_pf_reference,
-    write_basic_rules, write_bonjour_rules,
+    anchor_evaluated, family, load_rules, normalise, pf_enabled, recorded_token,
+    return_pf_reference, return_recorded_reference, take_pf_reference, write_basic_rules,
+    write_bonjour_rules,
 };
 use crate::macos::{
     commands::{self, PFCTL, run},
@@ -32,7 +33,6 @@ use std::{
 
 /// After [`ANCHOR`](super::ANCHOR) in name order, so the session's guard decides first.
 pub(in crate::macos) const LOCKDOWN_ANCHOR: &str = "com.apple/251.mastervpn.lockdown";
-const RULES_FILE: &str = "lockdown.rules";
 const TOKEN_FILE: &str = "lockdown-pf-token";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,14 +73,27 @@ pub(in crate::macos) fn render(policy: &StandingPolicy) -> String {
     rules
 }
 
+/// What stands when the policy cannot be loaded.
+const BLOCKING: StandingPolicy = StandingPolicy {
+    local: Vec::new(),
+    resolvers: Vec::new(),
+    open: false,
+};
+
 /// The standing guard, kept by the lockdown state.
 pub(in crate::macos) struct StandingGuard {
     directory: PathBuf,
     /// What the last install put in place, and what pf reported for it.
     installed: Option<(StandingPolicy, String)>,
-    /// This process took a pf reference of its own. A token file from an
-    /// earlier run may be from before a reboot and name nothing.
-    holds_reference: bool,
+    reference: Option<Reference>,
+}
+
+/// The pf reference this process took. One recorded by an earlier run may be
+/// from before a reboot and name nothing.
+struct Reference {
+    /// None when pf gave none.
+    token: Option<String>,
+    recorded: bool,
 }
 
 impl StandingGuard {
@@ -88,84 +101,116 @@ impl StandingGuard {
         Self {
             directory,
             installed: None,
-            holds_reference: false,
+            reference: None,
         }
     }
 
-    /// Puts `policy` in place in one load, unless pf already enforces exactly
-    /// what the last install loaded for the same policy. Returns whether it
-    /// loaded the anchor.
+    /// Puts `policy` in place in one load, unless pf already lists exactly
+    /// what the last install loaded for the same policy, and has pf enforce it.
+    /// Returns whether it loaded the anchor.
+    ///
+    /// The rules go first and come from memory, so nothing that can fail, a
+    /// full disk among it, comes before the end of a pause.
     pub(in crate::macos) async fn install(&mut self, policy: &StandingPolicy) -> io::Result<bool> {
-        let shown = run(PFCTL, &["-a", LOCKDOWN_ANCHOR, "-sr"]).await?;
-        let enabled = pf_enabled().await?;
+        let in_place = self.in_place(policy).await;
+        let loaded = if in_place {
+            Ok(())
+        } else {
+            self.load(policy).await
+        };
+        // Also for what stands after a failed load.
+        let enforced = self.enforce().await;
+        loaded.and(enforced)?;
+        Ok(!in_place)
+    }
+
+    async fn in_place(&self, policy: &StandingPolicy) -> bool {
+        let Some((installed, listing)) = &self.installed else {
+            return false;
+        };
+        installed == policy
+            && run(PFCTL, &["-a", LOCKDOWN_ANCHOR, "-sr"])
+                .await
+                .is_ok_and(|shown| shown.success && normalise(&shown.stdout) == *listing)
+    }
+
+    /// After a failure everything is blocked, whatever stood before.
+    async fn load(&mut self, policy: &StandingPolicy) -> io::Result<()> {
+        self.installed = None;
+        match load_rules(LOCKDOWN_ANCHOR, &render(policy)).await {
+            Ok(listing) => {
+                self.installed = Some((policy.clone(), normalise(&listing)));
+                Ok(())
+            }
+            Err(error) => match load_rules(LOCKDOWN_ANCHOR, &render(&BLOCKING)).await {
+                Ok(_) => Err(error),
+                Err(second) => Err(io::Error::other(format!(
+                    "{error}; blocking everything instead: {second}"
+                ))),
+            },
+        }
+    }
+
+    /// pf is on by a reference of ours, and its main ruleset reaches the anchor.
+    async fn enforce(&mut self) -> io::Result<()> {
+        let token_path = self.directory.join(TOKEN_FILE);
+        if !pf_enabled().await? || self.reference.is_none() {
+            // The new reference first, so pf never turns off in between.
+            let token = take_pf_reference().await?;
+            let earlier = match self.reference.take() {
+                Some(reference) => reference.token,
+                None => recorded_token(&token_path),
+            };
+            if let Some(earlier) = earlier
+                && token.as_ref() != Some(&earlier)
+            {
+                return_pf_reference(&earlier).await;
+            }
+            self.reference = Some(Reference {
+                recorded: token.is_none(),
+                token,
+            });
+        }
+        // Only for giving the reference back after a crash, so the guard does
+        // not depend on it. Tried again at the next check.
+        if let Some(Reference {
+            token: Some(token),
+            recorded: recorded @ false,
+        }) = &mut self.reference
+        {
+            *recorded = write_private(&token_path, token).is_ok();
+        }
         if !anchor_evaluated().await? {
-            self.installed = None;
             return Err(io::Error::other(
                 "pf's main ruleset does not evaluate the com.apple anchors",
             ));
         }
-        if enabled
-            && shown.success
-            && self.installed.as_ref().is_some_and(|(installed, listing)| {
-                installed == policy && normalise(&shown.stdout) == *listing
-            })
-        {
-            return Ok(false);
-        }
-        self.installed = None;
-        let token_path = self.directory.join(TOKEN_FILE);
-        // A token from before a reboot is stale: take a new one whenever pf
-        // is off, when we hold none, and once per run, giving back whatever
-        // an earlier run left first.
-        if !enabled || !self.holds_reference || !token_path.exists() {
-            // The new reference first, so pf never turns off in between.
-            let earlier = std::fs::read_to_string(&token_path).ok();
-            take_pf_reference(&token_path).await?;
-            if let Some(earlier) = earlier.map(|token| token.trim().to_owned())
-                && !earlier.is_empty()
-                && earlier.bytes().all(|byte| byte.is_ascii_digit())
-                && std::fs::read_to_string(&token_path)
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                    != Some(earlier.as_str())
-            {
-                let _ = run(PFCTL, &["-X", &earlier]).await;
-            }
-            self.holds_reference = true;
-        }
-        let path = self.directory.join(RULES_FILE);
-        write_private(&path, &render(policy))?;
-        let file = path.to_string_lossy().into_owned();
-        let loaded = run(PFCTL, &["-a", LOCKDOWN_ANCHOR, "-f", &file]).await?;
-        if !loaded.success {
-            return Err(commands::failed("pfctl -f", &loaded));
-        }
-        let shown = run(PFCTL, &["-a", LOCKDOWN_ANCHOR, "-sr"]).await?;
-        if !shown.success || shown.stdout.trim().is_empty() {
-            return Err(io::Error::other("pf did not report the rules it loaded"));
-        }
-        self.installed = Some((policy.clone(), normalise(&shown.stdout)));
-        Ok(true)
+        Ok(())
     }
 
     /// Takes the standing guard away and gives back its pf reference.
     pub(in crate::macos) async fn remove(&mut self) -> io::Result<()> {
         self.installed = None;
-        self.holds_reference = false;
-        remove_standing(&self.directory).await
+        remove_standing(&self.directory).await?;
+        if let Some(Reference {
+            token: Some(token),
+            recorded: false,
+        }) = self.reference.take()
+        {
+            return_pf_reference(&token).await;
+        }
+        Ok(())
     }
 }
 
-/// Flushes the lockdown anchor and returns its pf reference. Also for the
-/// uninstaller and administrators with no daemon running.
+/// Flushes the lockdown anchor and returns its recorded pf reference. Also for
+/// the uninstaller and administrators with no daemon running.
 pub(in crate::macos) async fn remove_standing(directory: &Path) -> io::Result<()> {
     let flushed = run(PFCTL, &["-a", LOCKDOWN_ANCHOR, "-F", "all"]).await?;
     if !flushed.success {
         return Err(commands::failed("pfctl -F", &flushed));
     }
-    return_pf_reference(&directory.join(TOKEN_FILE)).await;
-    let _ = std::fs::remove_file(directory.join(RULES_FILE));
+    return_recorded_reference(&directory.join(TOKEN_FILE)).await;
     Ok(())
 }
 
@@ -194,6 +239,13 @@ mod tests {
         assert!(!closed.contains("pass out quick all"));
         let open = render(&policy(true));
         assert_eq!(open.lines().next(), Some("pass out quick all no state"));
+    }
+
+    #[test]
+    fn what_stands_without_the_policy_passes_no_more_than_the_basics() {
+        let text = render(&BLOCKING);
+        assert_eq!(text, crate::guard_macos::block_everything());
+        assert!(!text.contains("pass out quick all") && !text.contains("port 53 "));
     }
 
     #[test]

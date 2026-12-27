@@ -1,0 +1,5 @@
+# comment
+domain corp.example.com
+nameserver 192.0.2.53
+nameserver fe80::1%en0
+search_order 1

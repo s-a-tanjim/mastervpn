@@ -18,6 +18,7 @@ if [[ ${1:-} == --help ]]; then
 fi
 
 [[ $(uname -s) == Linux ]] || fail 'This experiment requires Linux.'
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
 for tool in ip wg nft ping unshare mount readlink mktemp timeout python3 sysctl dbus-daemon busctl resolvectl; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"
@@ -132,6 +133,14 @@ ip -n mvpn-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
+# Resolvers a routing map adds: one on the uplink, one behind the tunnel that
+# the uplink reaches too, so a lookup leaving the wrong way would be answered,
+# and one on the uplink where nobody answers (.54).
+ip -n mvpn-server address add 192.0.2.53/32 dev lan0
+ip -n mvpn-server address add 203.0.113.53/32 dev lo
+for resolver in 203.0.113.53 192.0.2.53 192.0.2.54; do
+  ip -n mvpn-client route add "$resolver/32" via 192.0.2.2 dev lan0
+done
 ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
 ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'
@@ -220,7 +229,8 @@ if [[ -n $tests_binary ]]; then
   timeout 30s ip netns exec mvpn-client "$tests_binary" --ignored --exact \
     wireguard::dns::changes::tests::private_resolver_dns_change_reaches_monitor
 fi
-ip netns exec mvpn-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" > "$workdir/dns.log" 2>&1 &
+ip netns exec mvpn-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" \
+  --also 192.0.2.53 --also 203.0.113.53 > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
   [[ -f $workdir/dns.ready ]] && break
@@ -503,25 +513,28 @@ case $(< "$workdir/conflict.error") in
 esac
 [[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Conflicting policy created device intent.'
 ip -n mvpn-client rule del priority 9000 table main
-# Another link's catch-all routing domain is rejected without replacing its DNS.
+# Another VPN's catch-all routing domain is rejected without replacing its DNS.
+# The local network's own is not: the dummy link is of a kind no network card has.
 # More specific search/routing domains are accepted: the guard blocks their
 # off-tunnel queries.
-ip netns exec mvpn-client resolvectl dns lan0 192.0.2.2
-ip netns exec mvpn-client resolvectl domain lan0 '~.'
+ip -n mvpn-client link add othervpn type dummy
+ip -n mvpn-client link set othervpn up
+ip netns exec mvpn-client resolvectl dns othervpn 192.0.2.2
+ip netns exec mvpn-client resolvectl domain othervpn '~.'
 dns_conflict=0
 timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || dns_conflict=$?
 [[ $dns_conflict == 1 ]] || fail 'Conflicting resolver policy was not rejected.'
 case $(< "$workdir/conflict.error") in
-  'The resolver configuration conflicts'*) ;;
+  "Another interface's DNS servers answer every name"*) ;;
   *) fail 'Resolver preflight failed for an unexpected reason.' ;;
 esac
-case $(ip netns exec mvpn-client resolvectl dns lan0) in
+case $(ip netns exec mvpn-client resolvectl dns othervpn) in
   *192.0.2.2*) ;;
-  *) fail 'Ordinary-link DNS was changed.' ;;
+  *) fail "The other VPN's DNS was changed." ;;
 esac
 [[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Resolver conflict created device intent.'
-ip netns exec mvpn-client resolvectl revert lan0
+ip -n mvpn-client link del othervpn
 timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 203.0.113.9
 timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9
 dns_query 192.0.2.2

@@ -1,6 +1,8 @@
-//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 13.
+//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 16.
 //! Check the native ABI version before reading. Counts and flags require validation.
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 16;
+/// `mvp_ovpn_create`: tell the server this client can sign in at a web page.
+pub const CREATE_WEB_SIGN_IN: u32 = 1;
 /// Buffer size for `mvp_ovpn_failure_reason` (adapter.h MVP_FAILURE_REASON_SIZE).
 pub const FAILURE_REASON_SIZE: usize = 128;
 
@@ -41,6 +43,25 @@ impl Default for AuthOffer {
     }
 }
 
+/// The server's own words while it holds the attempt for a web sign-in. They
+/// can carry a one-time code; do not log them.
+#[repr(C)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct SignInOffer {
+    pub state: u32,
+    /// How long the server holds the attempt; 0 when it did not say.
+    pub timeout_seconds: u32,
+    pub length: u32,
+    pub text: [u8; 2112],
+}
+
+impl Default for SignInOffer {
+    fn default() -> Self {
+        // Integer-only C record. Zero means the server holds no attempt.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Ip {
@@ -54,6 +75,19 @@ pub struct TransportTarget {
     pub remote: Ip,
     pub port: u32,
     pub protocol: u32,
+}
+
+/// `mvp_proxy`. The credentials are borrowed for the call that takes it.
+#[repr(C)]
+pub struct Proxy<'a> {
+    pub target: TransportTarget,
+    pub remote_index: u32,
+    pub sign_in: u32,
+    pub username: *const u8,
+    pub username_length: usize,
+    pub password: *const u8,
+    pub password_length: usize,
+    pub credentials: std::marker::PhantomData<&'a str>,
 }
 
 #[repr(C)]

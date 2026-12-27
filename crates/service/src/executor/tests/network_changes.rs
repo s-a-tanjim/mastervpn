@@ -13,6 +13,55 @@ fn observed(
     (handle, sender, tokio::spawn(executor.run()))
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_resume_from_sleep_checks_everything_at_once_and_a_lost_guard_ends_the_session() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (handle, mut executor) = Executor::new(
+        1000,
+        Fake {
+            log: log.clone(),
+            gate: None,
+        },
+    )
+    .unwrap();
+    let (resumed, receiver) = watch::channel(());
+    executor.resumes = Some(receiver);
+    let worker = tokio::spawn(executor.run());
+    // Without a session there is nothing to check, now or once connected.
+    resumed.send_replace(());
+    flush().await;
+    assert!(log.lock().unwrap().inspections.is_empty());
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    phase(&handle, ConnectionPhase::Connected).await;
+    flush().await;
+    // Resuming twice, as when Windows also reports the user's return, before
+    // the check runs asks for one check.
+    log.lock().unwrap().depths.clear();
+    resumed.send_replace(());
+    resumed.send_replace(());
+    flush().await;
+    assert_eq!(log.lock().unwrap().depths, [Depth::Full]);
+    assert_eq!(handle.snapshots.borrow().phase, ConnectionPhase::Connected);
+    log.lock().unwrap().lose_guard = true;
+    resumed.send_replace(());
+    let failed = phase(&handle, ConnectionPhase::Failed).await;
+    assert_eq!(failed.failure, Some(FailureCode::ProtectionLost));
+    assert_eq!(failed.protection, ProtectionState::Blocking);
+    assert!(!log.lock().unwrap().events.contains(&"release"));
+    drop(handle);
+    worker.await.unwrap();
+}
+
+#[test]
+fn a_check_passes_unless_it_reports_a_failure() {
+    assert!(passed(None));
+    assert!(passed(Some(&Event::StatisticsUnavailable)));
+    assert!(!passed(Some(&Event::Failed(FailureCode::ProtectionLost))));
+}
+
 async fn flush() {
     for _ in 0..32 {
         tokio::task::yield_now().await;

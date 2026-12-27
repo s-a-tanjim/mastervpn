@@ -1,7 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import type { ProfileRecord } from "../bindings/models";
 import { routingLabel } from "../profile";
-import { Endpoints } from "@/components/app/endpoints";
+import { Endpoint, Endpoints } from "@/components/app/endpoints";
 import { cn } from "@/lib/utils";
 
 /** What the saved profile fixes; values decided at connection time are left out. */
@@ -13,6 +13,11 @@ export function ProfileDetails({ profile }: { profile: ProfileRecord }) {
         <Detail label="Server">
           <Endpoints values={summary.endpoints} />
         </Detail>
+        {summary.proxy && (
+          <Detail label="Proxy">
+            <Endpoint value={summary.proxy.endpoint} />
+          </Detail>
+        )}
         {summary.routing !== "serverAssigned" && (
           <Detail label="Routing">{routingLabel[summary.routing]}</Detail>
         )}
@@ -53,14 +58,16 @@ export function ProfileDetails({ profile }: { profile: ProfileRecord }) {
 export function Detail({
   label,
   mono = false,
+  className,
   children,
 }: {
   label: string;
   mono?: boolean;
+  className?: string;
   children: React.ReactNode;
 }) {
   return (
-    <div className="grid min-w-0 content-start gap-1">
+    <div className={cn("grid min-w-0 content-start gap-1", className)}>
       <dt className="text-sm text-muted-foreground">{label}</dt>
       <dd
         className={cn(

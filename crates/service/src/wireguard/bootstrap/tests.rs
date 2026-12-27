@@ -142,9 +142,14 @@ async fn openvpn_uses_only_the_selected_name_and_first_compatible_family() {
         cancel: None,
     };
     let (_sender, cancel) = watch::channel(false);
-    let target = resolve_remote(&profile.remotes()[1], &lookup, &cancel)
-        .await
-        .unwrap();
+    let target = resolve_remote(
+        &profile.remotes()[1],
+        profile.remotes()[1].endpoint().host(),
+        &lookup,
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_eq!(target.address().to_string(), "[2001:db8::42]:443");
     assert_eq!(
         target.protocol(),
@@ -152,20 +157,35 @@ async fn openvpn_uses_only_the_selected_name_and_first_compatible_family() {
     );
     assert_eq!(*lookup.calls.lock().unwrap(), ["vpn.example.com"]);
     lookup.calls.lock().unwrap().clear();
-    resolve_remote(&profile.remotes()[0], &lookup, &cancel)
-        .await
-        .unwrap();
+    resolve_remote(
+        &profile.remotes()[0],
+        profile.remotes()[0].endpoint().host(),
+        &lookup,
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert!(lookup.calls.lock().unwrap().is_empty());
     lookup.addresses.pop();
     assert!(
-        resolve_remote(&profile.remotes()[1], &lookup, &cancel)
-            .await
-            .is_err()
+        resolve_remote(
+            &profile.remotes()[1],
+            profile.remotes()[1].endpoint().host(),
+            &lookup,
+            &cancel
+        )
+        .await
+        .is_err()
     );
     lookup.addresses = vec!["2001:db8::42".parse().unwrap(), "::1".parse().unwrap()];
     assert!(
-        resolve_remote(&profile.remotes()[1], &lookup, &cancel)
-            .await
-            .is_err()
+        resolve_remote(
+            &profile.remotes()[1],
+            profile.remotes()[1].endpoint().host(),
+            &lookup,
+            &cancel
+        )
+        .await
+        .is_err()
     );
 }

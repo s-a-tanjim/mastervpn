@@ -2,25 +2,33 @@
 //! Linux has its own richer configuration (`wireguard/openvpn/configuration.rs`);
 //! this one is built for every target in tests so Linux CI checks its rules.
 //!
-//! Name rules (domain routing), split DNS, replacement DNS servers and
-//! names-only maps are refused unless the platform reports them
+//! Name rules (domain routing), split DNS, replacement DNS servers, names-only
+//! maps and web sign-in are refused unless the platform reports them
 //! (`session_config::FEATURES`), never ignored, exactly as for WireGuard.
 //! What the tunnel can carry is known only once the server assigns
 //! addresses, so the names state starts without it.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use crate::names::state::{DomainState, LookupPolicy};
+use crate::{
+    names::state::{DomainState, LookupPolicy},
+    openvpn_server::{Pin, Server, attempt_limit},
+    other_vpns::OtherVpns,
+    sign_in::SignIn,
+};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{RetryPolicy, model::FailureCode},
     domain::DomainRules,
-    openvpn::{profile::OpenVpnProfile, remote::TransportTarget},
+    openvpn::{
+        profile::{Consents, OpenVpnProfile},
+        remote::TransportTarget,
+    },
     policy::{MAX_DESTINATIONS, RoutePlan},
 };
 use mastervpn_ipc::{DomainSelection, OpenVpnInput};
 use std::{
     error::Error,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 use tokio::sync::watch;
@@ -29,9 +37,7 @@ use zeroize::Zeroizing;
 /// Secret-bearing; no Debug.
 pub struct OpenVpnSession {
     profile: OpenVpnProfile,
-    remote: u32,
-    /// Numeric at parse time, or set once by the approved lookup in `Prepare`.
-    target: OnceLock<TransportTarget>,
+    server: Server,
     pub(crate) routes: RoutePlan,
     pub(crate) local: Vec<IpNet>,
     /// DNS servers that replace the ones the server pushes; empty keeps them.
@@ -39,10 +45,14 @@ pub struct OpenVpnSession {
     /// Name rules and how names are looked up; present only when the
     /// session needs the DNS forwarder.
     pub(crate) domains: Option<Arc<DomainState>>,
+    /// Other VPN software to keep reachable.
+    pub(crate) other_vpns: Arc<OtherVpns>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     /// A static-challenge answer is used once; a retry cannot replay it.
     response: Mutex<Option<Zeroizing<String>>>,
+    /// Present when the profile allows a web sign-in.
+    sign_in: Option<Arc<SignIn>>,
 }
 
 /// Replacement DNS servers, checked as on Linux: addresses, deduplicated,
@@ -82,6 +92,8 @@ impl OpenVpnSession {
             supported,
             input.domains.as_ref(),
             input.dns.as_ref(),
+            &input.other_vpns,
+            input.web_sign_in.is_some(),
         )?;
         let names_only = input.destinations.is_empty();
         if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
@@ -95,7 +107,14 @@ impl OpenVpnSession {
         {
             return Err("The OpenVPN request is malformed.".into());
         }
-        let profile = OpenVpnProfile::parse_with(input.source, input.allow_legacy_crypto)?;
+        let profile = OpenVpnProfile::parse_with(
+            input.source.clone(),
+            Consents {
+                legacy_crypto: input.allow_legacy_crypto,
+                proxy_basic_auth: input.allow_proxy_basic,
+                web_sign_in: input.web_sign_in.clone(),
+            },
+        )?;
         profile.validate_at(SystemTime::now())?;
         if profile.has_static_challenge() == input.response.is_empty() {
             return Err("The profile's static challenge needs exactly one answer.".into());
@@ -105,19 +124,11 @@ impl OpenVpnSession {
         {
             return Err("The profile's credentials do not match what it requires.".into());
         }
-        let remote = profile
-            .remotes()
-            .get(input.remote as usize)
-            .ok_or("The selected server is not in the profile.")?;
-        let target = OnceLock::new();
-        if let Some(numeric) = remote.numeric_target() {
-            let _ = target.set(numeric);
-        } else if !input.allow_bootstrap_dns {
-            return Err(
-                "The profile names its server by hostname, and looking it up was not approved."
-                    .into(),
-            );
-        }
+        let server = Server::admit(&profile, &input).ok_or(
+            "The server or its proxy does not match the request, or its lookup was not approved.",
+        )?;
+        let other_vpns = OtherVpns::new(input.other_vpns)
+            .ok_or("The other VPNs to keep reachable are not valid.")?;
         let destinations = input
             .destinations
             .iter()
@@ -137,56 +148,67 @@ impl OpenVpnSession {
         // Reaching here means the platform builds them.
         let choice = input.dns.unwrap_or_default();
         let dns_servers = replacement_dns(&choice.servers)?;
-        let lookup = LookupPolicy {
-            split: choice.split,
-            block_app_dns: choice.block_app_dns,
-        };
+        let lookup = LookupPolicy::from_choice(&choice)?;
         // Only patterns need the forwarder; fixed networks alone change nothing.
         let rules = input
             .domains
-            .filter(|selection| !selection.tunnel.is_empty() || !selection.direct.is_empty())
+            .filter(|selection| *selection != DomainSelection::default())
             .map(|selection| {
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
                     .map(|rules| rules.with_fixed(&local))
             })
             .transpose()?;
-        let domains = (rules.is_some() || lookup.split || lookup.block_app_dns).then(|| {
-            DomainState::with_lookup(
+        let names = rules.as_ref().is_some_and(|rules| !rules.is_empty());
+        let fixed = rules.as_ref().map_or(&[][..], DomainRules::fixed);
+        let routes = lookup
+            .routes
+            .route(routes, fixed, &local, &dns_servers, |_| true)?;
+        // The forwarder also sends another VPN's names to its servers.
+        let others = !other_vpns.allowed().is_empty();
+        let domains = (names || lookup.needs_forwarder() || others).then(|| {
+            let state = DomainState::with_lookup(
                 rules.unwrap_or_else(|| DomainRules::none(&local)),
                 routes.clone(),
                 None,
                 lookup,
-            )
+            );
+            state.set_other_vpns(other_vpns.clone());
+            state
         });
+        let sign_in = profile.advanced().web_sign_in.as_ref();
+        let sign_in = sign_in
+            .map(|allowed| {
+                let renewal = profile.advanced().renegotiate_seconds;
+                SignIn::new(&allowed.sites, attempt_limit(&profile), renewal).map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
+            sign_in,
             profile,
-            remote: input.remote,
-            target,
+            server,
             routes,
             local,
             dns_servers,
             domains,
+            other_vpns,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
         })
     }
 
+    pub(crate) fn sign_in(&self) -> Option<&Arc<SignIn>> {
+        self.sign_in.as_ref()
+    }
     pub fn profile(&self) -> &OpenVpnProfile {
         &self.profile
     }
-    pub fn remote_index(&self) -> u32 {
-        self.remote
-    }
-    /// Whether the selected remote names its server (it was pinned by lookup).
-    pub fn resolved_remote(&self) -> Option<u32> {
-        self.profile.remotes()[self.remote as usize]
-            .numeric_target()
-            .is_none()
-            .then_some(self.remote)
+    /// What the engine connects to; `None` before `prepare_target`.
+    pub fn pin(&self) -> Option<Pin<'_>> {
+        self.server.pin(&self.profile)
     }
     pub fn target(&self) -> Option<TransportTarget> {
-        self.target.get().copied()
+        self.server.target()
     }
     /// The pinned target, looking a hostname up only when `clean` (no guard
     /// or tunnel exists) and only once for the session.
@@ -195,19 +217,15 @@ impl OpenVpnSession {
         clean: bool,
         cancel: &watch::Receiver<bool>,
     ) -> Result<TransportTarget, FailureCode> {
-        if let Some(target) = self.target.get() {
-            return Ok(*target);
+        if let Some(target) = self.server.target() {
+            return Ok(target);
         }
         if !clean {
             return Err(FailureCode::CleanupIncomplete);
         }
-        let remote = &self.profile.remotes()[self.remote as usize];
-        let target = crate::bootstrap::resolve_remote(remote, cancel).await?;
-        let _ = self.target.set(target);
-        self.target
-            .get()
-            .copied()
-            .ok_or(FailureCode::EndpointResolutionFailed)
+        let (contact, name) = (self.server.contact(), self.server.lookup_name());
+        let target = crate::bootstrap::resolve_remote(contact, name, cancel).await?;
+        Ok(self.server.set_target(target))
     }
     pub fn username(&self) -> &str {
         &self.username
@@ -244,16 +262,22 @@ mod tests {
     fn input(source: &str) -> OpenVpnInput {
         OpenVpnInput {
             source: source.to_owned().into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan: false,
+            other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Zeroizing::new(String::new()),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         }
     }
 
@@ -266,7 +290,7 @@ mod tests {
         let session = OpenVpnSession::parse_excluding(input(fixture()), &[]).unwrap();
         assert!(session.routes.is_full_tunnel());
         assert!(session.target().is_some());
-        assert_eq!(session.resolved_remote(), None);
+        assert!(matches!(session.pin(), Some(Pin::Numeric(_))));
         assert_eq!(session.retry_policy(), RetryPolicy::Automatic);
         assert!(session.take_response().unwrap().is_empty());
     }
@@ -281,6 +305,15 @@ mod tests {
             let refused = OpenVpnSession::parse_excluding(request, &[]).is_err();
             assert_eq!(refused, !FEATURES.contains(&feature), "{feature:?}");
         }
+        let mut other = input(fixture());
+        other.other_vpns = vec!["wg0".into()];
+        let session = OpenVpnSession::parse_excluding(other, &[]).unwrap();
+        assert_eq!(session.other_vpns.allowed(), ["wg0"]);
+        // Their names need the forwarder.
+        assert!(session.domains.is_some());
+        let mut twice = input(fixture());
+        twice.other_vpns = vec!["wg0".into(), "wg0".into()];
+        assert!(OpenVpnSession::parse_excluding(twice, &[]).is_err());
         let mut neutral = input(fixture());
         neutral.dns = Some(Default::default());
         assert!(OpenVpnSession::parse_excluding(neutral, &[]).is_ok());
@@ -301,7 +334,9 @@ mod tests {
                 Some(&mastervpn_core::model::DnsChoice {
                     servers: vec!["192.0.2.53".into()],
                     ..Default::default()
-                })
+                }),
+                &[],
+                false,
             )
             .is_ok()
         );
@@ -311,14 +346,43 @@ mod tests {
     }
 
     #[test]
+    fn a_web_sign_in_is_carried_where_it_is_built() {
+        use crate::session_config::FEATURES;
+        use mastervpn_core::{
+            model::OpenVpnWebSignIn,
+            openvpn::web_sign_in::{MAX_WINDOW, SignInPage},
+        };
+        let parse = |supported, sites: Option<&[&str]>, directives: &str| {
+            let mut request = input(&format!("{directives}{}", fixture()));
+            request.web_sign_in = sites.map(|sites| OpenVpnWebSignIn {
+                sites: sites.iter().map(ToString::to_string).collect(),
+            });
+            OpenVpnSession::parse_supported(supported, request, &[])
+        };
+        assert!(parse(&[], Some(&[]), "").is_err());
+        assert!(parse(FEATURES, None, "").unwrap().sign_in().is_none());
+        assert!(parse(FEATURES, Some(&["192.0.2.1"]), "").is_err());
+        // The profile's sites, and no longer than half the key renewal.
+        for (directives, limit) in [("", MAX_WINDOW.as_secs()), ("reneg-sec 300\n", 150)] {
+            let session = parse(FEATURES, Some(&["*.idp.example"]), directives).unwrap();
+            let sign_in = session.sign_in().unwrap();
+            let page = SignInPage::from_url("https://login.idp.example/").unwrap();
+            sign_in.begin(page, Some(MAX_WINDOW * 2)).unwrap();
+            let status = sign_in.status().unwrap();
+            assert_eq!((status.site_count, status.needs_approval), (1, false));
+            let left = u64::from(status.remaining_seconds);
+            assert!((limit - 5..=limit).contains(&left), "{left}");
+        }
+    }
+
+    #[test]
     fn hostnames_need_approval_and_credentials_must_match() {
         let hostname = fixture().replace("remote 198.51.100.1", "remote vpn.example.com");
         assert!(OpenVpnSession::parse_excluding(input(&hostname), &[]).is_err());
         let mut approved = input(&hostname);
         approved.allow_bootstrap_dns = true;
         let session = OpenVpnSession::parse_excluding(approved, &[]).unwrap();
-        assert!(session.target().is_none());
-        assert_eq!(session.resolved_remote(), Some(0));
+        assert!(session.target().is_none() && session.pin().is_none());
         let mut anonymous = input(fixture());
         anonymous.password = Zeroizing::new(String::new());
         assert!(OpenVpnSession::parse_excluding(anonymous, &[]).is_err());
@@ -387,5 +451,27 @@ mod tests {
             ..Default::default()
         });
         assert!(parse(fixed).unwrap().domains.is_none());
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_refused_with_the_plan() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |address: &str, exit, servers: &[&str]| {
+            let mut request = input(fixture());
+            let mut choice = resolver_choice(address, exit);
+            choice.servers = servers.iter().map(|value| value.to_string()).collect();
+            request.destinations = vec!["10.8.0.0/24".into()];
+            request.dns = Some(choice);
+            OpenVpnSession::parse_supported(mastervpn_ipc::ControllerFeature::ALL, request, &[])
+        };
+        let host: IpNet = "192.0.2.53/32".parse().unwrap();
+        let tunnel = parse("192.0.2.53", Tunnel, &[]).unwrap();
+        assert!(tunnel.routes.destinations().contains(&host));
+        let direct = parse("192.0.2.53", Direct, &[]).unwrap();
+        assert!(!direct.routes.destinations().contains(&host));
+        assert!(direct.domains.unwrap().lookup().asks_direct());
+        // Already the VPN's replacement server.
+        assert!(parse("192.0.2.53", Direct, &["192.0.2.53"]).is_err());
     }
 }

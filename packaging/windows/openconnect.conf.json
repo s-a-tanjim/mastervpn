@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "windows": {
+      "wix": {
+        "fragmentPaths": [
+          "../../../packaging/windows/service-fragment.wxs",
+          "../../../packaging/windows/openconnect-fragment.wxs"
+        ],
+        "componentGroupRefs": ["MasterVPNServiceComponents", "OpenConnectComponents"]
+      }
+    }
+  }
+}

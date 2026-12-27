@@ -9,7 +9,8 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse if filters from an earlier session remain, look the
+//! 1. `Prepare`: refuse if filters from an earlier session remain, pin other
+//!    VPN software ([`super::other_vpns`]), look the
 //!    server's name up when the user approved it (before any guard exists, as
 //!    on Linux), journal the session, create, pin and authenticate a fresh
 //!    engine handle.
@@ -23,9 +24,9 @@
 //!    module creates and configures the Wintun adapter (addresses, MTU,
 //!    metric, routes, DNS), permits it in the guard and lends the started
 //!    session to the engine. Connected is reported only after a fresh check.
-//! 5. `CancelAndReconcile`: join the engine, end the session, close the
-//!    adapter (Windows removes its addresses and routes), withdraw the tunnel
-//!    permit, and release the guard only on an explicit Disconnect.
+//! 5. `CancelAndReconcile`: withdraw the tunnel permit, join the engine, end
+//!    the session, close the adapter (Windows removes its addresses and
+//!    routes), and release the guard only on an explicit Disconnect.
 //!
 //! A dynamic (CRV1) challenge, as on Linux and macOS: the asking handle is
 //! joined with its challenge kept, the tunnel is removed under the retained
@@ -33,21 +34,36 @@
 //! without credentials, which is then armed and started. After a challenge,
 //! failures end the attempt: the original credentials are never replayed.
 //!
-//! Not built: pending (web) authentication, which fails as
-//! `unsupportedConfiguration`; name rules and split DNS, refused at parse time
-//! (`openvpn_session_config.rs`); a reconnect inside one engine handle, which
-//! fails the attempt so the executor's guarded retry starts a fresh one.
+//! A web sign-in holds the attempt inside `VerifyPolicy`:
+//! [`crate::held_sign_in`] carries it out, and [`super::sign_in`] opens the
+//! window for the page's sites. The window is closed and the ordinary guard
+//! verified before the tunnel is made, and however the attempt ends.
+//!
+//! Not built: a reconnect inside one engine handle, which fails the attempt so
+//! the executor's guarded retry starts a fresh one.
 use super::{
     names::{self, WinHost},
     net,
     openvpn_engine::{self, Engine, Library},
+    other_vpns,
+    ras::PublishedDns,
+    route_check,
+    sign_in::{self, Window},
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
+    uplink,
+    wfp::{self, Endpoint, Guard, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
     executor::Depth,
+    held_sign_in::{Attempt, Held},
+    interface_end,
+    latency::Probe,
+    logging::step_failed,
     names::{forwarder::Forwarder, state::DomainState},
+    openvpn_server::attempt_limit,
+    other_vpns::Yield,
+    sign_in::SignIn,
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -64,10 +80,17 @@ use mastervpn_core::{
         observation::{EngineObservation, EnginePhase},
         remote::{TransportProtocol, TransportTarget},
         transport::InterfaceReview,
+        web_sign_in::SignInRequest,
     },
     policy::PolicyError,
 };
-use std::{net::IpAddr, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
     Win32::{
@@ -107,7 +130,12 @@ impl Libraries {
 /// The guard for one session: everything off the tunnel is blocked (full
 /// tunnel) or the selected destinations are (split), except this service's
 /// connection to the pinned server.
-fn policy(config: &OpenVpnConfiguration, target: TransportTarget, application: &[u8]) -> Policy {
+fn policy(
+    config: &OpenVpnConfiguration,
+    target: TransportTarget,
+    application: &[u8],
+    others: Others,
+) -> Policy {
     Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -131,22 +159,24 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget, application: &
                 TransportProtocol::Tcp => Transport::Tcp,
             },
             application: Some(application.to_vec()),
+            account: None,
         }],
         local: config.local.clone(),
+        others,
     }
 }
 
-/// The adapter lent to the engine. Field order is drop order: the forwarder
-/// (which relays through the adapter) stops first, and the session ends
+/// The adapter lent to the engine. Field order is drop order: the session ends
 /// before the adapter closes.
 struct Tunnel {
-    forwarder: Option<Forwarder<WinHost>>,
     /// Ruled names looked up once the engine has the adapter.
     priming: Option<JoinHandle<()>>,
     session: wintun::Session,
     adapter: wintun::Adapter,
     generation: u64,
     routes: Vec<IpNet>,
+    /// Measures latency to the tunnel's DNS servers.
+    latency: Option<Probe>,
 }
 
 impl Drop for Tunnel {
@@ -178,33 +208,46 @@ pub struct WindowsOpenVpn {
     /// A challenge was asked in this session: failures end it, never retry
     /// with the original credentials.
     authentication_seen: bool,
+    /// Relays through the tunnel's adapter.
+    forwarder: Option<Forwarder<WinHost>>,
     tunnel: Option<Tunnel>,
+    /// The web sign-in of this attempt.
+    held: Held,
+    /// Lets the sign-in's sites out; never beside a tunnel.
+    window: Option<Window>,
     /// The physical interface the transport socket is bound to.
     bound: Option<(u32, NET_LUID_LH)>,
     guard: Option<Guard>,
+    /// The DNS servers set on the tunnel's interface, until they are gone.
+    dns: Option<PublishedDns>,
     target: Option<TransportTarget>,
     libraries: Libraries,
-    journal: Option<Journal>,
+    journal: Journal,
     persistence: Persistence,
     /// Where learned direct routes are recorded.
-    directory: std::path::PathBuf,
+    directory: PathBuf,
 }
 
 impl WindowsOpenVpn {
-    pub fn new(libraries: Libraries, journal: Option<Journal>) -> Self {
+    /// `directory` is the service's data directory.
+    pub fn new(libraries: Libraries, directory: &Path) -> Self {
         Self {
             engine: None,
             pending: None,
             authentication_seen: false,
+            forwarder: None,
             tunnel: None,
+            held: Held::default(),
+            window: None,
             bound: None,
             guard: None,
+            dns: None,
             target: None,
             libraries,
-            journal,
+            journal: Journal::in_directory(directory),
             // As for WireGuard: protection outlives a crash (see wfp.rs).
             persistence: Persistence::UntilReboot,
-            directory: super::store::directory_path(),
+            directory: directory.to_owned(),
         }
     }
 
@@ -220,7 +263,12 @@ impl WindowsOpenVpn {
             .validate_at(std::time::SystemTime::now())
             .map_err(|_| FailureCode::CertificateRejected)?;
         let clean = self.guard.is_none() && self.tunnel.is_none();
-        if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+        if clean
+            && wfp::retained().map_err(step_failed(
+                "Looking for an earlier session's guard",
+                FailureCode::EngineFailed,
+            ))?
+        {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
@@ -229,34 +277,41 @@ impl WindowsOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
+        let link = self.tunnel.as_ref().map(|tunnel| tunnel.adapter.luid());
+        other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
         }
         self.target = Some(target);
-        if let Some(journal) = &self.journal {
-            let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            journal
-                .write(&record)
-                .map_err(|_| FailureCode::CleanupIncomplete)?;
-            // Before any filter exists: the installer refuses to replace the
-            // service while it is set.
-            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
-        }
+        let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.journal.write(&record).map_err(step_failed(
+            "Writing the session journal",
+            FailureCode::CleanupIncomplete,
+        ))?;
+        // Before any filter exists: the installer refuses to replace the
+        // service while it is set.
+        super::store::set_session_flag(true).map_err(step_failed(
+            "Marking the session for the installer",
+            FailureCode::CleanupIncomplete,
+        ))?;
         // A fresh, unstarted handle for every attempt.
         self.engine = None;
         let response = config.take_response()?;
+        let source = config.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: config.profile().source().as_bytes(),
-            target: target.to_abi(),
-            resolved_remote: config.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: config.pin().ok_or(FailureCode::CleanupIncomplete)?,
             username: config.username(),
             password: config.password(),
             response: &response,
+            web_sign_in: config.sign_in().is_some(),
         };
-        let engine = Engine::create(self.libraries.engine.clone(), &input)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        let engine = Engine::create(self.libraries.engine.clone(), &input).map_err(step_failed(
+            "Preparing the OpenVPN engine",
+            FailureCode::UnsupportedConfiguration,
+        ))?;
         self.engine = Some(engine);
         Ok(Event::Prepared)
     }
@@ -264,13 +319,10 @@ impl WindowsOpenVpn {
     fn arm(&mut self, config: &OpenVpnConfiguration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
-            let policy = policy(config, target, &self.libraries.application);
-            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard).map_err(
-                |error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(_) => FailureCode::ProtectionLost,
-                },
-            )?;
+            let others = other_vpns::guarded(&config.other_vpns)?;
+            let policy = policy(config, target, &self.libraries.application, others);
+            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard)
+                .map_err(wfp::not_armed)?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -283,28 +335,36 @@ impl WindowsOpenVpn {
             .as_mut()
             .ok_or(FailureCode::EngineFailed)?
             .start()
-            .map_err(|_| FailureCode::EngineFailed)?;
+            .map_err(step_failed(
+                "Starting the OpenVPN engine",
+                FailureCode::EngineFailed,
+            ))?;
         Ok(Event::TunnelStarted)
     }
 
     fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify(),
-            None => wfp::retained().unwrap_or(false),
-        }
+        wfp::intact(self.guard.as_ref())
     }
 
     /// One poll of the engine: reviews whatever it proposes and reports its
     /// state. Errors are the failure to report.
     async fn progress(&mut self, config: &OpenVpnConfiguration) -> Result<Progress, FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
-        let observation =
-            EngineObservation::compile(&raw).map_err(|_| FailureCode::EngineFailed)?;
+        let raw = engine.snapshot().map_err(step_failed(
+            "Reading the OpenVPN engine's state",
+            FailureCode::EngineFailed,
+        ))?;
+        let observation = EngineObservation::compile(&raw).map_err(step_failed(
+            "Reading the OpenVPN engine's state",
+            FailureCode::EngineFailed,
+        ))?;
         if let Some(cause) = observation.failure() {
             return Err(cause);
         }
-        let auth = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let auth = engine.auth_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::EngineFailed,
+        ))?;
         match AuthStatus::read(&auth)
             .map_err(|error| {
                 crate::log_error!(
@@ -319,10 +379,15 @@ impl WindowsOpenVpn {
                 self.authentication_seen = true;
                 return Ok(Progress::Challenged);
             }
-            AuthState::Waiting | AuthState::Static => {
+            AuthState::Waiting => {
+                self.await_sign_in(config).await?;
+                self.keep_transport(&observation)?;
+                return Ok(Progress::Observed(observation));
+            }
+            AuthState::Static => {
                 crate::log_warn!(
                     "engine",
-                    "The server asked for a web or pending sign-in, which Windows does not support yet."
+                    "The server asked for an answer this profile lacks."
                 );
                 return Err(FailureCode::UnsupportedConfiguration);
             }
@@ -332,8 +397,10 @@ impl WindowsOpenVpn {
             }
             _ => {}
         }
+        self.attempt(config).leave().await?;
         match raw.event {
-            2 => return Err(FailureCode::UnsupportedConfiguration),
+            // The latest event can still be the request the user has met.
+            2 if !self.held.ever() => return Err(FailureCode::UnsupportedConfiguration),
             3 => return Err(FailureCode::AuthenticationRejected),
             event @ 4..=6 => {
                 crate::log_error!("engine", "The engine raised policy event {event}.");
@@ -341,6 +408,25 @@ impl WindowsOpenVpn {
             }
             _ => {}
         }
+        self.keep_transport(&observation)?;
+        self.review_tunnel(config).await?;
+        if observation.connected() {
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let offer = engine.tun_offer().map_err(step_failed(
+                "Reading the OpenVPN engine's tunnel proposal",
+                FailureCode::EngineFailed,
+            ))?;
+            let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
+                return Err(FailureCode::Transport);
+            }
+        }
+        Ok(Progress::Observed(observation))
+    }
+
+    /// The engine still runs its first connection, behind the guard, and its
+    /// transport socket is bound.
+    fn keep_transport(&mut self, observation: &EngineObservation) -> Result<(), FailureCode> {
         if observation.phase() != EnginePhase::Running || observation.generation() > 1 {
             // Finished without a cause, or reconnected inside this handle:
             // a fresh guarded attempt handles both.
@@ -352,17 +438,48 @@ impl WindowsOpenVpn {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
-        self.review_transport()?;
-        self.review_tunnel(config).await?;
-        if observation.connected() {
-            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
-            let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
-            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
-                return Err(FailureCode::Transport);
-            }
+        self.review_transport()
+    }
+
+    /// The current attempt, as its web sign-in sees it.
+    fn attempt<'a>(
+        &'a mut self,
+        config: &'a OpenVpnConfiguration,
+    ) -> Attempt<'a, sign_in::Gate<'a>> {
+        Attempt {
+            sign_in: config.sign_in().map(AsRef::as_ref),
+            held: &mut self.held,
+            gate: sign_in::Gate {
+                window: &mut self.window,
+                guard: self.guard.as_mut(),
+                others: &config.other_vpns,
+            },
         }
-        Ok(Progress::Observed(observation))
+    }
+
+    /// One look at an attempt the server holds for a web sign-in.
+    async fn await_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        if self.tunnel.is_some() {
+            crate::log_warn!(
+                "engine",
+                "The server asked for a web sign-in while connected."
+            );
+            return Err(FailureCode::SignInUnsupported);
+        }
+        let request = if config.sign_in().is_some() {
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let offer = engine.sign_in_offer().map_err(step_failed(
+                "Reading the OpenVPN engine's web sign-in request",
+                FailureCode::EngineFailed,
+            ))?;
+            SignInRequest::read(&offer).map_err(step_failed(
+                "Reading the OpenVPN engine's web sign-in request",
+                FailureCode::PolicyVerificationFailed,
+            ))?
+        } else {
+            SignInRequest::Pending
+        };
+        self.attempt(config).wait(request).await
     }
 
     /// Bind a pending transport socket to the interface that reaches the
@@ -370,17 +487,17 @@ impl WindowsOpenVpn {
     fn review_transport(&mut self) -> Result<(), FailureCode> {
         let target = self.target.ok_or(FailureCode::EngineFailed)?;
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let offer = engine
-            .transport_offer()
-            .map_err(|_| FailureCode::EngineFailed)?;
+        let offer = engine.transport_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's transport proposal",
+            FailureCode::EngineFailed,
+        ))?;
         if offer.state != 1 {
             return Ok(());
         }
-        let (index, luid) = net::best_interface(
-            target.address().ip(),
-            &[ADAPTER_GUID, super::tunnel::ADAPTER_GUID],
-        )
-        .map_err(|_| FailureCode::Transport)?;
+        let (index, luid) = uplink::interface_to(target.address().ip()).map_err(|error| {
+            crate::log_warn!("engine", "The VPN server cannot be reached: {error}");
+            FailureCode::Transport
+        })?;
         let index = NonZeroU32::new(index).ok_or(FailureCode::Transport)?;
         let review = InterfaceReview::compile(&offer, &target, index).map_err(|error| {
             crate::log_error!("engine", "The transport proposal was refused: {error:?}");
@@ -403,7 +520,10 @@ impl WindowsOpenVpn {
     /// lend it to the engine. Later proposals end the attempt.
     async fn review_tunnel(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let offer = engine.tun_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's tunnel proposal",
+            FailureCode::EngineFailed,
+        ))?;
         if let Some(tunnel) = &self.tunnel {
             // Core closes the adapter's session (state 7) when its connection
             // ends: the end of this attempt, not a renegotiation.
@@ -497,10 +617,12 @@ impl WindowsOpenVpn {
                 net::set_interface_metric(luid, family, 0).map_err(failed)?;
             }
         }
-        for destination in routes.destinations() {
-            net::add_route(luid, *destination).map_err(failed)?;
-        }
-        let mut forwarder = None;
+        let yielded = Yield::to(
+            &config.other_vpns,
+            plan.dns().servers(),
+            config.domains.as_deref(),
+        );
+        let routes = net::add_routes(luid, &yielded.destinations(&routes)).map_err(failed)?;
         let mut published = plan.dns().servers().to_vec();
         if let Some(state) = &config.domains {
             let logged = |error: std::io::Error| {
@@ -523,48 +645,79 @@ impl WindowsOpenVpn {
                 &self.directory,
             )
             .map_err(logged)?;
-            forwarder = Some(
+            self.forwarder = Some(
                 names::start_forwarder(state, plan.dns().servers(), host)
                     .await
                     .map_err(logged)?,
             );
             published = vec![IpAddr::V4(names::LISTEN)];
         }
-        net::set_dns(luid, &published).map_err(failed)?;
+        let dns = self
+            .dns
+            .insert(PublishedDns::set(luid, &published).map_err(failed)?);
         let session = adapter.start_session().map_err(|error| {
             crate::log_error!("engine", "The tunnel session could not start: {error}");
             FailureCode::EngineFailed
         })?;
+        dns.confirm().await.map_err(failed)?;
+        let addresses: Vec<IpAddr> = plan
+            .addresses()
+            .iter()
+            .map(|address| address.address.addr())
+            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid)
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .permit_tunnel(luid, &addresses, &yielded.dns_only())
+            .map_err(step_failed(
+                "Permitting the tunnel in the guard",
+                FailureCode::ProtectionLost,
+            ))?;
         Ok(Tunnel {
-            forwarder,
             priming: None,
             session,
             adapter,
             generation: plan.generation(),
-            routes: routes.destinations().to_vec(),
+            routes,
+            latency: net::index_of(luid)
+                .ok()
+                .and_then(|index| Probe::start(index, plan.dns().servers())),
         })
     }
 
-    /// Routes on the adapter, the guard and the transport's interface.
-    async fn verify_host(&self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+    /// The engine's counters with the tunnel's latency.
+    fn sample(&self, observation: &EngineObservation) -> Option<CounterSample> {
+        let mut sample = observation.statistics()?;
+        sample.latency = self
+            .tunnel
+            .as_ref()
+            .and_then(|tunnel| tunnel.latency.as_ref())
+            .and_then(Probe::latest);
+        Some(sample)
+    }
+
+    /// Routes on the adapter, that Windows follows them, the guard and the
+    /// transport's interface.
+    async fn verify_host(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
+        // First: a conflict explains whatever else it breaks.
+        let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+        other_vpns::check(
+            &config.other_vpns,
+            tunnel.adapter.luid(),
+            self.guard.as_mut(),
+            config.domains.as_deref(),
+        )?;
         if let Some(state) = &config.domains {
-            let forwarder = self
-                .tunnel
-                .as_ref()
-                .and_then(|tunnel| tunnel.forwarder.as_ref());
-            names::check(state, forwarder).await?;
+            names::check(state, self.forwarder.as_ref()).await?;
         }
         let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let present = net::routes_on(tunnel.adapter.luid())
-            .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        let present = net::routes_on(tunnel.adapter.luid()).map_err(step_failed(
+            "Reading the tunnel's routes",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         if !tunnel.routes.iter().all(|route| present.contains(route)) {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -574,7 +727,7 @@ impl WindowsOpenVpn {
         {
             return Err(FailureCode::Transport);
         }
-        Ok(())
+        route_check::followed(tunnel.adapter.luid(), &tunnel.routes).await
     }
 
     async fn verify(
@@ -582,8 +735,13 @@ impl WindowsOpenVpn {
         config: &OpenVpnConfiguration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let limit = attempt_limit(config.profile());
+        let mut deadline = tokio::time::Instant::now() + limit;
+        let mut looks = crate::other_vpns::Pace::start();
         loop {
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             let observation = match self.progress(config).await? {
                 Progress::Observed(observation) => observation,
                 Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
@@ -593,13 +751,21 @@ impl WindowsOpenVpn {
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
-                    // DNS is set on the adapter and off-tunnel DNS is blocked
-                    // by the guard; reading resolver state back is future work.
+                    // Read back when it was set; off-tunnel DNS is blocked by
+                    // the guard.
                     dns_verified: true,
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
                     statistics: observation.statistics(),
+                    interface_luid: self
+                        .tunnel
+                        .as_ref()
+                        .map(|tunnel| net::luid_value(tunnel.adapter.luid())),
                 }));
+            }
+            if config.sign_in().is_some_and(|sign_in| sign_in.waiting()) {
+                // It has its own limit; what follows starts anew.
+                deadline = tokio::time::Instant::now() + limit;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(FailureCode::PeerUnreachable);
@@ -621,8 +787,14 @@ impl WindowsOpenVpn {
             return Err(FailureCode::PolicyVerificationFailed);
         }
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-        let raw = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
-        let auth = AuthStatus::read(&raw).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        let raw = engine.auth_offer().map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::EngineFailed,
+        ))?;
+        let auth = AuthStatus::read(&raw).map_err(step_failed(
+            "Reading the OpenVPN engine's sign-in state",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         if auth.state() != AuthState::Dynamic {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -639,9 +811,14 @@ impl WindowsOpenVpn {
                 return Err(FailureCode::ProtectionLost);
             }
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
-            let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
-            let value = EngineObservation::compile(&raw)
-                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            let raw = engine.snapshot().map_err(step_failed(
+                "Reading the OpenVPN engine's state",
+                FailureCode::EngineFailed,
+            ))?;
+            let value = EngineObservation::compile(&raw).map_err(step_failed(
+                "Reading the OpenVPN engine's state",
+                FailureCode::PolicyVerificationFailed,
+            ))?;
             if let Some(cause) = value.failure() {
                 return Err(cause);
             }
@@ -670,9 +847,10 @@ impl WindowsOpenVpn {
         let pending = Pending { engine, generation };
         // A prompt never hides incomplete cleanup: on error the joined
         // handle is dropped with its challenge.
-        let protection = self
-            .reconcile(false)
-            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        let protection = self.reconcile(false).await.map_err(step_failed(
+            "Removing the tunnel for the sign-in challenge",
+            FailureCode::CleanupIncomplete,
+        ))?;
         if protection != ProtectionState::Blocking {
             return Err(FailureCode::PolicyVerificationFailed);
         }
@@ -702,17 +880,25 @@ impl WindowsOpenVpn {
             .profile()
             .validate_at(std::time::SystemTime::now())
             .map_err(|_| FailureCode::CertificateRejected)?;
-        let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
+        // The guard and the new handle must still name the same endpoint.
+        if self.target.is_none() || self.target != config.target() {
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let source = config.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: config.profile().source().as_bytes(),
-            target: target.to_abi(),
-            resolved_remote: config.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: config.pin().ok_or(FailureCode::CleanupIncomplete)?,
             username: "",
             password: "",
             response: "",
+            web_sign_in: config.sign_in().is_some(),
         };
-        let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input).map_err(
+            step_failed(
+                "Preparing the OpenVPN engine",
+                FailureCode::UnsupportedConfiguration,
+            ),
+        )?;
         pending
             .engine
             .answer_authentication(pending.generation, &mut next, &response)
@@ -739,18 +925,20 @@ impl WindowsOpenVpn {
     }
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
-    fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         // A kept challenge goes with any cleanup.
         self.pending = None;
-        // Join the engine before its session ends and its adapter closes.
-        self.engine = None;
-        self.tunnel = None;
+        // Before the guard its filters are beside.
+        let closed = sign_in::close_window(&mut self.window).await;
+        interface_end::end(self).await?;
+        closed?;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.bound = None;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel()?;
-        }
         if release_protection {
             // Without a guard object (a restarted service), only filters remain.
             super::lockdown::release_session(self.guard.take())?;
@@ -767,25 +955,47 @@ impl WindowsOpenVpn {
     }
 
     fn forget_session(&self) -> std::io::Result<()> {
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
+        self.journal.clear()?;
         super::store::set_session_flag(false)
+    }
+}
+
+impl interface_end::Engine for WindowsOpenVpn {
+    fn withdraw_permits(&mut self) -> std::io::Result<()> {
+        self.guard.as_mut().map_or(Ok(()), Guard::revoke_tunnel)
+    }
+
+    async fn remove_interface(&mut self) -> std::io::Result<()> {
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop().await;
+        }
+        // Join the engine before its session ends and its adapter closes.
+        self.engine = None;
+        self.tunnel = None;
+        Ok(())
     }
 }
 
 impl crate::executor::Platform for WindowsOpenVpn {
     type Configuration = OpenVpnConfiguration;
 
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        wfp::withdraw_permits(self.guard.as_mut()).await
+    }
+
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
-            return Some(DomainState::session_routing(
-                &config.routes,
-                Some(state),
-                &config.dns_servers,
-            ));
+            return Some(SessionRouting {
+                other_vpns: config.other_vpns.summary(),
+                ..DomainState::session_routing(&config.routes, Some(state), &config.dns_servers)
+            });
         }
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         // Replacement servers are known before the tunnel is up; pushed ones
         // are not.
         if !config.dns_servers.is_empty() {
@@ -808,6 +1018,10 @@ impl crate::executor::Platform for WindowsOpenVpn {
         config.retry_policy()
     }
 
+    fn sign_in(config: &OpenVpnConfiguration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
+    }
+
     async fn execute(
         &mut self,
         effect: &Effect,
@@ -815,7 +1029,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         if let Action::CancelAndReconcile { release_protection } = effect.action {
-            return match self.reconcile(release_protection) {
+            return match self.reconcile(release_protection).await {
                 Ok(protection) => Event::Reconciled {
                     resources_removed: true,
                     protection,
@@ -836,7 +1050,10 @@ impl crate::executor::Platform for WindowsOpenVpn {
             }
             Action::ArmProtection => self.arm(config),
             Action::StartTunnel => self.start(),
-            Action::VerifyPolicy => self.verify(config, cancel).await,
+            Action::VerifyPolicy => {
+                let result = self.verify(config, cancel).await;
+                self.attempt(config).end(result).await
+            }
             // The executor owns timers and response dispatch.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
@@ -870,6 +1087,9 @@ impl crate::executor::Platform for WindowsOpenVpn {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
@@ -883,7 +1103,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
         if depth == Depth::Full {
             self.verify_host(config).await?;
         }
-        Ok(observation.statistics())
+        Ok(self.sample(&observation))
     }
 
     async fn observe(
@@ -907,7 +1127,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
             if depth == Depth::Full {
                 self.verify_host(config).await?;
             }
-            Ok(match observation.statistics() {
+            Ok(match self.sample(&observation) {
                 Some(sample) => Event::Observed(sample),
                 None => Event::StatisticsUnavailable,
             })
@@ -944,16 +1164,22 @@ mod tests {
             source: include_str!("../../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()
                 .into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan,
+            other_vpns: Vec::new(),
+            app_rules: None,
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
             domains: None,
             dns: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Zeroizing::new(String::new()),
+            allow_proxy_basic: false,
+            web_sign_in: None,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         };
         OpenVpnConfiguration::parse_excluding(input, &["192.0.2.0/24".parse().unwrap()]).unwrap()
     }
@@ -962,13 +1188,13 @@ mod tests {
     fn the_guard_admits_only_the_service_to_the_pinned_server() {
         let full = config(&["0.0.0.0/0", "::/0"], false);
         let target = full.target().unwrap();
-        let policy = policy(&full, target, &[9, 9]);
+        let policy = policy(&full, target, &[9, 9], Others::default());
         assert_eq!(policy.scope, Scope::Full);
         assert!(policy.local.is_empty());
         // Leaving the attached network off the tunnel carves it out of the
         // protected set, which the local permit then admits.
         let lan = config(&["0.0.0.0/0", "::/0"], true);
-        let lan_policy = super::policy(&lan, lan.target().unwrap(), &[9]);
+        let lan_policy = super::policy(&lan, lan.target().unwrap(), &[9], Others::default());
         assert!(matches!(lan_policy.scope, Scope::Protected(ref protected)
             if !protected.contains(&"192.0.2.0/24".parse().unwrap())));
         assert_eq!(
@@ -983,7 +1209,7 @@ mod tests {
             Some(&[9u8, 9][..])
         );
         let split = config(&["10.8.0.0/24"], false);
-        let policy = super::policy(&split, split.target().unwrap(), &[9]);
+        let policy = super::policy(&split, split.target().unwrap(), &[9], Others::default());
         assert!(matches!(policy.scope, Scope::Protected(ref protected)
             if protected.contains(&"10.8.0.0/24".parse().unwrap())));
         assert!(policy.local.is_empty());
@@ -998,13 +1224,14 @@ mod tests {
         let library = Library::load(std::path::Path::new(&path)).unwrap();
         let session = config(&["0.0.0.0/0", "::/0"], false);
         let response = session.take_response().unwrap();
+        let source = session.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: session.profile().source().as_bytes(),
-            target: session.target().unwrap().to_abi(),
-            resolved_remote: session.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: session.pin().unwrap(),
             username: session.username(),
             password: session.password(),
             response: &response,
+            web_sign_in: false,
         };
         let mut engine = Engine::create(library, &input).unwrap();
         assert_eq!(engine.transport_offer().unwrap().state, 0);

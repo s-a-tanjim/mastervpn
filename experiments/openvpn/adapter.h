@@ -16,10 +16,10 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the Linux lab and the Windows
- * service. Check ABI version 13 before using the interface. All buffers are borrowed
+ * service. Check ABI version 16 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
- * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
+ * The host serializes create/credentials/transport_pin/transport_pin_resolved/transport_pin_proxy/start/destroy; cancel and snapshot
  * may run concurrently with the worker. Destroy requires all host calls to
  * have finished and joins the worker before releasing the handle.
  * Socket/TUN approval requires a trusted host's verified OS protection.
@@ -44,7 +44,19 @@ enum mvp_failure {
     MVP_FAILURE_NONE = 0, MVP_FAILURE_TRANSPORT = 1,
     MVP_FAILURE_AUTHENTICATION = 2, MVP_FAILURE_CERTIFICATE = 3,
     MVP_FAILURE_UNSUPPORTED = 4, MVP_FAILURE_POLICY = 5,
-    MVP_FAILURE_ENGINE = 6, MVP_FAILURE_PEER_UNREACHABLE = 7
+    MVP_FAILURE_ENGINE = 6, MVP_FAILURE_PEER_UNREACHABLE = 7,
+    /* No TCP connection to the pinned HTTP proxy. */
+    MVP_FAILURE_PROXY_UNREACHABLE = 8,
+    /* The proxy refused the sign-in or offers none that sign_in allows. */
+    MVP_FAILURE_PROXY_AUTHENTICATION = 9,
+    /* The proxy refused CONNECT, or its reply is malformed or too large. */
+    MVP_FAILURE_PROXY_REFUSED = 10,
+    /* The server sent PUSH_UPDATE: a new connection gets its new settings. */
+    MVP_FAILURE_SETTINGS_CHANGED = 11,
+    /* The attempt ran out of time while the server waited for a web sign-in. */
+    MVP_FAILURE_SIGN_IN_TIMEOUT = 12,
+    /* The attempt ended for another reason while the server waited for one. */
+    MVP_FAILURE_SIGN_IN_ENDED = 13
 };
 typedef struct {
     uint32_t requires_password;
@@ -86,6 +98,27 @@ typedef struct {
     uint8_t prompt[MVP_AUTH_MAX_PROMPT];
 } mvp_auth_offer;
 
+#define MVP_SIGN_IN_MAX_TEXT 2112
+enum mvp_sign_in_state {
+    MVP_SIGN_IN_NONE = 0,
+    /* The server holds the attempt (MVP_AUTH_WAITING) and named no page yet. */
+    MVP_SIGN_IN_PENDING = 1,
+    /* text is the server's whole request, such as "WEB_AUTH::https://...". */
+    MVP_SIGN_IN_REQUESTED = 2,
+    /* Too long, or with characters no request holds; the text is dropped. */
+    MVP_SIGN_IN_REFUSED = 3
+};
+/* text is untrusted, length-delimited UTF-8 and can carry a one-time code. The
+ * host checks it before showing, opening or logging any of it. timeout_seconds
+ * is how long the server holds the attempt, 0 when it did not say; Core ends
+ * the attempt after half the renegotiation interval at the latest. */
+typedef struct {
+    uint32_t state;
+    uint32_t timeout_seconds;
+    uint32_t length;
+    uint8_t text[MVP_SIGN_IN_MAX_TEXT];
+} mvp_sign_in;
+
 #define MVP_TUN_MAX_ADDRESSES 2
 #define MVP_TUN_MAX_ROUTES 256
 #define MVP_TUN_MAX_DNS 16
@@ -111,6 +144,22 @@ typedef struct {
     uint32_t port;
     uint32_t protocol;
 } mvp_transport_target;
+enum mvp_proxy_sign_in {
+    MVP_PROXY_NONE = 0, MVP_PROXY_DIGEST = 1,
+    /* Digest when offered, otherwise Basic: the password is readable on the way. */
+    MVP_PROXY_BASIC = 2
+};
+/* The credentials are UTF-8 of 1 to 255 bytes without control characters, the
+ * username also without ':', '"' and '\\'; both empty for MVP_PROXY_NONE. */
+typedef struct {
+    mvp_transport_target target;
+    uint32_t remote_index;
+    uint32_t sign_in;
+    const uint8_t *username;
+    size_t username_length;
+    const uint8_t *password;
+    size_t password_length;
+} mvp_proxy;
 enum mvp_transport_state {
     MVP_TRANSPORT_EMPTY = 0, MVP_TRANSPORT_REVIEW = 1, MVP_TRANSPORT_APPROVED = 2,
     MVP_TRANSPORT_RELEASED = 3, MVP_TRANSPORT_REJECTED = 4, MVP_TRANSPORT_CANCELLED = 5,
@@ -170,7 +219,10 @@ typedef struct {
 } mvp_tun_offer;
 
 MVP_OVPN_API uint32_t mvp_ovpn_abi_version(void);
-MVP_OVPN_API int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out);
+/* Announce to the server that this client can sign in at a web page (IV_SSO).
+ * Only for a profile whose user allowed it. */
+#define MVP_CREATE_WEB_SIGN_IN 1u
+MVP_OVPN_API int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out);
 MVP_OVPN_API int mvp_ovpn_credentials(mvp_ovpn *, const uint8_t *username, size_t username_length,
                          const uint8_t *password, size_t password_length,
                          const uint8_t *response, size_t response_length);
@@ -190,6 +242,14 @@ MVP_OVPN_API int mvp_ovpn_transport_pin(mvp_ovpn *, const mvp_transport_target *
  * Any profile containing hostnames must be pinned before start, including when
  * selecting a numeric alternative. This does not authorize sockets or TUN. */
 MVP_OVPN_API int mvp_ovpn_transport_pin_resolved(mvp_ovpn *, uint32_t remote_index, const mvp_transport_target *);
+/* Reach one zero-based TCP profile remote through an HTTP proxy at a numeric
+ * address, instead of transport_pin or transport_pin_resolved. The proxy is then
+ * the only endpoint in transport and TUN offers; it gets the remote's name and
+ * port in CONNECT and looks the name up, so this library never does. A proxy
+ * that asks for a sign-in closes the first connection: expect a second
+ * transport offer. At most two requests are made, no redirect is followed, and
+ * the proxy's credentials are never sent to the VPN server or the reverse. */
+MVP_OVPN_API int mvp_ovpn_transport_pin_proxy(mvp_ovpn *, const mvp_proxy *);
 MVP_OVPN_API int mvp_ovpn_transport_read(mvp_ovpn *, mvp_transport_offer *out);
 MVP_OVPN_API int mvp_ovpn_transport_reject(mvp_ovpn *, uint64_t generation);
 /* Linux only, concurrently callable with the worker. Approve the exact pending
@@ -228,6 +288,10 @@ MVP_OVPN_API int mvp_ovpn_snapshot(mvp_ovpn *, mvp_snapshot *out);
  * server or engine text. Empty while there is no failure. */
 MVP_OVPN_API int mvp_ovpn_failure_reason(mvp_ovpn *, char *out, size_t size);
 MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
+/* The server's request for a web sign-in, only while auth_read says WAITING and
+ * the handle was created with MVP_CREATE_WEB_SIGN_IN. The tunnel offer follows
+ * once the server has seen the user sign in; nothing is answered here. */
+MVP_OVPN_API int mvp_ovpn_sign_in_read(mvp_ovpn *, mvp_sign_in *out);
 /* Join a terminal FINISHED/FAILED attempt without a classified failure, preserving its
  * pending dynamic challenge. Rejects running/ready/cancelled attempts, missing
  * or stale generations, and classified failures. Successful repeated calls for
@@ -239,7 +303,7 @@ MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
 MVP_OVPN_API int mvp_ovpn_auth_join(mvp_ovpn *source, uint64_t generation);
 /* Answer a pending dynamic challenge from a FINISHED/FAILED source handle into
  * a different READY handle created from byte-identical profile input with the
- * same selected remote index and numeric target (or both numeric-only, unpinned
+ * same selected remote index, proxy and numeric target (or both numeric-only, unpinned
  * failure probes). The target
  * must have no submitted credentials. The source generation must have passed
  * auth_join and have no classified failure. A matching generation is consumed once,

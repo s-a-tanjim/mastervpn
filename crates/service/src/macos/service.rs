@@ -2,9 +2,12 @@
 //! shared executor with the [`MacTunnel`], [`MacOpenVpn`] and [`MacRemote`]
 //! adapters. UNVERIFIED on a real Mac.
 use super::{
-    authorization, guard, names, net,
+    authorization,
+    guard::{self, standing::remove_standing},
+    names, net,
     openvpn::{self, MacOpenVpn, Owner},
     remote::{self, MacRemote},
+    steps::Steps,
     store,
     tunnel::MacTunnel,
 };
@@ -12,7 +15,7 @@ use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
-    slots::Slots,
+    slots::{Rank, Slots},
     unix_socket::{bind, require_root, validate_directory},
 };
 use mastervpn_core::{connection::ConnectionManager, model::Protocol};
@@ -128,7 +131,7 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
+                let Some(slot) = slots.take(peer.uid, Rank::of_user(peer.uid)) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
@@ -148,10 +151,10 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                     }).await;
                     match outcome {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => crate::log_warn!(
-                            "request", "A request from UID {} was not answered: {error}", peer.uid),
-                        Err(_) => crate::log_warn!(
-                            "request", "A request from UID {} timed out after {} s.", peer.uid, REQUEST_LIMIT.as_secs()),
+                        Ok(Err(error)) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} was not answered: {error}", peer.uid)),
+                        Err(_) => controller.log_refusal(
+                            peer, format_args!("A request from UID {} timed out after {} s.", peer.uid, REQUEST_LIMIT.as_secs())),
                     }
                 });
             }
@@ -162,29 +165,48 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
     Ok(())
 }
 
+/// Removes what a session left outside pf, and tries every step.
+async fn remove_leftovers(directory: &Path, steps: &mut Steps) {
+    let helpers = remote::remove_leftovers(directory).await;
+    steps.note("remote-access helpers", helpers);
+    let routes = net::delete_recorded_endpoint_routes(directory).await;
+    steps.note("server routes", routes);
+    steps.note("name rules", names::remove_owned(directory).await);
+    steps.note("DNS entry", net::remove_dns());
+}
+
 /// The recovered session's manager and the protocol whose engine owned it.
 async fn recover(
     journal: &Journal,
     directory: &Path,
 ) -> Result<(Protocol, ConnectionManager), Box<dyn Error>> {
-    let retained = guard::retained().await?;
-    match Startup::decide(retained, journal.read()) {
+    let left = guard::left(directory).await;
+    match Startup::decide(left, journal.read()) {
         Startup::Idle => {
             // No guard: whatever an earlier session left is no longer protected
-            // traffic, only clutter. Remove it before forgetting the session.
-            net::delete_recorded_endpoint_routes(directory).await?;
-            net::remove_dns()?;
-            names::remove_owned(directory).await?;
-            if let Err(error) = remote::remove_leftovers(directory).await {
-                crate::log_warn!(
+            // traffic, only clutter. What cannot be removed is tried again by
+            // the next session's cleanup and at the next start.
+            let mut steps = Steps::default();
+            remove_leftovers(directory, &mut steps).await;
+            steps.note("guard records", guard::forget_records(directory));
+            steps.note("session journal", journal.clear());
+            if let Err(error) = steps.finish() {
+                crate::log_error!(
                     "service",
-                    "An earlier IKEv2 or L2TP session's helpers could not be removed: {error}"
+                    "Not everything an earlier session left could be removed: {error}"
                 );
             }
-            journal.clear()?;
             Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
+            // A guard that does not block is not reported as protection: the
+            // start fails, launchd starts the daemon anew, and what is loaded
+            // stays.
+            guard::revoke_left(directory).await.map_err(|error| {
+                format!(
+                    "The last session's traffic guard could not be closed and enforced: {error}"
+                )
+            })?;
             let record = match startup {
                 Startup::Recover(record) => record,
                 _ => {
@@ -203,10 +225,10 @@ async fn recover(
     }
 }
 
-/// `mastervpn-service macos-service`, started by launchd.
+/// `mastervpn-service macos-service`, started by launchd, which keeps nothing
+/// of what it prints: whatever ends it goes to the log.
 pub fn run() -> Result<(), Box<dyn Error>> {
     require_root()?;
-    let directory = store::ensure_directory()?;
     match store::log_directory() {
         Ok(logs) => {
             if let Err(error) = crate::logging::log_to_file(&logs.join("service.log")) {
@@ -215,6 +237,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         Err(error) => crate::log_warn!("service", "The log directory is unavailable: {error}"),
     }
+    std::panic::set_hook(Box::new(|info| {
+        crate::log_error!("service", "Panic: {info}");
+    }));
+    let ended = run_controller();
+    if let Err(error) = &ended {
+        crate::log_error!("service", "Stopping after an error: {error}");
+    }
+    ended
+}
+
+fn run_controller() -> Result<(), Box<dyn Error>> {
+    let directory = store::ensure_directory()?;
     crate::log_info!(
         "service",
         "Starting version {}, IPC protocol {}.",
@@ -237,6 +271,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // First: pf forgot every rule at a reboot, and a pass left by a
         // crashed run must not outlive it.
         super::lockdown::start(directory.clone()).await;
+        // Before anything is answered. Each OpenConnect attempt does it again
+        // and refuses to start if it fails, so here the service goes on.
+        if let Err(error) = remote::end_left_helpers().await {
+            crate::log_error!("service", "An OpenConnect helper could not be ended: {error}");
+        }
         let journal = Journal::in_directory(&directory);
         let (protocol, manager) = recover(&journal, &directory).await?;
         // OpenVPN is offered only when its engine loads; the controller and
@@ -296,6 +335,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "The remote-access executor could not start.")?;
         let mut controller = Controller::shared(authorization::authorize);
         controller.networks.wireguard = Some(handle);
+controller.networks.changes = Some(crate::changes::NetworkCounter::start());
         let openvpn_executor = openvpn.map(|(handle, executor)| {
             controller.networks.openvpn = Some(handle);
             executor
@@ -331,25 +371,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// "Restore networking": stops a charon and removes the L2TP service a
-/// session left, then removes the MasterVPN pf anchors, the endpoint routes
-/// and DNS entry, the journal and the lockdown setting. For administrators
-/// and the uninstaller, with the daemon stopped; touches nothing else.
+/// "Restore networking": removes the MasterVPN pf anchors, then whatever else a
+/// session left (helpers, the L2TP service, routes, the DNS entry, the journal)
+/// and the lockdown setting. Every step is tried, and those that failed are
+/// named together. For administrators and the uninstaller, with the daemon
+/// stopped; touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
-    let directory = store::ensure_directory()?;
+    let directory = store::directory_path();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let mut steps = Steps::default();
     runtime.block_on(async {
-        remote::remove_leftovers(&directory).await?;
-        guard::remove_owned(&directory).await?;
-        super::lockdown::turn_off(&directory).await?;
-        net::delete_recorded_endpoint_routes(&directory).await?;
-        names::remove_owned(&directory).await
-    })?;
-    net::remove_dns()?;
-    Journal::in_directory(&directory).clear()
+        // Nothing that can fail or wait comes before the network is free.
+        let guard = guard::remove_owned(&directory).await;
+        let released = guard.is_ok();
+        steps.note("traffic guard", guard);
+        steps.note("lockdown", remove_standing(&directory).await);
+        steps.note("data directory", store::ensure_directory().map(drop));
+        let setting = super::lockdown::forget_setting(&directory);
+        steps.note("lockdown setting", setting);
+        remove_leftovers(&directory, &mut steps).await;
+        // It names the session of a guard that is left.
+        if released {
+            let journal = Journal::in_directory(&directory).clear();
+            steps.note("session journal", journal);
+        }
+    });
+    steps.finish()
 }
 
 /// Whether a session holds, or may still hold, this Mac's networking: the pf

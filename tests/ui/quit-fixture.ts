@@ -1,5 +1,12 @@
 import type { Page } from "@playwright/test";
-import type { TrayAction } from "../../apps/desktop/src/bindings/models";
+import type {
+  AutoConnectCandidate,
+  AutoConnectInput,
+  AutoConnectSettings,
+  KnownVpn,
+  NetworkState,
+  TrayAction,
+} from "../../apps/desktop/src/bindings/models";
 
 type NativeEvent = { event: string; id: number; payload: string | null };
 declare global {
@@ -13,6 +20,20 @@ declare global {
       /** Null: no tray host, so the setting is not offered. */
       closeToTray: boolean | null;
       failCloseToTray: boolean;
+      openAtLogin: boolean;
+      autoConnect: AutoConnectSettings | null;
+      /** Server names a newly marked profile looks up. */
+      serverNames: string[];
+      candidates: AutoConnectCandidate[];
+      network: NetworkState;
+      surfaced: number;
+      /** The window is hidden to the tray. */
+      hidden: boolean;
+      /** The notifications auto-connect asked for. */
+      notices: string[];
+      knownVpns: KnownVpn[];
+      /** What the desktop sends after a status change and every 30 s. */
+      wake: () => void;
       confirmed: number;
       cancelled: number;
       failConfirm: boolean;
@@ -34,6 +55,26 @@ export async function quitFixture(page: Page) {
     const state = {
       closeToTray: true as boolean | null,
       failCloseToTray: false,
+      openAtLogin: false,
+      autoConnect: null as AutoConnectSettings | null,
+      serverNames: [] as string[],
+      candidates: [] as AutoConnectCandidate[],
+      network: {
+        generation: 1,
+        name: "Cafe",
+        trustBlock: null,
+        trusted: false,
+        trustedNetworks: [],
+      } as NetworkState,
+      surfaced: 0,
+      hidden: false,
+      notices: [] as string[],
+      knownVpns: [] as KnownVpn[],
+      wake: () => {
+        for (const [id, event] of listeners)
+          if (event === "desktop-changed")
+            callbacks.get(id)?.({ event, id, payload: null });
+      },
       confirmed: 0,
       cancelled: 0,
       failConfirm: false,
@@ -58,6 +99,21 @@ export async function quitFixture(page: Page) {
           "take_tray_action",
           "close_to_tray",
           "set_close_to_tray",
+          "open_at_login",
+          "set_open_at_login",
+          "auto_connect_settings",
+          "auto_connect_candidates",
+          "set_auto_connect",
+          "approve_auto_connect_lookup",
+          "set_stay_off_trusted",
+          "network_state",
+          "trust_current_network",
+          "forget_network",
+          "surface_window",
+          "notify_auto_connect",
+          "window_hidden",
+          "note_other_vpns",
+          "set_other_vpn",
         ].includes(command),
       request: () => {
         pending ??= crypto.randomUUID();
@@ -82,9 +138,11 @@ export async function quitFixture(page: Page) {
       ): unknown => {
         if (command === "plugin:event|listen") {
           if (
-            !["desktop-quit-requested", "desktop-tray-action"].includes(
-              String(args.event),
-            ) ||
+            ![
+              "desktop-quit-requested",
+              "desktop-tray-action",
+              "desktop-changed",
+            ].includes(String(args.event)) ||
             JSON.stringify(args.target) !==
               JSON.stringify({ kind: "WebviewWindow", label: "main" })
           )
@@ -103,6 +161,101 @@ export async function quitFixture(page: Page) {
           if (typeof args.enabled !== "boolean")
             throw new Error("Unexpected close-to-tray value.");
           state.closeToTray = args.enabled;
+          return;
+        }
+        if (command === "open_at_login") return state.openAtLogin;
+        if (command === "set_open_at_login") {
+          state.openAtLogin = args.enabled === true;
+          return;
+        }
+        if (command === "auto_connect_candidates")
+          return structuredClone(state.candidates);
+        if (command === "set_auto_connect") {
+          const input = args.input as AutoConnectInput | null;
+          if (
+            input &&
+            Object.keys(input).sort().join() !==
+              "allowLan,destinations,profileId,traffic"
+          )
+            throw new Error("Unexpected auto-connect choice.");
+          const same =
+            input && state.autoConnect?.profileId === input.profileId;
+          state.autoConnect = input && {
+            ...structuredClone(input),
+            serverNames: state.serverNames,
+            lookupApproved: same ? state.autoConnect!.lookupApproved : false,
+            stayOffTrusted: state.autoConnect?.stayOffTrusted ?? false,
+            knownVpns: [],
+            block: null,
+          };
+        }
+        if (command === "approve_auto_connect_lookup") {
+          if (
+            args.profileId !== state.autoConnect?.profileId ||
+            JSON.stringify(args.names) !==
+              JSON.stringify(state.autoConnect?.serverNames)
+          )
+            throw new Error("The server name changed.");
+          state.autoConnect!.lookupApproved = true;
+        }
+        if (command === "set_stay_off_trusted")
+          state.autoConnect!.stayOffTrusted = args.enabled === true;
+        if (
+          [
+            "auto_connect_settings",
+            "set_auto_connect",
+            "approve_auto_connect_lookup",
+            "set_stay_off_trusted",
+          ].includes(command)
+        )
+          return structuredClone(state.autoConnect);
+        if (command === "trust_current_network") {
+          state.network.trusted = true;
+          state.network.trustedNetworks.push({
+            id: 1,
+            name: state.network.name!,
+          });
+        }
+        if (command === "forget_network") {
+          state.network.trusted = false;
+          state.network.trustedNetworks = [];
+        }
+        if (
+          ["network_state", "trust_current_network", "forget_network"].includes(
+            command,
+          )
+        )
+          return structuredClone(state.network);
+        if (command === "notify_auto_connect") {
+          state.notices.push(String(args.notice));
+          return;
+        }
+        if (command === "window_hidden") return state.hidden;
+        if (command === "note_other_vpns") {
+          const vpns = args.vpns as KnownVpn[];
+          const added = vpns.filter(
+            (vpn) =>
+              !state.knownVpns.some(
+                (known) =>
+                  known.program === vpn.program &&
+                  known.interface === vpn.interface,
+              ),
+          );
+          state.knownVpns.push(...structuredClone(added));
+          return structuredClone(added);
+        }
+        if (command === "set_other_vpn") {
+          const vpn = args.vpn as KnownVpn;
+          state.knownVpns = [
+            ...state.knownVpns.filter(
+              (known) => known.interface !== vpn.interface,
+            ),
+            structuredClone(vpn),
+          ];
+          return;
+        }
+        if (command === "surface_window") {
+          state.surfaced++;
           return;
         }
         if (command === "pending_desktop_quit") return pending;

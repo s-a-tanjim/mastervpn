@@ -9,11 +9,14 @@
 use super::{
     guard::{
         self,
-        standing::{StandingGuard, StandingPolicy, remove_standing},
+        standing::{StandingGuard, StandingPolicy},
     },
     names,
 };
-use crate::lockdown::{self as setting, Settings};
+use crate::{
+    clock::boot_time,
+    lockdown::{self as setting, Pause, Published, Settings, next_check},
+};
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     io,
@@ -23,10 +26,7 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-use tokio::{
-    sync::{Mutex, Notify},
-    time::Instant,
-};
+use tokio::sync::{Mutex, Notify};
 
 /// How often the standing guard is checked and local networks and DNS
 /// servers read again.
@@ -49,14 +49,7 @@ struct State {
     settings: Option<Settings>,
     /// A session's own guard is armed and decides.
     session: bool,
-    paused_until: Option<Instant>,
-    enforced: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Published {
-    settings: Option<Settings>,
-    paused_until: Option<Instant>,
+    pause: Option<Pause>,
     enforced: bool,
 }
 
@@ -91,11 +84,12 @@ fn server_addresses() -> Vec<IpAddr> {
 
 impl State {
     fn paused(&self) -> bool {
-        self.paused_until.is_some_and(|end| Instant::now() < end)
+        self.pause.is_some_and(|pause| !pause.over(boot_time()))
     }
 
     /// Puts the guard the setting asks for in place, or takes it away.
-    /// Returns whether the anchor had to be loaded.
+    /// Returns whether the anchor had to be loaded. After an error everything
+    /// it may block is blocked, as far as pf still takes rules.
     async fn apply(&mut self) -> io::Result<bool> {
         let Some(directory) = self.directory.clone() else {
             return Ok(false);
@@ -132,8 +126,9 @@ impl State {
         if let Ok(mut published) = PUBLISHED.lock() {
             *published = Some(Published {
                 settings: self.settings,
-                paused_until: self.paused_until,
+                pause: self.pause,
                 enforced: self.enforced,
+                setting_lost: false,
             });
         }
     }
@@ -172,21 +167,15 @@ pub(super) async fn start(directory: PathBuf) {
 /// the guard back if anything changed it.
 async fn maintain() {
     loop {
-        let wait = {
-            let state = STATE.lock().await;
-            state.paused_until.map_or(CHECK_INTERVAL, |end| {
-                end.saturating_duration_since(Instant::now())
-                    .min(CHECK_INTERVAL)
-            })
-        };
+        let pause = STATE.lock().await.pause;
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = next_check(pause, CHECK_INTERVAL, boot_time) => {}
             () = WAKE.notified() => {}
         }
         let mut state = STATE.lock().await;
-        let pause_ended = state.paused_until.is_some() && !state.paused();
+        let pause_ended = state.pause.is_some() && !state.paused();
         if pause_ended {
-            state.paused_until = None;
+            state.pause = None;
             crate::log_info!(
                 "lockdown",
                 "The pause ended; blocking traffic without VPN again."
@@ -223,22 +212,7 @@ async fn maintain() {
 /// The current setting and guard, `None` when this process does not enforce
 /// lockdown.
 pub(crate) fn status() -> Option<LockdownStatus> {
-    let published = (*PUBLISHED.lock().ok()?)?;
-    let paused_seconds = published
-        .settings
-        .and(published.paused_until)
-        .and_then(|end| {
-            let left = end.saturating_duration_since(Instant::now());
-            (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u32)
-        });
-    Some(LockdownStatus {
-        enabled: published.settings.is_some(),
-        allow_lan: published
-            .settings
-            .is_some_and(|settings| settings.allow_lan),
-        paused_seconds,
-        enforced: published.enforced,
-    })
+    Some((*PUBLISHED.lock().ok()?)?.status(boot_time()))
 }
 
 /// Whether the setting is on: server names are then looked up by the
@@ -278,7 +252,7 @@ pub(crate) async fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
     } else {
         setting::clear(&directory, ROOT)?;
         state.settings = None;
-        state.paused_until = None;
+        state.pause = None;
     }
     crate::log_info!(
         "lockdown",
@@ -304,11 +278,12 @@ pub(crate) async fn pause(seconds: u32) -> io::Result<()> {
     if state.settings.is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    state.paused_until =
-        (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
     if seconds > 0 {
+        let pause = Pause::begin(seconds, boot_time());
+        state.pause = Some(pause.ok_or(io::ErrorKind::TimedOut)?);
         crate::log_info!("lockdown", "Traffic without VPN allowed for {seconds} s.");
     } else {
+        state.pause = None;
         crate::log_info!("lockdown", "The pause was ended early.");
     }
     apply_change(&mut state).await;
@@ -352,14 +327,16 @@ pub(super) async fn release_session(
     }
 }
 
-/// For the uninstaller and administrators with the daemon stopped: forgets
-/// the setting and removes the standing guard.
-pub(super) async fn turn_off(directory: &Path) -> io::Result<()> {
+/// For the uninstaller and administrators with the daemon stopped, after
+/// [`guard::standing::remove_standing`]: an administrator gets the network
+/// back even if the setting cannot be removed, and is told that it still stands.
+pub(super) fn forget_setting(directory: &Path) -> io::Result<()> {
     match setting::clear(directory, ROOT) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::other(format!(
+            "it could not be removed, so traffic is blocked again when the service starts: {error}"
+        ))),
+        _ => Ok(()),
     }
-    remove_standing(directory).await
 }
 
 /// Under lockdown, the daemon's own lookup of a server's name: `/etc/hosts`
@@ -370,8 +347,8 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let mut addresses =
-        crate::bootstrap::hosts_file_addresses(PathBuf::from("/etc/hosts"), host, None).await;
+    let read = || crate::bootstrap::read_hosts_file(Path::new("/etc/hosts"));
+    let mut addresses = crate::bootstrap::hosts_file_addresses(read, host, None).await?;
     if addresses.is_empty() {
         let (servers, _) = names::ordinary()?;
         addresses = crate::bootstrap::ask_servers(&servers, host, |socket, server, ipv6| {

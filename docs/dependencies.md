@@ -19,15 +19,31 @@ Output paths must be new; existing files are refused. Output is sorted and repea
 | Frontend | npm lockfile SBOM | Includes development packages, not only shipped JavaScript |
 | OpenVPN | `experiments/openvpn/Cargo.lock` and the pinned Core archive | Native libraries inside Core are not listed |
 
+`fuzz/Cargo.lock` has no inventory: it adds `libfuzzer-sys` 0.4.13 (MIT or Apache-2.0, and NCSA) and `arbitrary` 1.5.0 (MIT or Apache-2.0) to the workspace's crates, and nothing from it ships.
+
 What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.
 - Not a license review. Declared SPDX expressions are copied; legacy `MIT/Apache-2.0` forms are marked for review; missing declarations stay missing.
-- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library.
+- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
 
 ## OpenVPN Core
 
 [`source-license.json`](../experiments/openvpn/source-license.json) records Core 3.11.8 at revision `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, the archive SHA-256, the declared `AGPL-3.0-only OR MPL-2.0` license and the hash of its `LICENSE.md`. That file also grants an OpenSSL linking exception for AGPLv3. Generation fails if the CMake download pin no longer matches this record. When updating Core, verify the new archive and license, review the overlays, then update the record.
+
+## OpenConnect helper (Windows, macOS)
+
+[`helpers/openconnect`](../helpers/openconnect/README.md) links openconnect 9.21's library (LGPL-2.1) from `https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz`, SHA-256 `5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58`, pinned in [`source.env`](../helpers/openconnect/source.env) and changed by [`patches/`](../helpers/openconnect/patches). It ships as a separate `libopenconnect-5.dll` or `libopenconnect.5.dylib` beside the helper, with its licence and a `SOURCE.txt` that names the source, the patches and the build script. No distribution updates it: watch openconnect's releases. Its signature is checked by hand when the pin changes.
+
+Inside the library, static, from the vcpkg commit above: OpenSSL 3.6.5 (Apache-2.0) and, on Windows, libxml2 2.15.4 (MIT) and zlib 1.3.2 (Zlib). macOS uses its own libxml2 and zlib. The Windows files are built with WinLibs GCC 16.2.0 and mingw-w64 14.0.0 (SHA-256 `3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1`) and contain parts of their runtimes, whose notices ship beside them.
+
+## strongSwan (macOS)
+
+[`build-strongswan.sh`](../packaging/macos/build-strongswan.sh) builds the IKEv2 daemon, a separate program that runs as root, from strongSwan 6.2.0 (GPL-2.0-or-later), `https://download.strongswan.org/strongswan-6.2.0.tar.bz2`, SHA-256 `d67e527b9d5c4293e5f018e58736e2617f51a2c1761665ca1b6ff34cf3a0421c`, unmodified. Its source archive, licence and build record ship beside it.
+
+Inside its libraries, static: OpenSSL 3.5.10 (Apache-2.0), `https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz`, SHA-256 `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`. 3.5 is the long-term support line, until April 2030.
+
+No distribution updates either: watch [strongSwan's](https://www.strongswan.org/blog/) and [OpenSSL's](https://openssl-library.org/news/vulnerabilities/) advisories. The script checks the SHA-256 on every build. The upstream signatures are checked by hand when a pin changes, against the key fingerprints in the script.
 
 ## Bundled data
 
@@ -43,11 +59,27 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 | `system-configuration` | 0.8 | MIT OR Apache-2.0 | DNS entry, console session list |
 | `core-foundation` | 0.10 | MIT OR Apache-2.0 | Property lists and audit tokens |
 | `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
-| `mastervpn-pptp` | workspace | workspace | PPTP client; brings `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require |
+
+## SSTP client
+
+`crates/sstp` runs in the Linux and macOS controllers. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.
+
+## Desktop login item
+
+`tauri-plugin-autostart` 2.7 (MIT OR Apache-2.0) writes the login entry: an XDG autostart file on Linux, a `Run` registry value on Windows, a LaunchAgent on macOS. It brings `auto-launch`, `dirs`, `os_info`, `windows-registry`, `smappservice-rs`, `objc2-security` and `objc2-service-management`. The WebView gets none of its commands.
 
 ## Known advisories
 
 `npm audit` reports one picomatch ReDoS advisory ([GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf), versions through 4.0.7, no patched release) in the Vite/Vitest development chain. `npm audit --omit=dev`, which CI runs, is clean. The dev server binds to localhost and profiles are never used as glob patterns. Do not run `npm audit fix --force`: it downgrades the build stack.
+
+CI runs `cargo audit` on `Cargo.lock`, `fuzz/Cargo.lock` and `experiments/openvpn/Cargo.lock`. It fails on a vulnerability or an unsound crate that [`.cargo/audit.toml`](../.cargo/audit.toml) does not list. That file holds exactly these, and an entry goes when its crate does:
+
+| Advisory | Crate | Where | Why accepted |
+| --- | --- | --- | --- |
+| RUSTSEC-2024-0429 | `glib` 0.18.5 | Desktop, Linux | Unsound only in `VariantStrIter`, which `Variant::array_iter_str` returns. Nothing in this project or in the crates it builds calls either. The fix is in 0.20; Tauri 2's GTK 3 crates need 0.18. |
+| RUSTSEC-2024-0370 | `proc-macro-error` 1.0.4 | Desktop, Linux, build time | Unmaintained. Used by the macros of `glib` 0.18 and GTK 3; it goes with them. |
+| RUSTSEC-2026-0543 | `chrono` 0.4.45 | Lockfile only | Unmaintained. An optional dependency of `serde_with` (through `tauri-utils`) that no build enables. |
+| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Linux controller (`zbus` 4.4); desktop (`zbus` 5, through Tauri's single-instance and notification plugins) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. `zbus` 6 is a breaking change for the controller, and the plugins choose theirs. |
 
 ## Current evidence and release work
 
@@ -56,4 +88,4 @@ Before distribution:
 - Validate inventories with the official CycloneDX schema and the intended consumer.
 - Bind them to the source revision, toolchain and final artifact digests.
 - Collect license and notice texts, including MPL-2.0 obligations for `gotatun`.
-- Review Rust and native advisories.
+- Review native advisories (OpenSSL, LZ4, Asio, OpenVPN Core, strongSwan, openconnect).

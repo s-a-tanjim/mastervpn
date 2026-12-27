@@ -1,5 +1,16 @@
 //! Wake-up channels shared by the platforms' change monitors.
-use tokio::sync::watch;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use tokio::{sync::watch, task::JoinHandle};
+
+#[cfg(target_os = "macos")]
+use crate::macos::changes::Monitor;
+#[cfg(target_os = "linux")]
+use crate::network_changes::Monitor;
+#[cfg(windows)]
+use crate::windows::changes::Monitor;
 
 /// Closing a source wakes once; it must not create a busy loop or stop polling.
 pub(crate) async fn changed(changes: &mut Option<watch::Receiver<()>>) {
@@ -9,5 +20,66 @@ pub(crate) async fn changed(changes: &mut Option<watch::Receiver<()>>) {
         }
     } else {
         std::future::pending::<()>().await;
+    }
+}
+
+/// How often this computer's network changed since the controller started.
+/// Status reports it, so the desktop knows when to read the network again.
+pub(crate) struct NetworkCounter {
+    count: Arc<AtomicU32>,
+    worker: JoinHandle<()>,
+}
+
+impl NetworkCounter {
+    /// Counts for as long as it is held; stays at 0 if this host's changes
+    /// cannot be watched.
+    pub(crate) fn start() -> Self {
+        let count = Arc::new(AtomicU32::new(0));
+        let counter = count.clone();
+        let worker = tokio::spawn(async move {
+            // Held here: dropping the monitor ends its notices.
+            if let Ok(monitor) = Monitor::start() {
+                tally(monitor.changes(), &counter).await;
+            }
+        });
+        Self { count, worker }
+    }
+
+    pub(crate) fn value(&self) -> u32 {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for NetworkCounter {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+async fn tally(mut changes: watch::Receiver<()>, count: &AtomicU32) {
+    while changes.changed().await.is_ok() {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn each_notice_moves_the_counter_until_the_source_closes() {
+        let (sender, receiver) = watch::channel(());
+        let count = Arc::new(AtomicU32::new(0));
+        let counter = count.clone();
+        let task = tokio::spawn(async move { tally(receiver, &counter).await });
+        for expected in 1..=3 {
+            sender.send_replace(());
+            while count.load(Ordering::Relaxed) < expected {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(sender);
+        task.await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
     }
 }

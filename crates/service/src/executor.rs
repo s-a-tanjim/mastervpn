@@ -1,9 +1,11 @@
 //! One owner, pinned configuration, and one awaited platform operation at a time.
+use crate::{Account, sign_in::SignIn};
 use mastervpn_core::connection::{
     Action, Attempt, ChallengeOffer, ConnectionManager, ControlError, CounterSample, Effect, Event,
     ProfileRef, RetryPolicy, Time,
     model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionMode, ProtectionState},
 };
+use mastervpn_core::openvpn::web_sign_in::SignInPage;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -22,10 +24,10 @@ pub(crate) enum Depth {
 }
 
 /// A full policy check runs at least this often while connected, and at once
-/// after any kernel, resolver or firewall change notice.
+/// after any kernel, resolver or firewall change notice or a resume from sleep.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(5);
 /// Guard reads while a retry or an authentication answer is pending.
-const GUARD_CHECK: Duration = Duration::from_secs(1);
+pub(crate) const GUARD_CHECK: Duration = Duration::from_secs(1);
 
 pub(crate) trait Platform {
     type Configuration;
@@ -36,6 +38,10 @@ pub(crate) trait Platform {
     }
     fn retry_policy(_: &Self::Configuration) -> RetryPolicy {
         RetryPolicy::Automatic
+    }
+    /// Where a web sign-in the server waits for is kept, if there can be one.
+    fn sign_in(_: &Self::Configuration) -> Option<&SignIn> {
+        None
     }
     async fn execute(
         &mut self,
@@ -51,6 +57,26 @@ pub(crate) trait Platform {
         config: Option<&Self::Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode>;
+    /// Whether a cleanup puts back a guard that something else changed, as on
+    /// Linux. Where it does not, a failed session is not cleaned up again for
+    /// it.
+    fn cleanup_restores_guard(&self) -> bool {
+        true
+    }
+    /// Takes every permit on an interface out of the guard, the session's own
+    /// and other VPNs', and tries each even after one failed: a cleanup failed
+    /// or the controller stops, so nothing says whose the interface is any
+    /// more. Repeated while a failed session lasts, so it does nothing once
+    /// they are gone. By default there is nothing to do: the system never
+    /// gives an interface's identity in the guard to another (Linux).
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// Whether the engine, as of the last `inspect`, has lost its server and
+    /// reconnects to it by itself.
+    fn reconnecting(&self) -> bool {
+        false
+    }
     /// Connected observation can also suspend an interactive authentication exchange.
     async fn observe(
         &mut self,
@@ -59,6 +85,7 @@ pub(crate) trait Platform {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         match self.inspect(true, depth, config, cancel).await {
+            Ok(Some(sample)) if self.reconnecting() => Event::EngineReconnecting(sample),
             Ok(Some(sample)) => Event::Observed(sample),
             Ok(None) => Event::StatisticsUnavailable,
             Err(code) => Event::Failed(code),
@@ -81,6 +108,8 @@ pub(crate) trait Platform {
 pub(crate) enum Error {
     #[error(transparent)]
     Control(#[from] ControlError),
+    #[error("The sign-in page's site was not approved.")]
+    SignInNotApproved,
     #[error("The connection executor is unavailable.")]
     Unavailable,
 }
@@ -99,6 +128,14 @@ enum Command<C> {
         challenge: String,
         response: Zeroizing<String>,
         reply: Reply,
+    },
+    OpenSignIn {
+        owner: u32,
+        user: Account,
+        session: String,
+        host: String,
+        approve: bool,
+        reply: oneshot::Sender<Result<SignInPage, Error>>,
     },
     Connect {
         owner: u32,
@@ -156,6 +193,41 @@ impl<C> Handle<C> {
             .map_err(|_| Error::Unavailable)?;
         result.await.map_err(|_| Error::Unavailable)?
     }
+    /// The page of the web sign-in this session waits for, once its sites are
+    /// let through. `user` is who asks; under shared access `owner` is not.
+    pub async fn open_sign_in(
+        &self,
+        owner: u32,
+        user: impl Into<Account>,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<SignInPage, Error> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::OpenSignIn {
+                owner,
+                user: user.into(),
+                session,
+                host,
+                approve,
+                reply,
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        // Dropped unanswered when the sign-in ended meanwhile.
+        let page = response
+            .await
+            .map_err(|_| Error::Control(ControlError::StaleChallenge))??;
+        // Status says that it is open before the caller reads it again.
+        let mut snapshots = self.snapshots.clone();
+        let waits = |snapshot: &ConnectionSnapshot| {
+            let sign_in = snapshot.web_sign_in.as_ref();
+            sign_in.is_some_and(|sign_in| !sign_in.open)
+        };
+        let _ = snapshots.wait_for(|snapshot| !waits(snapshot)).await;
+        Ok(page)
+    }
     pub async fn connect(
         &self,
         owner: u32,
@@ -201,6 +273,9 @@ pub(crate) struct Executor<P: Platform> {
     changes: Option<watch::Receiver<()>>,
     resolver_changes: Option<watch::Receiver<()>>,
     firewall_changes: Option<watch::Receiver<()>>,
+    /// Resumes from sleep, where the system reports them (Windows). macOS
+    /// notices them among `changes`.
+    resumes: Option<watch::Receiver<()>>,
 }
 
 struct State<C> {
@@ -212,6 +287,7 @@ struct State<C> {
     response: Option<(Attempt, Zeroizing<String>)>,
     clock: AuthenticationClock,
     routing: fn(&C) -> Option<mastervpn_core::connection::model::SessionRouting>,
+    sign_in: fn(&C) -> Option<&SignIn>,
 }
 
 impl<C> State<C> {
@@ -219,8 +295,12 @@ impl<C> State<C> {
         let mut snapshot = self.manager.snapshot();
         if snapshot.session.is_some() {
             snapshot.routing = self.config.as_deref().and_then(self.routing);
+            snapshot.web_sign_in = self.sign_in().and_then(SignIn::status);
         }
         snapshot
+    }
+    fn sign_in(&self) -> Option<&SignIn> {
+        self.config.as_deref().and_then(self.sign_in)
     }
     fn command(
         &mut self,
@@ -243,6 +323,28 @@ impl<C> State<C> {
                     )
                 };
                 let _ = reply.send(result.map_err(Error::from));
+                return None;
+            }
+            Command::OpenSignIn {
+                owner,
+                user,
+                session,
+                host,
+                approve,
+                reply,
+            } => {
+                let allowed = if owner != self.owner {
+                    Err(ControlError::PermissionDenied)
+                } else {
+                    self.manager.check_owner(owner, &session)
+                };
+                match (allowed, self.sign_in()) {
+                    (Ok(()), Some(sign_in)) => sign_in.ask(user, &host, approve, reply),
+                    (allowed, _) => {
+                        let error = allowed.err().unwrap_or(ControlError::StaleChallenge);
+                        let _ = reply.send(Err(error.into()));
+                    }
+                }
                 return None;
             }
             Command::AnswerAuthentication {
@@ -288,7 +390,8 @@ impl<C> State<C> {
                 if result.is_ok() && self.config.is_none() {
                     self.config = Some(Arc::new(config));
                 }
-                // An idempotent Connect never replaces the session's pinned input.
+                // A Connect that joins a session under way never replaces its
+                // pinned input; one on a failed session is refused.
                 (result, reply)
             }
             Command::Disconnect {
@@ -328,6 +431,11 @@ impl<C> State<C> {
             .report(attempt, event, Time::new(Instant::now(), (self.clock)()));
         self.publish();
         effect
+    }
+
+    /// [`report`](Self::report) for an attempt, if any action ran yet.
+    fn report_on(&mut self, attempt: Option<Attempt>, event: Event) -> Option<Effect> {
+        self.report(attempt?, event)
     }
 
     fn publish(&mut self) {
@@ -386,11 +494,13 @@ impl<P: Platform> Executor<P> {
                     response: None,
                     clock: Arc::new(crate::clock::boot_time),
                     routing: P::routing,
+                    sign_in: P::sign_in,
                 },
                 commands: receiver,
                 changes: None,
                 resolver_changes: None,
                 firewall_changes: None,
+                resumes: None,
             },
         ))
     }
@@ -412,14 +522,16 @@ impl<P: Platform> Executor<P> {
         self.run().await
     }
 
-    /// Interface, address and route changes request an immediate full check;
-    /// the heartbeat covers everything else (including filter edits).
+    /// Interface, address and route changes and a resume from sleep request an
+    /// immediate full check; the heartbeat covers everything else (including
+    /// filter edits).
     #[cfg(windows)]
     pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
         let monitor = crate::windows::changes::Monitor::start().ok();
         self.changes = monitor
             .as_ref()
             .map(crate::windows::changes::Monitor::changes);
+        self.resumes = Some(crate::windows::changes::resumes());
         self.run().await
     }
 
@@ -438,13 +550,18 @@ impl<P: Platform> Executor<P> {
     /// The caller must await this future; aborting it cannot undo OS mutations.
     pub async fn run(self) -> ConnectionSnapshot {
         let Self {
-            mut platform,
+            platform,
             mut state,
             mut commands,
             mut changes,
             mut resolver_changes,
             mut firewall_changes,
+            mut resumes,
         } = self;
+        let mut engine = Engine {
+            platform,
+            permits_left: false,
+        };
         let mut next: Option<Effect> = None;
         let mut closing = false;
         // When the last full policy check (or verifying action) finished.
@@ -452,17 +569,14 @@ impl<P: Platform> Executor<P> {
         let mut observation = tokio::time::interval(Duration::from_secs(1));
         observation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (attempt, action, notified) = if let Some(effect) = next.take() {
+            let (action, reason) = if let Some(effect) = next.take() {
                 state.attempt = Some(effect.attempt);
-                (effect.attempt, Some(effect.action), false)
+                (Some(effect.action), Reason::Timer)
             } else {
                 if closing {
-                    return state.snapshot();
+                    break;
                 }
-                let snapshot = state.snapshot();
-                let inspect = snapshot.phase == ConnectionPhase::Connected
-                    || (snapshot.phase == ConnectionPhase::Failed
-                        && snapshot.protection == ProtectionState::Blocking);
+                let inspect = Look::at(&state.snapshot()).is_some();
                 tokio::select! {
                     command = commands.recv() => {
                         if let Some(command) = command { next = state.command(command, P::retry_policy); }
@@ -470,27 +584,36 @@ impl<P: Platform> Executor<P> {
                         continue;
                     }
                     _ = observation.tick(), if inspect => {
-                        (state.attempt.unwrap(), None, false)
+                        (None, Reason::Timer)
                     }
                     _ = crate::changes::changed(&mut changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (None, Reason::Change)
                     }
                     _ = crate::changes::changed(&mut resolver_changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (None, Reason::Change)
                     }
                     _ = crate::changes::changed(&mut firewall_changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (None, Reason::Change)
+                    }
+                    _ = crate::changes::changed(&mut resumes) => {
+                        // With nothing to check, the resume is over.
+                        if !inspect { continue; }
+                        (None, Reason::Resume)
                     }
                 }
             };
-            let depth = if notified || checked.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
-                Depth::Full
-            } else {
-                Depth::Counters
-            };
+            // `None` for a session recovered after a restart: no action ran.
+            let attempt = state.attempt;
+            let depth =
+                if reason != Reason::Timer || checked.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
+                    Depth::Full
+                } else {
+                    Depth::Counters
+                };
             let config = state.config.clone();
             let snapshot = state.snapshot();
-            let connected = snapshot.phase == ConnectionPhase::Connected;
+            let situation = Situation::of(&snapshot, depth);
+            let connected = situation.look == Some(Look::Connection);
             // A retained guard without a connection has no counters to read:
             // between full checks there is nothing to do.
             if action.is_none() && !connected && depth == Depth::Counters {
@@ -498,21 +621,19 @@ impl<P: Platform> Executor<P> {
             }
             let cleaning = matches!(action, Some(Action::CancelAndReconcile { .. }));
             let (cancel, cancelled) = watch::channel(false);
-            let effect = action.as_ref().map(|action| Effect {
-                attempt,
-                action: action.clone(),
-            });
+            let effect = attempt.zip(action.clone());
+            let effect = effect.map(|(attempt, action)| Effect { attempt, action });
             let operation = perform(
-                &mut platform,
+                &mut engine,
                 effect.as_ref(),
-                Situation::of(&snapshot, depth),
+                situation,
                 config.as_deref(),
                 cancelled,
                 state.clock.clone(),
                 state
                     .response
                     .take()
-                    .and_then(|(bound, value)| (bound == attempt).then_some(value)),
+                    .and_then(|(bound, value)| (Some(bound) == attempt).then_some(value)),
             );
             tokio::pin!(operation);
             // A slow native inspection must not leave an old transfer rate looking live.
@@ -524,9 +645,13 @@ impl<P: Platform> Executor<P> {
                 tokio::select! {
                     event = &mut operation => break event,
                     _ = &mut stale, if connected && action.is_none() && !stale_reported => {
-                        let _ = state.report(attempt, Event::StatisticsUnavailable);
+                        let _ = state.report_on(attempt, Event::StatisticsUnavailable);
                         stale_reported = true;
                     }
+                    // The user signs in while an action runs: tell them, and
+                    // how long is left.
+                    _ = observation.tick(), if state.sign_in().is_some() && !connected => state.publish(),
+                    _ = window_opened(config.as_deref().and_then(P::sign_in)) => state.publish(),
                     command = commands.recv(), if !closing => {
                         let effect = if let Some(command) = command { state.command(command, P::retry_policy) }
                             else {
@@ -547,6 +672,12 @@ impl<P: Platform> Executor<P> {
             if depth == Depth::Full || action.is_some() {
                 checked = Some(tokio::time::Instant::now());
             }
+            if reason == Reason::Resume
+                && situation.look != Some(Look::Leftovers)
+                && passed(event.as_ref())
+            {
+                crate::log_info!("session", "The full check after sleep passed.");
+            }
             let finished_cleanup = cleaning && replacement.is_none();
             next = if let Some(answer) = replacement
                 .as_ref()
@@ -558,11 +689,97 @@ impl<P: Platform> Executor<P> {
                 state.response = None;
                 state.report(answer.attempt, Event::Failed(code))
             } else {
-                replacement.or_else(|| event.and_then(|event| state.report(attempt, event)))
+                replacement.or_else(|| event.and_then(|event| state.report_on(attempt, event)))
             };
             if closing && finished_cleanup {
-                return state.snapshot();
+                break;
             }
+        }
+        let snapshot = state.snapshot();
+        // What the guard keeps blocked outlives the controller, and nothing
+        // it lets through on an interface.
+        if snapshot.protection != ProtectionState::Off {
+            engine.withdraw_permits().await;
+        }
+        snapshot
+    }
+}
+
+/// The platform, and whether permits it should have withdrawn are left.
+struct Engine<P> {
+    platform: P,
+    permits_left: bool,
+}
+
+impl<P: Platform> Engine<P> {
+    /// However often it is tried, one record when it starts to fail and one
+    /// when it succeeds.
+    async fn withdraw_permits(&mut self) {
+        let withdrawn = self.platform.withdraw_every_permit().await;
+        let failed = withdrawn.is_err();
+        if std::mem::replace(&mut self.permits_left, failed) == failed {
+            return;
+        }
+        match withdrawn {
+            Err(error) => crate::log_error!(
+                "guard",
+                "Not every permit on an interface could be withdrawn: {error}"
+            ),
+            Ok(()) => crate::log_info!("guard", "The permits on interfaces are withdrawn now."),
+        }
+    }
+}
+
+/// Pending without a web sign-in.
+async fn window_opened(sign_in: Option<&SignIn>) {
+    match sign_in {
+        Some(sign_in) => sign_in.window_opened().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Why the executor looks at an idle session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Timer,
+    Change,
+    Resume,
+}
+
+/// Whether an idle check found nothing wrong. Without a connection there is
+/// only a guard to check, and an intact one is no event.
+fn passed(event: Option<&Event>) -> bool {
+    matches!(
+        event,
+        None | Some(
+            Event::Observed(_) | Event::EngineReconnecting(_) | Event::StatisticsUnavailable
+        )
+    )
+}
+
+/// What there is to look at while no action runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Connection,
+    /// The guard of a session that failed and was cleaned up.
+    Guard,
+    /// What a cleanup that failed left, or a guard found changed since. It is
+    /// tidied without another cleanup: only Disconnect starts one.
+    Leftovers,
+}
+
+impl Look {
+    fn at(snapshot: &ConnectionSnapshot) -> Option<Self> {
+        match (snapshot.phase, snapshot.protection) {
+            (ConnectionPhase::Connected, _)
+            // Only the engine reconnects: a retry's guard blocks everything.
+            | (ConnectionPhase::Reconnecting, ProtectionState::Enforcing) => Some(Self::Connection),
+            (ConnectionPhase::Failed, ProtectionState::Off) => None,
+            (ConnectionPhase::Failed, ProtectionState::Blocking) if !snapshot.cleanup_required => {
+                Some(Self::Guard)
+            }
+            (ConnectionPhase::Failed, _) => Some(Self::Leftovers),
+            _ => None,
         }
     }
 }
@@ -570,7 +787,7 @@ impl<P: Platform> Executor<P> {
 /// What an idle check needs to know about the session.
 #[derive(Clone, Copy, Debug)]
 struct Situation {
-    connected: bool,
+    look: Option<Look>,
     protection: ProtectionState,
     depth: Depth,
 }
@@ -578,7 +795,7 @@ struct Situation {
 impl Situation {
     fn of(snapshot: &ConnectionSnapshot, depth: Depth) -> Self {
         Self {
-            connected: snapshot.phase == ConnectionPhase::Connected,
+            look: Look::at(snapshot),
             protection: snapshot.protection,
             depth,
         }
@@ -625,7 +842,7 @@ fn log_change(previous: &ConnectionSnapshot, next: &ConnectionSnapshot) {
 }
 
 async fn perform<P: Platform>(
-    platform: &mut P,
+    engine: &mut Engine<P>,
     effect: Option<&Effect>,
     situation: Situation,
     config: Option<&P::Configuration>,
@@ -634,10 +851,11 @@ async fn perform<P: Platform>(
     response: Option<Zeroizing<String>>,
 ) -> Option<Event> {
     let Situation {
-        connected,
+        look,
         protection,
         depth,
     } = situation;
+    let platform = &mut engine.platform;
     let action = effect.map(|effect| &effect.action);
     match action {
         Some(Action::WaitAuthentication { deadline }) => {
@@ -693,11 +911,28 @@ async fn perform<P: Platform>(
         } else {
             Event::Failed(FailureCode::PolicyVerificationFailed)
         }),
+        Some(Action::CancelAndReconcile { .. }) => {
+            let event = platform.execute(effect.unwrap(), config, cancel).await;
+            if matches!(event, Event::Failed(_)) {
+                engine.withdraw_permits().await;
+            }
+            Some(event)
+        }
         Some(_) => Some(platform.execute(effect.unwrap(), config, cancel).await),
-        None if connected => Some(platform.observe(depth, config, cancel).await),
-        None => match inspect_guard(platform, config, &cancel).await {
-            Ok(()) => None,
-            Err(code) => Some(Event::Failed(code)),
+        None => match look? {
+            Look::Connection => Some(platform.observe(depth, config, cancel).await),
+            Look::Guard => match inspect_guard(platform, config, &cancel).await {
+                Ok(()) => None,
+                Err(code) if platform.cleanup_restores_guard() => Some(Event::Failed(code)),
+                Err(code) => {
+                    engine.withdraw_permits().await;
+                    Some(Event::GuardDegraded(code))
+                }
+            },
+            Look::Leftovers => {
+                engine.withdraw_permits().await;
+                None
+            }
         },
     }
 }

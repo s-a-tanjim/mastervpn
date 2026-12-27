@@ -232,7 +232,19 @@ fn refuses_scripts_files_compression_unknowns_duplicates_and_extra_arguments_wit
         "auth-user-pass secret-sentinel",
         "ca secret-sentinel",
         "compress lz4",
-        "comp-lzo no",
+        "compress lz4-v2",
+        "compress migrate",
+        "compress stub extra",
+        "comp-lzo",
+        "comp-lzo yes",
+        "comp-lzo adaptive",
+        "allow-compression yes",
+        "comp-lzo no\ncompress stub",
+        "socks-proxy 192.0.2.8 1080",
+        "http-proxy-option AGENT secret-sentinel",
+        "<http-proxy-user-pass>\nsecret-sentinel\nsecret-sentinel\n</http-proxy-user-pass>",
+        "crl-verify secret-sentinel.pem",
+        "extra-certs secret-sentinel.pem",
         "dev tap",
         "client extra",
         "secret-sentinel value",
@@ -337,6 +349,11 @@ fn import_dispatch_preserves_the_wireguard_engine_boundary() {
 fn legacy_data_channel_algorithms_require_per_profile_consent() {
     use crate::import::{legacy_requirement, parse_import_with};
     use crate::model::{OpenVpnRemoteSettings, OpenVpnSettings};
+    const LEGACY: Consents = Consents {
+        legacy_crypto: true,
+        proxy_basic_auth: false,
+        web_sign_in: None,
+    };
     let legacy = format!(
         "cipher AES-128-CBC\ndata-ciphers AES-256-GCM:AES-128-CBC\nauth SHA1\nresolv-retry infinite\n{FIXTURE}"
     );
@@ -350,7 +367,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
     }
     assert!(parse(&legacy).is_err());
 
-    let profile = OpenVpnProfile::parse_with(legacy.clone().into(), true).unwrap();
+    let profile = OpenVpnProfile::parse_with(legacy.clone().into(), LEGACY).unwrap();
     assert_eq!(profile.legacy_algorithms(), ["AES-128-CBC", "SHA1"]);
     assert!(profile.summary().legacy_crypto);
     assert!(
@@ -360,15 +377,15 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
             .iter()
             .any(|w| w.contains("AES-128-CBC, SHA1"))
     );
-    assert!(profile.import_notes()[0].contains("resolv-retry"));
+    assert!(profile.ignored_options()[0].option == "resolv-retry");
     assert!(!profile.source().contains("resolv-retry"));
     // The stored source still needs consent; the record supplies it.
     assert!(parse(profile.source()).is_err());
-    let stored = parse_import_with(profile.source().clone(), true).unwrap();
+    let stored = parse_import_with(profile.source().clone(), LEGACY).unwrap();
     assert_eq!(stored.summary(), profile.summary());
 
     // Consent alone never marks a modern profile legacy.
-    let modern = OpenVpnProfile::parse_with(FIXTURE.to_owned().into(), true).unwrap();
+    let modern = OpenVpnProfile::parse_with(FIXTURE.to_owned().into(), LEGACY).unwrap();
     assert!(!modern.summary().legacy_crypto && modern.legacy_algorithms().is_empty());
     assert_eq!(modern.summary(), parse(FIXTURE).unwrap().summary());
 
@@ -382,7 +399,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
         "data-ciphers AES-128-CBC:BF-CBC",
     ] {
         assert!(
-            OpenVpnProfile::parse_with(format!("{directive}\n{FIXTURE}").into(), true).is_err()
+            OpenVpnProfile::parse_with(format!("{directive}\n{FIXTURE}").into(), LEGACY).is_err()
         );
     }
 
@@ -405,6 +422,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
                 endpoint: "198.51.100.9:443".into(),
                 transport: "tcp-client".into(),
             }],
+            advanced: profile.settings().advanced,
         })
         .unwrap();
     assert!(edited.summary().legacy_crypto);
@@ -416,7 +434,7 @@ fn packet_size_directives_are_bounded_canonical_and_kept() {
     let source = profile.source().as_str();
     assert!(source.contains("tun-mtu \"1400\"\n"));
     assert!(source.contains("mssfix \"1360\" \"mtu\"\n"));
-    assert!(profile.import_notes().is_empty());
+    assert!(profile.ignored_options().is_empty());
     assert_eq!(parse(source).unwrap().source(), profile.source());
     for accepted in [
         "tun-mtu 1280",
@@ -427,7 +445,7 @@ fn packet_size_directives_are_bounded_canonical_and_kept() {
         "mssfix 1450 fixed",
     ] {
         let profile = parse(&format!("{FIXTURE}{accepted}\n")).unwrap();
-        assert!(profile.import_notes().is_empty(), "{accepted}");
+        assert!(profile.ignored_options().is_empty(), "{accepted}");
     }
     for refused in [
         "tun-mtu",
@@ -461,12 +479,13 @@ fn default_mssfix_forms_are_dropped_with_a_review_note() {
     for form in ["mssfix", "mssfix 0"] {
         let profile = parse(&format!("{FIXTURE}{form}\n")).unwrap();
         assert!(!profile.source().contains("mssfix"), "{form}");
-        assert_eq!(
-            profile.import_notes(),
-            [
-                "Ignored options: mssfix. Packet size, renegotiation and server address handling use the engine defaults."
-            ]
+        let ignored = profile.ignored_options();
+        assert!(ignored.len() == 1 && ignored[0].option == "mssfix");
+        assert!(
+            parse(profile.source())
+                .unwrap()
+                .ignored_options()
+                .is_empty()
         );
-        assert!(parse(profile.source()).unwrap().import_notes().is_empty());
     }
 }
