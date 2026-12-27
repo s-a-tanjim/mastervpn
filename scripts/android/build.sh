@@ -4,8 +4,8 @@
 # Without a target it builds both that the app is for: aarch64 and x86_64. Each
 # gets its OpenVPN engine first (packaging/mobile/build-openvpn.sh).
 # The Android project is generated, not committed: this makes it when it is
-# missing, gives it the app's icon in place of Tauri's, and pins the Gradle, the
-# plugins and the libraries it downloads.
+# missing, gives it the app's icon in place of Tauri's, takes out Tauri's offer
+# to televisions, and pins the Gradle, the plugins and the libraries it downloads.
 set -euo pipefail
 
 # The Gradle that the installed Tauri asks for. Its published checksum:
@@ -51,6 +51,19 @@ icons=$(mktemp -d)
 trap 'rm -rf "$icons"' EXIT
 npx tauri icon android-icon.json --output "$icons" > /dev/null
 cp -R "$icons/android/." "$project/app/src/main/res/"
+
+# Tauri's manifest offers the app to Android TV, which it is not made for.
+manifest=$project/app/src/main/AndroidManifest.xml
+sed -i.tv \
+  -e '/^ *<!-- AndroidTV support -->$/d' \
+  -e '/^ *<uses-feature android:name="android\.software\.leanback" android:required="false" \/>$/d' \
+  -e '/^ *<category android:name="android\.intent\.category\.LEANBACK_LAUNCHER" \/>$/d' \
+  "$manifest"
+rm "$manifest.tv"
+if grep -inE 'leanback|television' "$manifest" >&2; then
+  echo "$manifest still offers the app to televisions: remove these lines too in $0" >&2
+  exit 1
+fi
 
 # The wrapper compares the file it downloads with the checksum.
 wrapper=$project/gradle/wrapper/gradle-wrapper.properties

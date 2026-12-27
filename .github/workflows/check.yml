@@ -62,8 +62,8 @@ jobs:
           path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-phone-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/mobile/build-openvpn.sh', 'packaging/mobile/triplets/*') }}
           restore-keys: vcpkg-phone-${{ steps.vcpkg.outputs.image }}-
-      # The commands of docs/android.md. Lint and tests cover the plugin's
-      # Kotlin; nothing here runs on a device.
+      # The commands of docs/android.md. The tests cover the plugin's Kotlin,
+      # lint the generated app too; nothing here runs on a device.
       - name: Install the Android SDK parts and Rust target
         if: runner.os == 'Linux'
         run: |
@@ -95,7 +95,7 @@ jobs:
               -p mastervpn-service -p mastervpn-ipc --features "$features" \
               --target aarch64-linux-android --locked -- -D warnings
           done
-      - name: Build the Android debug APK, test and lint its Kotlin
+      - name: Build the Android debug APK, test its Kotlin and lint it
         if: runner.os == 'Linux'
         working-directory: apps/desktop
         run: |
@@ -112,7 +112,9 @@ jobs:
             exit 1
           fi
           cd src-tauri/gen/android
-          ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug
+          # Without the Rust build, which only the Tauri command can start.
+          ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug \
+            :app:lintArm64Debug -x :app:rustBuildArm64Debug
       - name: Free the disk space of the Android build
         if: runner.os == 'Linux'
         # The build leaves a Gradle daemon that still writes to ~/.gradle. What

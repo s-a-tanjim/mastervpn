@@ -161,7 +161,7 @@ Needs the [Android prerequisites](development.md#prerequisites), and CMake for t
 
 ```sh
 scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
-(cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug)
+(cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug :app:lintArm64Debug -x :app:rustBuildArm64Debug)
 ```
 
 The release build has no signature, so Android does not install it:
@@ -174,7 +174,7 @@ The script first builds the OpenVPN engine for each target with [`build-openvpn.
 
 The release build is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
 
-`apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
+`apps/desktop/src-tauri/gen/android` is generated and not committed: the script makes it when it is missing and gives it the icon that `android-icon.json` describes. The app is not offered to televisions: the script takes Tauri's entries for them out of the manifest. Delete it after a change of the app ID. Settings are in `tauri.android.conf.json`.
 
 The script pins what Gradle downloads: Gradle itself, and each plugin and library by the SHA-256 in `scripts/android/verification-metadata.xml`. One that differs or is not listed fails the build. After an update of Tauri, a plugin or a library, write the file again and review the difference:
 
