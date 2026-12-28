@@ -442,7 +442,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "mastervpn-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "idna",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-fuzz-targets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "ipnet",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-ipc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "mastervpn-core",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-pptp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "des",
  "md4",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-sstp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aws-lc-rs",
  "mastervpn-pptp",
