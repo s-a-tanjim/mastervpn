@@ -22,6 +22,6 @@ A path in several rows needs each of them. A change to a shared crate that a pho
 - Verdicts: `PASS`, `FAIL`, `ACCEPTED` (listed under [accepted risks](security.md#accepted-risks)), `N/A`, `UNVERIFIED` (reading cannot settle it; it needs a run on that OS).
 - `PASS` and `FAIL` cite `file:line`. `FAIL` adds the scenario: which attacker, what they send, what they gain.
 - Report `FAIL` first, most severe first, then `UNVERIFIED`, then counts for the rest. Change nothing unless asked.
-- Files are independent, so one agent per file works. Items name each other by ID; the prefix tells the file.
+- Files are independent, so one agent per file works. Items name each other by ID; the prefix tells the file. An item with lettered parts (DNS-1, DNS-1a) gets a verdict for each part; its ID without a letter means all of them.
 
 Attackers: another local user or unprivileged program; the network path; the VPN server; a profile file; the build and release chain. Failures count like attackers: a crash, a kill, a hang, a power loss, a full disk, no memory left.
