@@ -28,6 +28,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(crate) mod openconnect;
+pub(crate) mod pf_key;
 
 /// The bundled charon (strongSwan, GPLv2, a separate program).
 pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";

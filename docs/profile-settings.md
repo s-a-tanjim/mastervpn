@@ -20,7 +20,7 @@ Checked by the [import parser](openvpn-import.md#accepted-configuration) on save
 | NetworkManager option | Here |
 | --- | --- |
 | Gateway port, TCP | Per server |
-| Renegotiation interval | 0 or 300–86400 s |
+| Renegotiation interval | 300–43200 s |
 | Tunnel MTU | 1280–1500; the server's, if it pushes one ([limits](openvpn-import.md#accepted-configuration)) |
 | Restrict MSS | 576–1500 |
 | Randomize remote hosts | One server is chosen per session and pinned |

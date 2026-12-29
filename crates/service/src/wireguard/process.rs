@@ -8,6 +8,8 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const MAX_OUTPUT: usize = 64 * 1024;
+/// For a killed process to be gone. One inside a kernel call that hangs stays.
+pub(super) const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// `AUDIT_ARCH_*` of linux/audit.h: the ELF machine, 64-bit, little endian.
 #[cfg(target_arch = "x86_64")]
@@ -586,8 +588,10 @@ pub(crate) async fn run_helper_bounded(
     };
     if result.is_err() {
         // Reap the helper before returning so rollback cannot race its work.
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        // One that a hanging kernel call holds is not waited for.
+        if tokio::time::timeout(KILL_WAIT, child.kill()).await.is_err() {
+            crate::log_error!("engine", "A killed helper has not ended.");
+        }
     }
     result
 }

@@ -84,10 +84,23 @@ fn pump(
             break;
         }
         *now += MS;
-        note(&mut run.client, client.tick(*now));
-        note(&mut run.server, server.tick(*now));
+        note(&mut run.client, checked_tick(client, *now));
+        note(&mut run.server, checked_tick(server, *now));
     }
     run
+}
+
+/// [`Session::tick`], which must have nothing to do before the time that
+/// [`Session::next_tick`] names.
+fn checked_tick(session: &mut Session, now: Duration) -> Result<(), Failure> {
+    let early = session.next_tick().is_none_or(|next| now < next);
+    let queued = session.channel.out.len();
+    let result = session.tick(now);
+    assert!(
+        !early || (result.is_ok() && session.channel.out.len() == queued),
+        "the session had something to do before its next tick"
+    );
+    result
 }
 
 fn chap_code(gre_packet: &[u8]) -> Option<u8> {
@@ -141,6 +154,57 @@ fn a_client_and_server_agree_and_carry_traffic_both_ways() {
     )));
     assert!(client.link().is_none());
     assert!(!client.send_ip(b"\x45late"));
+}
+
+#[test]
+fn an_idle_link_asks_for_a_tick_only_for_its_keepalives() {
+    let (mut client, mut server) = pair("clientPass");
+    let mut now = Duration::ZERO;
+    pump(&mut client, &mut server, &mut now, 40, |_| {});
+    let end = now + Duration::from_secs(100);
+    let mut ticks = 0;
+    while now < end {
+        now = client.next_tick().unwrap().min(server.next_tick().unwrap());
+        pump(&mut client, &mut server, &mut now, 1, |_| {});
+        ticks += 1;
+    }
+    assert!(client.link().is_some());
+    // Each side's echo every 10 s, and an acknowledgement for each.
+    assert!(ticks <= 60, "{ticks} ticks");
+    client.close();
+    assert_eq!(client.next_tick(), None);
+}
+
+#[test]
+fn a_server_that_keeps_challenging_gets_few_answers() {
+    let (mut client, mut server) = pair("clientPass");
+    let mut now = Duration::ZERO;
+    pump(&mut client, &mut server, &mut now, 40, |_| {});
+    now += Duration::from_secs(10);
+    let mut answers = 0;
+    for number in 0..200u8 {
+        let mut data = vec![16];
+        data.extend_from_slice(&[number; 16]);
+        let challenge = ppp::Packet {
+            code: crate::link::CHAP_CHALLENGE,
+            id: number,
+            data,
+        };
+        let packet = gre::Packet {
+            call: 0x1111,
+            sequence: Some(1_000_000 + u32::from(number)),
+            ack: None,
+            payload: ppp::frame(ppp::CHAP, &challenge.encode()),
+        };
+        client.gre_received(&packet.encode(), now).unwrap();
+        now += Duration::from_millis(100);
+        while let Some(output) = client.poll() {
+            answers += usize::from(matches!(&output, Output::Gre(bytes)
+                if chap_code(bytes).is_some()));
+        }
+    }
+    assert_eq!(answers, 2, "one at once and one after 10 s");
+    assert!(client.link().is_some());
 }
 
 #[test]

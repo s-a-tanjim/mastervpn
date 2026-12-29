@@ -8,6 +8,7 @@
 //! route keeping the server off it. So the CHILD_SA proposes the selection,
 //! not everything, and the controller finds the utun by its virtual address
 //! and checks those routes rather than adding its own.
+use super::KILL_WAIT;
 use crate::{
     remote_access::Request,
     remote_access_macos::{
@@ -374,7 +375,7 @@ impl Charon {
                 .is_err()
             {
                 let _ = self.child.start_kill();
-                self.child.wait().await?;
+                tokio::time::timeout(KILL_WAIT, self.child.wait()).await??;
             }
         }
         remove_dir(&self.dir.to_string_lossy())

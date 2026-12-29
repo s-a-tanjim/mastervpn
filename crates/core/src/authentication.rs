@@ -24,10 +24,7 @@ impl crate::model::AuthenticationPrompt {
 /// as written: no control characters, line separators or bidirectional
 /// controls.
 pub fn displayable(text: &str) -> bool {
-    !text.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    })
+    !text.chars().any(crate::text::misleads)
 }
 
 #[derive(Debug, PartialEq, Eq, Error)]

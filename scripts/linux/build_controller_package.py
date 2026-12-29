@@ -15,10 +15,14 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'packaging'))
+import binary_hardening  # noqa: E402
+
 PACKAGE = 'mastervpn-controller-dev'
 REVISION = 'dev4'
 NETWORK_PACKAGE = 'mastervpn-controller'
@@ -88,6 +92,7 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
     architecture = run('dpkg', '--print-architecture')
     require(architecture in ('amd64', 'arm64') and elf(binary, architecture, (2, 3)),
             'Build a native Linux amd64/arm64 controller on the target distribution.')
+    binary_hardening.check(binary)
     if network:
         openvpn_library = openvpn_library.resolve(strict=True)
         require(openvpn_library.is_file() and elf(openvpn_library, architecture, (3,)),
@@ -95,6 +100,7 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
         abi, expected = ctypes.CDLL(str(openvpn_library)).mvp_ovpn_abi_version(), expected_engine_abi()
         require(abi == expected,
                 f'{openvpn_library} has ABI version {abi}, but the controller expects {expected}. Build it again.')
+        binary_hardening.check(openvpn_library)
         # The library is installed beside the controller, never on the system path.
         require(runpaths(binary) == ['$ORIGIN'],
                 'Build the networking controller with MASTERVPN_OPENVPN_RPATH=$ORIGIN.')

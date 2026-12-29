@@ -5,8 +5,8 @@
 //! The caller owns the sockets and the clock: it feeds the TCP stream to
 //! [`Session::control_received`], GRE packets (IP header removed, see
 //! [`gre::from_ipv4`]) to [`Session::gre_received`] and IPv4 packets from the
-//! tunnel to [`Session::send_ip`], calls [`Session::tick`] at least every
-//! 100 ms, and sends what [`Session::poll`] returns.
+//! tunnel to [`Session::send_ip`], calls [`Session::tick`] at the time
+//! [`Session::next_tick`] names, and sends what [`Session::poll`] returns.
 //!
 //! PPTP is broken by design: MS-CHAPv2 falls to an offline search of one DES
 //! key, and RC4 has no integrity. It is offered only for servers that allow
@@ -16,6 +16,8 @@
 //!
 //! [`link::Ppp`] is PPP without PPTP's transport; `mastervpn-sstp` runs it over
 //! TLS.
+#![forbid(unsafe_code)]
+
 pub mod control;
 mod fsm;
 pub mod gre;

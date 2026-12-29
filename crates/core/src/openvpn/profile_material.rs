@@ -12,11 +12,12 @@ use x509_cert::{
     crl::{CertificateList, RevokedCert, TbsCertList},
     der::{
         self, Decode, Encode, Reader, SliceReader, Tag,
-        asn1::{BitString, ObjectIdentifier},
+        asn1::{BitString, ObjectIdentifier, UintRef},
         oid::AssociatedOid,
     },
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
     name::Name,
+    spki::SubjectPublicKeyInfoOwned,
     time::Time,
 };
 use zeroize::Zeroizing;
@@ -27,10 +28,20 @@ pub(super) struct CertificateDates {
     /// A revocation list may leave its end open.
     until: Option<SystemTime>,
     revocation_list: bool,
+    /// An RSA key below [`RSA_BITS`], which the engine refuses too.
+    short_key: bool,
 }
+
+const RSA_BITS: usize = 2048;
 
 impl CertificateDates {
     pub(super) fn validate_at(&self, now: SystemTime) -> Result<(), ImportError> {
+        if self.short_key {
+            return Err(invalid(
+                self.line,
+                "A certificate has an RSA key shorter than 2048 bits. Obtain a renewed profile.",
+            ));
+        }
         let current = now >= self.from && self.until.is_none_or(|until| now <= until);
         if self.revocation_list {
             current.then_some(()).ok_or_else(|| {
@@ -136,11 +147,34 @@ fn certificate(der: &[u8], line: usize, usage: Usage) -> Result<CertificateDates
         from: validity.not_before.to_system_time(),
         until: Some(validity.not_after.to_system_time()),
         revocation_list: false,
+        short_key: rsa_bits(tbs.subject_public_key_info()).is_some_and(|bits| bits < RSA_BITS),
     };
     if dates.until.is_some_and(|until| dates.from > until) {
         return Err(bad());
     }
     Ok(dates)
+}
+
+/// The length of an RSA key; None for another kind.
+fn rsa_bits(key: &SubjectPublicKeyInfoOwned) -> Option<usize> {
+    const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const RSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+    if ![RSA, RSA_PSS].contains(&key.algorithm.oid) {
+        return None;
+    }
+    let bits = |der: &[u8]| -> der::Result<usize> {
+        SliceReader::new(der)?.sequence(|numbers| {
+            let modulus = UintRef::decode(numbers)?;
+            UintRef::decode(numbers)?;
+            let bytes = modulus.as_bytes();
+            let unused = bytes
+                .first()
+                .map_or(0, |byte| byte.leading_zeros() as usize);
+            Ok(bytes.len() * 8 - unused)
+        })
+    };
+    // An unreadable key has no length that would do.
+    Some(bits(key.subject_public_key.as_bytes()?).unwrap_or(0))
 }
 
 /// A version 1 list has no version field, which [`CertificateList`] requires,
@@ -193,6 +227,7 @@ fn revocation_list(der: &[u8], line: usize) -> Result<CertificateDates, ImportEr
         from,
         until,
         revocation_list: true,
+        short_key: false,
     })
 }
 
@@ -315,6 +350,7 @@ mod tests {
             from,
             until: Some(from + Duration::from_secs(1)),
             revocation_list: false,
+            short_key: false,
         };
         assert!(dates.validate_at(from).is_ok());
         assert!(dates.validate_at(from + Duration::from_secs(1)).is_ok());

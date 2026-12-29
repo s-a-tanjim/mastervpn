@@ -37,6 +37,8 @@ SYSTEM_DLLS = {f"{name}.dll" for name in
                "advapi32 bcrypt crypt32 gdi32 iphlpapi kernel32 ntdll ole32 secur32 shell32 shlwapi user32 ws2_32".split()}
 LIBRARY = "libopenconnect-5.dll"
 AMD64 = 0x8664
+# A directory of the build machine from which OpenSSL or libxml2 would load code or settings (triplets/).
+BUILD_DIRECTORY = re.compile(rb'(?:OPENSSLDIR: "|file://)?[A-Za-z]:[/\\][^\0"]*(?:engines-3|ossl-modules|etc/ssl|xml/catalog)(?=[\0"])')
 HARDENING = {0x20: "high-entropy ASLR", 0x40: "ASLR", 0x100: "DEP"}
 
 
@@ -112,6 +114,8 @@ def check_pe(name, data):
     foreign = sorted({dll for dll in imported if dll not in allowed and not dll.startswith("api-ms-win-")})
     if foreign:
         raise Refused(f"{name}: imports {', '.join(foreign)}, not known as part of Windows")
+    if found := BUILD_DIRECTORY.search(data):
+        raise Refused(f"{name}: would load from {found[0].decode('ascii', 'replace')}, a path of the build machine")
     if name != LIBRARY and LIBRARY not in imported:
         raise Refused(f"{name}: does not import {LIBRARY}")
 

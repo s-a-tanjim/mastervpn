@@ -139,8 +139,8 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
         if (name == "comp-lzo" && (option.size() != 2 || option.ref(1) != "no")) return false;
         if (name == "compress" && option.size() != 1
             && (option.size() != 2 || (option.ref(1) != "stub" && option.ref(1) != "stub-v2"))) return false;
-        if (name == "reneg-sec" && (option.size() != 2
-            || (option.ref(1) != "0" && !decimal(option.ref(1), 300, 86400)))) return false;
+        // Core drops a key at twice this age, so none lives longer than a day.
+        if (name == "reneg-sec" && (option.size() != 2 || !decimal(option.ref(1), 300, 43200))) return false;
         if (name == "ping-restart") {
             if (option.size() != 2 || !decimal(option.ref(1), 20, 600)) return false;
             tuning.own_silence = true;
@@ -420,9 +420,12 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t f
         // One attempt's budget: TCP/TLS to a distant server plus a delayed push
         // reply took over 5 s live. The host's bounded retries handle dead peers.
         config.connTimeout = tuning.connect_timeout;
-        // Avoid Core 3.11.8's convenience-timer destruction after its io_context.
+        // Avoid Core's convenience-timer destruction after its io_context.
         config.clockTickMS = 0;
         config.googleDnsFallback = false;
+        // OpenSSL's level 2 whatever the system's default: RSA and DH keys of
+        // 2048 bits or more, no SHA1 signature, and no cipher suite with SHA1.
+        config.tlsCertProfileOverride = "preferred";
         config.autologinSessions = false;
         config.retryOnAuthFailed = false;
         config.tunPersist = false;

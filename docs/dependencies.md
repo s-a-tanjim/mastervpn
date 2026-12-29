@@ -25,17 +25,17 @@ What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.
 - Not a license review. Declared SPDX expressions are copied; legacy `MIT/Apache-2.0` forms are marked for review; missing declarations stay missing.
-- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows, macOS, Android and iOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library, on phones into the app and the extension. For a phone target the desktop inventory lists them and Core. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
+- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows, macOS, Android and iOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `d7174ea7ca8398c3aa270ce7d8e48470913fd71b` (OpenSSL 3.5.10, LZ4 1.11.1, Asio 1.38.2) and are linked statically into the engine library, on phones into the app and the extension. For a phone target the desktop inventory lists them and Core. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
 
 ## OpenVPN Core
 
-[`source-license.json`](../experiments/openvpn/source-license.json) records Core 3.11.8 at revision `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, the archive SHA-256, the declared `AGPL-3.0-only OR MPL-2.0` license and the hash of its `LICENSE.md`. That file also grants an OpenSSL linking exception for AGPLv3. Generation fails if the CMake download pin no longer matches this record. When updating Core, verify the new archive and license, review the overlays, then update the record.
+[`source-license.json`](../experiments/openvpn/source-license.json) records Core 3.11.9 at revision `268396ca6762d0fbc29f3a5fa619765c3a664fa1`, the archive SHA-256, the declared `AGPL-3.0-only OR MPL-2.0` license and the hash of its `LICENSE.md`. That file also grants an OpenSSL linking exception for AGPLv3. Generation fails if the CMake download pin no longer matches this record. When updating Core, verify the new archive and license, review the overlays, then update the record.
 
 ## OpenConnect helper (Windows, macOS)
 
 [`helpers/openconnect`](../helpers/openconnect/README.md) links openconnect 9.21's library (LGPL-2.1) from `https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz`, SHA-256 `5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58`, pinned in [`source.env`](../helpers/openconnect/source.env) and changed by [`patches/`](../helpers/openconnect/patches). It ships as a separate `libopenconnect-5.dll` or `libopenconnect.5.dylib` beside the helper, with its licence and a `SOURCE.txt` that names the source, the patches and the build script. No distribution updates it: watch openconnect's releases. Its signature is checked by hand when the pin changes.
 
-Inside the library, static, from the vcpkg commit above: OpenSSL 3.6.5 (Apache-2.0) and, on Windows, libxml2 2.15.4 (MIT) and zlib 1.3.2 (Zlib). macOS uses its own libxml2 and zlib. The Windows files are built with WinLibs GCC 16.2.0 and mingw-w64 14.0.0 (SHA-256 `3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1`) and contain parts of their runtimes, whose notices ship beside them.
+Inside the library, static, from the vcpkg commit above: OpenSSL 3.5.10 (Apache-2.0) and, on Windows, libxml2 2.15.4 (MIT) and zlib 1.4 (Zlib). macOS uses its own libxml2 and zlib. The Windows files are built with WinLibs GCC 16.2.0 and mingw-w64 14.0.0 (SHA-256 `3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1`) and contain parts of their runtimes, whose notices ship beside them.
 
 ## strongSwan (macOS)
 
@@ -123,7 +123,7 @@ CI runs `cargo audit` on `Cargo.lock`, `fuzz/Cargo.lock` and `experiments/openvp
 | RUSTSEC-2024-0429 | `glib` 0.18.5 | Desktop, Linux | Unsound only in `VariantStrIter`, which `Variant::array_iter_str` returns. Nothing in this project or in the crates it builds calls either. The fix is in 0.20; Tauri 2's GTK 3 crates need 0.18. |
 | RUSTSEC-2024-0370 | `proc-macro-error` 1.0.4 | Desktop, Linux, build time | Unmaintained. Used by the macros of `glib` 0.18 and GTK 3; it goes with them. |
 | RUSTSEC-2026-0543 | `chrono` 0.4.45 | Lockfile only | Unmaintained. An optional dependency of `serde_with` (through `tauri-utils`) that no build enables. |
-| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Desktop, Linux (`zbus` 5, through Tauri's single-instance and notification plugins); lockfile only (`zbus` 4, through an optional dependency of `keyring` that no build enables) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. The plugins and `keyring` choose their `zbus`. |
+| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Desktop, Linux (`zbus` 5, through Tauri's single-instance and notification plugins) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. The plugins choose their `zbus`. |
 
 ## Current evidence and release work
 

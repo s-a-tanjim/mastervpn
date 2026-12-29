@@ -4,6 +4,10 @@
 //! [`log_to_file`] has opened one, to a rotated log file instead. The Windows
 //! service also copies them to the Event Log (`windows::event_log`).
 //!
+//! A thread of its own writes them, so a disk or journal that is full, closed
+//! or slow never delays or ends the controller. It loses the record there; the
+//! buffer has it.
+//!
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
 #[cfg(any(windows, target_os = "macos"))]
@@ -13,13 +17,21 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// The service log is rotated to `<name>.1` (replacing an older one) once it
 /// reaches this size, so two files hold at most about twice this much.
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+/// Records waiting for the writing thread.
+const QUEUE: usize = 1024;
+/// How long a program that ends waits for its last message to be written.
+const LAST_MESSAGE: Duration = Duration::from_secs(2);
 
 /// A plain append-only log file, for platforms whose service has no journal
 /// (Windows, macOS). Created by [`log_to_file`].
@@ -118,6 +130,133 @@ fn journal() -> bool {
     *JOURNAL.get_or_init(|| std::env::var_os("JOURNAL_STREAM").is_some())
 }
 
+/// One record on its way to the file or stderr.
+struct Line {
+    unix_millis: u64,
+    level: LogLevel,
+    source: &'static str,
+    message: String,
+}
+
+impl Line {
+    fn for_file(&self) -> String {
+        format!(
+            "{} {:<5} {}: {}",
+            utc_time(self.unix_millis),
+            self.level.label(),
+            self.source,
+            self.message
+        )
+    }
+
+    fn for_stderr(&self) -> String {
+        let Self {
+            source, message, ..
+        } = self;
+        if journal() {
+            format!("<{}>{source}: {message}\n", self.level.syslog_priority())
+        } else {
+            format!("{} {source}: {message}\n", self.level.label())
+        }
+    }
+}
+
+/// The thread that writes records, and the queue it takes them from.
+struct Writer {
+    lines: mpsc::SyncSender<Line>,
+    queued: AtomicU64,
+    written: Arc<AtomicU64>,
+}
+
+impl Writer {
+    fn start(mut write: impl FnMut(Line) + Send + 'static) -> io::Result<Self> {
+        let (lines, queue) = mpsc::sync_channel(QUEUE);
+        let written = Arc::new(AtomicU64::new(0));
+        let count = written.clone();
+        std::thread::Builder::new()
+            .name("log".into())
+            .spawn(move || {
+                for line in queue {
+                    write(line);
+                    count.fetch_add(1, Ordering::Release);
+                }
+            })?;
+        Ok(Self {
+            lines,
+            queued: AtomicU64::new(0),
+            written,
+        })
+    }
+
+    /// A full queue drops the record rather than wait.
+    fn offer(&self, line: Line) {
+        if self.lines.try_send(line).is_ok() {
+            self.queued.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until what this thread has offered is written, but no longer than
+    /// `limit`.
+    fn finish(&self, limit: Duration) {
+        let queued = self.queued.load(Ordering::Relaxed);
+        let start = Instant::now();
+        while self.written.load(Ordering::Acquire) < queued && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Started with the first record. `None` when its thread could not start:
+/// records are then only in the buffer.
+static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
+
+fn writer() -> Option<&'static Writer> {
+    WRITER.get_or_init(|| Writer::start(write).ok()).as_ref()
+}
+
+fn write(line: Line) {
+    if let Ok(mut slot) = file_sink().lock()
+        && let Some(sink) = slot.as_mut()
+    {
+        sink.write_line(&line.for_file());
+    } else {
+        // In one piece, so that lines of other programs do not end up in it.
+        let _ = io::stderr().write_all(line.for_stderr().as_bytes());
+    }
+}
+
+/// Waits until the records so far are written, but no longer than `limit`.
+/// Called before the process ends.
+pub fn finish(limit: Duration) {
+    if let Some(Some(writer)) = WRITER.get() {
+        writer.finish(limit);
+    }
+}
+
+/// For `main`: prints why the program ends, after the records so far. A stderr
+/// that nobody reads does not keep it from ending.
+pub fn print_error(message: &str) {
+    finish(LAST_MESSAGE);
+    let text = format!("{message}\n");
+    let (done, printed) = mpsc::channel();
+    let printing = std::thread::Builder::new().spawn(move || {
+        let _ = io::stderr().write_all(text.as_bytes());
+        let _ = done.send(());
+    });
+    if printing.is_ok() {
+        let _ = printed.recv_timeout(LAST_MESSAGE);
+    }
+}
+
+/// Sends panics to the log: a service has no console, and the default hook
+/// would wait for the journal.
+#[cfg(desktop)]
+pub(crate) fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        crate::log_error!("service", "Panic: {info}");
+    }));
+}
+
 /// Records one message. Use the `log_*!` macros rather than calling this.
 pub fn record(level: LogLevel, source: &'static str, message: &str) {
     let now = SystemTime::now()
@@ -136,18 +275,17 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
         {
             #[cfg(windows)]
             crate::windows::event_log::report(level, source, &message);
-            if let Ok(mut slot) = file_sink().lock()
-                && let Some(sink) = slot.as_mut()
-            {
-                sink.write_line(&format!(
-                    "{} {:<5} {source}: {message}",
-                    utc_time(now.as_millis() as u64),
-                    level.label()
-                ));
-            } else if journal() {
-                eprintln!("<{}>{source}: {message}", level.syslog_priority());
-            } else {
-                eprintln!("{} {source}: {message}", level.label());
+            let line = Line {
+                unix_millis: now.as_millis() as u64,
+                level,
+                source,
+                message,
+            };
+            if cfg!(test) {
+                // Only a test's own thread has its output captured.
+                eprint!("{}", line.for_stderr());
+            } else if let Some(writer) = writer() {
+                writer.offer(line);
             }
         }
     }
@@ -255,6 +393,56 @@ mod tests {
         let reopened = FileSink::open(&path).unwrap();
         assert_eq!(reopened.written, 0);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn line(message: &str) -> Line {
+        Line {
+            unix_millis: 0,
+            level: LogLevel::Warn,
+            source: "test",
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn what_is_written_names_the_level_and_source() {
+        let line = line("text");
+        assert_eq!(line.for_file(), "1970-01-01 00:00:00.000 WARN  test: text");
+        assert!(line.for_stderr().ends_with("test: text\n"));
+    }
+
+    #[test]
+    fn records_are_written_in_order_and_awaited_at_the_end() {
+        let (sink, received) = mpsc::channel();
+        let writer = Writer::start(move |line| {
+            std::thread::sleep(Duration::from_millis(1));
+            sink.send(line.message).unwrap();
+        })
+        .unwrap();
+        for number in 0..20 {
+            writer.offer(line(&number.to_string()));
+        }
+        writer.finish(Duration::from_secs(60));
+        let written: Vec<String> = received.try_iter().collect();
+        let expected: Vec<String> = (0..20).map(|number| number.to_string()).collect();
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_sink_that_never_returns_loses_records_and_delays_nobody() {
+        let (_held, wait) = mpsc::channel::<()>();
+        let writer = Writer::start(move |_| {
+            let _ = wait.recv();
+        })
+        .unwrap();
+        let start = Instant::now();
+        for _ in 0..10 * QUEUE {
+            writer.offer(line("text"));
+        }
+        writer.finish(Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // One is being written, the others wait.
+        assert!(writer.queued.load(Ordering::Relaxed) <= QUEUE as u64 + 1);
     }
 
     #[test]

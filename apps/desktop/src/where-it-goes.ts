@@ -236,18 +236,17 @@ export function whereItGoes(
       ...answer(other.id, other.reachable ? "other" : "blocked", []),
       other,
     };
-  const network = longest(facts.networkNames);
-  if (network > vpn)
-    return answer(
-      NETWORK_NAMES,
-      facts.networkDns,
-      facts.allowLan ? localTo("direct") : rest,
-    );
   if (vpn > 0)
     return answer(
       VPN_NAMES,
       "tunnel",
       facts.vpnNamesPushed ? localTo("tunnel") : [{ to: "tunnel" }],
+    );
+  if (longest(facts.networkNames) > 0)
+    return answer(
+      NETWORK_NAMES,
+      facts.networkDns,
+      facts.allowLan ? localTo("direct") : rest,
     );
   // Everything else's own wire.
   const fallback = compiled.fallbackResolver;

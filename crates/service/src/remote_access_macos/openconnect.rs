@@ -8,8 +8,11 @@
 //! parses everything the server sends, as a user of its own. So nothing it
 //! says or carries is trusted: [`Reader`] checks its messages, and [`Link`]
 //! every packet, both ways.
-use crate::openconnect_session::{
-    Link, MTU, log_replaced_settings, requested_mtu, settled, unexplained_end,
+use crate::{
+    openconnect_session::{
+        Link, MTU, log_replaced_settings, requested_mtu, settled, unexplained_end,
+    },
+    session_age::{RENEWAL, SessionAge},
 };
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -278,6 +281,7 @@ fn lock(told: &Mutex<Told>) -> MutexGuard<'_, Told> {
 /// The helper's messages and packets, on a thread of their own.
 pub(crate) struct Client {
     told: Arc<Mutex<Told>>,
+    age: SessionAge,
     /// Closed to have the thread stop the helper.
     stop: UnixStream,
     thread: Option<JoinHandle<()>>,
@@ -321,6 +325,7 @@ impl Client {
             })?;
         Ok(Self {
             told,
+            age: SessionAge::start(),
             stop,
             thread: Some(thread),
         })
@@ -331,6 +336,11 @@ impl Client {
         let told = lock(&self.told);
         match told.ended {
             Some(code) => Err(code),
+            // The helper renews the keys only as often as its server asks.
+            None if told.link.is_some() && self.age.expired() => {
+                crate::log_error!("engine", "OpenConnect: {RENEWAL}.");
+                Err(FailureCode::Transport)
+            }
             None => Ok(told.link.clone()),
         }
     }

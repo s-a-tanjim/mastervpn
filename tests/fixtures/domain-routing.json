@@ -93,7 +93,7 @@
         { "name": "wiki.corp.example", "row": "Mine", "exit": "direct" },
         { "name": "mail.corp.example", "row": "vpn", "exit": "tunnel" },
         { "name": "corp.example", "row": "vpn", "exit": "tunnel" },
-        { "name": "x.lab.corp.example", "row": "network", "exit": "direct" },
+        { "name": "x.lab.corp.example", "row": "vpn", "exit": "tunnel" },
         { "name": "www.shared.example", "row": "vpn", "exit": "tunnel" },
         { "name": "nas.lan", "row": "network", "exit": "direct" },
         { "name": "lan", "row": null, "exit": null },

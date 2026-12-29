@@ -8,6 +8,8 @@ import type {
 } from "./bindings/models";
 import { authenticationSession, connectionControl } from "./connection";
 
+export type PauseAction = Extract<TrayAction, { type: "pauseLockdown" }>;
+
 /** Drain each native intent once; neither reloads nor repeated events replay it. */
 export function watchTray(
   action: (value: TrayAction) => void,

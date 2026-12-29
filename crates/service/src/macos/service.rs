@@ -14,9 +14,11 @@ use super::{
 use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
+    instance,
     session_journal::{Journal, Record, Startup},
     slots::{Rank, Slots},
     unix_socket::{bind, require_root, validate_directory},
+    vital,
 };
 use mastervpn_core::{connection::ConnectionManager, model::Protocol};
 use mastervpn_ipc::frame;
@@ -74,7 +76,15 @@ fn validate_parent(path: &Path) -> io::Result<()> {
 }
 
 /// One controller per machine: a second start must not replace the live socket.
+/// `AddrInUse` while another process holds it.
 fn lock_instance() -> io::Result<fs::File> {
+    match fs::DirBuilder::new().mode(0o755).create(RUN_DIRECTORY) {
+        Ok(()) => fs::set_permissions(RUN_DIRECTORY, fs::Permissions::from_mode(0o755))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    validate_parent(Path::new("/var/run"))?;
+    validate_directory(Path::new(RUN_DIRECTORY))?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -83,10 +93,15 @@ fn lock_instance() -> io::Result<fs::File> {
         .open(Path::new(RUN_DIRECTORY).join("controller.lock"))?;
     // SAFETY: flock takes a valid descriptor owned by `file` and an operation flag.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "Another MasterVPN controller is already running.",
-        ));
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "Another MasterVPN controller is already running.",
+            )
+        } else {
+            error
+        });
     }
     Ok(file)
 }
@@ -237,9 +252,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         Err(error) => crate::log_warn!("service", "The log directory is unavailable: {error}"),
     }
-    std::panic::set_hook(Box::new(|info| {
-        crate::log_error!("service", "Panic: {info}");
-    }));
+    crate::logging::log_panics();
     let ended = run_controller();
     if let Err(error) = &ended {
         crate::log_error!("service", "Stopping after an error: {error}");
@@ -256,18 +269,12 @@ fn run_controller() -> Result<(), Box<dyn Error>> {
         mastervpn_ipc::PROTOCOL_VERSION
     );
     authorization::log_policy();
-    match fs::DirBuilder::new().mode(0o755).create(RUN_DIRECTORY) {
-        Ok(()) => fs::set_permissions(RUN_DIRECTORY, fs::Permissions::from_mode(0o755))?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    validate_parent(Path::new("/var/run"))?;
-    validate_directory(Path::new(RUN_DIRECTORY))?;
-    let _instance = lock_instance()?;
+    let _instance = instance::wait_for(lock_instance)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        crate::watchdog::start()?;
         // First: pf forgot every rule at a reboot, and a pass left by a
         // crashed run must not outlive it.
         super::lockdown::start(directory.clone()).await;
@@ -350,15 +357,22 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
         // runs on this task.
         let openvpn_stopped = async move {
             match openvpn_executor {
-                Some(executor) => executor.run_with_network_changes().await.cleanup_required,
+                Some(executor) => {
+                    vital::run("OpenVPN executor", executor.run_with_network_changes())
+                        .await
+                        .cleanup_required
+                }
                 None => false,
             }
         };
         let (served, stopped, openvpn_cleanup, remote_stopped) = tokio::join!(
             serve(controller, listener),
-            executor.run_with_network_changes(),
+            vital::run("WireGuard executor", executor.run_with_network_changes()),
             openvpn_stopped,
-            remote_executor.run_with_network_changes()
+            vital::run(
+                "remote-access executor",
+                remote_executor.run_with_network_changes()
+            )
         );
         if stopped.cleanup_required || openvpn_cleanup || remote_stopped.cleanup_required {
             crate::log_warn!(
@@ -375,9 +389,10 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
 /// session left (helpers, the L2TP service, routes, the DNS entry, the journal)
 /// and the lockdown setting. Every step is tried, and those that failed are
 /// named together. For administrators and the uninstaller, with the daemon
-/// stopped; touches nothing else.
+/// stopped, or it refuses; touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
+    let _instance = instance::unless_running(instance::wait_for(lock_instance))?;
     let directory = store::directory_path();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

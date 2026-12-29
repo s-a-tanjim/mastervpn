@@ -642,6 +642,37 @@ fn rejects_symlinks_hard_links_and_non_private_paths() {
 }
 
 #[test]
+fn a_write_that_fails_leaves_nothing_in_the_way_of_the_next() {
+    let directory = Directory::new();
+    let mut journal = directory.open();
+    journal.prepare(Uuid::new_v4(), true).unwrap();
+    let before = fs::read(directory.path.join("device.json")).unwrap();
+    // Begun and then failed: the record cannot take the place of a directory.
+    fs::rename(
+        directory.path.join("device.json"),
+        directory.path.join("aside"),
+    )
+    .unwrap();
+    fs::create_dir(directory.path.join("device.json")).unwrap();
+    assert_eq!(journal.record_index(7), Err(EngineError::JournalIo));
+    assert!(!directory.path.join("device.pending").exists());
+    fs::remove_dir(directory.path.join("device.json")).unwrap();
+    fs::rename(
+        directory.path.join("aside"),
+        directory.path.join("device.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(directory.path.join("device.json")).unwrap(),
+        before
+    );
+    journal.record_index(7).unwrap();
+    drop(journal);
+    let record = directory.open().record().unwrap().clone();
+    assert_eq!(record.interface_index, NonZeroU32::new(7));
+}
+
+#[test]
 fn discards_only_uncommitted_pending_data_and_keeps_the_previous_record() {
     let directory = Directory::new();
     directory.write("device.pending", b"interrupted first write");

@@ -82,7 +82,8 @@ import { ImportDialog } from "./ImportDialog";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { QuitManager } from "./QuitDialog";
 import { desktopQuit } from "./quit";
-import { watchTray, validateTrayAction } from "./tray";
+import { watchTray, validateTrayAction, type PauseAction } from "./tray";
+import { AllowTraffic } from "./AllowTraffic";
 import type { TrayAction } from "./bindings/models";
 import { Sidebar, navigation, type Page } from "./views/Sidebar";
 import { Overview } from "./views/Overview";
@@ -192,6 +193,10 @@ export function App() {
     sessionId: string;
     sequence: string;
   } | null>(null);
+  /** The tray's pause of the blocking, until the user confirms it here. */
+  const [allowingTraffic, setAllowingTraffic] = useState<PauseAction | null>(
+    null,
+  );
   const openingConnection = useRef(false);
   const [credentialCleanup, setCredentialCleanup] = useState(false);
   const [name, setName] = useState("");
@@ -399,7 +404,9 @@ export function App() {
         } else if (action.type === "disconnect") {
           await controller.disconnect(action.sessionId);
         } else if (action.type === "pauseLockdown") {
-          await controller.pauseLockdown(action.seconds);
+          // To block again needs no question.
+          if (action.seconds > 0) setAllowingTraffic(action);
+          else await controller.pauseLockdown(0);
         } else {
           setAuthentication({
             sessionId: action.sessionId,
@@ -1423,6 +1430,13 @@ export function App() {
             onClose={() => setAuthentication(null)}
           />
         )}
+      {allowingTraffic && (
+        <AllowTraffic
+          action={allowingTraffic}
+          controller={controller}
+          onClose={() => setAllowingTraffic(null)}
+        />
+      )}
       {editing && managed && (
         <Modal
           title={

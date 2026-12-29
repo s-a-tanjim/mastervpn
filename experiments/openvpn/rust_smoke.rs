@@ -20,6 +20,8 @@ struct ProfileInfo {
     challenge_echo: u32,
 }
 use mastervpn_core::openvpn::abi::Snapshot;
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_abi_version() -> u32;
     fn mvp_ovpn_create(

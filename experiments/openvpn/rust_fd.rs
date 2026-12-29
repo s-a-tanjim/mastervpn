@@ -6,6 +6,8 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd},
 };
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
     fn mvp_ovpn_test_approve_pipe(handle: *mut c_void, generation: u64, fd: i32) -> i32;

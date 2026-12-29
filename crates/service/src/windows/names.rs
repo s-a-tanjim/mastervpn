@@ -497,7 +497,9 @@ pub(super) async fn check(
         crate::log_error!("tunnel", "{what}");
         FailureCode::PolicyVerificationFailed
     };
-    let forwarder = forwarder.ok_or_else(|| failed("The DNS forwarder is not running."))?;
+    let forwarder = forwarder
+        .filter(|forwarder| forwarder.is_running())
+        .ok_or_else(|| failed("The DNS forwarder is not running."))?;
     if let Err(error) = refresh_direct(state, forwarder.host()) {
         return Err(failed(&format!(
             "This computer's own DNS servers could not be read: {error}"

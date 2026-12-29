@@ -3,6 +3,8 @@ Description=MasterVPN connection controller
 Documentation=file:/usr/share/doc/mastervpn-controller/README
 Wants=systemd-resolved.service
 After=network.target systemd-resolved.service dbus.service polkit.service
+# Started again after every crash, however many: systemd would give up otherwise.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -15,6 +15,7 @@ mod host_network;
 #[cfg(test)]
 mod import_tests;
 mod links;
+mod navigation;
 mod network;
 #[cfg_attr(mobile, allow(dead_code))]
 mod network_identity;
@@ -48,6 +49,7 @@ use mastervpn_core::{
     },
     readiness::{check, host_checks},
 };
+use network::by_user::Review;
 #[cfg(test)]
 use rusqlite::Connection;
 use std::{
@@ -399,15 +401,8 @@ async fn connect_profile(
     input: Option<mastervpn_core::model::WireGuardConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
-    let status = if let Some(input) = input {
-        apps::prepare(input.app_rules).await?;
-        network::connect_reviewed(state.inner().clone(), id, input).await
-    } else {
-        network::connect(state.inner().clone(), id).await
-    }?;
-    #[cfg(target_os = "ios")]
-    phone::resume_on_demand().await;
-    Ok(status)
+    let review = Review::WireGuard(input.map(Box::new));
+    network::by_user::connect(state.inner().clone(), id, review).await
 }
 
 #[tauri::command]
@@ -434,8 +429,8 @@ async fn connect_openvpn_profile(
     input: mastervpn_core::model::OpenVpnConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
-    apps::prepare(input.app_rules).await?;
-    network::openvpn::connect(state.inner().clone(), id, input).await
+    let review = Review::OpenVpn(Box::new(input));
+    network::by_user::connect(state.inner().clone(), id, review).await
 }
 
 #[tauri::command]
@@ -453,15 +448,8 @@ async fn connect_remote_access_profile(
     input: mastervpn_core::model::RemoteAccessConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
-    apps::prepare(input.app_rules).await?;
-    let result = network::remote_access::connect(state.inner().clone(), id, input).await;
-    // It may have saved a sign-in either way.
-    #[cfg(mobile)]
-    phone::system_start_changed(&state).await;
-    let status = result?;
-    #[cfg(target_os = "ios")]
-    phone::resume_on_demand().await;
-    Ok(status)
+    let review = Review::RemoteAccess(Box::new(input));
+    network::by_user::connect(state.inner().clone(), id, review).await
 }
 
 #[tauri::command]
@@ -665,6 +653,7 @@ fn open_state(directory: &std::path::Path) -> std::io::Result<SharedState> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     system_parts(tauri::Builder::default())
+        .plugin(navigation::guard())
         .manage(direct::SharedMeter::default())
         .manage(auto_connect::SharedTracker::default())
         .setup(|app| {

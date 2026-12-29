@@ -16,8 +16,9 @@
 # (VCPKG_DEFAULT_BINARY_CACHE) when their ABI hash matches.
 set -eu
 
-# vcpkg release 2026.10.16 (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0).
-VCPKG_COMMIT=9eec002df1cd109f8f104cd966a763daf9751489
+# vcpkg of 2026-12-02 (OpenSSL 3.5.10, LZ4 1.11.1, Asio 1.38.2).
+# Its OpenSSL is of a long-term support line.
+VCPKG_COMMIT=d7174ea7ca8398c3aa270ce7d8e48470913fd71b
 TRIPLET=arm64-osx
 
 run_tests=0

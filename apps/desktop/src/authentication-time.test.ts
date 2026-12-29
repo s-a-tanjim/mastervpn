@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { advancePromptTimer, type PromptTimer } from "./authentication-time";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  advancePromptTimer,
+  whileVisible,
+  type PromptTimer,
+} from "./authentication-time";
 
 const timer = (): PromptTimer => ({
   remaining: 120_000,
@@ -58,5 +62,37 @@ describe("authentication display lifetime", () => {
     expect(
       advancePromptTimer(timer(), { monotonic: 101, wall: NaN }).remaining,
     ).toBe(0);
+  });
+});
+
+describe("the countdown's timer", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  it("stops while the window is hidden and counts at once when it is shown", () => {
+    vi.useFakeTimers();
+    const document = Object.assign(new EventTarget(), { hidden: false });
+    vi.stubGlobal("document", document);
+    const show = (visible: boolean) => {
+      document.hidden = !visible;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const tick = vi.fn();
+    const stop = whileVisible(250, tick);
+    vi.advanceTimersByTime(1000);
+    expect(tick).toHaveBeenCalledTimes(4);
+    show(false);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(tick).toHaveBeenCalledTimes(4);
+    show(true);
+    expect(tick).toHaveBeenCalledTimes(5);
+    vi.advanceTimersByTime(250);
+    expect(tick).toHaveBeenCalledTimes(6);
+    stop();
+    show(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(tick).toHaveBeenCalledTimes(6);
   });
 });

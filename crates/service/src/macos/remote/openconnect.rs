@@ -9,7 +9,11 @@
 //! service starts, before each attempt and after it. So nothing is recorded.
 use super::Up;
 use crate::{
-    macos::{net, utun::Utun},
+    macos::{
+        guard::{self, Guard},
+        net,
+        utun::Utun,
+    },
     openconnect_session::start_message,
     remote_access::Request,
     remote_access_macos::openconnect::{self as plan, Account, AccountError, Client, Found, USER},
@@ -301,8 +305,9 @@ impl OpenConnect {
             .unwrap_or_default())
     }
 
-    /// The addressed link once the server assigned it; `None` before.
-    pub async fn poll(&mut self) -> Result<Option<Up>, FailureCode> {
+    /// The link once the server assigned it, addressed behind `guard`'s
+    /// blocks for that; `None` before.
+    pub async fn poll(&mut self, guard: Option<&mut Guard>) -> Result<Option<Up>, FailureCode> {
         let Some(link) = self.client.link()? else {
             return Ok(None);
         };
@@ -315,6 +320,7 @@ impl OpenConnect {
         }
         if !self.addressed {
             let addresses: Vec<IpNet> = link.addresses.iter().copied().map(IpNet::from).collect();
+            guard::protect_link(guard, &self.interface, link.addresses.clone()).await?;
             net::configure_interface(&self.interface, &addresses, link.mtu)
                 .await
                 .map_err(|error| {
@@ -367,7 +373,7 @@ impl OpenConnect {
             // SAFETY: scalar arguments. Not collected yet, so the number is
             // still that of the helper's own group.
             unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
-            self.helper.wait().await?;
+            tokio::time::timeout(KILL_WAIT, self.helper.wait()).await??;
         }
         end_left().await
     }

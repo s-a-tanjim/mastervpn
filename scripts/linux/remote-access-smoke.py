@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import independent_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import app_leftovers  # noqa: E402
+import arrival_cases  # noqa: E402
 import ipc_client  # noqa: E402
 import ipv6_only_cases  # noqa: E402
 import lab_capture  # noqa: E402
@@ -1090,11 +1091,23 @@ def stale_senders_are_refused(case):
                 held.close()
 
 
-# ICMP "fragmentation needed" from the inside server to argv[1], each quoting an echo reply from
+# Sends a datagram from argv[1], this computer's address in the tunnel, to each address that follows,
+# and keeps its socket until its input ends: the guard and the kernel take only a report about those.
+HINTED_PORT, HINTED_FROM = 9, 40009
+SENDER = f"""import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagrams:
+    datagrams.bind((sys.argv[1], {HINTED_FROM}))
+    for address in sys.argv[2:]:
+        datagrams.sendto(b"hint", (address, {HINTED_PORT}))
+    print("sent", flush=True)
+    sys.stdin.read()
+"""
+
+# ICMP "fragmentation needed" from the inside server to argv[1], each quoting SENDER's datagram from
 # there to one of the addresses that follow: the kernel notes a path MTU for that address.
-PATH_MTU_HINTS = """import ipaddress, socket, struct, sys
+PATH_MTU_HINTS = f"""import ipaddress, socket, struct, sys
 def checksum(data):
-    total = sum(struct.unpack(f">{len(data) // 2}H", data))
+    total = sum(struct.unpack(f">{{len(data) // 2}}H", data))
     while total >> 16:
         total = (total & 0xffff) + (total >> 16)
     return ~total & 0xffff
@@ -1102,7 +1115,7 @@ client, *addresses = (ipaddress.ip_address(word).packed for word in sys.argv[1:]
 with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
     raw.bind(("10.200.0.2", 0))
     for address in addresses:
-        quoted = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 1400, 1, 0x4000, 64, 1, 0, client, address) + bytes(8)
+        quoted = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 1400, 1, 0x4000, 64, 17, 0, client, address) + struct.pack(">4H", {HINTED_FROM}, {HINTED_PORT}, 1380, 0)
         message = lambda total: struct.pack(">BBHHH", 3, 4, total, 0, 1000) + quoted
         raw.sendto(message(checksum(message(0))), (sys.argv[1], 0))
 """
@@ -1125,7 +1138,7 @@ def listed_exceptions(networks, hinted):
 
 
 def case_path_mtu_hints(case):
-    """Anyone may report a smaller path MTU. Hints for 40 destinations of a session with 256 routes
+    """The tunnel's side may report a smaller path MTU for what this computer sends. Hints for 40 destinations of a session with 256 routes
     make the kernel list more exceptions than a check reads routes: the session stays, and ends cleanly."""
     if "rasrv" not in sh("ip", "netns", "list"):
         raise Skip("needs the servers in namespaces")
@@ -1137,11 +1150,15 @@ def case_path_mtu_hints(case):
             installed = json.loads(sh("ip", "-j", "-4", "route", "show", "table", "all", "dev", link, check=True))
             installed = sum(route.get("type", "unicast") == "unicast" for route in installed)
             expect(installed == routes, f"this proves nothing: the session has {installed} routes, not {routes}")
-            for _ in range(2):
-                sh("ip", "netns", "exec", "rasrv", "python3", "-c", PATH_MTU_HINTS, addresses[4], *HINTED, check=True)
-                # An exception is listed once a route was made from it.
-                for address in HINTED:
-                    sh("ip", "route", "get", address, check=True)
+            sender = subprocess.Popen([sys.executable, "-c", SENDER, addresses[4], *HINTED], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True)
+            with sender:
+                expect(sender.stdout.readline() == "sent\n", "the datagrams to report about were not sent")
+                for _ in range(2):
+                    sh("ip", "netns", "exec", "rasrv", "python3", "-c", PATH_MTU_HINTS, addresses[4], *HINTED, check=True)
+                    # An exception is listed once a route was made from it.
+                    for address in HINTED:
+                        sh("ip", "route", "get", address, check=True)
             noted = sh("ip", "-4", "-o", "route", "show", "table", "all", "cached", check=True).count(" mtu 1000")
             configured = len(sh("ip", "-4", "-o", "route", "show", "table", "all", check=True).splitlines())
             print(f"    {installed} routes x {len(HINTED)} hints = {exceptions} exceptions expected; the kernel lists "
@@ -1179,6 +1196,7 @@ CASES = {
     "neighbour": case_neighbour,
     "uplink-source": case_uplink_source,
     "path-mtu-hints": case_path_mtu_hints,
+    **arrival_cases.CASES,
     **split_dns_cases.CASES,
     **router_cases.CASES,
     **ipv6_only_cases.CASES,
@@ -1200,6 +1218,7 @@ APPLIES = {
     "path-mtu-hints": {"wireguard", "ikev2-eap", "ikev2-cert", "ikev2-psk"},
     "router-full-v6": IPV6_SERVER,
     "roam-to-v6": IPV6_SERVER,
+    **arrival_cases.APPLIES,
     **ipv6_only_cases.APPLIES,
     **openconnect_cases.APPLIES,
     **independent_cases.APPLIES,

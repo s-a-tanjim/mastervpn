@@ -22,6 +22,7 @@ use crate::{
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     collections::BTreeSet,
+    convert::Infallible,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -262,12 +263,12 @@ pub(crate) async fn start(directory: PathBuf) {
         );
     }
     drop(state);
-    tokio::spawn(maintain());
+    crate::vital::spawn("lockdown check", maintain());
 }
 
 /// Ends pauses on time, re-reads local networks, and puts the guard back if
 /// anything changed it.
-async fn maintain() {
+async fn maintain() -> Infallible {
     loop {
         let pause = STATE.lock().await.pause;
         tokio::select! {

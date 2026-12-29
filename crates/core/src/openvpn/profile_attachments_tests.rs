@@ -58,7 +58,8 @@ fn explicit_selection_embeds_only_selected_content_and_discards_reference_paths(
 #[test]
 fn mixes_inline_and_selected_material_and_normalizes_tls_auth_direction() {
     let draft = OpenVpnDraft::prepare(
-        format!("{FIXTURE}cert client.crt\nkey client.key\ntls-auth ta.key 1\n").into(),
+        format!("{FIXTURE}cert client.crt\nkey client.key\ntls-auth ta.key 1\nauth SHA256\n")
+            .into(),
     )
     .unwrap();
     assert_eq!(
@@ -263,7 +264,7 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     assert!(!source.contains("remote-cert-tls"));
     // tun-mtu is kept; a bare mssfix only restates Core's default clamp.
     assert!(source.contains("tun-mtu \"1500\"\n"));
-    assert!(source.contains("reneg-sec \"0\"\n"));
+    assert!(source.contains("reneg-sec \"43200\"\n"));
     for dropped in [
         "verb",
         "mute",

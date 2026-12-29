@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
         "mssfix 575\n", "mssfix 1501\n", "mssfix 1400 both\n", "tun-mtu-max 1400\n",
         "tun-mtu 1400\ntun-mtu 1400\n",
         "comp-lzo\n", "comp-lzo yes\n", "comp-lzo adaptive\n", "compress lzo\n", "compress stub extra\n",
-        "comp-lzo no\ncompress stub\n", "reneg-sec 299\n", "reneg-sec 86401\n", "reneg-sec\n",
+        "comp-lzo no\ncompress stub\n", "reneg-sec 0\n", "reneg-sec 299\n", "reneg-sec 43201\n", "reneg-sec\n",
         "ping-restart 19\n", "ping-restart 601\n", "server-poll-timeout 4\n", "server-poll-timeout 121\n",
         "push-peer-info extra\n", "crl-verify /tmp/list\n", "tls-crypt-v2 /tmp/key\n", "pull-filter ignore route\n",
         // The controller does these itself and takes them out first.
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     CHECK(mvp_ovpn_destroy(client) == MVP_OK);
     client = NULL;
     const char *tuned[] = {"comp-lzo \"no\"\n", "compress\n", "compress \"stub\"\n", "compress \"stub-v2\"\n",
-        "reneg-sec \"0\"\nping-restart \"60\"\nserver-poll-timeout \"120\"\npush-peer-info\n", "reneg-sec \"300\"\n"};
+        "reneg-sec \"43200\"\nping-restart \"60\"\nserver-poll-timeout \"120\"\npush-peer-info\n", "reneg-sec \"300\"\n"};
     for (size_t i=0; i<sizeof(tuned)/sizeof(tuned[0]); ++i) {
         prefix = strlen(tuned[i]);
         memcpy(altered, tuned[i], prefix); memcpy(altered+prefix, profile, length);

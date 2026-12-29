@@ -1,6 +1,9 @@
 use super::*;
 use crate::saved_settings::SavedSettings;
-use mastervpn_core::config::{ValidatedProfile, parse_profile};
+use mastervpn_core::{
+    config::{ValidatedProfile, parse_profile},
+    import::parse_import,
+};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default, Clone)]
@@ -439,9 +442,67 @@ fn refuses_newer_database_versions_and_invalid_names() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("PRAGMA user_version = 99;").unwrap();
     assert!(ProfileStore::new(db, Vault::default()).is_err());
-    for name in ["", " \n", "name\0value"] {
+    for name in ["", " \n", "name\0value", "Of\u{202e}fice", "\u{2066}Office"] {
         assert!(valid_name(name).is_err());
     }
+}
+
+#[test]
+fn a_shared_key_is_tagged_also_in_records_older_than_the_tag() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let ipsec = |protocol: &str, section: &str, settings: serde_json::Value| {
+        let mut document = serde_json::json!({
+            "format": "mastervpn-remote-access", "version": 1,
+            "protocol": protocol, "server": "192.0.2.1",
+        });
+        document[section] = settings;
+        parse_import(document.to_string().into()).unwrap()
+    };
+    let psk = serde_json::json!({ "auth": "psk", "psk": "shared" });
+    let ikev2 = ipsec("IKEv2", "ikev2", psk);
+    let l2tp = ipsec("L2TP", "l2tp", serde_json::json!({ "psk": "shared" }));
+    let password = ipsec(
+        "IKEv2",
+        "ikev2",
+        serde_json::json!({ "auth": "eapMschapv2" }),
+    );
+    let mut ids = Vec::new();
+    for (profile, tagged) in [(ikev2, true), (l2tp, true), (password, false)] {
+        let record = store.save("Office", &profile, true).unwrap();
+        assert_eq!(record.summary.shared_key, tagged);
+        ids.push(record.id);
+    }
+    store
+        .db
+        .execute_batch("UPDATE profiles SET summary = json_remove(summary, '$.sharedKey')")
+        .unwrap();
+    let tags = |store: &ProfileStore<Vault>| {
+        let tag = |id: &String| store.record(id).unwrap().summary.shared_key;
+        ids.iter().map(tag).collect::<Vec<_>>()
+    };
+    assert_eq!(tags(&store), [false, true, false]);
+    for id in &ids {
+        store.load(id).unwrap();
+    }
+    assert_eq!(tags(&store), [true, true, false]);
+}
+
+#[test]
+fn a_name_saved_before_the_rule_still_loads_without_what_misleads() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let id = store.save("Office", &fixture(), true).unwrap().id;
+    for (stored, shown) in [("Of\u{202e}fice", "Office"), ("\u{202e}", "Unnamed")] {
+        store
+            .db
+            .execute("UPDATE profiles SET name = ?1", [stored])
+            .unwrap();
+        assert_eq!(store.list().unwrap()[0].name, shown);
+        assert_eq!(store.load(&id).unwrap().record.name, shown);
+    }
+    store.rename(&id, "Work").unwrap();
+    assert_eq!(store.list().unwrap()[0].name, "Work");
 }
 
 #[test]

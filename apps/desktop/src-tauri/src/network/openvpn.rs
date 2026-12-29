@@ -150,14 +150,6 @@ fn fill(
     true
 }
 
-pub(crate) async fn connect(
-    state: SharedState,
-    id: String,
-    input: OpenVpnConnectInput,
-) -> Result<RuntimeStatus, String> {
-    connect_using(state, id, input, &SystemController).await
-}
-
 pub(super) async fn connect_using(
     state: SharedState,
     id: String,

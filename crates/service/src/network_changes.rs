@@ -17,6 +17,9 @@ const GROUPS: u32 = (1 << (libc::RTNLGRP_LINK - 1))
 const NFNLGRP_NFTABLES: u32 = 7;
 /// Most notices read in one round before yielding to other work.
 const DRAIN_LIMIT: usize = 4096;
+/// Before a socket that failed is opened again. The periodic checks go on
+/// meanwhile.
+const REOPEN: Duration = Duration::from_secs(5);
 
 pub(crate) struct Monitor {
     changes: watch::Receiver<()>,
@@ -41,57 +44,25 @@ impl Monitor {
     }
 
     fn subscribe(protocol: isize, groups: u32, relevant: fn(&[u8]) -> bool) -> io::Result<Self> {
-        let mut socket = TokioSocket::new(protocol)?;
-        socket.socket_ref().set_rx_buf_sz(64 * 1024)?;
-        socket.socket_mut().bind(&SocketAddr::new(0, groups))?;
+        let mut socket = open(protocol, groups)?;
         let (sender, changes) = watch::channel(());
         let worker = tokio::spawn(async move {
-            // Truncation is harmless: payloads are neither parsed nor trusted.
-            // Fixed storage avoids the allocating, unbounded message stream.
-            let mut storage = [0u8; 8192];
-            // One datagram, judged by its message headers.
-            let receive = |socket: &TokioSocket,
-                           storage: &mut [u8; 8192],
-                           cx: &mut std::task::Context<'_>| {
-                let mut buffer = &mut storage[..];
-                let polled = socket.poll_recv_from(cx, &mut buffer);
-                let length = 8192 - buffer.len();
-                polled.map(|result| match activity(&result) {
-                    Activity::Changed if result.is_ok() && !relevant(&storage[..length]) => {
-                        Activity::Ignore
-                    }
-                    seen => seen,
-                })
-            };
             loop {
-                let mut seen = poll_fn(|cx| receive(&socket, &mut storage, cx)).await;
-                // Drain what is already queued, so a burst of notices becomes
-                // one wakeup instead of one inspection per notice.
-                for _ in 0..DRAIN_LIMIT {
-                    if seen == Activity::Stopped {
-                        break;
+                forward(&socket, relevant, &sender).await;
+                crate::log_warn!(
+                    "network",
+                    "Watching for network changes failed; starting again."
+                );
+                // Each notice requests an inspection: now, and for what changed
+                // while nobody watched.
+                sender.send_replace(());
+                socket = loop {
+                    tokio::time::sleep(REOPEN).await;
+                    if let Ok(socket) = open(protocol, groups) {
+                        break socket;
                     }
-                    let Some(next) =
-                        poll_fn(|cx| receive(&socket, &mut storage, cx)).now_or_never()
-                    else {
-                        break;
-                    };
-                    seen = seen.merge(next);
-                }
-                match seen {
-                    Activity::Changed => {
-                        sender.send_replace(());
-                    }
-                    Activity::Ignore => {}
-                    Activity::Stopped => {
-                        // A closed watcher requests one final inspection, then
-                        // the executor continues its ordinary periodic checks.
-                        break;
-                    }
-                }
-                // Rate-limit wakeups without delaying the first one or letting
-                // notification traffic monopolize the executor/runtime.
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                };
+                sender.send_replace(());
             }
         });
         Ok(Self { changes, worker })
@@ -105,6 +76,57 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.worker.abort();
+    }
+}
+
+fn open(protocol: isize, groups: u32) -> io::Result<TokioSocket> {
+    let mut socket = TokioSocket::new(protocol)?;
+    socket.socket_ref().set_rx_buf_sz(64 * 1024)?;
+    socket.socket_mut().bind(&SocketAddr::new(0, groups))?;
+    Ok(socket)
+}
+
+/// Passes `socket`'s notices on until it fails.
+async fn forward(socket: &TokioSocket, relevant: fn(&[u8]) -> bool, sender: &watch::Sender<()>) {
+    // Truncation is harmless: payloads are neither parsed nor trusted.
+    // Fixed storage avoids the allocating, unbounded message stream.
+    let mut storage = [0u8; 8192];
+    // One datagram, judged by its message headers.
+    let receive =
+        |socket: &TokioSocket, storage: &mut [u8; 8192], cx: &mut std::task::Context<'_>| {
+            let mut buffer = &mut storage[..];
+            let polled = socket.poll_recv_from(cx, &mut buffer);
+            let length = 8192 - buffer.len();
+            polled.map(|result| match activity(&result) {
+                Activity::Changed if result.is_ok() && !relevant(&storage[..length]) => {
+                    Activity::Ignore
+                }
+                seen => seen,
+            })
+        };
+    loop {
+        let mut seen = poll_fn(|cx| receive(socket, &mut storage, cx)).await;
+        // Drain what is already queued, so a burst of notices becomes
+        // one wakeup instead of one inspection per notice.
+        for _ in 0..DRAIN_LIMIT {
+            if seen == Activity::Stopped {
+                break;
+            }
+            let Some(next) = poll_fn(|cx| receive(socket, &mut storage, cx)).now_or_never() else {
+                break;
+            };
+            seen = seen.merge(next);
+        }
+        match seen {
+            Activity::Changed => {
+                sender.send_replace(());
+            }
+            Activity::Ignore => {}
+            Activity::Stopped => return,
+        }
+        // Rate-limit wakeups without delaying the first one or letting
+        // notification traffic monopolize the executor/runtime.
+        tokio::time::sleep(crate::changes::NOTICE_PAUSE).await;
     }
 }
 

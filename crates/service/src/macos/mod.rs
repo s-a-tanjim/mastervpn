@@ -43,6 +43,7 @@ mod dynamic_store;
 mod guard;
 mod laid_routes;
 pub(crate) mod lockdown;
+pub(crate) mod memory;
 mod names;
 mod net;
 mod openvpn;

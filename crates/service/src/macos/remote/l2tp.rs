@@ -12,7 +12,10 @@
 //! inside one call, except the connection, which lives on the controller's
 //! single thread. It is started with `linger` off, so macOS stops the link
 //! when the connection is released or the controller dies.
-use super::super::dynamic_store::{self, Value};
+use super::{
+    super::dynamic_store::{self, Value},
+    ipsec,
+};
 use crate::remote_access_macos::{
     self as plan, Dictionary, L2TP_SERVICE_NAME, Setting, plain_service_id,
 };
@@ -101,6 +104,9 @@ fn text_of(reference: CFStringRef) -> Option<String> {
     Some(unsafe { CFString::wrap_under_get_rule(reference) }.to_string())
 }
 
+/// Core Foundation's copy of a password or shared secret is freed without
+/// being wiped, and macOS passes it on to the processes that make the
+/// connection. Nothing here can change either.
 fn to_cf(setting: &Setting) -> CFType {
     match setting {
         Setting::Text(text) => CFString::new(text).as_CFType(),
@@ -123,10 +129,28 @@ fn dictionary(entries: &Dictionary) -> CFDictionary {
     CFDictionary::from_CFType_pairs(&pairs).into_untyped()
 }
 
-/// The system's network preferences, locked while held.
+/// Another program, such as System Settings, may hold the network preferences:
+/// 5 seconds of tries.
+const LOCK_TRIES: u32 = 20;
+const LOCK_PAUSE: Duration = Duration::from_millis(250);
+
+/// The system's network preferences, locked while held: never across a wait.
 struct Preferences(Owned);
 
 impl Preferences {
+    /// Runs `work` on them once they are free.
+    async fn with<T>(work: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
+        for _ in 1..LOCK_TRIES {
+            if let Ok(preferences) = Self::open() {
+                return work(&preferences);
+            }
+            tokio::time::sleep(LOCK_PAUSE).await;
+        }
+        work(&Self::open()?)
+    }
+
+    /// Fails at once while another program holds the lock. New each time, so
+    /// that they hold what that program changed.
     fn open() -> io::Result<Self> {
         let name = CFString::new("mastervpn");
         // SAFETY: a null allocator and preferences ID select the defaults.
@@ -134,7 +158,7 @@ impl Preferences {
             SCPreferencesCreate(ptr::null(), name.as_concrete_TypeRef(), ptr::null())
         })?;
         // SAFETY: `prefs` is a live SCPreferences.
-        check(unsafe { SCPreferencesLock(prefs.get(), 1) }, "the lock")?;
+        check(unsafe { SCPreferencesLock(prefs.get(), 0) }, "the lock")?;
         Ok(Self(prefs))
     }
 
@@ -195,22 +219,24 @@ impl Drop for Preferences {
 
 /// Removes our L2TP services: `ids` and any with our name. Removing what is
 /// already gone is success.
-pub(in crate::macos) fn remove_services(ids: &[String]) -> io::Result<()> {
-    let preferences = Preferences::open()?;
-    if preferences.remove_ours(ids)? {
-        preferences.commit()?;
-    }
-    Ok(())
+pub(in crate::macos) async fn remove_services(ids: &[String]) -> io::Result<()> {
+    Preferences::with(|preferences| {
+        if preferences.remove_ours(ids)? {
+            preferences.commit()?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Creates the service in the current set and returns its ID. `record` is
 /// called with the ID before the change is committed.
 fn create_service(
+    preferences: &Preferences,
     server: Ipv4Addr,
     mtu: Option<u16>,
     record: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<String> {
-    let preferences = Preferences::open()?;
     preferences.remove_ours(&[])?;
     let prefs = preferences.0.get();
     // SAFETY: constant interface and type references from the framework.
@@ -400,6 +426,7 @@ fn addresses(value: Option<&Value>) -> Vec<IpAddr> {
 /// One session's L2TP service and its connection.
 pub(in crate::macos) struct L2tp {
     pub id: String,
+    server: Ipv4Addr,
     connection: Option<Connection>,
     started: Instant,
     active: bool,
@@ -408,14 +435,16 @@ pub(in crate::macos) struct L2tp {
 
 impl L2tp {
     /// Creates the service; `record` saves its ID before it is committed.
-    pub fn create(
+    pub async fn create(
         server: Ipv4Addr,
         mtu: Option<u16>,
         record: impl FnOnce(&str) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let id = create_service(server, mtu, record)?;
+        let id = Preferences::with(|preferences| create_service(preferences, server, mtu, record))
+            .await?;
         Ok(Self {
             id,
+            server,
             connection: None,
             started: Instant::now(),
             active: false,
@@ -465,6 +494,9 @@ impl L2tp {
                 let dns = state("DNS")
                     .map(|dns| addresses_of_dns(&dns))
                     .unwrap_or_default();
+                if !self.up {
+                    self.check_ipsec()?;
+                }
                 self.up = true;
                 Ok(Some(Up {
                     interface,
@@ -504,6 +536,25 @@ impl L2tp {
         }
     }
 
+    /// The service reports a connection, not that IPsec protects it, so the
+    /// associations are looked for before anything uses the link.
+    fn check_ipsec(&self) -> Result<(), FailureCode> {
+        match ipsec::protects(self.server) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                crate::log_error!(
+                    "engine",
+                    "L2TP connected, but no IPsec association encrypts it."
+                );
+                Err(FailureCode::PolicyVerificationFailed)
+            }
+            Err(error) => {
+                crate::log_error!("engine", "Reading the IPsec associations failed: {error}");
+                Err(FailureCode::PolicyVerificationFailed)
+            }
+        }
+    }
+
     /// PPP's byte counters (received, sent).
     pub fn counters(&self) -> Option<(u64, u64)> {
         let statistics = self.connection.as_ref()?.statistics()?;
@@ -513,11 +564,11 @@ impl L2tp {
     }
 
     /// Stops the connection and removes the service.
-    pub fn stop(&mut self) -> io::Result<()> {
+    pub async fn stop(&mut self) -> io::Result<()> {
         if let Some(connection) = self.connection.take() {
             connection.stop();
         }
-        remove_services(std::slice::from_ref(&self.id))
+        remove_services(std::slice::from_ref(&self.id)).await
     }
 }
 

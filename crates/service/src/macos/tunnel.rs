@@ -30,7 +30,8 @@ use super::{
     commands::is_utun,
     guard::{self, Guard, GuardError, Names, Policy, Scope, Tunnel},
     names::{self, MacHost},
-    net, other_vpns,
+    net::{self, ForeignRoutes},
+    other_vpns,
     steps::Steps,
 };
 use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
@@ -39,6 +40,7 @@ use crate::{
     liveness::{Counters, Liveness},
     logging::step_failed,
     other_vpns::{OtherVpn, Pace, Yield},
+    packet_runtime::PacketRuntime,
     session_config::Session,
     session_journal::{Journal, Record},
     userspace_wireguard::{self, DEFAULT_MTU, HANDSHAKE_POLL, HANDSHAKE_WAIT},
@@ -113,6 +115,8 @@ impl Configuration {
 
 struct Running {
     device: Device<DefaultDeviceTransports>,
+    /// Where the device's tasks run.
+    packets: PacketRuntime,
     interface: String,
     forwarder: Option<Forwarder<MacHost>>,
     /// Ruled names looked up once the tunnel is permitted.
@@ -263,7 +267,18 @@ impl MacTunnel {
 
         let keys = config.keys()?;
         let not_created = step_failed("Creating the tunnel interface", FailureCode::EngineFailed);
-        let tun = TunDevice::from_name("utun").map_err(&not_created)?;
+        let packets = PacketRuntime::start().map_err(step_failed(
+            "Starting the tunnel's thread",
+            FailureCode::EngineFailed,
+        ))?;
+        let tun = packets
+            .run(async { TunDevice::from_name("utun") })
+            .await
+            .map_err(step_failed(
+                "Creating the tunnel interface",
+                FailureCode::EngineFailed,
+            ))?
+            .map_err(&not_created)?;
         let interface = tun.name().map_err(&not_created)?;
         if !is_utun(&interface) {
             return Err(FailureCode::EngineFailed);
@@ -276,9 +291,13 @@ impl MacTunnel {
         if let Some(port) = config.wireguard.listen_port() {
             builder = builder.with_listen_port(port);
         }
-        let device = builder
-            .build()
+        let device = packets
+            .run(builder.build())
             .await
+            .map_err(step_failed(
+                "Starting WireGuard on the tunnel interface",
+                FailureCode::EngineFailed,
+            ))?
             .map_err(|error| match error {
                 // Its own text has the profile's port.
                 gotatun::device::Error::Bind(error, _) => error.to_string(),
@@ -291,11 +310,19 @@ impl MacTunnel {
         // Recorded at once, so a failure below still tears the tunnel down.
         let running = self.running.insert(Running {
             device,
+            packets,
             interface: interface.clone(),
             forwarder: None,
             priming: None,
         });
 
+        let addresses: Vec<IpAddr> = config
+            .wireguard
+            .addresses()
+            .iter()
+            .map(|address| address.addr())
+            .collect();
+        guard::protect_link(self.guard.as_mut(), &interface, addresses).await?;
         net::configure_interface(
             &interface,
             config.wireguard.addresses(),
@@ -328,18 +355,7 @@ impl MacTunnel {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit(
-                vec![Tunnel {
-                    interface: interface.clone(),
-                    addresses: config
-                        .wireguard
-                        .addresses()
-                        .iter()
-                        .map(|address| address.addr())
-                        .collect(),
-                }],
-                yielded.dns_only(),
-            )
+            .permit(yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
@@ -408,15 +424,24 @@ impl MacTunnel {
             crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
             return Err(FailureCode::ProtectionLost);
         }
-        let routed = net::routes_on(
-            &running.interface,
-            &config.yielded().destinations(&config.routes),
-        )
-        .await
-        .map_err(|error| {
-            crate::log_error!("tunnel", "Reading routes failed: {error}");
-            FailureCode::PolicyVerificationFailed
-        })?;
+        let routes = config.yielded().destinations(&config.routes);
+        let link = Tunnel {
+            interface: running.interface.clone(),
+            addresses: config
+                .wireguard
+                .addresses()
+                .iter()
+                .map(|address| address.addr())
+                .collect(),
+        };
+        let names = config.domains.as_deref();
+        net::check_link(&link, &routes, &[], names, ForeignRoutes::Fail).await?;
+        let routed = net::routes_on(&running.interface, &routes)
+            .await
+            .map_err(|error| {
+                crate::log_error!("tunnel", "Reading routes failed: {error}");
+                FailureCode::PolicyVerificationFailed
+            })?;
         if !routed {
             crate::log_error!(
                 "tunnel",
@@ -493,7 +518,12 @@ impl MacTunnel {
             if let Some(forwarder) = running.forwarder {
                 forwarder.stop().await;
             }
-            running.device.stop().await;
+            let device = running.device;
+            if let Err(error) = running.packets.run(device.stop()).await {
+                crate::log_error!("tunnel", "Stopping WireGuard failed: {error}");
+            }
+            // Whatever is left of the device goes with its thread.
+            running.packets.stop().await;
         }
     }
 

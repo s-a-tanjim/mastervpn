@@ -936,3 +936,54 @@ async fn closing_during_cancelled_setup_preserves_the_queued_explicit_disconnect
     assert_eq!(stopped.protection, ProtectionState::Off);
     assert!(!stopped.cleanup_required);
 }
+
+/// Runs a session whose start of the tunnel never ends. The process does.
+#[cfg(desktop)]
+fn start_hangs(disconnected: bool) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let never = Arc::new(Semaphore::new(0));
+        let (handle, _worker) = start(log.clone(), Some(("start", never)));
+        let state = handle
+            .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+            .await
+            .unwrap();
+        while !log.lock().unwrap().events.contains(&"start") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if disconnected {
+            let session = state.session.unwrap().id;
+            handle.disconnect(1000, session).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(9 * 60)).await;
+            // Slow so far, and still answering.
+            assert!(handle.snapshots.borrow().session.is_some());
+            tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        }
+    });
+    unreachable!("the process went on");
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_step_that_never_ends_ends_the_process() {
+    if !crate::vital::ends_its_process("executor::tests::a_step_that_never_ends_ends_the_process") {
+        start_hangs(false);
+    }
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_step_that_ignores_a_disconnect_ends_the_process() {
+    if !crate::vital::ends_its_process(
+        "executor::tests::a_step_that_ignores_a_disconnect_ends_the_process",
+    ) {
+        start_hangs(true);
+    }
+}

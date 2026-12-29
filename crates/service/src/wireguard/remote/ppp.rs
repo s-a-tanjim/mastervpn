@@ -22,6 +22,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const LAC: &str = "mastervpn";
+/// The name L2TP servers are told for this computer, in place of its own.
+const LOCAL_NAME: &str = "localhost";
 
 pub(super) const PPPD: &[&str] = &["/usr/sbin/pppd", "/sbin/pppd"];
 pub(super) const XL2TPD: &[&str] = &["/usr/sbin/xl2tpd", "/sbin/xl2tpd"];
@@ -40,7 +42,8 @@ pub(super) fn pptp() -> Result<PathBuf, EngineError> {
 /// pppd's options: MS-CHAPv2 only, the session's link name, the hook as
 /// ip-up and ip-down with the session directory, and no routes or DNS of
 /// its own. Credentials were checked to hold no quote, backslash or control
-/// character, so quoting them is enough.
+/// character, so quoting them is enough. `name` also keeps pppd from telling
+/// the server this computer's own.
 pub(super) fn options(
     dir: &Path,
     link: &str,
@@ -56,7 +59,7 @@ pub(super) fn options(
     } else {
         "noccp"
     };
-    let mut text = Zeroizing::new(format!(
+    let settings = format!(
         "ifname {link}
 ipparam {dir}
 ip-up-script {IP_UP}
@@ -83,11 +86,22 @@ lcp-echo-interval 10
 lcp-echo-failure 3
 maxfail 1
 "
+    );
+    let dialer = pty.map_or_else(String::new, |pty| format!("pty \"{pty}\"\nnodetach\n"));
+    let parts = [
+        settings.as_str(),
+        &dialer,
+        "name \"",
+        username,
+        "\"\npassword \"",
+        password,
+        "\"\n",
+    ];
+    // Never grown, which would leave a copy of the password behind.
+    let mut text = Zeroizing::new(String::with_capacity(
+        parts.iter().map(|part| part.len()).sum(),
     ));
-    if let Some(pty) = pty {
-        text.push_str(&format!("pty \"{pty}\"\nnodetach\n"));
-    }
-    text.push_str(&format!("name \"{username}\"\npassword \"{password}\"\n"));
+    parts.iter().for_each(|part| text.push_str(part));
     text
 }
 
@@ -104,6 +118,7 @@ access control = yes
 
 [lac {LAC}]
 lns = {server}
+hostname = {LOCAL_NAME}
 pppoptfile = {}
 length bit = yes
 redial = no

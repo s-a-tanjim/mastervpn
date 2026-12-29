@@ -32,14 +32,15 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 
 | Weight | Action | Match |
 | --- | --- | --- |
-| 15 | permit | port 53 on the tunnel to a session's DNS server inside another VPN's networks |
+| 15 | permit | connections to port 53 on the tunnel to a session's DNS server inside another VPN's networks |
 | 15 | permit | AnyConnect, GlobalProtect and Fortinet: the server's one TCP port, `openconnect-helper.exe` under its own account only |
 | 14 | block | anything else on the tunnel to that server |
 | 14 | block | everything else of the OpenConnect helper's account except loopback, whatever is routed |
 | 14 | permit | loopback |
 | 14 | block | the server's address on the interface of a dialled VPN or unidentified tunnel |
+| 14 | block | connections that begin at the other end of the tunnel (receive/accept layers, by local or arrival interface), loopback excepted |
 | 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted |
-| 13 | permit | tunnel interface |
+| 13 | permit | connections this computer opens on the tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
@@ -56,7 +57,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 0 | block | everything (full tunnel) |
 | 0 | block | everything in the IP forward layers, split mode too: a device that uses this computer as its gateway has no network while the guard stands. Whether Mobile hotspot, Hyper-V and WSL2 traffic passes these layers is not verified |
 
-The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
+The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. The blocks for the tunnel's addresses stand before the adapter gets them; a RAS connection's follow as soon as Windows reports them. Router discovery and autoconfiguration are off on the adapter (best effort for RAS), and a check fails on an address or route there that the service did not set. IPv4 redirects have no filter; the route check finds what they change. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
 
 Windows' own DNS over HTTPS may use any port and a server the resolver names, so the guard blocks the connections that service starts, in split mode and on allowed local networks too. Windows' DoH settings are not changed. Where Windows runs the DNS Client in one process with other Network Service services (under 3.5 GB of memory), those are blocked outside the tunnel too. An app's own DoH is not covered. One permit of weight 13 goes before both DNS blocks for that service: port 53 of a reachable VPN's DNS servers, on its interface, while [only its names go there](#other-vpn-software).
 
@@ -130,7 +131,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Start** matches retained filters with `session.json`: both recover the session (Disconnect releases it); filters alone get a fresh session ID; a journal alone is deleted. A RAS connection from the service's phonebook counts as retained.
 - **Crash or error stop** restarts the service after 5 s.
 - **Web sign-in window:** its filters are dynamic, so they end with the process; its name rule is removed at the next start.
-- **OpenConnect helper:** its job ends it with the service. One that is left is stopped when the service starts and before each attempt.
+- **OpenConnect helper:** its job ends it with the service. One that is left is stopped when the service starts and before each attempt. The job limits it to one process and 256 MiB. The service's own job allows 512 MiB per process and 32 processes.
 - **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive` when it journals a session, and the MSI reads it.
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking --uninstall`; failure rolls it back. Administrators can run it any time without the option, which only makes it forget the [service's record](#lifetime-and-recovery) altogether.
 - **The OpenConnect helper's user profile**, in a package with the helper, exists from the install on, as the installer [runs the helper once](#packaging). It outlasts an uninstall if the helper has started since Windows did, so always one without a restart since the install: Windows keeps the profile loaded until it restarts. What stays is a folder under `%SystemRoot%\ServiceProfiles` and its `ProfileList` key, with nothing of MasterVPN's in them; only SYSTEM, Administrators and the removed service's own SID may write to the folder. A restart before the uninstall avoids it; to remove one that was left, install, restart and uninstall.
@@ -144,7 +145,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **The hosts file** is replaced through a file beside it, within 5 s. A program that has it open without sharing its deletion, or holds it with an oplock, fails that: Connect ends as `engineFailed`, and as `cleanupIncomplete` if the line may be there. The session then stays failed with the guard blocking and every permit on an interface withdrawn, and Disconnect tries again; so does the next connection of these protocols, before it looks its server up. A line that stays makes every program on this computer find the server's name at the address it had. If one stays at a start without a session, the service runs, keeps the ended session's record and tries again every minute, except while a connection of these protocols holds a line of its own.
 - **Locked objects:** the take-over and `windows-restore-networking` open them with `SeBackupPrivilege` and `SeRestorePrivilege`, enabled on one thread for that time. The service is registered without a list of required privileges, so LocalSystem's token has both. While its owner holds a planted object open, it cannot be renamed and the service does not start; it is tried again every 5 s.
 - **A guard whose permits cannot be withdrawn** ends the start with an error. Windows starts the service again every 5 s, without a limit (`service-fragment.wxs`: three restarts, the last one repeated), until it succeeds. The filters keep blocking, the app says that the controller is not running, and `windows-restore-networking` or an uninstall releases them.
-- **`windows-restore-networking`** removes the filters and the record's `Lockdown` before it touches the data directory, then moves what is foreign there aside, and runs every step after a failed one. No permit that could not be withdrawn first fails it: afterwards the filters are counted, and any left of the session's or lockdown's do, as does a RAS connection that is still up. It fails if something else of MasterVPN's own is left, or if a directory the service once had, or its `learned-routes`, cannot be read; not if a planted directory could not be moved.
+- **`windows-restore-networking`** refuses while the service runs, or without elevation. It removes the filters and the record's `Lockdown` before it touches the data directory, then moves what is foreign there aside, and runs every step after a failed one. No permit that could not be withdrawn first fails it: afterwards the filters are counted, and any left of the session's or lockdown's do, as does a RAS connection that is still up. It fails if something else of MasterVPN's own is left, or if a directory the service once had, or its `learned-routes`, cannot be read; not if a planted directory could not be moved.
 
 ## Event Log
 
@@ -161,7 +162,7 @@ The records of `service.log`, except debug ones, also go to the **Application** 
 
 - Every signed-in user can read the Application log, and write to it under any source. So IP addresses are replaced with `<address>`, and `service.log`, for administrators only, is the record to trust.
 - The MSI registers the source and removes it on uninstall. The service never registers it: without it, as in a run from a build directory, only `service.log` is written.
-- A slow or stopped Event Log service costs events, never time: a thread with a queue of 256 records writes them.
+- A slow or stopped Event Log service costs events, never time: a thread with a queue of 256 records writes them. `service.log` is written the same way, with a queue of 1024.
 
 ```powershell
 Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MasterVPN' } -MaxEvents 50

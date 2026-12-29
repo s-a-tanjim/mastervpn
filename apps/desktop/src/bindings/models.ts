@@ -119,6 +119,11 @@ export type ProfileSummary = {
    * OpenVPN and AnyConnect: the user signs in at a web page.
    */
   webSignIn?: OpenVpnWebSignIn;
+  /**
+   * IPsec: a pre-shared key proves the server, so whoever knows it can stand
+   * in for the server. Absent in older records.
+   */
+  sharedKey?: boolean;
 };
 
 export type ProfileRecord = {

@@ -72,7 +72,12 @@ fn pump(
         }
         *now += STEP;
         peer.tick(*now);
-        if let Err(failure) = client.tick(*now) {
+        // Nothing is due before the time the client names.
+        let early = client.next_tick().is_none_or(|next| *now < next);
+        let queued = client.out.len();
+        let result = client.tick(*now);
+        assert!(!early || (result.is_ok() && client.out.len() == queued));
+        if let Err(failure) = result {
             return (Some(failure), delivered, arrived);
         }
     }
@@ -124,10 +129,13 @@ fn a_call_comes_up_carries_traffic_and_ends_politely() {
         // An idle link stays up.
         let (failure, ..) = pump(&mut client, &mut peer, &mut now, 2000, chunk);
         assert_eq!(failure, None);
+        let next = client.next_tick().unwrap();
+        assert!(next > now && next <= now + Duration::from_secs(10));
         client.close(now);
         assert!(!client.closed());
         pump(&mut client, &mut peer, &mut now, 2, chunk);
         assert!(client.closed());
+        assert_eq!(client.next_tick(), None);
         assert!(client.link().is_none());
         assert!(!client.send_ip(PACKET, now));
     }

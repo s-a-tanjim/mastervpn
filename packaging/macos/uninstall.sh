@@ -8,6 +8,13 @@ HELPER_USER=_mastervpnoc
 
 [ "$(id -u)" = 0 ] || { echo "Run this with sudo." >&2; exit 1; }
 launchctl bootout "system/$LABEL" 2>/dev/null || true
+# launchctl returns before the daemon has ended, and the command below refuses
+# beside a running one.
+waited=0
+while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+  sleep 1
+  waited=$((waited + 1))
+done
 # With the daemon stopped, stop a charon or L2TP service a session left and
 # release the pf anchor and the DNS entry.
 if [ -x "$BIN" ] && ! "$BIN" macos-restore-networking; then

@@ -1,6 +1,6 @@
 //! Android's own IKEv2 client (`SystemVpn.kt`) as the controller's
 //! [`SystemIkev2`].
-use super::{bridge, host::system};
+use super::bridge;
 use mastervpn_core::model::UnavailableReason;
 use mastervpn_service::mobile::{
     HostFailure, Ikev2Settings, SystemIkev2, SystemSession, SystemVpn,
@@ -29,7 +29,8 @@ impl SystemIkev2 for AndroidIkev2 {
     /// Kotlin wipes the secret's array. The words of a failure are not taken
     /// over: they could hold what was given.
     fn start(&self, session: &SystemSession, settings: &Ikev2Settings) -> Result<(), HostFailure> {
-        let session = serde_json::to_string(session).map_err(system)?;
+        let session = serde_json::to_string(session)
+            .map_err(|_| HostFailure::System("The session has no words".into()))?;
         let given = settings.to_json()?;
         let answer = bridge::call(|env, class| {
             let session = env.new_string(session)?;
@@ -67,9 +68,10 @@ impl SystemIkev2 for AndroidIkev2 {
     }
 
     fn left_behind(&self) -> Result<Option<SystemSession>, HostFailure> {
-        let session = bridge::text_of("ikev2LeftBehind").map_err(system)?;
+        let silent = || HostFailure::System("Android does not tell what it left behind".into());
+        let session = bridge::text_of("ikev2LeftBehind").map_err(|_| silent())?;
         session
-            .map(|session| serde_json::from_str(&session).map_err(system))
+            .map(|session| serde_json::from_str(&session).map_err(|_| silent()))
             .transpose()
     }
 }

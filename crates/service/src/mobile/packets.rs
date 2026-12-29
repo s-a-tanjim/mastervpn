@@ -10,6 +10,11 @@ const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
+/// IPv4 options (RFC 791, section 3.1).
+const OPTIONS_END: u8 = 0;
+const OPTION_PADDING: u8 = 1;
+const LOOSE_SOURCE_ROUTE: u8 = 131;
+const STRICT_SOURCE_ROUTE: u8 = 137;
 /// IPv6 extension headers followed to the one that holds the ports.
 const MAX_EXTENSIONS: usize = 8;
 /// An ICMP error quotes the packet it is about after its own header.
@@ -51,8 +56,28 @@ struct Layout {
     /// the protocol's header.
     fragment: bool,
     begins: bool,
-    /// An IPv6 routing header, whose final destination is not the packet's.
+    /// An IPv4 source route or an IPv6 routing header, whose final destination
+    /// is not the packet's.
     routed: bool,
+}
+
+/// Whether these IPv4 options hold a loose or strict source route; `None` for
+/// options that are malformed.
+fn is_source_routed(mut options: &[u8]) -> Option<bool> {
+    let mut routed = false;
+    while let [kind, rest @ ..] = options {
+        options = match *kind {
+            OPTIONS_END => break,
+            OPTION_PADDING => rest,
+            kind => {
+                routed |= matches!(kind, LOOSE_SOURCE_ROUTE | STRICT_SOURCE_ROUTE);
+                // It counts the kind and itself.
+                let length = usize::from(*rest.first()?);
+                options.get(length..).filter(|_| length >= 2)?
+            }
+        };
+    }
+    Some(routed)
 }
 
 impl Layout {
@@ -83,7 +108,7 @@ impl Layout {
             payload: (header, length.min(packet.len())),
             fragment: !begins || fragment & 0x2000 != 0,
             begins,
-            routed: false,
+            routed: is_source_routed(packet.get(20..header)?)?,
         })
     }
 
@@ -201,24 +226,34 @@ pub(super) fn readdress(
     let Some(layout) = Layout::read(packet, false) else {
         return false;
     };
+    // Its final destination would go on unread.
+    if layout.routed {
+        return false;
+    }
     let address = match instead(layout.address(end)) {
         Readdressed::Same => None,
         Readdressed::Instead(address) => Some(address),
         Readdressed::Withheld => return false,
     };
-    let quote = layout.quoted(packet).and_then(|start| {
-        let quoted = Layout::read(packet.get(start..layout.payload.1)?, true)?;
-        match instead(quoted.address(end.other())) {
-            Readdressed::Same => None,
-            Readdressed::Instead(address) => Some((start, quoted, Some(address))),
-            Readdressed::Withheld => Some((start, quoted, None)),
+    let quote = match layout.quoted(packet) {
+        None => None,
+        Some(start) => {
+            let quoted = packet
+                .get(start..layout.payload.1)
+                .and_then(|quoted| Layout::read(quoted, true))
+                .filter(|quoted| !quoted.routed);
+            let Some(quoted) = quoted else {
+                return false;
+            };
+            match instead(quoted.address(end.other())) {
+                Readdressed::Same => None,
+                Readdressed::Instead(address) => Some((start, quoted, address)),
+                Readdressed::Withheld => return false,
+            }
         }
-    });
+    };
     if address.is_none() && quote.is_none() {
         return true;
-    }
-    if layout.routed {
-        return false;
     }
     let mut done = || -> Option<()> {
         if let Some((start, quoted, address)) = quote {
@@ -228,7 +263,7 @@ pub(super) fn readdress(
                 return None;
             }
             let quote = packet.get_mut(start..layout.payload.1)?;
-            quoted.put(quote, end.other(), address?, true)?;
+            quoted.put(quote, end.other(), address, true)?;
         }
         if let Some(address) = address {
             layout.put(packet, end, address, false)?;

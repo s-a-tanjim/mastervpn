@@ -143,6 +143,23 @@ impl Message {
         self.str("success") == Some("yes")
     }
 
+    /// How many bytes [`Self::encode_into`] writes.
+    fn encoded_len(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    Value::Bytes(bytes) => 2 + bytes.len(),
+                    Value::List(items) => {
+                        1 + items.iter().map(|item| 3 + item.len()).sum::<usize>()
+                    }
+                    Value::Section(section) => 1 + section.encoded_len(),
+                };
+                2 + key.len() + value
+            })
+            .sum()
+    }
+
     fn encode_into(&self, output: &mut Vec<u8>) -> Result<(), ViciError> {
         for (key, value) in &self.entries {
             match value {
@@ -195,7 +212,10 @@ pub fn encode(
     packet_name: Option<&str>,
     message: &Message,
 ) -> Result<Zeroizing<Vec<u8>>, ViciError> {
-    let mut body = Zeroizing::new(vec![kind as u8]);
+    let length = 2 + packet_name.map_or(0, str::len) + message.encoded_len();
+    // Never grown, which would leave a copy of a secret behind.
+    let mut body = Zeroizing::new(Vec::with_capacity(length));
+    body.push(kind as u8);
     match (kind.named(), packet_name) {
         (true, Some(packet_name)) => name(&mut body, packet_name)?,
         (false, None) => {}
@@ -321,6 +341,8 @@ mod tests {
     #[test]
     fn round_trips_nested_messages() {
         let packet = encode(PacketType::CommandRequest, Some("load-conn"), &sample()).unwrap();
+        // The type, the name with its length, and the message.
+        assert_eq!(packet.len() - 4, 11 + sample().encoded_len());
         let length = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
         assert_eq!(length, packet.len() - 4);
         let decoded = decode(&packet[4..]).unwrap();

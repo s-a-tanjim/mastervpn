@@ -1,8 +1,12 @@
 //! Whether Windows follows a session's routes. That they are in the table does
 //! not show it: beside a dialled line's default route it ignored ours, and the
-//! guard then blocked everything the tunnel should have carried.
+//! guard then blocked everything the tunnel should have carried. And whether
+//! the session's interface has only what the session set on it.
 use super::{net, ras};
-use crate::routes_windows::probe;
+use crate::{
+    names::state::DomainState,
+    routes_windows::{foreign_address, foreign_route, probe},
+};
 use ipnet::IpNet;
 use mastervpn_core::connection::model::FailureCode;
 use std::{
@@ -36,6 +40,58 @@ pub(super) async fn followed(tunnel: NET_LUID_LH, made: &[IpNet]) -> Result<(), 
         }
         tokio::time::sleep(PAUSE).await;
     }
+}
+
+/// Fails if the session's interface has an address or a route that is none of
+/// `addresses` and the `made` routes, nor leads to an address that `names`
+/// learned: a server or another program would steer this computer with it.
+pub(super) async fn only_ours(
+    tunnel: NET_LUID_LH,
+    addresses: &[IpNet],
+    made: &[IpNet],
+    names: Option<&DomainState>,
+) -> Result<(), FailureCode> {
+    let clean = match names {
+        Some(state) => {
+            state
+                .read_consistent(|learned| async move {
+                    let mut expected = made.to_vec();
+                    expected.extend(learned.tunnel().iter().copied().map(IpNet::from));
+                    nothing_foreign(tunnel, addresses, &expected)
+                })
+                .await
+        }
+        None => nothing_foreign(tunnel, addresses, made),
+    };
+    match clean {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            crate::log_error!(
+                "routing",
+                "The tunnel's interface has an address or a route that the session did not set."
+            );
+            Err(FailureCode::PolicyVerificationFailed)
+        }
+        Err(error) => {
+            crate::log_error!("routing", "Reading the tunnel's interface failed: {error}");
+            Err(FailureCode::PolicyVerificationFailed)
+        }
+    }
+}
+
+fn nothing_foreign(
+    tunnel: NET_LUID_LH,
+    addresses: &[IpNet],
+    expected: &[IpNet],
+) -> io::Result<bool> {
+    let luid = net::luid_value(tunnel);
+    let addressed = net::unicast_addresses()?
+        .into_iter()
+        .any(|(on, address, _)| on == luid && foreign_address(address, addresses));
+    let routed = net::routes_on(tunnel)?
+        .iter()
+        .any(|route| foreign_route(route, expected, addresses));
+    Ok(!addressed && !routed)
 }
 
 /// The LUID value of the interface Windows prefers to the `tunnel`.

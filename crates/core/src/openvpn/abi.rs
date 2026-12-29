@@ -38,7 +38,7 @@ pub struct AuthOffer {
 
 impl Default for AuthOffer {
     fn default() -> Self {
-        // Integer-only C record. Zero means no challenge, never a valid prompt.
+        // SAFETY: integer-only C record. Zero means no challenge, never a valid prompt.
         unsafe { std::mem::zeroed() }
     }
 }
@@ -57,7 +57,7 @@ pub struct SignInOffer {
 
 impl Default for SignInOffer {
     fn default() -> Self {
-        // Integer-only C record. Zero means the server holds no attempt.
+        // SAFETY: integer-only C record. Zero means the server holds no attempt.
         unsafe { std::mem::zeroed() }
     }
 }
@@ -156,7 +156,7 @@ pub struct TunOffer {
 
 impl Default for TunOffer {
     fn default() -> Self {
-        // All members are integers; zero is a valid representation, not a valid offer.
+        // SAFETY: all members are integers; zero is a valid representation, not a valid offer.
         unsafe { std::mem::zeroed() }
     }
 }

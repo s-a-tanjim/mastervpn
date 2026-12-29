@@ -33,6 +33,9 @@ impl Phone for Held {
     fn network_changes(&self) -> u32 {
         system_start::network_changes()
     }
+    fn user_disconnected(&self, session_id: &str) -> bool {
+        system_start::user_disconnected(session_id)
+    }
     fn show(&self, notice: Notice) {
         let _ = mastervpn_mobile::android::show(notice as i32);
     }

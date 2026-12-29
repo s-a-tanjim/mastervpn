@@ -8,6 +8,8 @@ use std::{
 #[path = "rust_fd.rs"]
 mod fd;
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_test_prepare_tun(handle: *mut c_void, fixture: u32) -> i32;
     fn mvp_ovpn_tun_read(handle: *mut c_void, out: *mut Offer) -> i32;

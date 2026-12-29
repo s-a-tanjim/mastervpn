@@ -15,8 +15,9 @@
 # per target. VCPKG_ROOT may name a vcpkg checkout at the pinned commit instead.
 set -euo pipefail
 
-# vcpkg release 2026.10.16 (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0).
-vcpkg_commit=9eec002df1cd109f8f104cd966a763daf9751489
+# vcpkg of 2026-12-02 (OpenSSL 3.5.10, LZ4 1.11.1, Asio 1.38.2).
+# Its OpenSSL is of a long-term support line.
+vcpkg_commit=d7174ea7ca8398c3aa270ce7d8e48470913fd71b
 # The app's: .github/workflows/check.yml, minSdk, native/ios/extension.yml.
 ndk_version=29.0.14206865
 android_api=29

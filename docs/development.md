@@ -114,7 +114,7 @@ If tests time out under load, run with `--workers=1` or `--workers=4`.
 
 ### Fuzzing
 
-Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads untrusted input and panics when the parser breaks its contract. Stable Rust replays every file in `fuzz/corpus/<target>` and `fuzz/regressions/<target>`.
+Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads untrusted input and panics when the parser breaks its contract. Stable Rust replays every file in `fuzz/corpus/<target>` and `fuzz/regressions/<target>`, and inputs of the largest size made from them, each within 10 s and 256 MiB.
 
 | Target | Input |
 | --- | --- |

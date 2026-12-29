@@ -281,6 +281,24 @@ impl WindowsTunnel {
                 FailureCode::EngineFailed,
             ))?;
         let luid = adapter.luid();
+        let addresses: Vec<IpAddr> = config
+            .wireguard
+            .addresses()
+            .iter()
+            .map(|address| address.addr())
+            .collect();
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .protect_tunnel(luid, &addresses)
+            .map_err(step_failed(
+                "Protecting the tunnel's addresses",
+                FailureCode::ProtectionLost,
+            ))?;
+        net::refuse_autoconfiguration(luid).map_err(step_failed(
+            "Turning router discovery off on the tunnel adapter",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
         for address in config.wireguard.addresses() {
             net::add_address(luid, *address).map_err(step_failed(
                 "Setting the tunnel's addresses",
@@ -345,16 +363,10 @@ impl WindowsTunnel {
             "Confirming the tunnel's DNS servers",
             FailureCode::PolicyVerificationFailed,
         ))?;
-        let addresses: Vec<IpAddr> = config
-            .wireguard
-            .addresses()
-            .iter()
-            .map(|address| address.addr())
-            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &addresses, &yielded.dns_only())
+            .permit_tunnel(luid, &yielded.dns_only())
             .map_err(step_failed(
                 "Permitting the tunnel in the guard",
                 FailureCode::ProtectionLost,
@@ -388,7 +400,7 @@ impl WindowsTunnel {
                     if let Err(code) = self.check_others(config) {
                         return Event::Failed(code);
                     }
-                    if let Err(code) = self.routes_followed().await {
+                    if let Err(code) = self.routes_followed(config).await {
                         return Event::Failed(code);
                     }
                     self.liveness = Liveness::default();
@@ -448,9 +460,17 @@ impl WindowsTunnel {
         }
     }
 
-    async fn routes_followed(&self) -> Result<(), FailureCode> {
-        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        route_check::followed(adapter.luid(), &self.routes).await
+    /// The adapter leads only where the session has it lead, and Windows
+    /// follows it there.
+    async fn routes_followed(&self, config: &Configuration) -> Result<(), FailureCode> {
+        let luid = self
+            .adapter
+            .as_ref()
+            .ok_or(FailureCode::EngineFailed)?
+            .luid();
+        let addresses = config.wireguard.addresses();
+        route_check::only_ours(luid, addresses, &self.routes, config.domains.as_deref()).await?;
+        route_check::followed(luid, &self.routes).await
     }
 
     /// `Ok(None)` until the first handshake.
@@ -642,7 +662,7 @@ impl crate::executor::Platform for WindowsTunnel {
         // First: a conflict explains whatever else it breaks.
         self.check_others(config)?;
         self.check_routes(self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?)?;
-        self.routes_followed().await?;
+        self.routes_followed(config).await?;
         if let Some(state) = &config.domains {
             names::check(state, self.forwarder.as_ref()).await?;
         }

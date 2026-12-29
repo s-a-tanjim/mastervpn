@@ -1,14 +1,22 @@
 //! Addresses and routes through `ifconfig` and `route`, DNS through the
 //! dynamic store. UNVERIFIED on a real Mac: see the module root.
 use super::{
-    commands::{self, IFCONFIG, ROUTE, is_link, run},
+    commands::{self, IFCONFIG, NETSTAT, ROUTE, is_link, run},
     dynamic_store::{self, Value},
+    guard,
     laid_routes::{LaidRoutes, still_laid},
 };
-use crate::names::host_routes::{Listed, Step, already_gone, listed, plan};
+use crate::names::{
+    host_routes::{Listed, Step, already_gone, listed, plan},
+    state::DomainState,
+};
 use crate::other_vpns::Tunnel;
+use crate::routes_macos::{Expected, follow_addresses, foreign_routes, has_foreign_address};
 use ipnet::IpNet;
-use mastervpn_core::other_vpn::macos::{self, Uplinks, is_tunnel};
+use mastervpn_core::{
+    connection::model::FailureCode,
+    other_vpn::macos::{self, Uplinks, is_tunnel},
+};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString},
@@ -495,6 +503,101 @@ pub(super) async fn routes_on(interface: &str, destinations: &[IpNet]) -> io::Re
         }
     }
     Ok(true)
+}
+
+/// What to do with a route on the session's link that nobody made for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForeignRoutes {
+    Fail,
+    Remove,
+}
+
+/// Fails if `link` has an address the session did not set, or a route that is
+/// none of `routes`, no part of what charon `negotiated`, and leads to no address
+/// that `names` learned: a server or another program would steer this Mac with
+/// it.
+pub(super) async fn check_link(
+    link: &guard::Tunnel,
+    routes: &[IpNet],
+    negotiated: &[IpNet],
+    names: Option<&DomainState>,
+    on_foreign: ForeignRoutes,
+) -> Result<(), FailureCode> {
+    let made: Vec<IpNet> = routes.iter().copied().flat_map(kernel_routes).collect();
+    let checked = match names {
+        Some(state) => {
+            let made = &made;
+            state
+                .read_consistent(|learned| async move {
+                    let mut made = made.clone();
+                    made.extend(learned.tunnel().iter().copied().map(IpNet::from));
+                    only_ours(link, &made, negotiated, on_foreign).await
+                })
+                .await
+        }
+        None => only_ours(link, &made, negotiated, on_foreign).await,
+    };
+    checked.map_err(|error| {
+        crate::log_error!("tunnel", "Checking {} failed: {error}", link.interface);
+        FailureCode::PolicyVerificationFailed
+    })
+}
+
+async fn only_ours(
+    link: &guard::Tunnel,
+    made: &[IpNet],
+    negotiated: &[IpNet],
+    on_foreign: ForeignRoutes,
+) -> io::Result<()> {
+    let shown = run(IFCONFIG, &[&link.interface]).await?;
+    if !shown.success {
+        return Err(commands::failed(IFCONFIG, &shown));
+    }
+    if has_foreign_address(&shown.stdout, &link.addresses) {
+        return Err(io::Error::other(
+            "it has an address the session did not set",
+        ));
+    }
+    let expected = Expected {
+        addresses: &link.addresses,
+        routes: made,
+        negotiated,
+    };
+    let follow = follow_addresses(&shown.stdout);
+    for (ipv4, family) in [(true, "inet"), (false, "inet6")] {
+        let foreign = async || {
+            let listed = run(NETSTAT, &["-rn", "-f", family]).await?;
+            if !listed.success {
+                return Err(commands::failed(NETSTAT, &listed));
+            }
+            foreign_routes(&listed.stdout, ipv4, &link.interface, expected, &follow)
+                .map_err(io::Error::other)
+        };
+        let mut found = foreign().await?;
+        if on_foreign == ForeignRoutes::Remove && !found.is_empty() {
+            for route in found {
+                delete_link_route(&link.interface, route).await?;
+            }
+            found = foreign().await?;
+        }
+        if !found.is_empty() {
+            return Err(io::Error::other("it has a route the session did not make"));
+        }
+    }
+    Ok(())
+}
+
+/// Removes a route that was just listed on `interface`, unless it has moved.
+async fn delete_link_route(interface: &str, route: IpNet) -> io::Result<()> {
+    if interface_for_route(route).await?.as_deref() != Some(interface) {
+        return Ok(());
+    }
+    let (kind, target) = if route.prefix_len() == route.max_prefix_len() {
+        ("-host", route.addr().to_string())
+    } else {
+        ("-net", route.to_string())
+    };
+    check_route(&["-n", "delete", family_flag(&route), kind, &target]).await
 }
 
 /// `ifconfig -a`, for finding the utun that holds a virtual address.

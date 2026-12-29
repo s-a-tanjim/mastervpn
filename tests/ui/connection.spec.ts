@@ -702,6 +702,20 @@ test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses
   await expect(
     page.getByRole("button", { name: "Allow 5 min", exact: true }),
   ).toBeVisible();
+  // From the tray, only after a question.
+  const question = page.getByRole("dialog", {
+    name: "Allow traffic without VPN?",
+  });
+  for (const answer of ["Cancel", "Allow"]) {
+    await page.evaluate(() =>
+      window.__QUIT__.tray({ type: "pauseLockdown", seconds: 300 }),
+    );
+    await expect(question).toBeVisible();
+    await expect(tag).toHaveText("Blocking");
+    await question.getByRole("button", { name: answer, exact: true }).click();
+    await expect(question).toHaveCount(0);
+  }
+  await expect(tag).toHaveText("Blocking paused · 5 min");
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toEqual([
@@ -711,6 +725,7 @@ test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses
     { command: "set_lockdown", args: { enabled: true, allowLan: false } },
     { command: "pause_lockdown", args: { seconds: 300 } },
     { command: "pause_lockdown", args: { seconds: 0 } },
+    { command: "pause_lockdown", args: { seconds: 300 } },
   ]);
 });
 

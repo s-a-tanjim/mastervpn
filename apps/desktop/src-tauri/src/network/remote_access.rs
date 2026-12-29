@@ -103,14 +103,6 @@ async fn saved(
     access(state, move |state| Ok(state.profiles.saved_login(&id)?)).await
 }
 
-pub(crate) async fn connect(
-    state: SharedState,
-    id: String,
-    input: RemoteAccessConnectInput,
-) -> Result<RuntimeStatus, String> {
-    connect_using(state, id, input, &SystemController).await
-}
-
 pub(super) async fn connect_using(
     state: SharedState,
     id: String,

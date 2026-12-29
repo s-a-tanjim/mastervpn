@@ -90,6 +90,27 @@ fn address_verification_distinguishes_pending_dad_from_missing_or_failed_address
         check_addresses(&messages[..1], 42, &expected),
         Err(EngineError::RoutingVerification)
     );
+    // One nobody set, such as from a router advertisement; the same on another
+    // link is none of the tunnel's.
+    for added in ["2001:db8::7/64", "fe80::1/64", "10.8.0.2/32"] {
+        let added: ipnet::IpNet = added.parse().unwrap();
+        let mut more = messages.clone();
+        let mut message = messages[usize::from(added.addr().is_ipv6())].clone();
+        message.header.prefix_len = added.prefix_len();
+        message.attributes = vec![if added.addr().is_ipv4() {
+            AddressAttribute::Local(added.addr())
+        } else {
+            AddressAttribute::Address(added.addr())
+        }];
+        more.push(message);
+        assert_eq!(
+            check_addresses(&more, 42, &expected),
+            Err(EngineError::RoutingVerification),
+            "{added}"
+        );
+        more.last_mut().unwrap().header.index = 43;
+        assert_eq!(check_addresses(&more, 42, &expected), Ok(()));
+    }
     let mut pending = messages.clone();
     pending[1]
         .attributes
@@ -844,7 +865,11 @@ async fn every_dump_passes_the_kernels_strict_checking() {
         kernel.routes(family, true).await.unwrap();
     }
     assert!(!kernel.dump_links().await.unwrap().is_empty());
-    kernel.verify_addresses(1, &[]).await.unwrap();
+    // Loopback has an address, so the listing was read to its end.
+    assert_eq!(
+        kernel.verify_addresses(1, &[]).await,
+        Err(EngineError::RoutingVerification)
+    );
     connection.abort();
 }
 
@@ -927,6 +952,54 @@ fn an_exit_node_conflicts_and_other_tunnels_are_found() {
         inventory.routes.push(unicast(52, 5, own));
     }
     assert_eq!(inventory.exit_node(), Ok(()));
+}
+
+#[test]
+fn only_the_kernels_own_routes_may_join_the_sessions_on_its_link() {
+    let route = |table: u32, kind, protocol, destination: &str| {
+        let mut route = unicast(table, 7, destination);
+        route.header.kind = kind;
+        route.header.protocol = protocol;
+        route
+    };
+    let kernel = RouteProtocol::Kernel;
+    for (kind, destination) in [
+        (RouteType::Local, "10.8.0.2/32"),
+        (RouteType::Broadcast, "10.8.0.255/32"),
+        (RouteType::Local, "fdc0::2/128"),
+        (RouteType::Anycast, "fdc0::/128"),
+        (RouteType::Multicast, "ff00::/8"),
+        // As kernels before 5.7 list it.
+        (RouteType::Unicast, "ff00::/8"),
+    ] {
+        assert!(
+            follows_an_address(&route(LOCAL_TABLE, kind, kernel, destination)),
+            "{destination}"
+        );
+        assert!(!follows_an_address(&route(
+            MAIN_TABLE,
+            kind,
+            kernel,
+            destination
+        )));
+    }
+    // What a router advertisement adds, and what a program might.
+    for (table, protocol, destination) in [
+        (MAIN_TABLE, RouteProtocol::Ra, "::/0"),
+        (MAIN_TABLE, kernel, "2001:db8::/64"),
+        (MAIN_TABLE, kernel, "fe80::/64"),
+        (MAIN_TABLE, RouteProtocol::Boot, "10.9.0.0/16"),
+        (LOCAL_TABLE, RouteProtocol::Boot, "10.9.0.0/16"),
+    ] {
+        let added = route(table, RouteType::Unicast, protocol, destination);
+        assert!(!follows_an_address(&added), "{destination}");
+        assert!(leaves_by(&added, 7) && !leaves_by(&added, 8));
+    }
+    let mut shared = unicast(MAIN_TABLE, 3, "10.9.0.0/16");
+    let mut hop = rtnetlink::packet_route::route::RouteNextHop::default();
+    hop.interface_index = 7;
+    shared.attributes.push(RouteAttribute::MultiPath(vec![hop]));
+    assert!(leaves_by(&shared, 7) && leaves_by(&shared, 3));
 }
 
 #[test]

@@ -60,6 +60,9 @@ class NetworkArchive(unittest.TestCase):
         self.assertEqual(hashlib.sha256(contents).hexdigest(), self.info['openvpnLibrarySha256'])
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
+        # After every crash, however many.
+        for setting in ('StartLimitIntervalSec=0', 'Restart=on-failure', 'RestartSec=2'):
+            self.assertIn(f'\n{setting}\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
         self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW '
                       'CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF CAP_SETPCAP\n', unit)
@@ -346,6 +349,28 @@ class Maintenance(unittest.TestCase):
         moved.symlink_to('elsewhere')
         self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
         self.assertTrue(moved.is_symlink())
+
+    def test_used_password_entries_stop_no_package_change(self):
+        # The names the controller uses (host_network/mod.rs, grants.rs).
+        source = package.ROOT / 'crates/service/src/host_network'
+        self.assertIn('"/run/mastervpn/host-network"', (source / 'mod.rs').read_text())
+        self.assertIn('const SPENT: &str = "spent.json";', (source / 'grants.rs').read_text())
+        entries = self.root / 'mastervpn/host-network'
+        entries.mkdir(parents=True, mode=0o700)
+        for name in (None, 'spent.json', 'spent.json.new'):
+            with self.subTest(name=name):
+                if name:
+                    (entries / name).write_text('[]')
+                self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        for name, kind in (('unexpected', 'file'), ('.hidden', 'file'), ('directory', 'dir'), ('link', 'link')):
+            with self.subTest(name=name):
+                path = entries / name
+                {'file': path.touch, 'dir': path.mkdir, 'link': lambda path=path: path.symlink_to('spent.json')}[kind]()
+                self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+                path.rmdir() if kind == 'dir' else path.unlink()
+        entries.rename(self.root / 'elsewhere')
+        entries.symlink_to(self.root / 'elsewhere')
+        self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
 
     def test_remote_access_journal_may_keep_session_directories_only(self):
         # The names the controller uses (deployment.rs, remote.rs).

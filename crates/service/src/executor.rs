@@ -1,4 +1,6 @@
 //! One owner, pinned configuration, and one awaited platform operation at a time.
+#[cfg(desktop)]
+use crate::watchdog::{STEP_TICK, StepLimit};
 use crate::{Account, sign_in::SignIn};
 use mastervpn_core::connection::{
     Action, Attempt, ChallengeOffer, ConnectionManager, ControlError, CounterSample, Effect, Event,
@@ -301,6 +303,12 @@ impl<C> State<C> {
     }
     fn sign_in(&self) -> Option<&SignIn> {
         self.config.as_deref().and_then(self.sign_in)
+    }
+    /// The time a sign-in page has ends by itself.
+    #[cfg(desktop)]
+    fn user_signs_in(&self) -> bool {
+        self.sign_in()
+            .is_some_and(|sign_in| sign_in.waiting() && !sign_in.expired())
     }
     fn command(
         &mut self,
@@ -654,10 +662,21 @@ impl<P: Platform> Executor<P> {
             let stale = tokio::time::sleep(Duration::from_secs(5));
             tokio::pin!(stale);
             let mut stale_reported = false;
+            #[cfg(desktop)]
+            let mut step = StepWatch::start();
             let mut replacement: Option<Effect> = None;
             let event = loop {
+                #[cfg(desktop)]
+                let step_ticked = step.ticked();
+                // A phone's controller is its app, which the system watches.
+                #[cfg(not(desktop))]
+                let step_ticked = std::future::pending::<()>();
                 tokio::select! {
                     event = &mut operation => break event,
+                    () = step_ticked => {
+                        #[cfg(desktop)]
+                        step.count(*cancel.borrow(), state.user_signs_in(), action.as_ref());
+                    }
                     _ = &mut stale, if connected && action.is_none() && !stale_reported => {
                         let _ = state.report_on(attempt, Event::StatisticsUnavailable);
                         stale_reported = true;
@@ -716,6 +735,48 @@ impl<P: Platform> Executor<P> {
             engine.withdraw_permits().await;
         }
         snapshot
+    }
+}
+
+/// Ends the process when one step does not end ([`StepLimit`]).
+#[cfg(desktop)]
+struct StepWatch {
+    ticks: tokio::time::Interval,
+    limit: StepLimit,
+}
+
+#[cfg(desktop)]
+impl StepWatch {
+    fn start() -> Self {
+        let mut ticks =
+            tokio::time::interval_at(tokio::time::Instant::now() + STEP_TICK, STEP_TICK);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            ticks,
+            limit: StepLimit::default(),
+        }
+    }
+
+    async fn ticked(&mut self) {
+        self.ticks.tick().await;
+    }
+
+    fn count(&mut self, stopping: bool, user_signs_in: bool, action: Option<&Action>) {
+        if self.limit.exceeded(stopping, user_signs_in) {
+            let step = match action {
+                Some(Action::Prepare { .. }) => "preparing the connection",
+                Some(Action::ArmProtection) => "arming the guard",
+                Some(Action::StartTunnel) => "starting the tunnel",
+                Some(Action::VerifyPolicy) => "verifying the tunnel",
+                Some(Action::CancelAndReconcile { .. }) => "cleaning up",
+                Some(Action::WaitAuthentication { .. } | Action::AnswerAuthentication { .. }) => {
+                    "authentication"
+                }
+                Some(Action::WaitRetry { .. }) => "waiting for a retry",
+                None => "a regular check",
+            };
+            crate::vital::end_process(&format!("A step of the session does not end: {step}."));
+        }
     }
 }
 

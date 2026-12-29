@@ -621,6 +621,16 @@ impl Journal {
     fn persist(&self) -> Result<(), EngineError> {
         let record = self.record.as_ref().ok_or(EngineError::JournalInvalid)?;
         let bytes = serde_json::to_vec(record).map_err(|_| EngineError::JournalInvalid)?;
+        let replaced = self.replace_record(&bytes);
+        if replaced.is_err() {
+            // On a full disk, say: what is left of it would stop every later
+            // write too, also once there is room again.
+            let _ = unlink(&self.directory, PENDING);
+        }
+        replaced
+    }
+
+    fn replace_record(&self, bytes: &[u8]) -> Result<(), EngineError> {
         let mut pending = open_file(
             &self.directory,
             PENDING,
@@ -628,7 +638,7 @@ impl Journal {
         )?
         .ok_or(EngineError::JournalIo)?;
         pending
-            .write_all(&bytes)
+            .write_all(bytes)
             .and_then(|()| pending.sync_all())
             .map_err(|_| EngineError::JournalIo)?;
         // SAFETY: both constant C strings name entries relative to a live

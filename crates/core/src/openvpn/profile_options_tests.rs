@@ -71,7 +71,7 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
             size: 1300,
             mode: MssfixMode::Mtu,
         }),
-        renegotiate_seconds: Some(0),
+        renegotiate_seconds: Some(43_200),
         connect_timeout_seconds: Some(20),
         silence_seconds: Some(60),
         push_peer_info: true,
@@ -93,7 +93,7 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
 fn an_edit_refuses_values_outside_their_bounds_without_echoing_them() {
     let original = import("").unwrap();
     type Change = fn(&mut OpenVpnAdvanced);
-    let refused: [(SettingsField, Change); 19] = [
+    let refused: [(SettingsField, Change); 20] = [
         (SettingsField::TunMtu, |s| s.tun_mtu = Some(1279)),
         (SettingsField::TunMtu, |s| s.tun_mtu = Some(1501)),
         (SettingsField::Mssfix, |s| {
@@ -103,10 +103,13 @@ fn an_edit_refuses_values_outside_their_bounds_without_echoing_them() {
             })
         }),
         (SettingsField::RenegotiateSeconds, |s| {
+            s.renegotiate_seconds = Some(0)
+        }),
+        (SettingsField::RenegotiateSeconds, |s| {
             s.renegotiate_seconds = Some(299)
         }),
         (SettingsField::RenegotiateSeconds, |s| {
-            s.renegotiate_seconds = Some(86_401)
+            s.renegotiate_seconds = Some(43_201)
         }),
         (SettingsField::ConnectTimeoutSeconds, |s| {
             s.connect_timeout_seconds = Some(4)
@@ -208,6 +211,47 @@ fn timing_outside_the_bounds_is_dropped_on_import_and_refused_in_a_stored_profil
     }
     assert!(import("reneg-sec 600\nreneg-sec 600").is_err());
     assert!(import("ping-restart 60\nping-exit 60").is_err());
+}
+
+#[test]
+fn keys_are_renewed_at_least_every_twelve_hours() {
+    for (value, used) in [
+        ("0", 43_200),
+        ("86400", 43_200),
+        ("43201", 43_200),
+        ("43200", 43_200),
+        ("300", 300),
+    ] {
+        let directive = format!("reneg-sec {value}");
+        let direct = OpenVpnProfile::parse(format!("{directive}\n{FIXTURE}").into()).unwrap();
+        for profile in [import(&directive).unwrap(), direct] {
+            assert_eq!(profile.advanced().renegotiate_seconds, Some(used));
+            assert!(
+                profile
+                    .engine_source()
+                    .contains(&format!("reneg-sec \"{used}\"\n"))
+            );
+            stored(&profile);
+        }
+    }
+}
+
+#[test]
+fn packet_authentication_with_sha1_by_default_needs_consent_at_import_only() {
+    let tls_auth = format!(
+        "<tls-auth>\n-----BEGIN OpenVPN Static key V1-----\n{}\n-----END OpenVPN Static key V1-----\n</tls-auth>",
+        "a".repeat(512)
+    );
+    assert!(import(&tls_auth).is_err());
+    assert!(import(&format!("{tls_auth}\nauth SHA256")).is_ok());
+    let source = format!("{tls_auth}\n{FIXTURE}");
+    assert_eq!(
+        crate::import::legacy_requirement(source.clone().into()).unwrap(),
+        ["SHA1"]
+    );
+    // Stored before the rule.
+    let stored_before = OpenVpnProfile::parse(source.into()).unwrap();
+    assert!(stored_before.legacy_algorithms().is_empty());
 }
 
 #[test]

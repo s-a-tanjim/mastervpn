@@ -3,7 +3,7 @@
 //! servers, and their addresses pass the guard before the answer is given.
 //! Every other name fails, as it does without this. The guard, the sockets and
 //! what makes the system ask here are the platform's.
-use super::forwarder::{Answers, Host, Listener, Upstream, Work, directly, hedged};
+use super::forwarder::{Answers, Host, Listener, Tasks, Upstream, Work, directly, hedged};
 use crate::{other_vpns::OtherVpns, sign_in::Sites};
 use mastervpn_core::{
     domain::{
@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::sync::Mutex;
 
 /// Addresses one window lets through, and one answer adds.
 const MAX_ADDRESSES: usize = 512;
@@ -43,7 +43,7 @@ pub(crate) struct Names<H> {
 
 /// Serves [`Names`] until dropped.
 pub(crate) struct Resolver {
-    _tasks: JoinSet<()>,
+    _tasks: Tasks,
 }
 
 impl Resolver {

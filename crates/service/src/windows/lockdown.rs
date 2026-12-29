@@ -26,6 +26,7 @@ use crate::{
 };
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
+    convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket,
@@ -180,7 +181,7 @@ pub(super) fn start(directory: PathBuf) {
         }
     }
     drop(state);
-    tokio::spawn(maintain());
+    crate::vital::spawn("lockdown check", maintain());
 }
 
 /// Checks the standing guard now rather than at the next interval.
@@ -190,7 +191,7 @@ pub(super) fn check_now() {
 
 /// Ends pauses on time, re-reads local networks and DNS servers, and puts
 /// the guard back if anything changed it.
-async fn maintain() {
+async fn maintain() -> Infallible {
     loop {
         let pause = state().pause;
         tokio::select! {

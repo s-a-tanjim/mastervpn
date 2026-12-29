@@ -313,6 +313,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
             proxy: None,
             random_server: false,
             web_sign_in: None,
+            shared_key: false,
         },
         source,
         wireguard: WireGuardConfig {

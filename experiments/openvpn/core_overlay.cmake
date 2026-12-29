@@ -80,7 +80,7 @@ endfunction()
 set(core_header "${OPENVPN3_SOURCE_DIR}/openvpn/client/cliproto.hpp")
 file(SHA256 "${core_header}" core_header_hash)
 if(NOT core_header_hash STREQUAL "9d271b7243f021799087d5924189ae73043ddd324ed342b5822450ba496663d2")
-  message(FATAL_ERROR "OpenVPN control policy patch requires the verified 3.11.8 cliproto.hpp")
+  message(FATAL_ERROR "OpenVPN control policy patch requires the verified 3.11.9 cliproto.hpp")
 endif()
 file(READ "${core_header}" core_header_text)
 patch_header(core_header_text "namespace openvpn::ClientProto {"
@@ -118,7 +118,7 @@ write_overlay(client/cliproto OPENVPN_CLIENT_CLIPROTO_H "${core_header_text}")
 set(creds_header "${OPENVPN3_SOURCE_DIR}/openvpn/client/clicreds.hpp")
 file(SHA256 "${creds_header}" creds_header_hash)
 if(NOT creds_header_hash STREQUAL "74c69dd455d24977f7bae9715ef0bc835cd7eaa4e49d5e19dd263fc4673297c4")
-  message(FATAL_ERROR "OpenVPN authentication patch requires the verified 3.11.8 clicreds.hpp")
+  message(FATAL_ERROR "OpenVPN authentication patch requires the verified 3.11.9 clicreds.hpp")
 endif()
 file(READ "${creds_header}" creds_header_text)
 patch_header(creds_header_text "#include <string>" "#include <string>\n#include <openvpn/error/excode.hpp>")
@@ -159,7 +159,7 @@ write_overlay(client/clicreds OPENVPN_CLIENT_CLICREDS_H "${creds_header_text}")
 set(unicode_header "${OPENVPN3_SOURCE_DIR}/openvpn/common/unicode.hpp")
 file(SHA256 "${unicode_header}" unicode_header_hash)
 if(NOT unicode_header_hash STREQUAL "4e9f4dfceca1e6de1989e847ac27443744ad90d326b4ea6f8d3bb398ed9dded2")
-  message(FATAL_ERROR "OpenVPN UTF-8 bounds patch requires the verified 3.11.8 unicode.hpp")
+  message(FATAL_ERROR "OpenVPN UTF-8 bounds patch requires the verified 3.11.9 unicode.hpp")
 endif()
 file(READ "${unicode_header}" unicode_header_text)
 set(unicode_anchor [=[
@@ -181,7 +181,7 @@ write_overlay(common/unicode OPENVPN_COMMON_UNICODE_H "${unicode_header_text}")
 set(proxy_header "${OPENVPN3_SOURCE_DIR}/openvpn/transport/client/httpcli.hpp")
 file(SHA256 "${proxy_header}" proxy_header_hash)
 if(NOT proxy_header_hash STREQUAL "b02456586a844e3a7ed34eea76551cc79539874a1db8224675c6c5ccf81f4ac2")
-  message(FATAL_ERROR "OpenVPN HTTP proxy patch requires the verified 3.11.8 httpcli.hpp")
+  message(FATAL_ERROR "OpenVPN HTTP proxy patch requires the verified 3.11.9 httpcli.hpp")
 endif()
 file(READ "${proxy_header}" proxy_header_text)
 patch_header(proxy_header_text [=[                        else if (ntlm_phase_2_response_pending)
@@ -244,8 +244,8 @@ write_overlay(transport/client/httpcli OPENVPN_TRANSPORT_CLIENT_HTTPCLI_H "${pro
 # Refuse a number above 999.
 set(reply_header "${OPENVPN3_SOURCE_DIR}/openvpn/http/reply.hpp")
 file(SHA256 "${reply_header}" reply_header_hash)
-if(NOT reply_header_hash STREQUAL "cdd691f96e10d4249b55a7a6b6e03572205c44897e4a4161fffbe3e00291fce5")
-  message(FATAL_ERROR "OpenVPN HTTP reply patch requires the verified 3.11.8 reply.hpp")
+if(NOT reply_header_hash STREQUAL "6bd4363cc33f0ad61d316df5b94edfc5ee837cfa983d1909c34c4c0acc9101a0")
+  message(FATAL_ERROR "OpenVPN HTTP reply patch requires the verified 3.11.9 reply.hpp")
 endif()
 file(READ "${reply_header}" reply_header_text)
 foreach(field http_version_major http_version_minor status_code)
@@ -260,7 +260,7 @@ write_overlay(http/reply OPENVPN_HTTP_REPLY_H "${reply_header_text}")
 set(hwaddr_header "${OPENVPN3_SOURCE_DIR}/openvpn/netconf/hwaddr.hpp")
 file(SHA256 "${hwaddr_header}" hwaddr_header_hash)
 if(NOT hwaddr_header_hash STREQUAL "f4510f546a9a6ccd445685c0eb37980f946328403d44bc2d9353793957cd2670")
-  message(FATAL_ERROR "OpenVPN hardware address patch requires the verified 3.11.8 hwaddr.hpp")
+  message(FATAL_ERROR "OpenVPN hardware address patch requires the verified 3.11.9 hwaddr.hpp")
 endif()
 write_overlay(netconf/hwaddr OPENVPN_NETCONF_HWADDR_H [=[
 #ifndef OPENVPN_NETCONF_HWADDR_H
@@ -283,8 +283,8 @@ inline std::string get_hwaddr(IP::Addr) { return {}; }
 # retired key, also ready, takes its place as `secondary` and must not return.
 set(proto_header "${OPENVPN3_SOURCE_DIR}/openvpn/ssl/proto.hpp")
 file(SHA256 "${proto_header}" proto_header_hash)
-if(NOT proto_header_hash STREQUAL "f36354f3ff93b11b17217b906189a7f97f5ac5770c6fbae1dff903de66a38bdf")
-  message(FATAL_ERROR "OpenVPN rekey patch requires the verified 3.11.8 proto.hpp")
+if(NOT proto_header_hash STREQUAL "a46d8257906a04fe1134672b8da3d2826c58d2f35e1166193ffb2977d3ba0880")
+  message(FATAL_ERROR "OpenVPN rekey patch requires the verified 3.11.9 proto.hpp")
 endif()
 file(READ "${proto_header}" proto_header_text)
 set(rekey_anchor "        {\n            new_secondary_key(false);\n            return true;\n")
@@ -296,4 +296,18 @@ patch_header(proto_header_text "${rekey_anchor}" [=[
             new_secondary_key(false);
             return true;
 ]=])
+# Each renewal the server asks for costs a TLS handshake and has no limit in
+# Core. A request that is dropped here is one the server repeats.
+patch_header(proto_header_text "    bool renegotiate_request(Packet &pkt)\n    {\n" [=[
+    bool renegotiate_request(Packet &pkt)
+    {
+        // MasterVPN: at most one renewal every two seconds at the server's request.
+        if (*now_ < next_requested_renewal_)
+            return false;
+        next_requested_renewal_ = *now_ + Time::Duration::seconds(2);
+
+]=])
+patch_header(proto_header_text "    Time keepalive_expire; // time in future" [=[
+    Time next_requested_renewal_; // MasterVPN: see renegotiate_request().
+    Time keepalive_expire; // time in future]=])
 write_overlay(ssl/proto OPENVPN_SSL_PROTO_H "${proto_header_text}")

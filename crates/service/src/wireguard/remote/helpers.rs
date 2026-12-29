@@ -4,7 +4,7 @@ use super::{
 };
 use crate::wireguard::{
     journal::ChildRecord,
-    process::{self, Role},
+    process::{self, KILL_WAIT, Role},
 };
 use mastervpn_core::{
     openvpn::web_sign_in::{PageRefusal, SignInPage},
@@ -345,7 +345,9 @@ impl Helper {
         self.status
     }
 
-    /// SIGTERM, then SIGKILL after `grace`; returns once the helper is reaped.
+    /// SIGTERM, then SIGKILL after `grace`; returns once the helper is reaped,
+    /// or after [`KILL_WAIT`] if the kernel still holds it. Cleanup looks for it
+    /// again by the journal's record, and stays incomplete while it runs.
     pub async fn stop(&mut self, grace: Duration) {
         if self.exited().is_some() {
             return;
@@ -359,8 +361,10 @@ impl Helper {
             return;
         }
         let _ = self.child.start_kill();
-        if let Ok(status) = self.child.wait().await {
-            self.status = Some(status);
+        match tokio::time::timeout(KILL_WAIT, self.child.wait()).await {
+            Ok(Ok(status)) => self.status = Some(status),
+            Ok(Err(_)) => {}
+            Err(_) => crate::log_error!("engine", "A killed helper has not ended."),
         }
     }
 }

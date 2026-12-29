@@ -14,6 +14,7 @@ import { FormError, FormField, HelpText } from "@/components/app/form-field";
 import {
   advancePromptTimer,
   authenticationTime,
+  whileVisible,
   type PromptTimer,
 } from "./authentication-time";
 
@@ -74,17 +75,18 @@ export function AuthenticationDialog({
       current = false;
     };
   }, [controller, sessionId, attempt]);
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const now = authenticationTime();
-      setPending((current) =>
-        current
-          ? { ...current, timer: advancePromptTimer(current.timer, now) }
-          : null,
-      );
-    }, 250);
-    return () => clearInterval(timer);
-  }, []);
+  useEffect(
+    () =>
+      whileVisible(250, () => {
+        const now = authenticationTime();
+        setPending((current) =>
+          current
+            ? { ...current, timer: advancePromptTimer(current.timer, now) }
+            : null,
+        );
+      }),
+    [],
+  );
 
   const expired = pending !== null && pending.timer.remaining <= 0;
   useEffect(() => {

@@ -20,3 +20,25 @@ export function advancePromptTimer(
   // changes grant no credit, and a forward jump can only expire the display early.
   return { remaining: Math.max(0, timer.remaining - elapsed), sampled: now };
 }
+
+/**
+ * Calls `tick` every `period` milliseconds while the window is visible, and at
+ * once when it is shown again. Returns what stops it.
+ */
+export function whileVisible(period: number, tick: () => void): () => void {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const update = () => {
+    clearInterval(timer);
+    timer = document.hidden ? undefined : setInterval(tick, period);
+  };
+  const changed = () => {
+    if (!document.hidden) tick();
+    update();
+  };
+  update();
+  document.addEventListener("visibilitychange", changed);
+  return () => {
+    document.removeEventListener("visibilitychange", changed);
+    clearInterval(timer);
+  };
+}

@@ -159,19 +159,34 @@ impl Journal {
         Ok(Some(record))
     }
 
-    /// Replaces the record atomically.
+    /// Replaces the record atomically, and so that it outlives a power loss
+    /// where a directory can be synced. Windows has no such call, and an older
+    /// record or none does no harm there: the filters do not outlive the loss
+    /// either, and a name pinned in the hosts file is known by its marker.
     pub fn write(&self, record: &Record) -> io::Result<()> {
         let temporary = self.path.with_extension("tmp");
         let result = (|| {
             let mut file = fs::File::create(&temporary)?;
             serde_json::to_writer(&mut file, record).map_err(io::Error::from)?;
             file.sync_all()?;
-            fs::rename(&temporary, &self.path)
+            fs::rename(&temporary, &self.path)?;
+            self.sync_directory()
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+
+    #[cfg(unix)]
+    fn sync_directory(&self) -> io::Result<()> {
+        let directory = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::File::open(directory)?.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync_directory(&self) -> io::Result<()> {
+        Ok(())
     }
 
     pub fn clear(&self) -> io::Result<()> {

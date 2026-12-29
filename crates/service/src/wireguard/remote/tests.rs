@@ -1,6 +1,6 @@
 use super::*;
 use crate::wireguard::{journal::tests::Directory, tests::FakeBackend};
-use std::{cell::Cell, collections::VecDeque, os::unix::fs::MetadataExt, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, fs, os::unix::fs::MetadataExt, rc::Rc};
 
 const SERVER: &str = "203.0.113.10";
 
@@ -135,9 +135,12 @@ async fn l2tp_permits_the_ppp_link_only_after_its_dns_and_routes_and_removes_all
         .history
         .iter()
         .copied()
-        .filter(|step| ["apply_dns", "apply_routes", "permit_guard"].contains(step))
+        .filter(|step| ["block_guard", "apply_dns", "apply_routes", "permit_guard"].contains(step))
         .collect();
-    assert_eq!(order, ["apply_dns", "apply_routes", "permit_guard"]);
+    assert_eq!(
+        order,
+        ["block_guard", "apply_dns", "apply_routes", "permit_guard"]
+    );
     assert_eq!(host.journal.record().unwrap().routing, Some(true));
     assert!(host.sample().await.unwrap().received_bytes == 7);
     host.reconcile(true).await.unwrap();
@@ -147,6 +150,26 @@ async fn l2tp_permits_the_ppp_link_only_after_its_dns_and_routes_and_removes_all
     assert_eq!(host.backend.guard_state, None);
     assert!(host.journal.record().is_none());
     assert!(!host.dir().exists());
+}
+
+#[tokio::test]
+async fn a_disconnect_does_not_wait_for_room_to_write_its_journal() {
+    let directory = Directory::new();
+    let mut host = with_link(&directory).await;
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    // As a full /run refuses it: no new record can be written.
+    let pending = directory.path.join("device.pending");
+    fs::create_dir(&pending).unwrap();
+    assert_eq!(host.journal.record_index(42), Err(EngineError::JournalIo));
+    // Only the removal of the record itself trips over the directory, which a
+    // full disk does not have.
+    assert!(host.reconcile(true).await.is_err());
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.guard_state, None);
+    fs::remove_dir(&pending).unwrap();
+    host.reconcile(true).await.unwrap();
+    assert!(host.journal.record().is_none());
 }
 
 #[tokio::test]
@@ -237,6 +260,7 @@ async fn sstp_moves_packets_on_its_own_tun_which_gets_the_agreed_address_and_mtu
             [
                 "arm_guard",
                 "create_device",
+                "block_guard",
                 "limit_mtu",
                 "address",
                 "activate",
@@ -252,6 +276,7 @@ async fn sstp_moves_packets_on_its_own_tun_which_gets_the_agreed_address_and_mtu
             .unwrap()..],
         [
             "create_device",
+            "block_guard",
             "limit_mtu",
             "address",
             "activate",
@@ -758,6 +783,9 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
     assert!(conf.contains("lns = 203.0.113.10") && conf.contains("force userspace = yes"));
     assert!(conf.lines().any(|l| l == "access control = yes"));
     assert!(!conf.contains("[lns"));
+    // Otherwise xl2tpd tells the server this computer's name.
+    let (_, lac) = conf.split_once("[lac mastervpn]\n").unwrap();
+    assert!(lac.lines().any(|l| l == "hostname = localhost"));
 }
 
 #[test]

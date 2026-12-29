@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     openconnect_report::{CHANNEL, PROGRAM, read, shuttle, wait},
+    session_age::{RENEWAL, SessionAge},
     wireguard::{
         backend::trusted_program, journal::ChildRecord, lockdown::system_user, process::Role,
     },
@@ -44,11 +45,12 @@ const USER: &str = "mastervpn-openconnect";
 /// The first release with the browser sign-in that ties the answer to the
 /// session that asked for it.
 const MIN_VERSION: (u32, u32) = (9, 1);
-/// TLS 1.2 or newer with AEAD ciphers and forward secrecy, and no signature
-/// over SHA-1. DTLS follows it only where the server negotiates; one that
-/// names a cipher gets that one (`OpenConnectDocument::dtls`).
+/// TLS 1.2 or newer with AEAD ciphers and forward secrecy, no signature over
+/// SHA-1, and no RSA key or DH prime below 2048 bits (`%PROFILE_MEDIUM`).
+/// DTLS follows it only where the server negotiates; one that names a cipher
+/// gets that one (`OpenConnectDocument::dtls`).
 const PRIORITY: &str = "NORMAL:-VERS-TLS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-SHA1:-RSA:\
-                        -SIGN-RSA-SHA1:-SIGN-ECDSA-SHA1:%COMPAT";
+                        -SIGN-RSA-SHA1:-SIGN-ECDSA-SHA1:%PROFILE_MEDIUM:%COMPAT";
 /// The name servers are told for this computer, in place of its own. It is also
 /// what openconnect's library says when it has none.
 const LOCAL_NAME: &str = "localhost";
@@ -674,6 +676,7 @@ impl Output {
 
 struct Running {
     helper: Helper,
+    age: SessionAge,
     output: Output,
     channel: Arc<OwnedFd>,
     told: Arc<Mutex<Told>>,
@@ -780,6 +783,7 @@ impl OpenConnect {
             })?;
         Ok(Running {
             helper,
+            age: SessionAge::start(),
             output,
             channel,
             told,
@@ -819,6 +823,11 @@ impl OpenConnect {
             return Ok(None);
         };
         if told.ended {
+            return failed(FailureCode::Transport);
+        }
+        // openconnect renews the keys only as often as its server asks.
+        if running.age.expired() {
+            crate::log_error!("engine", "OpenConnect: {RENEWAL}.");
             return failed(FailureCode::Transport);
         }
         if !running.up {

@@ -1,8 +1,9 @@
 # Link the MSVC C runtime statically: a clean Windows has no Visual C++
 # Redistributable, and without it mastervpn-service.exe cannot load, so the
-# MSI fails to start the service (error 1920, then 1603).
+# MSI fails to start the service (error 1920, then 1603). Control Flow Guard as
+# in the engine; packaging/binary_hardening.py checks it.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]
 
 # The oldest iOS we support, as in tauri.ios.conf.json and extension.yml, for
 # each cargo command. Without it Tauri compiles the plugin's Swift for iOS 13.

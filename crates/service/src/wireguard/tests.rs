@@ -74,6 +74,9 @@ pub(super) struct FakeBackend {
     pub(super) owned_rules: bool,
     pub(super) helper_route: Option<HelperRoute>,
     pub(super) guard_state: Option<Option<u32>>,
+    /// The addresses the guard holds to the tunnel, and those of the link.
+    guarded_addresses: Vec<IpAddr>,
+    link_addresses: Vec<IpAddr>,
     pub(super) dns: Option<DnsPlan>,
     uncertain_dns: bool,
     /// The real following of a resolver that comes and goes; without it `dns`
@@ -140,6 +143,21 @@ impl FakeBackend {
         }
         tokio::task::yield_now().await;
         self.sign_in.lock().unwrap().take().is_some()
+    }
+    fn guard_addresses(&mut self, policy: &GuardPolicy) {
+        let policy = serde_json::to_value(policy).unwrap();
+        self.guarded_addresses = policy
+            .get("tunnelAddresses")
+            .map(|addresses| serde_json::from_value(addresses.clone()).unwrap())
+            .unwrap_or_default();
+    }
+    /// In every state of the guard, and until the link is gone.
+    fn assert_addresses_guarded(&self) {
+        if self.guard_state.is_some() {
+            for address in &self.link_addresses {
+                assert!(self.guarded_addresses.contains(address), "{address}");
+            }
+        }
     }
     pub(super) fn has_link(&self) -> bool {
         self.link.is_some()
@@ -311,6 +329,8 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
     fn close_tun(&mut self, device: super::openvpn::tun::TunDevice) {
         self.history.push("close_tun");
         drop(device);
+        self.assert_addresses_guarded();
+        self.link_addresses.clear();
         self.link = None;
         self.owned_routes = false;
     }
@@ -400,16 +420,18 @@ impl Backend for FakeBackend {
     async fn guard_available(&mut self, _: Uuid) -> Result<(), EngineError> {
         self.step("guard_available")
     }
-    async fn arm_guard(&mut self, _: Uuid, _: &GuardPolicy) -> Result<(), EngineError> {
+    async fn arm_guard(&mut self, _: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        self.guard_addresses(policy);
         self.guard_state = Some(None);
         self.step("arm_guard")
     }
     async fn permit_guard(
         &mut self,
         _: Uuid,
-        _: &GuardPolicy,
+        policy: &GuardPolicy,
         index: u32,
     ) -> Result<(), EngineError> {
+        self.guard_addresses(policy);
         self.guard_state = Some(Some(index));
         self.step("permit_guard")
     }
@@ -435,15 +457,18 @@ impl Backend for FakeBackend {
     async fn block_guard(
         &mut self,
         _: Uuid,
-        _: &GuardPolicy,
+        policy: &GuardPolicy,
         _: Option<u32>,
     ) -> Result<(), EngineError> {
         self.step("block_guard")?;
+        self.guard_addresses(policy);
+        self.assert_addresses_guarded();
         self.end_window().await;
         self.guard_state = Some(None);
         Ok(())
     }
     async fn release_guard(&mut self, _: Uuid, _: &GuardPolicy) -> Result<(), EngineError> {
+        assert!(self.link.is_none(), "the link goes first");
         self.step("release_guard")?;
         self.guard_state = None;
         Ok(())
@@ -487,10 +512,12 @@ impl Backend for FakeBackend {
     async fn address(
         &mut self,
         index: u32,
-        _address: IpAddr,
+        address: IpAddr,
         _prefix: u8,
     ) -> Result<(), EngineError> {
         assert_eq!(index, 42);
+        self.link_addresses.push(address);
+        self.assert_addresses_guarded();
         self.step("address")
     }
     async fn activate(&mut self, index: u32) -> Result<(), EngineError> {
@@ -505,6 +532,8 @@ impl Backend for FakeBackend {
         if self.fail_delete {
             return Err(EngineError::Netlink);
         }
+        self.assert_addresses_guarded();
+        self.link_addresses.clear();
         self.link = None;
         self.owned_routes = false;
         if self.lost_delete_ack {

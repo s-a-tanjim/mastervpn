@@ -13,11 +13,17 @@ const MARKER: &str = "package-maintenance";
 
 /// Exclusive for the listener's lifetime. The kernel releases it when its owner
 /// exits, even after SIGKILL, so its holder knows any existing socket is stale.
+/// `AddrInUse` while another process holds it.
 pub(super) fn acquire_listener(directory: &Path, owner: u32) -> io::Result<File> {
     let path = directory.join(LISTENER);
     let lock = open_lock(&path, owner)?;
-    lock.try_lock()
-        .map_err(|_| io::Error::other("Another MasterVPN controller is already running."))?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "Another MasterVPN controller is already running.",
+        ),
+        fs::TryLockError::Error(error) => error,
+    })?;
     unchanged(&path, &lock)?;
     Ok(lock)
 }
@@ -113,6 +119,7 @@ mod tests {
         let first = acquire_listener(&directory.0, owner).unwrap();
         let refused = acquire_listener(&directory.0, owner).unwrap_err();
         assert!(refused.to_string().contains("already running"));
+        assert_eq!(refused.kind(), io::ErrorKind::AddrInUse);
         // Listening does not hold the shared startup lease exclusively.
         let lease = directory.acquire().unwrap();
         drop(first);
@@ -121,7 +128,8 @@ mod tests {
         let path = directory.0.join(LISTENER);
         fs::remove_file(&path).unwrap();
         symlink("elsewhere", &path).unwrap();
-        assert!(acquire_listener(&directory.0, owner).is_err());
+        let unsafe_path = acquire_listener(&directory.0, owner).unwrap_err();
+        assert_ne!(unsafe_path.kind(), io::ErrorKind::AddrInUse);
         assert!(
             fs::symlink_metadata(&path)
                 .unwrap()

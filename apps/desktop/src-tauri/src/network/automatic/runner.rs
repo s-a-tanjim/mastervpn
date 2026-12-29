@@ -56,6 +56,8 @@ pub(crate) trait Phone: Sync {
     fn is_blocking(&self) -> bool;
     /// Counts the changes of the network.
     fn network_changes(&self) -> u32;
+    /// The user disconnected this session.
+    fn user_disconnected(&self, session_id: &str) -> bool;
     fn show(&self, notice: Notice);
     /// Returns once the session, the network or a setting changed. Not lost if
     /// that was before the call.
@@ -80,7 +82,19 @@ pub(crate) async fn run(
     let mut own = Own::None;
     let mut network = None;
     let mut seen = None;
+    // The last session this start ended for the next one.
+    let mut cleared: Option<String> = None;
     while phone.is_held() {
+        // The user's Disconnect can meet that end, or come just after it.
+        if cleared
+            .as_ref()
+            .is_some_and(|id| phone.user_disconnected(id))
+        {
+            if let Own::Running(session_id) = own {
+                let _ = client.request(Command::Disconnect { session_id }).await;
+            }
+            return End::Over;
+        }
         let changes = phone.network_changes();
         if network.replace(changes) != Some(changes) {
             round.moved();
@@ -134,6 +148,7 @@ pub(crate) async fn run(
                     {
                         let session_id = id.clone();
                         own = Own::Ending(session_id.clone());
+                        cleared = Some(session_id.clone());
                         // Refused when it just ended.
                         let _ = client.request(Command::Disconnect { session_id }).await;
                     }

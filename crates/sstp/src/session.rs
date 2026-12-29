@@ -236,7 +236,7 @@ impl Session {
         sent
     }
 
-    /// Timers: every phase has a deadline. Call at least every 100 ms.
+    /// Timers: every phase has a deadline. Call at [`Session::next_tick`].
     pub fn tick(&mut self, now: Duration) -> Result<(), Failure> {
         match self.state {
             State::Requested if now >= self.since + REPLY => {
@@ -256,6 +256,17 @@ impl Session {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    /// When [`Session::tick`] next has something to do, on the clock given to
+    /// it. Input may move it.
+    pub fn next_tick(&self) -> Option<Duration> {
+        match self.state {
+            State::Requested | State::Calling => Some(self.since + REPLY),
+            State::Negotiating { .. } | State::Connected => self.ppp.next_tick(),
+            State::Closing => Some(self.since + CLOSE),
+            State::Closed => None,
         }
     }
 

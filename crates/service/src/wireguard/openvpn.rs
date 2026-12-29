@@ -248,6 +248,10 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         if self.retry_ready {
             self.retry_ready = false;
             self.policy = self.journal.prepare_transport_retry()?;
+            // Without the addresses of the last link, which is gone.
+            self.backend
+                .block_guard(self.id, &self.policy, None)
+                .await?;
         } else {
             self.journal
                 .prepare_transport(self.id, self.policy.clone())?;
@@ -644,6 +648,11 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         self.policy = self
             .journal
             .prepare_tun(plan.dns().clone(), &addresses, &routes)?;
+        // Holds the addresses to the tunnel before any link has them.
+        self.backend
+            .block_guard(self.id, &self.policy, None)
+            .await?;
+        self.current()?;
         let device = self.backend.create_tun(self.id, plan.mtu()).await?;
         let index = device.index;
         self.tunnel = Some(Tunnel {

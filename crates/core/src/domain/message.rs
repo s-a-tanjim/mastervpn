@@ -1,6 +1,6 @@
 //! The bounded DNS message handling the domain-rule forwarder needs: one
-//! question, the answer's CNAME chain, A/AAAA records, and HTTPS/SVCB address
-//! hints. Everything else is relayed untouched or, when records must be
+//! question, the names its CNAME and HTTPS/SVCB records lead to, A/AAAA records,
+//! and HTTPS/SVCB address hints. Everything else is relayed untouched or, when records must be
 //! withheld, left out of a rebuilt answer. Messages come from local
 //! applications and the VPN's resolver, so every length and pointer is checked.
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +123,7 @@ pub struct AnswerAddress {
     pub record: usize,
 }
 
-/// A hostname outside the question's CNAME chain that a record of the message,
+/// A hostname outside the question's chain that a record of the message,
 /// in any section, gives an address, a service or an alias.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stray {
@@ -137,12 +137,16 @@ pub struct Answer {
     pub rcode: u8,
     pub truncated: bool,
     pub addresses: Vec<AnswerAddress>,
-    /// The hostnames the question's CNAME chain leads to, normalized.
+    /// The hostnames the question's chain leads to, normalized: the targets of
+    /// CNAMEs, and of services, whose addresses a client asks for next.
     pub aliases: Vec<String>,
     pub strays: Vec<Stray>,
     /// The addresses that the records of other names than the chain's carry,
     /// in any section.
     pub stray_addresses: BTreeSet<IpAddr>,
+    /// Whether a record outside the answer section gives a name of the chain an
+    /// address, which `addresses` does not have.
+    pub addressed_beside: bool,
     /// It holds a DNAME record, which renames every name below its owner.
     pub renames: bool,
     /// Whether the answer section holds a stray's record or a DNAME.
@@ -159,12 +163,11 @@ impl Answer {
         self.records.get(record).map(|record| record.ttl)
     }
 
-    /// The longest TTL, in seconds, of the CNAME records that led to
-    /// `aliases`: how long a cache may ask for one of them by name.
+    /// The longest TTL, in seconds, of the records that led to `aliases`: how long a cache may ask for one of them by name.
     pub fn alias_ttl(&self) -> u32 {
         self.records
             .iter()
-            .filter(|record| record.kind == TYPE_CNAME && record.in_chain)
+            .filter(|record| record.in_chain && record.leads_to().is_some())
             .map(|record| record.ttl)
             .max()
             .unwrap_or(0)
@@ -179,15 +182,25 @@ struct Record {
     ttl: u32,
     /// Decompressed CNAME target; otherwise the raw rdata span.
     target: Option<Labels>,
+    /// The name an HTTPS or SVCB record says serves its owner, if another.
+    server: Option<Labels>,
     rdata: (usize, usize),
     in_chain: bool,
+}
+
+impl Record {
+    /// The name whose addresses a client uses for the owner's.
+    fn leads_to(&self) -> Option<&Labels> {
+        self.target.as_ref().or(self.server.as_ref())
+    }
 }
 
 /// Lowercased wire labels of a name.
 type Labels = Vec<Vec<u8>>;
 
 /// Checks that `message` answers `query` and collects the addresses of the
-/// question's CNAME chain. Records owned by other names add no address: a
+/// question's chain: its own name and those that CNAME, HTTPS and SVCB records
+/// lead to. Records owned by other names add no address: a
 /// resolver cannot place an unrelated name's address by appending it. Their
 /// owners are listed as [`Answer::strays`].
 pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageError> {
@@ -230,10 +243,9 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
     loop {
         let mut grew = false;
         for record in &records {
-            if record.kind == TYPE_CNAME
-                && record.class == CLASS_IN
+            if record.class == CLASS_IN
                 && chain.contains(&record.owner)
-                && let Some(target) = &record.target
+                && let Some(target) = record.leads_to()
                 && !chain.contains(target)
             {
                 if chain.len() > MAX_CHAIN {
@@ -285,6 +297,11 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         .filter_map(|record| record_addresses(record, message).ok())
         .flatten()
         .collect();
+    let addressed_beside = others.iter().any(|record| {
+        record.class == CLASS_IN
+            && chain.contains(&record.owner)
+            && record_addresses(record, message).map_or(true, |found| !found.is_empty())
+    });
     let renames = |record: &Record| record.kind == TYPE_DNAME;
     let mixed = records
         .iter()
@@ -296,6 +313,7 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         aliases,
         strays,
         stray_addresses,
+        addressed_beside,
         renames: records.iter().chain(&others).any(renames),
         mixed,
         answers_end,
@@ -345,7 +363,7 @@ fn strays<'a>(
 ) -> Vec<Stray> {
     let mut owners = BTreeSet::new();
     let mut aliased: BTreeMap<&Labels, Vec<&Labels>> = BTreeMap::new();
-    // Names that lead to one of the addresses, followed back along the CNAMEs.
+    // Names that lead to one of the addresses, followed back along the chain.
     let mut leading: Vec<&Labels> = Vec::new();
     if !addresses.is_empty() {
         leading.extend(chain);
@@ -355,9 +373,10 @@ fn strays<'a>(
             continue;
         }
         owners.insert(&record.owner);
-        if let Some(target) = &record.target {
+        if let Some(target) = record.leads_to() {
             aliased.entry(target).or_default().push(&record.owner);
-        } else if record_addresses(record, message)
+        }
+        if record_addresses(record, message)
             .is_ok_and(|own| own.iter().any(|address| addresses.contains(address)))
         {
             leading.push(&record.owner);
@@ -752,6 +771,10 @@ fn read_record(message: &[u8], offset: usize) -> Result<(Record, usize), Message
     } else {
         None
     };
+    let server = match kind {
+        TYPE_HTTPS | TYPE_SVCB if class == CLASS_IN => service_target(&message[start..end])?,
+        _ => None,
+    };
     Ok((
         Record {
             owner,
@@ -759,6 +782,7 @@ fn read_record(message: &[u8], offset: usize) -> Result<(Record, usize), Message
             class,
             ttl,
             target,
+            server,
             rdata: (start, end),
             in_chain: false,
         },
@@ -766,11 +790,17 @@ fn read_record(message: &[u8], offset: usize) -> Result<(Record, usize), Message
     ))
 }
 
+/// The target of one SVCB/HTTPS record (RFC 9460): `None` for the root, which
+/// stands for the owner itself, or for no service. It is never compressed.
+fn service_target(rdata: &[u8]) -> Result<Option<Labels>, MessageError> {
+    let (target, _) = read_name(rdata, 2, false)?;
+    Ok((!target.is_empty()).then_some(target))
+}
+
 /// ipv4hint and ipv6hint values of one SVCB/HTTPS record (RFC 9460), each with
 /// its place in the record's data.
 fn service_hints(rdata: &[u8]) -> Result<Vec<(usize, IpAddr)>, MessageError> {
     let priority = u16_at(rdata, 0)?;
-    // The target name is never compressed in SVCB rdata.
     let (_, mut offset) = read_name(rdata, 2, false)?;
     let mut addresses = Vec::new();
     if priority == 0 {
@@ -1218,6 +1248,107 @@ mod tests {
             inspect_answer(&parsed, &broken),
             Err(MessageError::Malformed)
         );
+    }
+
+    /// Service data that names `target`, with no hints.
+    fn service_at(priority: u16, target: &str) -> Vec<u8> {
+        let mut rdata = priority.to_be_bytes().to_vec();
+        rdata.extend(name(target));
+        rdata
+    }
+
+    #[test]
+    fn a_services_target_is_an_alias_of_the_name_it_serves() {
+        let request = query("www.example.com", TYPE_HTTPS);
+        let parsed = parse_query(&request).unwrap();
+        // Out of order, through a CNAME, an alias and a service.
+        let reply = Reply::to(&request)
+            .record(
+                &name("alias.example.net"),
+                TYPE_HTTPS,
+                &service_at(1, "Pool.example.net"),
+            )
+            .record(
+                &name("edge.example.net"),
+                TYPE_HTTPS,
+                &service_at(0, "alias.example.net"),
+            )
+            .record(&QUESTION_POINTER, TYPE_CNAME, &name("edge.example.net"))
+            .record(&name("pool.example.net"), TYPE_A, &[192, 0, 2, 7])
+            .done();
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert_eq!(
+            answer.aliases,
+            ["edge.example.net", "alias.example.net", "pool.example.net"]
+        );
+        assert_eq!(answer.addresses.len(), 1);
+        assert!(answer.strays.is_empty() && !answer.addressed_beside);
+        assert_eq!(answer.alias_ttl(), 300);
+        // The data of a service stays as it was in a rebuilt answer.
+        let rebuilt = without_records(&parsed, &reply, &answer, &BTreeSet::from([3])).unwrap();
+        let read = inspect_answer(&parsed, &rebuilt).unwrap();
+        assert_eq!(read.aliases, answer.aliases);
+        assert!(read.addresses.is_empty());
+
+        // The root stands for the owner, or for no service at all.
+        for priority in [0, 1] {
+            let reply = Reply::to(&request)
+                .record(&QUESTION_POINTER, TYPE_HTTPS, &service_at(priority, ""))
+                .done();
+            let answer = inspect_answer(&parsed, &reply).unwrap();
+            assert!(answer.aliases.is_empty() && answer.alias_ttl() == 0);
+        }
+        // An unrelated name's service leads nowhere.
+        let reply = Reply::to(&request)
+            .record(
+                &name("other.test"),
+                TYPE_SVCB,
+                &service_at(1, "target.test"),
+            )
+            .done();
+        assert!(inspect_answer(&parsed, &reply).unwrap().aliases.is_empty());
+    }
+
+    #[test]
+    fn a_chain_of_services_is_bounded_like_one_of_cnames() {
+        let request = query("example.com", TYPE_HTTPS);
+        let parsed = parse_query(&request).unwrap();
+        for (targets, accepted) in [(MAX_CHAIN, true), (MAX_CHAIN + 1, false)] {
+            let reply = (0..targets).fold(Reply::to(&request), |reply, index| {
+                let target = service_at(1, &format!("s{index}.example.net"));
+                reply.record(&QUESTION_POINTER, TYPE_HTTPS, &target)
+            });
+            let answer = inspect_answer(&parsed, &reply.done());
+            match accepted {
+                true => assert_eq!(answer.unwrap().aliases.len(), targets),
+                false => assert_eq!(answer, Err(MessageError::Unsupported)),
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_of_the_chain_outside_the_answer_section_is_reported() {
+        let request = query("example.com", TYPE_HTTPS);
+        let parsed = parse_query(&request).unwrap();
+        for (owner, beside) in [("svc.example.net", true), ("other.test", false)] {
+            let mut reply = Reply::to(&request)
+                .record(
+                    &QUESTION_POINTER,
+                    TYPE_HTTPS,
+                    &service_at(1, "svc.example.net"),
+                )
+                .record(&name(owner), TYPE_A, &[192, 0, 2, 7])
+                .done();
+            // The second record is an additional one.
+            (reply[7], reply[11]) = (1, 1);
+            let answer = inspect_answer(&parsed, &reply).unwrap();
+            assert_eq!(answer.addressed_beside, beside, "{owner}");
+            assert!(answer.addresses.is_empty());
+            let clean = without_strays(&parsed, &reply, &answer).unwrap();
+            let read = inspect_answer(&parsed, &clean).unwrap();
+            assert!(!read.addressed_beside && read.stray_addresses.is_empty());
+            assert_eq!(read.aliases, ["svc.example.net"]);
+        }
     }
 
     #[test]

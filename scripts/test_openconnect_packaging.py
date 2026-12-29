@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ def load(path):
 
 
 payload = load(ROOT / "packaging/openconnect_payload.py")
+hardening = load(ROOT / "packaging/binary_hardening.py")
 installer = load(ROOT / "scripts/windows/installer-smoke.py")
 
 
@@ -141,8 +143,50 @@ class Stage(unittest.TestCase):
                 (self.stage / payload.LIBRARY).write_bytes(program("KERNEL32.dll", name))
                 self.refused(f"{payload.LIBRARY}: imports {name}", payload.record)
 
+    def test_a_library_that_would_load_from_the_build_machine_is_refused(self):
+        for path in (b'ENGINESDIR: "D:/a/tree/target/vcpkg/installed/x64/lib/engines-3"', b"D:\\build\\lib\\ossl-modules",
+                     b'OPENSSLDIR: "C:/tools/msys2/etc/ssl"', b"file://D:/a/tree/packages/libxml2/etc/xml/catalog"):
+            with self.subTest(path=path):
+                self.fill("windows")
+                (self.stage / payload.LIBRARY).write_bytes(LIBRARY + b"\0" + path + b"\0")
+                self.refused("a path of the build machine", payload.record)
+
     def test_both_systems_take_openssl_from_one_vcpkg(self):
         self.assertEqual(payload.vcpkg_commit("windows"), payload.vcpkg_commit("macos"))
+
+
+class Hardening(unittest.TestCase):
+    def test_a_windows_program_needs_every_flag(self):
+        everything = 0x20 | 0x40 | 0x100 | 0x4000
+        self.assertEqual(hardening.missing_from_pe(program("KERNEL32.dll", flags=everything)), [])
+        for flag, name in ((0x20, "high-entropy ASLR"), (0x40, "ASLR"), (0x100, "DEP"), (0x4000, "Control Flow Guard")):
+            self.assertEqual(hardening.missing_from_pe(program("KERNEL32.dll", flags=everything & ~flag)), [name])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc"), "needs a C compiler for Linux")
+    def test_a_linux_library_needs_every_protection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, library = Path(directory, "library.c"), Path(directory, "library.so")
+            source.write_text("void fill(char *); int f(void) { char text[64]; fill(text); return text[0]; }")
+            hardened = ["-fPIC", "-shared", "-fstack-protector-strong", "-Wl,-z,relro,-z,now,-z,noexecstack"]
+            for change, missing in (([], []),
+                                    (["-Wl,-z,lazy"], ["binding of all symbols at the start"]),
+                                    (["-Wl,-z,norelro"], ["RELRO"]),
+                                    (["-Wl,-z,execstack"], ["a stack that is not executable"]),
+                                    (["-fno-stack-protector"], ["a stack protector"])):
+                with self.subTest(change=change):
+                    subprocess.run(["cc", *hardened, *change, "-o", library, source], check=True)
+                    self.assertEqual(hardening.missing_from_elf(library), missing)
+
+    def test_the_stack_line_is_read_with_and_without_an_alignment(self):
+        line = "  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 "
+        for flags, alignment, sound in (("RW ", "0", True), ("RW ", "0x10", True), ("RWE", "0", False), ("RWE", "0x10", False)):
+            listing = f"{line}{flags} {alignment}\n  NOTE  0x0002fc\n"
+            with self.subTest(flags=flags, alignment=alignment), unittest.mock.patch.object(hardening, "readelf", return_value=listing):
+                self.assertEqual("a stack that is not executable" not in hardening.missing_from_elf("program"), sound)
+
+    def test_another_kind_of_file_is_refused(self):
+        with self.assertRaises(hardening.Refused):
+            hardening.check(__file__)
 
 
 def wix(name):

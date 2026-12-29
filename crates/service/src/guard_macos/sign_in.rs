@@ -84,6 +84,7 @@ pub(crate) struct Keeper {
 impl Keeper {
     /// The window ends at `ends`, by [`boot_time`].
     pub fn start(table: impl Table, passes: Arc<Passes>, ends: Duration) -> io::Result<Self> {
+        // Without a limit of its own: each sender waits for its answer.
         let (orders, received) = mpsc::channel();
         let (ended, over) = watch::channel(false);
         std::thread::Builder::new()

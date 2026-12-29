@@ -408,7 +408,15 @@ describe("profile helpers", () => {
     expect(protocolTags({ protocol: "Fortinet", legacyCrypto: false })).toEqual(
       ["Untested"],
     );
-    expect(protocolTags({ protocol: "L2TP", legacyCrypto: true })).toEqual([
+    const ipsec = { protocol: "L2TP" as const, sharedKey: true };
+    expect(protocolTags({ ...ipsec, legacyCrypto: true })).toEqual([
+      "Shared key",
+      "Legacy crypto",
+    ]);
+    expect(protocolTags({ ...ipsec, legacyCrypto: false })).toEqual([
+      "Shared key",
+    ]);
+    expect(protocolTags({ protocol: "IKEv2", legacyCrypto: true })).toEqual([
       "Legacy crypto",
     ]);
     expect(protocolTags({ protocol: "OpenVPN", legacyCrypto: true })).toEqual(

@@ -31,6 +31,11 @@ pub struct ProfileSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub web_sign_in: Option<OpenVpnWebSignIn>,
+    /// IPsec: a pre-shared key proves the server, so whoever knows it can stand
+    /// in for the server. Absent in older records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub shared_key: bool,
 }
 
 /// The proxy looks the VPN server's name up; this computer never does.

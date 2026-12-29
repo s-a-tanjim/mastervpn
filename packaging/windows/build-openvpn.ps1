@@ -19,8 +19,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# vcpkg release 2026.10.16 (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0).
-$VcpkgCommit = '9eec002df1cd109f8f104cd966a763daf9751489'
+# vcpkg of 2026-12-02 (OpenSSL 3.5.10, LZ4 1.11.1, Asio 1.38.2).
+# Its OpenSSL is of a long-term support line.
+$VcpkgCommit = 'd7174ea7ca8398c3aa270ce7d8e48470913fd71b'
 $Triplet = 'x64-windows-static'
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path

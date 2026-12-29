@@ -906,7 +906,7 @@ test("advanced OpenVPN options are validated, reviewed and saved with the profil
   const review = editor.getByRole("button", { name: "Review changes" });
   await expect(editor.getByRole("alert")).toHaveText([
     "Use 1280 to 1500.",
-    "Use 0, or 300 to 86400.",
+    "Use 300 to 43200.",
   ]);
   await expect(review).toBeDisabled();
   // A closed section says that it holds the review back.
@@ -1266,4 +1266,28 @@ test("diagnostics displays native prerequisite failures without implying protect
   await expect(page.getByText("Missing", { exact: true })).toHaveCount(2);
   // The protection row reports no state it was not given.
   await expect(page.getByText("No controller report")).toBeVisible();
+});
+
+test("a file dropped beside the import's drop zone does nothing", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  const drop = (selector: string) =>
+    page.locator(selector).evaluate((element) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(["[Interface]"], "office.conf"));
+      const dropped = (type: string) => {
+        const event = new DragEvent(type, {
+          dataTransfer,
+          bubbles: true,
+          cancelable: true,
+        });
+        element.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      return [dropped("dragover"), dropped("drop")];
+    });
+  expect(await drop("body")).toEqual([true, true]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });

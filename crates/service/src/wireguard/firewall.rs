@@ -46,6 +46,8 @@ const SOURCE_CHAIN: &str = "tunnel_source";
 /// The same where the route is final, and the tunnel's address leaves by no
 /// other interface (see `tunnel_sent`).
 const LEAVING_CHAIN: &str = "tunnel_sent";
+/// Only answers arrive from the tunnel (see `tunnel_arrivals`).
+const ARRIVING_CHAIN: &str = "tunnel_arrivals";
 const MAX_TUNNEL_ADDRESSES: usize = 64;
 const INET: &str = "inet";
 const ARP: &str = "arp";
@@ -63,6 +65,8 @@ const REQUESTS_DROPPED: &str = "requests_dropped";
 const SOURCES_REFUSED: &str = "sources_refused";
 const SOURCES_DROPPED: &str = "sources_dropped";
 const ADDRESSES_DROPPED: &str = "addresses_dropped";
+/// What arrived from the tunnel and answers nothing.
+const UNASKED_DROPPED: &str = "unasked_dropped";
 /// What the tunnel does not carry: refused to this computer's own programs,
 /// dropped when forwarded.
 const UNCARRIED_REFUSED: &str = "uncarried_refused";
@@ -535,7 +539,7 @@ impl GuardPolicy {
     }
 
     /// The addresses the tunnel's link carries. The guard cannot admit a
-    /// tunnel without them.
+    /// tunnel without them, and holds them to it from the moment it has them.
     pub fn with_tunnel_addresses(mut self, addresses: &[IpNet]) -> Result<Self, EngineError> {
         self.tunnel_addresses = addresses.iter().map(IpNet::addr).collect();
         self.tunnel_addresses.sort();
@@ -586,10 +590,9 @@ impl GuardPolicy {
         })
     }
 
-    /// OpenVPN blocks off-tunnel DNS even before a negotiated DNS plan exists,
-    /// and the tunnel's addresses and what it does not carry matter only once it
-    /// is admitted. Removing that metadata therefore preserves the blocking
-    /// firewall objects.
+    /// The guard of the next attempt, whose server assigns DNS, addresses and
+    /// what the tunnel carries again. It blocks as before: only the rules about
+    /// the last link's addresses go, and that link is gone.
     pub fn transport_only(mut self) -> Result<Self, EngineError> {
         if !self.server_assigned() {
             return Err(EngineError::JournalInvalid);
@@ -998,10 +1001,11 @@ impl GuardPolicy {
         // any tunnel exists.
         objects.push(json!({"table": {"family": ARP, "name": table_name(id)}}));
         self.tunnel_address(&mut objects, id, index);
+        self.tunnel_arrivals(&mut objects, id, index);
         if let Some(index) = index {
             self.tunnel_source(&mut objects, id, index);
-            self.tunnel_sent(&mut objects, id, index);
         }
+        self.tunnel_sent(&mut objects, id, index);
         objects
     }
 
@@ -1170,15 +1174,16 @@ impl GuardPolicy {
     /// a second chain drops what asks for one of these. IPv6 needs none: a
     /// neighbour solicitation is answered only for the receiving interface's
     /// own addresses.
+    ///
+    /// The rules stand from before the link has its addresses until it is gone.
+    /// Without an `index` the tunnel is not admitted, and the link itself
+    /// brings nothing either.
     fn tunnel_address(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
-        let sign_in = [IpAddr::V4(sign_in::LINK_ADDRESS)];
-        let addresses: &[IpAddr] = if self.sign_in.is_some() {
-            &sign_in[..]
-        } else if index.is_some() {
-            &self.tunnel_addresses
-        } else {
-            &[]
-        };
+        let sign_in = self
+            .sign_in
+            .map(|_| IpAddr::V4(sign_in::LINK_ADDRESS))
+            .into_iter();
+        let addresses: Vec<IpAddr> = sign_in.chain(self.tunnel_addresses.clone()).collect();
         let table = table_name(id);
         let mut protect = |family, chain, hook, priority, counter, destinations: Vec<Value>| {
             if destinations.is_empty() {
@@ -1191,7 +1196,6 @@ impl GuardPolicy {
             );
             for destination in destinations {
                 let mut expressions = vec![differs(meta("iifname"), json!("lo"))];
-                // Nothing arrives on the sign-in window's link.
                 expressions.extend(index.map(|index| differs(meta("iif"), json!(index))));
                 expressions.push(destination);
                 expressions.push(json!({"counter": counter}));
@@ -1229,6 +1233,52 @@ impl GuardPolicy {
             REQUESTS_DROPPED,
             requests.collect(),
         );
+    }
+
+    /// Lets nothing in from the tunnel but answers to what this computer, or a
+    /// container or virtual machine behind it, sent into it, and errors about
+    /// that: the server reaches no service here and, since this hook comes
+    /// before the routes, no network beyond.
+    ///
+    /// By the flow's direction. An ICMP error has that of the packet it is
+    /// about, so path MTU discovery works, and a redirect too, which would
+    /// change a route and is dropped first. Router advertisements and IPv6
+    /// redirects belong to no flow, as does whatever other software keeps from
+    /// being tracked. No link of ours needs neighbour discovery.
+    ///
+    /// By the link's name, which is known before the link exists: the server
+    /// can send as soon as it is up, and until the session has an `index`
+    /// nothing is let in at all.
+    fn tunnel_arrivals(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
+        const REDIRECT: u8 = 5;
+        let from_tunnel = match (self.link_name(id), index) {
+            (Some(link), _) => equal(meta("iifname"), json!(link)),
+            (None, Some(index)) => equal(meta("iif"), json!(index)),
+            (None, None) => return,
+        };
+        let table = table_name(id);
+        objects.push(json!({"counter": {"family": INET, "table": table, "name": UNASKED_DROPPED}}));
+        // After connection tracking, which is at -200.
+        objects.push(
+            json!({"chain": {"family": INET, "table": table, "name": ARRIVING_CHAIN,
+                "type": "filter", "hook": "prerouting", "prio": -150, "policy": "accept"}}),
+        );
+        let mut rule = |expressions: Vec<Value>| {
+            let mut expr = vec![from_tunnel.clone()];
+            expr.extend(expressions);
+            objects.push(json!({"rule": {
+                "family": INET, "table": table, "chain": ARRIVING_CHAIN,
+                "comment": format!("mastervpn:{id}:tunnel-arrival"), "expr": expr
+            }}));
+        };
+        let dropped = || vec![json!({"counter": UNASKED_DROPPED}), json!({"drop": null})];
+        if index.is_some() {
+            let mut redirect = vec![equal(payload("icmp", "type"), json!(REDIRECT))];
+            redirect.extend(dropped());
+            rule(redirect);
+            rule(vec![answers(), json!({"accept": null})]);
+        }
+        rule(dropped());
     }
 
     /// Refuses what this computer sends into the tunnel from another address
@@ -1329,7 +1379,13 @@ impl GuardPolicy {
     ///
     /// No transport of the session's needs a pass: each leaves by the uplink,
     /// from the uplink's address.
-    fn tunnel_sent(&self, objects: &mut Vec<Value>, id: Uuid, index: u32) {
+    ///
+    /// Without an `index` the first part alone stands, from before the link has
+    /// its addresses until it is gone.
+    fn tunnel_sent(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
+        if index.is_none() && self.tunnel_addresses.is_empty() {
+            return;
+        }
         let table = table_name(id);
         for name in [SOURCES_DROPPED, ADDRESSES_DROPPED] {
             objects.push(json!({"counter": {"family": INET, "table": table, "name": name}}));
@@ -1346,7 +1402,7 @@ impl GuardPolicy {
         };
         let accept = || json!({"accept": null});
         let dropped = |counter: &str| [json!({"counter": counter}), json!({"drop": null})];
-        let on_tunnel = || equal(meta("oif"), json!(index));
+        let on_tunnel = index.map(|index| equal(meta("oif"), json!(index)));
         rule(
             "loopback",
             vec![equal(meta("oifname"), json!("lo")), accept()],
@@ -1356,18 +1412,23 @@ impl GuardPolicy {
         if let Some(reqid) = reqid.filter(|_| self.l2tp().next().is_none()) {
             rule("ipsec", vec![our_sa(reqid), accept()]);
         }
-        for source in self.own_sources() {
-            rule("tunnel-sent", vec![on_tunnel(), source, accept()]);
+        if let Some(on_tunnel) = &on_tunnel {
+            for source in self.own_sources() {
+                rule("tunnel-sent", vec![on_tunnel.clone(), source, accept()]);
+            }
         }
         for source in self.own_sources() {
             let mut expr = vec![source];
             expr.extend(dropped(ADDRESSES_DROPPED));
             rule("tunnel-address", expr);
         }
-        let mut expr = vec![on_tunnel(), local_source()];
+        let Some(on_tunnel) = on_tunnel else {
+            return;
+        };
+        let mut expr = vec![on_tunnel.clone(), local_source()];
         expr.extend(dropped(SOURCES_DROPPED));
         rule("tunnel-sent", expr);
-        let mut expr = vec![on_tunnel()];
+        let mut expr = vec![on_tunnel.clone()];
         expr.extend(published_answer());
         expr.extend(dropped(SOURCES_DROPPED));
         rule("tunnel-sent", expr);
@@ -1375,9 +1436,9 @@ impl GuardPolicy {
         // their own address.
         rule(
             "tunnel-sent",
-            vec![on_tunnel(), differs(meta("iif"), json!(0)), accept()],
+            vec![on_tunnel.clone(), differs(meta("iif"), json!(0)), accept()],
         );
-        let mut expr = vec![on_tunnel()];
+        let mut expr = vec![on_tunnel];
         expr.extend(dropped(SOURCES_DROPPED));
         rule("tunnel-sent", expr);
     }

@@ -21,7 +21,10 @@ pub(super) const TUN_MTU: RangeInclusive<u32> = 1280..=1500;
 /// OpenVPN 3 Core's own mssfix floor; the ceiling matches the TUN window.
 pub(super) const MSSFIX: RangeInclusive<u32> = 576..=1500;
 /// Shorter renewals load the server and leave no time for a slow handshake.
-const RENEGOTIATE: RangeInclusive<u32> = 300..=86_400;
+/// Core drops a key at twice this age, so none lives longer than a day.
+const RENEGOTIATE: RangeInclusive<u32> = 300..=43_200;
+/// What other clients take too: a longer time, or 0 to leave it to the server.
+const RENEGOTIATE_READ: RangeInclusive<u32> = 300..=86_400;
 /// One attempt's wait; the controller's own deadline follows it.
 const CONNECT_TIMEOUT: RangeInclusive<u32> = 5..=120;
 /// Servers usually ping every 10 seconds; less than two pings is no silence.
@@ -61,7 +64,11 @@ pub(super) fn decimal(value: &str, range: RangeInclusive<u32>) -> bool {
 }
 
 pub(super) fn renegotiate(value: &str) -> bool {
-    value == "0" || decimal(value, RENEGOTIATE)
+    value == "0" || decimal(value, RENEGOTIATE_READ)
+}
+/// Our longest time, for a readable value that asks for more or for none.
+pub(super) fn latest_renewal(value: &str) -> Option<String> {
+    (!decimal(value, RENEGOTIATE)).then(|| RENEGOTIATE.end().to_string())
 }
 pub(super) fn connect_timeout(value: &str) -> bool {
     decimal(value, CONNECT_TIMEOUT)
@@ -344,8 +351,8 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
             "reneg-sec",
             SettingsField::RenegotiateSeconds,
             settings.renegotiate_seconds,
-            |value| value == 0 || RENEGOTIATE.contains(&value),
-            "Renew keys every 300 to 86400 seconds, or 0 to leave it to the server.",
+            |value| RENEGOTIATE.contains(&value),
+            "Renew keys every 300 to 43200 seconds.",
         ),
         (
             "server-poll-timeout",

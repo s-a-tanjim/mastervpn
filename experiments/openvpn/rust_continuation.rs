@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
     fn mvp_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;

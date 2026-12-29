@@ -50,7 +50,7 @@
 use super::{
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
-    net,
+    net::{self, ForeignRoutes},
     openvpn_engine::{self, Engine, Library},
     other_vpns,
     sign_in::{self, Window},
@@ -142,6 +142,7 @@ struct Tunnel {
     priming: Option<JoinHandle<()>>,
     utun: Utun,
     generation: u64,
+    addresses: Vec<IpAddr>,
     routes: Vec<IpNet>,
     /// What is published: the forwarder, else the tunnel's servers.
     dns: Vec<IpAddr>,
@@ -517,6 +518,7 @@ impl MacOpenVpn {
             priming: None,
             utun,
             generation: plan.generation(),
+            addresses: Vec::new(),
             routes: routes.clone(),
             dns: plan.dns().servers().to_vec(),
         });
@@ -531,6 +533,12 @@ impl MacOpenVpn {
             .filter(|address| plan.carries(address.address.addr().is_ipv4()))
             .map(|address| address.address)
             .collect();
+        let held: Vec<IpAddr> = addresses.iter().map(IpNet::addr).collect();
+        guard::protect_link(self.guard.as_mut(), &interface, held.clone()).await?;
+        self.tunnel
+            .as_mut()
+            .ok_or(FailureCode::EngineFailed)?
+            .addresses = held;
         net::configure_interface(&interface, &addresses, plan.mtu())
             .await
             .map_err(failed)?;
@@ -567,13 +575,7 @@ impl MacOpenVpn {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit(
-                vec![guard::Tunnel {
-                    interface: interface.clone(),
-                    addresses: addresses.iter().map(IpNet::addr).collect(),
-                }],
-                yielded.dns_only(),
-            )
+            .permit(yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
@@ -605,6 +607,12 @@ impl MacOpenVpn {
         // First: a conflict explains whatever else it breaks.
         let links = [tunnel.utun.name().to_owned()];
         other_vpns::check(&config.other_vpns, &links, self.guard.as_mut()).await?;
+        let link = guard::Tunnel {
+            interface: tunnel.utun.name().to_owned(),
+            addresses: tunnel.addresses.clone(),
+        };
+        let names = config.domains.as_deref();
+        net::check_link(&link, &tunnel.routes, &[], names, ForeignRoutes::Fail).await?;
         let routed = net::routes_on(tunnel.utun.name(), &tunnel.routes)
             .await
             .map_err(|error| {

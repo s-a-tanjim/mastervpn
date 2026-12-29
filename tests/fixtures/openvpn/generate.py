@@ -66,6 +66,8 @@ for name, bits in [('rsa', 2048), ('rsa-weak', 1024)]:
     certificate(name, key)
     if name == 'rsa':
         save_key('rsa-pkcs1', key, ser.PrivateFormat.TraditionalOpenSSL)
+    else:
+        certificate('weak-ca', key, ca=True, eku=EKU.SERVER_AUTH)
 certificate('client-ca', issuer_key, ca=True, eku=EKU.CLIENT_AUTH)
 certificate('server-ca', issuer_key, ca=True, eku=EKU.SERVER_AUTH)
 
