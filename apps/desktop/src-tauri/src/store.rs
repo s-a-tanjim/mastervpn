@@ -23,6 +23,8 @@ mod keychain;
 pub(crate) mod memory_keychain;
 #[cfg(any(mobile, test))]
 mod saved_settings;
+#[cfg(target_os = "linux")]
+mod secret_service;
 mod secret_text;
 #[cfg(any(mobile, test))]
 mod system_start;

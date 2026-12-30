@@ -162,6 +162,25 @@ int main(int argc, char **argv) {
         client.outgoing.clear();
         CHECK(send(client) == 1);
     });
+    check("Forged renewals come first", [&](Peer &client, Peer &server) {
+        client.outgoing.clear();
+        server.proto.renegotiate();
+        server.proto.flush(true);
+        CHECK(server.outgoing.size() == 1);
+        // The first byte alone says that it asks for the next key.
+        BufferPtr forged = BufferAllocatedRc::Create();
+        (*client.proto.conf().frame)[Frame::READ_LINK_UDP].prepare(*forged);
+        forged->write(server.outgoing.front()->c_data(), 1);
+        const auto type = client.proto.packet_type(*forged);
+        CHECK(type.is_soft_reset());
+        client.proto.control_net_recv(type, std::move(forged));
+        client.proto.flush(true);
+        CHECK(client.outgoing.empty());
+        deliver(server, client);
+        CHECK(!client.outgoing.empty());
+        client.outgoing.clear();
+        CHECK(send(client) == 1);
+    });
     check("Renewals never finish", [&](Peer &client, Peer &server) {
         client.control_lost = server.control_lost = true;
         // Key 1 was ready before the first, and nothing is after it.

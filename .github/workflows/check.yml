@@ -41,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux desktop prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev init-system-helpers
+        run: sudo apt-get update && sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev init-system-helpers dbus gnome-keyring
       - run: npm ci
       - run: npm run format:check
       - run: cargo fmt --all -- --check
@@ -221,6 +221,7 @@ jobs:
         run: |
           cargo test -p mastervpn-service -p mastervpn-desktop --features linux-lab,phone-controller --locked
           cargo clippy -p mastervpn-service -p mastervpn-desktop --all-targets --features linux-lab,phone-controller --locked -- -D warnings
+          scripts/linux/secret-service-test.sh --features linux-lab,phone-controller
       # Root's lab scripts refuse a computer that does not say it is a virtual
       # machine (scripts/linux/lab_machine.py). A hosted runner is thrown away
       # whatever it says.
@@ -278,7 +279,7 @@ jobs:
           if [ -z "$BASE" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           git fetch --depth=1 origin "$BASE"
           if git diff --name-only "$BASE" HEAD | grep -qE \
-            '^(packaging/windows/|packaging/openconnect_payload\.py|helpers/openconnect/|experiments/openvpn/|crates/service/src/windows/|\.cargo/)|^(crates/service/Cargo\.toml|apps/desktop/src-tauri/(tauri\.conf\.json|Cargo\.toml|build\.rs)|apps/desktop/package\.json|package-lock\.json|Cargo\.lock|\.github/workflows/check\.yml)$'; then
+            '^(packaging/windows/|packaging/(openconnect_payload|binary_hardening)\.py|helpers/openconnect/|experiments/openvpn/|crates/service/src/windows/|\.cargo/)|^(crates/service/Cargo\.toml|apps/desktop/src-tauri/(tauri\.conf\.json|Cargo\.toml|build\.rs)|apps/desktop/package\.json|package-lock\.json|Cargo\.(toml|lock)|\.github/workflows/check\.yml)$'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"

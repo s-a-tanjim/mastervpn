@@ -6,6 +6,14 @@ use super::{secret_text, vault_files::VaultFiles};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+#[cfg(all(target_os = "linux", not(test)))]
+use super::secret_service::entry;
+/// Tests have a keychain of their own, which stands in for `keyring`'s.
+#[cfg(any(not(target_os = "linux"), test))]
+fn entry(service: &str, user: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(service, user)
+}
+
 /// Profiles go to the platform keychain. On Windows, Credential Manager holds
 /// at most 2560 bytes per credential, too little for an OpenVPN profile with
 /// inline certificates, so profiles are DPAPI-encrypted files in `vault`
@@ -32,7 +40,7 @@ impl SystemKeychain {
     }
 
     fn delete_keyring_profile(id: &str) -> Result<(), String> {
-        match keyring::Entry::new(PROFILES, id).and_then(|e| e.delete_credential()) {
+        match entry(PROFILES, id).and_then(|e| e.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(DELETE_FAILED.into()),
         }
@@ -48,7 +56,7 @@ impl CredentialStore for SystemKeychain {
             Ok(None) => {}
             Err(_) => return Err(LOAD_FAILED.into()),
         }
-        match keyring::Entry::new(PROFILES, id).and_then(|e| e.get_password()) {
+        match entry(PROFILES, id).and_then(|e| e.get_password()) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(LOAD_FAILED.into()),
@@ -58,7 +66,7 @@ impl CredentialStore for SystemKeychain {
         #[cfg(windows)]
         let saved = self.vault.save(id, secret).is_ok();
         #[cfg(not(windows))]
-        let saved = keyring::Entry::new(PROFILES, id)
+        let saved = entry(PROFILES, id)
             .and_then(|e| e.set_password(secret))
             .is_ok();
         if saved {
@@ -75,7 +83,7 @@ impl CredentialStore for SystemKeychain {
         Self::delete_keyring_profile(id)
     }
     fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
-        match keyring::Entry::new(LOGINS, id).and_then(|e| read_login(&e)) {
+        match entry(LOGINS, id).and_then(|e| read_login(&e)) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => {
@@ -84,11 +92,11 @@ impl CredentialStore for SystemKeychain {
         }
     }
     fn save_login(&self, id: &str, secret: &str) -> Result<(), String> {
-        keyring::Entry::new(LOGINS, id).and_then(|e| write_login(&e, secret))
+        entry(LOGINS, id).and_then(|e| write_login(&e, secret))
             .map_err(|_| "Could not save the password to your system keychain. Unlock it and retry, or turn off Remember.".into())
     }
     fn delete_login(&self, id: &str) -> Result<(), String> {
-        match keyring::Entry::new(LOGINS, id).and_then(|e| e.delete_credential()) {
+        match entry(LOGINS, id).and_then(|e| e.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => {
                 Err("Could not remove the saved password. Unlock your keychain and retry.".into())

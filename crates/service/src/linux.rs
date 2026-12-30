@@ -245,8 +245,10 @@ pub async fn serve_network(
                 .await?;
         controller.networks.openvpn = Some(handle);
         let (result, stopped) = tokio::join!(
-            vital::while_running(
-                serve_with_edits(&runtime, controller, deployment),
+            serve_with_edits(
+                &runtime,
+                controller,
+                deployment,
                 [&mut worker, &mut remote_worker],
             ),
             vital::run("OpenVPN executor", executor)
@@ -255,8 +257,10 @@ pub async fn serve_network(
     };
     #[cfg(not(feature = "openvpn-native"))]
     let (result, openvpn_retained) = (
-        vital::while_running(
-            serve_with_edits(&runtime, controller, deployment),
+        serve_with_edits(
+            &runtime,
+            controller,
+            deployment,
             [&mut worker, &mut remote_worker],
         )
         .await,
@@ -280,15 +284,18 @@ pub async fn serve_network(
 
 /// Serves `controller`, with edits of this computer's own connections where
 /// polkit can ask for an administrator and the connections are the host's.
-async fn serve_with_edits(
+/// `executors` must run while it serves. They end with it, so an unkept edit is
+/// reverted without them.
+async fn serve_with_edits<S, const N: usize>(
     runtime: &Runtime,
     mut controller: Controller,
     deployment: crate::wireguard::Deployment,
+    executors: [&mut tokio::task::JoinHandle<S>; N],
 ) -> io::Result<()> {
     if matches!(controller.access, crate::Access::User(_))
         || deployment != crate::wireguard::Deployment::System
     {
-        return runtime.serve(controller).await;
+        return vital::while_running(runtime.serve(controller), executors).await;
     }
     let host = crate::host_network::HostNetwork::start(
         Path::new(crate::lockdown::STATE_DIRECTORY),
@@ -296,7 +303,7 @@ async fn serve_with_edits(
         controller.networks.engagement(),
     );
     controller.networks.host = Some(host.clone());
-    let result = runtime.serve(controller).await;
+    let result = vital::while_running(runtime.serve(controller), executors).await;
     host.stop().await;
     result
 }

@@ -67,8 +67,7 @@ mastervpn-service = { path = "../../../crates/service" }
 libc = "0.2"
 libloading = "0.8"
 keyring = { version = "3.6.3", features = ["sync-secret-service"] }
-# keyring's client of the secret service. Its encryption is chosen here: keyring's
-# own feature for it also locks another client, with an old zbus.
+# For store/secret_service.rs. The version keyring uses.
 dbus-secret-service = { version = "4", features = ["crypto-rust"] }
 gio = "0.18"
 # Routes and policy rules from the kernel. The version the controller uses.

@@ -21,7 +21,7 @@ MasterVPN is in early development and has had no independent security review. Do
 
 Stated only here:
 
-- Profile text, keys included, is kept only in the OS credential store: Secret Service on Linux, Keychain on macOS. On Windows each profile is a DPAPI-encrypted file in the app data `vault`, because Credential Manager holds at most 2560 bytes; remembered sign-ins use Credential Manager. There is no plaintext fallback.
+- Profile text, keys included, is kept only in the OS credential store: Secret Service on Linux, through a session that encrypts them on the bus, Keychain on macOS. On Windows each profile is a DPAPI-encrypted file in the app data `vault`, because Credential Manager holds at most 2560 bytes; remembered sign-ins use Credential Manager. There is no plaintext fallback.
 - Connections that begin beyond the tunnel are refused on Linux, Windows and macOS: neither this computer nor a network behind it is reachable from the VPN. There is no setting for it.
 - The WebView can call only named profile, connection and diagnostic commands, from the bundled main window. It has no shell, file access, external scripts, telemetry or public-IP lookup.
 
@@ -68,5 +68,5 @@ Stated only here:
 
 ## Not yet qualified
 
-- The service's readers of helper reports (pppd and charon hooks, their logs, `wg` output) have malformed-input tests but no [fuzz target](development.md#fuzzing). CI fuzzes only the three C++ targets; the Rust targets' inputs are replayed there and fuzzed by hand.
+- The service's readers of helper reports (pppd and charon hooks, their logs, `wg` output) have malformed-input tests but no [fuzz target](development.md#fuzzing). CI fuzzes only the four C++ targets; the Rust targets' inputs are replayed there and fuzzed by hand.
 - Per system: [Linux](linux-controller.md#system-qualification-on-2026-12-11), [Windows](windows.md#what-must-be-proven), [macOS](macos.md#must-still-be-proven-on-a-real-mac), [IKEv2, L2TP, PPTP and SSTP](remote-access.md).
