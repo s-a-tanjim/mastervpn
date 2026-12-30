@@ -621,28 +621,13 @@ pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
 }
 
 pub(super) fn parse_addresses(text: &str) -> Vec<(IpAddr, u8)> {
-    listed_addresses(text, |name| name == "lo0" || is_tunnel(name))
-}
-
-/// The addresses in `ifconfig -a`'s `text` of every interface but `tunnels`.
-pub(super) fn addresses_beside(text: &str, tunnels: &[guard::Tunnel]) -> Vec<IpAddr> {
-    let own = |name: &str| tunnels.iter().any(|tunnel| tunnel.interface == name);
-    listed_addresses(text, own)
-        .into_iter()
-        .map(|(address, _)| address)
-        .collect()
-}
-
-/// The addresses in `ifconfig -a`'s `text`, without those of the interfaces
-/// whose name is `skipped`.
-fn listed_addresses(text: &str, skipped: impl Fn(&str) -> bool) -> Vec<(IpAddr, u8)> {
     let mut found = Vec::new();
     let mut skip = false;
     for line in text.lines() {
         if !line.starts_with([' ', '\t']) {
             // "en0: flags=8863<UP,...> mtu 1500"
             let name = line.split(':').next().unwrap_or("");
-            skip = skipped(name);
+            skip = name == "lo0" || is_tunnel(name);
             continue;
         }
         if skip {
@@ -666,6 +651,27 @@ fn listed_addresses(text: &str, skipped: impl Fn(&str) -> bool) -> Vec<(IpAddr, 
             }
             _ => {}
         }
+    }
+    found
+}
+
+/// Every address in `ifconfig -a`'s `text` but those on `tunnels`: also those
+/// of loopback and of point-to-point links ("inet 10.8.0.2 --> 10.8.0.1").
+pub(super) fn addresses_beside(text: &str, tunnels: &[guard::Tunnel]) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut own = false;
+    for line in text.lines() {
+        if !line.starts_with([' ', '\t']) {
+            let name = line.split(':').next().unwrap_or("");
+            own = tunnels.iter().any(|tunnel| tunnel.interface == name);
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        if own || !matches!(words.next(), Some("inet" | "inet6")) {
+            continue;
+        }
+        let address = words.next().and_then(|word| word.split('%').next());
+        found.extend(address.and_then(|address| address.parse::<IpAddr>().ok()));
     }
     found
 }
