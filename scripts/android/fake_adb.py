@@ -8,6 +8,7 @@ import re
 import shlex
 import socket
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "device.json"
@@ -24,6 +25,8 @@ def main(arguments):
         answer = shell(state, arguments[1]) if arguments[0] == "shell" else command(state, arguments)
     finally:
         STATE.write_text(json.dumps(state))
+    if arguments[:2] == ["forward", "tcp:0"]:
+        time.sleep(state["forward_seconds"])
     if answer is None:
         return 1
     sys.stdout.write(answer)
