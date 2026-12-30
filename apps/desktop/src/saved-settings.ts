@@ -22,6 +22,8 @@ export const COPIED_KEYS = [
 
 /** Of one session or one page, or used by a desktop only. */
 type LocalKey =
+  | "mastervpn.allowIncoming"
+  | "mastervpn.incomingProfiles"
   | "mastervpn.autoSession"
   | "mastervpn.autoSignIns"
   | "mastervpn-routing-applied"

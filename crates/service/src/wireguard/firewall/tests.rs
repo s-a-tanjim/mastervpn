@@ -21,6 +21,7 @@ fn policy() -> GuardPolicy {
         uncarried: Vec::new(),
         resolver_user: None,
         wireguard_link: None,
+        incoming: false,
     }
 }
 
@@ -3676,6 +3677,96 @@ fn let_in(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Arriving) 
         }
     }
     true
+}
+
+#[test]
+fn incoming_connections_reach_only_this_computers_tunnel_addresses() {
+    let id = Uuid::new_v4();
+    let closed = addressed(policy(), &["10.8.0.2/24", "2001:db8:8::2/64"]);
+    let open = GuardPolicy {
+        incoming: true,
+        ..closed.clone()
+    };
+    // A guard recorded before the option existed is one without it.
+    let recorded = serde_json::to_value(&closed).unwrap();
+    assert!(recorded.get("incoming").is_none());
+    let read: GuardPolicy = serde_json::from_value(recorded).unwrap();
+    assert_eq!(read, closed);
+    let recorded = serde_json::to_value(&open).unwrap();
+    assert_eq!(
+        serde_json::from_value::<GuardPolicy>(recorded).unwrap(),
+        open
+    );
+    // The link's name is not recorded.
+    let [closed, open] = [closed, open].map(|policy| policy.on_wireguard_link("mvpn0123456789a"));
+    // Nothing more comes in until the tunnel is admitted.
+    assert_eq!(open.objects(id, None), closed.objects(id, None));
+
+    let added: Vec<Value> = {
+        let without = closed.objects(id, Some(42));
+        let mut with = open.objects(id, Some(42));
+        with.retain(|object| !without.contains(object));
+        with
+    };
+    let from_tunnel = equal(meta("iifname"), json!("mvpn0123456789a"));
+    let mut wanted = Vec::new();
+    for (family, address, icmp, echo) in [
+        ("ip", "10.8.0.2", "icmp", 8),
+        ("ip6", "2001:db8:8::2", "icmpv6", 128),
+    ] {
+        for kind in [
+            equal(meta("l4proto"), json!(6)),
+            equal(meta("l4proto"), json!(17)),
+            equal(payload(icmp, "type"), json!(echo)),
+        ] {
+            wanted.push(json!([
+                from_tunnel,
+                equal(meta("iif"), json!(42)),
+                equal(payload(family, "daddr"), json!(address)),
+                equal(json!({"ct": {"key": "direction"}}), json!(0)),
+                kind,
+                {"accept": null},
+            ]));
+        }
+    }
+    let accepts: Vec<_> = added
+        .iter()
+        .filter(|object| object["rule"]["chain"] == ARRIVING_CHAIN)
+        .map(|object| object["rule"]["expr"].clone())
+        .collect();
+    assert_eq!(accepts, wanted);
+    // They come before the drop of everything else, and after a redirect's.
+    let objects = open.objects(id, Some(42));
+    let arriving: Vec<_> = objects
+        .iter()
+        .filter(|object| object["rule"]["chain"] == ARRIVING_CHAIN)
+        .map(|object| object["rule"]["expr"].as_array().unwrap())
+        .collect();
+    assert!(arriving[0].contains(&equal(payload("icmp", "type"), json!(5))));
+    assert_eq!(arriving.len(), wanted.len() + 3);
+    assert_eq!(
+        arriving.last().unwrap()[1..],
+        [json!({"counter": UNASKED_DROPPED}), json!({"drop": null})]
+    );
+    // What a published port sends on to a container goes no further.
+    let forwarded: Vec<_> = added
+        .iter()
+        .filter(|object| {
+            object["chain"]["name"] == FORWARDED_CHAIN || object["rule"]["chain"] == FORWARDED_CHAIN
+        })
+        .collect();
+    assert_eq!(forwarded.len(), 2);
+    assert_eq!(forwarded[0]["chain"]["hook"], "forward");
+    assert_eq!(
+        forwarded[1]["rule"]["expr"],
+        json!([
+            equal(meta("iif"), json!(42)),
+            begun_beyond(),
+            {"counter": UNASKED_DROPPED},
+            {"drop": null},
+        ])
+    );
+    assert_eq!(added.len(), wanted.len() + forwarded.len());
 }
 
 #[test]

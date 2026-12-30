@@ -92,6 +92,7 @@ impl Configuration {
                 .unwrap_or_default(),
             local: self.local.clone(),
             others,
+            incoming: self.routes.admits_incoming(),
         }
     }
 

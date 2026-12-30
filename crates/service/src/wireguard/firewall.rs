@@ -33,6 +33,7 @@ const APP_CHAIN: &str = "app_flows";
 /// The GRE protocol number, which PPTP's data channel uses.
 const GRE: u8 = 47;
 const TCP: u8 = 6;
+const UDP: u8 = 17;
 /// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
 const LOCAL_CHAIN: &str = "local_dns";
 /// Count this computer's traffic outside the tunnel (see `accounting`).
@@ -48,6 +49,8 @@ const SOURCE_CHAIN: &str = "tunnel_source";
 const LEAVING_CHAIN: &str = "tunnel_sent";
 /// Only answers arrive from the tunnel (see `tunnel_arrivals`).
 const ARRIVING_CHAIN: &str = "tunnel_arrivals";
+/// What begins beyond the tunnel ends at this computer (see `tunnel_forwarded`).
+const FORWARDED_CHAIN: &str = "tunnel_forwarded";
 const MAX_TUNNEL_ADDRESSES: usize = 64;
 const INET: &str = "inet";
 const ARP: &str = "arp";
@@ -150,6 +153,10 @@ pub(super) struct GuardPolicy {
     /// journal keeps it apart from the guard.
     #[serde(skip)]
     wireguard_link: Option<String>,
+    /// Connections that begin at the other end of the tunnel reach this
+    /// computer's own addresses on it. Absent when they do not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incoming: bool,
 }
 
 /// What a remote-access session adds to the guard.
@@ -379,6 +386,7 @@ impl GuardPolicy {
             uncarried: routing::uncarried_ipv4(plan),
             resolver_user: None,
             wireguard_link: None,
+            incoming: plan.admits_incoming(),
         };
         policy.validate()?;
         Ok(policy)
@@ -403,6 +411,7 @@ impl GuardPolicy {
             uncarried: Vec::new(),
             resolver_user: None,
             wireguard_link: None,
+            incoming: plan.admits_incoming(),
         };
         policy.validate()?;
         Ok(policy)
@@ -436,6 +445,7 @@ impl GuardPolicy {
             uncarried: Vec::new(),
             resolver_user: None,
             wireguard_link: None,
+            incoming: plan.admits_incoming(),
         };
         policy.validate()?;
         Ok(policy)
@@ -1002,6 +1012,9 @@ impl GuardPolicy {
         objects.push(json!({"table": {"family": ARP, "name": table_name(id)}}));
         self.tunnel_address(&mut objects, id, index);
         self.tunnel_arrivals(&mut objects, id, index);
+        if let Some(index) = index.filter(|_| self.incoming) {
+            self.tunnel_forwarded(&mut objects, id, index);
+        }
         if let Some(index) = index {
             self.tunnel_source(&mut objects, id, index);
         }
@@ -1246,6 +1259,9 @@ impl GuardPolicy {
     /// redirects belong to no flow, as does whatever other software keeps from
     /// being tracked. No link of ours needs neighbour discovery.
     ///
+    /// With `incoming`, what begins there comes in as well if it is TCP, UDP or
+    /// a ping for one of the tunnel's own addresses.
+    ///
     /// By the link's name, which is known before the link exists: the server
     /// can send as soon as it is up, and until the session has an `index`
     /// nothing is let in at all.
@@ -1278,7 +1294,63 @@ impl GuardPolicy {
             rule(redirect);
             rule(vec![answers(), json!({"accept": null})]);
         }
+        if let Some(index) = index.filter(|_| self.incoming) {
+            for (to_address, ping) in self.own_destinations() {
+                for kind in [
+                    equal(meta("l4proto"), json!(TCP)),
+                    equal(meta("l4proto"), json!(UDP)),
+                    ping,
+                ] {
+                    rule(vec![
+                        equal(meta("iif"), json!(index)),
+                        to_address.clone(),
+                        begun_beyond(),
+                        kind,
+                        json!({"accept": null}),
+                    ]);
+                }
+            }
+        }
         rule(dropped());
+    }
+
+    /// A match on each of the tunnel's addresses as the destination, with one
+    /// on an echo request of its family.
+    fn own_destinations(&self) -> impl Iterator<Item = (Value, Value)> {
+        const ECHO: u8 = 8;
+        const ECHO_V6: u8 = 128;
+        self.tunnel_addresses.iter().map(|address| {
+            let (family, icmp, echo) = if address.is_ipv4() {
+                ("ip", "icmp", ECHO)
+            } else {
+                ("ip6", "icmpv6", ECHO_V6)
+            };
+            (
+                equal(payload(family, "daddr"), json!(address.to_string())),
+                equal(payload(icmp, "type"), json!(echo)),
+            )
+        })
+    }
+
+    /// Keeps what `incoming` let in on this computer. A container's published
+    /// port is reached at the tunnel's address too, but NAT gives such a packet
+    /// its real destination only after `tunnel_arrivals`.
+    fn tunnel_forwarded(&self, objects: &mut Vec<Value>, id: Uuid, index: u32) {
+        let table = table_name(id);
+        objects.push(
+            json!({"chain": {"family": INET, "table": table, "name": FORWARDED_CHAIN,
+                "type": "filter", "hook": "forward", "prio": 0, "policy": "accept"}}),
+        );
+        objects.push(json!({"rule": {
+            "family": INET, "table": table, "chain": FORWARDED_CHAIN,
+            "comment": format!("mastervpn:{id}:tunnel-forwarded"),
+            "expr": [
+                equal(meta("iif"), json!(index)),
+                begun_beyond(),
+                {"counter": UNASKED_DROPPED},
+                {"drop": null},
+            ]
+        }}));
     }
 
     /// Refuses what this computer sends into the tunnel from another address
@@ -2007,6 +2079,13 @@ fn local_source() -> Value {
 fn answers() -> Value {
     const REPLY: u8 = 1;
     equal(json!({"ct": {"key": "direction"}}), json!(REPLY))
+}
+
+/// Matches what comes from whoever began the flow, by number as `answers`.
+/// What is not tracked, such as neighbour discovery, matches neither.
+fn begun_beyond() -> Value {
+    const ORIGINAL: u8 = 0;
+    equal(json!({"ct": {"key": "direction"}}), json!(ORIGINAL))
 }
 
 /// Matches an answer from behind a published port, whose source NAT restores.

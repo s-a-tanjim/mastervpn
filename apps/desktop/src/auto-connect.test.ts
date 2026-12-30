@@ -850,11 +850,13 @@ describe("choices", () => {
         mapped,
         dns,
         ["tailscale0"],
+        true,
       );
     expect(input("WireGuard", { traffic: "profile" })).toEqual({
       expectedRevision: 3,
       allowBootstrapDns: false,
       allowLan: true,
+      allowIncoming: true,
       otherVpns: ["tailscale0"],
       appRules: null,
       destinations: null,
@@ -868,6 +870,7 @@ describe("choices", () => {
       remote: 0,
       allowBootstrapDns: true,
       allowLan: true,
+      allowIncoming: true,
       otherVpns: ["tailscale0"],
       appRules: null,
       ...mapped,
@@ -882,7 +885,7 @@ describe("choices", () => {
     const random = profile("OpenVPN");
     random.summary.randomServer = true;
     expect(
-      autoConnectInput(settings, random, false, null, dns, []),
+      autoConnectInput(settings, random, false, null, dns, [], false),
     ).toMatchObject({ remote: null });
     const remote = input("PPTP", { traffic: "ipv4" });
     expect(remote).toMatchObject({
@@ -907,7 +910,7 @@ describe("choices", () => {
       "Not on the routing map",
     );
     const sent = (protocol: Protocol) =>
-      autoConnectInput(map, profile(protocol), false, alone, dns, []);
+      autoConnectInput(map, profile(protocol), false, alone, dns, [], false);
     expect(sent("SSTP")).toMatchObject({ destinations: ["0.0.0.0/0"], apps });
     // Its own destinations.
     expect(sent("WireGuard")).toMatchObject({ destinations: null, apps });

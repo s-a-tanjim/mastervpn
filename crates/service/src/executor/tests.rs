@@ -46,6 +46,7 @@ impl Platform for Fake {
             mode: mastervpn_core::model::RoutingMode::Split,
             destination_count: *config,
             local_networks_excluded: false,
+            incoming_allowed: false,
         })
     }
     fn cleanup_restores_guard(&self) -> bool {

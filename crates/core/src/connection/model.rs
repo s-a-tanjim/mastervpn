@@ -203,6 +203,9 @@ pub struct SessionRouting {
     pub destination_count: u32,
     #[serde(default)]
     pub local_networks_excluded: bool,
+    /// The other end of the tunnel may connect to this computer.
+    #[serde(default)]
+    pub incoming_allowed: bool,
     /// Present when the session enforces domain rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

@@ -16,6 +16,8 @@ import {
   HelpText,
 } from "@/components/app/form-field";
 import { errorMessage } from "./bridge";
+import { IncomingConnections } from "./IncomingConnections";
+import { incomingAllowed } from "./incoming-access";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { settingsList } from "./ProfileEditor";
 import { RoutingMapReview } from "./RoutingMapReview";
@@ -27,6 +29,7 @@ import {
   storeAllowLan,
 } from "./lan-access";
 import type {
+  ControllerFeature,
   DnsChoice,
   WireGuardConnectInput,
   WireGuardConnectionOptions,
@@ -37,6 +40,7 @@ export function WireGuardConnect({
   routing = null,
   dns,
   otherVpns,
+  features,
   unavailable,
   onClose,
   onConnect,
@@ -48,6 +52,7 @@ export function WireGuardConnect({
   dns: DnsChoice;
   /** Interfaces of other VPN software to keep reachable. */
   otherVpns: string[];
+  features: ControllerFeature[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: WireGuardConnectInput) => Promise<string | null>;
@@ -109,6 +114,7 @@ export function WireGuardConnect({
             expectedRevision: options.profile.revision,
             allowBootstrapDns: options.requiresBootstrapDns && allowed,
             allowLan,
+            allowIncoming: incomingAllowed(options.profile.id, features),
             otherVpns,
             destinations:
               mode === "map"
@@ -209,6 +215,12 @@ export function WireGuardConnect({
           title={LAN_ACCESS_TITLE}
           description={LAN_ACCESS_DESCRIPTION}
         />
+        {features.includes("incomingConnections") && (
+          <IncomingConnections
+            profileId={options.profile.id}
+            disabled={busy || !!unavailable}
+          />
+        )}
         {options.requiresBootstrapDns && (
           <CheckboxCard
             consent

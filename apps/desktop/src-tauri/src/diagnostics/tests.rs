@@ -53,6 +53,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
         mode: mastervpn_core::model::RoutingMode::Split,
         destination_count: 172939,
         local_networks_excluded: false,
+        incoming_allowed: false,
         domains: None,
     });
     status.connection.statistics = Some(TrafficStatistics {

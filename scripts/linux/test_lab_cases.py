@@ -869,6 +869,17 @@ class Arrivals(unittest.TestCase):
         self.assertGreater(int.from_bytes(message[6:8], "big"), 0)
         self.assertIn(ipaddress.ip_address(arrival_cases.OFFERED).packed, message)
 
+    def test_the_programs_sent_to_the_server_are_valid(self):
+        for name in ("SEND", "DATAGRAM"):
+            with self.subTest(name=name):
+                compile(getattr(arrival_cases, name), name, "exec")
+
+    def test_a_published_port_leads_to_the_container(self):
+        rules = smoke.PUBLISHED.format(address="10.204.0.2", container=smoke.CONTAINER_ADDRESS)
+        self.assertIn(f"ip daddr 10.204.0.2 tcp dport 9 dnat to {smoke.CONTAINER_ADDRESS}", rules)
+        self.assertEqual(rules.count("{"), rules.count("}"))
+        self.assertNotIn("{{", rules)
+
     def test_an_answered_probe_counts_and_one_never_sent_fails(self):
         sent = "PING 10.204.0.2\n400 packets transmitted, 0 received"
         self.assertEqual(arrival_cases.answered(smoke, sent), 0)

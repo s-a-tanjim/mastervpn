@@ -22,6 +22,12 @@ with socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw:
     for packet in sys.argv[2:]:
         raw.sendto(bytes.fromhex(packet), (sys.argv[1], 0))
 """
+# Sends one datagram to port 9 of argv[1], from the address argv[2].
+DATAGRAM = """import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+    sender.bind((sys.argv[2], 0))
+    sender.sendto(b"knock", (sys.argv[1], 9))
+"""
 
 
 def forged(client):
@@ -58,11 +64,11 @@ def needs_namespaces(lab):
         raise lab.Skip("needs the servers in namespaces")
 
 
-def case_router_advertisement(lab, case):
+def case_router_advertisement(lab, case, allow_incoming=False):
     """The server advertises itself as a router and redirects a destination: the guard drops both,
     and no address or route follows."""
     needs_namespaces(lab)
-    with lab.session(case, lab.everything()):
+    with lab.session(case, lab.everything(), allow_incoming=allow_incoming):
         link, addresses = lab.tunnel_link()
         lab.expect(6 in addresses, "the tunnel has no IPv6 address, so the case proves nothing")
         before, dropped = of_the_link(lab, link), ipv6_only_cases.counted(lab, "unasked_dropped")
@@ -78,6 +84,11 @@ def case_router_advertisement(lab, case):
         time.sleep(6)
         lab.expect(lab.status()["phase"] == "connected", "the session did not stay")
         lab.expect(lab.fetch(lab.INTERNET) == lab.TUNNEL_EXIT, "not through the tunnel")
+
+
+def case_router_advertisement_allowed(lab, case):
+    """The same while the session lets connections in."""
+    case_router_advertisement(lab, case, allow_incoming=True)
 
 
 def case_inbound(lab, case):
@@ -99,6 +110,37 @@ def case_inbound(lab, case):
         sent = [entry for entry in wire.packets if entry.destination == INSIDE_SERVER and entry.protocol != "udp"]
         lab.expect(not sent, f"answers went into the tunnel: {sent[:3]}")
         lab.expect(lab.fetch(lab.INSIDE) == "hello through remote access", "the inside page is not reachable")
+
+
+def case_inbound_allowed(lab, case):
+    """A session that lets connections in: the server reaches a program that listens here, over TCP
+    and UDP, and its pings are answered. A container's port published on the tunnel's address stays
+    out of reach."""
+    needs_namespaces(lab)
+    with (lab.session(case, ["10.200.0.0/24"], allow_incoming=True) as current,
+          socket.create_server(("0.0.0.0", 9)), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagrams):
+        lab.expect(current["routing"]["incomingAllowed"], "Status does not say that connections are let in")
+        link, addresses = lab.tunnel_link()
+        lab.expect(4 in addresses, "the tunnel has no IPv4 address")
+        datagrams.bind(("0.0.0.0", 9))
+        datagrams.settimeout(3)
+        inside = ("ip", "netns", "exec", "rasrv")
+        knock = (*inside, sys.executable, "-c", lab.KNOCK, addresses[4], INSIDE_SERVER)
+        answer = lab.sh(*knock).strip()
+        lab.expect(answer == "answered", f"the server's connection ended as {answer[-160:]!r}")
+        echo = lab.sh(*inside, "ping", "-n", "-c", "2", "-W", "1", "-I", INSIDE_SERVER, addresses[4])
+        lab.expect(answered(lab, echo) == 2, "this computer did not answer the server's pings")
+        lab.sh(*inside, sys.executable, "-c", DATAGRAM, addresses[4], INSIDE_SERVER, check=True)
+        lab.expect(datagrams.recvfrom(16)[0] == b"knock", "the server's datagram did not arrive")
+        with lab.published_container(addresses[4]):
+            dropped = ipv6_only_cases.counted(lab, "unasked_dropped")
+            answer = lab.sh(*knock).strip()
+            lab.expect(answer == "silence", f"the connection to the container ended as {answer[-160:]!r}")
+            lab.expect(ipv6_only_cases.counted(lab, "unasked_dropped") > dropped,
+                       "the guard did not count the connection to the container")
+        # A full check runs at least every 5 s.
+        time.sleep(6)
+        lab.expect(lab.status()["phase"] == "connected", "the session did not stay")
 
 
 # Half a second of the neighbour's questions.
@@ -148,8 +190,11 @@ def case_probe_during_connect(lab, case):
 
 CASES = {
     "router-advertisement": case_router_advertisement,
+    "router-advertisement-allowed": case_router_advertisement_allowed,
     "inbound": case_inbound,
+    "inbound-allowed": case_inbound_allowed,
     "probe-during-connect": case_probe_during_connect,
 }
 # The advertisement needs a server that carries IPv6.
-APPLIES = {"router-advertisement": {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}}
+CARRY_IPV6 = {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}
+APPLIES = {"router-advertisement": CARRY_IPV6, "router-advertisement-allowed": CARRY_IPV6}

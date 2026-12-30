@@ -28,10 +28,11 @@
 //! | --- | --- | --- | --- |
 //! | 15 | permit | tunnel LUID, a session's resolver inside another VPN's network, port 53, UDP or TCP | connect v4/v6 |
 //! | 14 | block | tunnel LUID, such a resolver: anything but DNS is the other VPN's | connect v4/v6 |
+//! | 14, last | permit | with incoming connections allowed: local and arrival interface = tunnel LUID, local address = one of the tunnel's, TCP, UDP or an echo request | recv v4/v6 |
 //! | 14 | block | connections that begin at the other end: local or arrival interface = tunnel LUID, not loopback | recv v4/v6 |
 //! | 14 | permit | loopback flag | all four |
 //! | 15 | permit | for AnyConnect, GlobalProtect and Fortinet the server's one TCP port, `openconnect-helper.exe` under its own account only | connect of its family |
-//! | 14 | block | everything else of that account, not loopback, the tunnel included | all four |
+//! | 14, recv 15 | block | everything else of that account, not loopback, the tunnel included | all four |
 //! | 14 | block | local address = one of the tunnel's, interface index other than the tunnel's, not loopback | inbound IP packet v4/v6 |
 //! | 14 | block | the server's address on the LUID of a VPN that may be any user's | all four |
 //! | 13 | permit | local interface = tunnel LUID | connect v4/v6 |
@@ -146,7 +147,7 @@ use windows_sys::{
                 FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
         },
-        Networking::WinSock::{IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP},
+        Networking::WinSock::{IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP},
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
     core::GUID,
@@ -346,6 +347,8 @@ pub struct Policy {
     /// Local networks the user chose to leave off the tunnel.
     pub local: Vec<IpNet>,
     pub others: Others,
+    /// The other end of the tunnel may connect to this computer.
+    pub incoming: bool,
 }
 
 impl Policy {
@@ -566,9 +569,16 @@ impl Engine {
         };
         filter.layerKey = rule.layer.key;
         filter.subLayerKey = owner.sublayer;
-        filter.weight = FWP_VALUE0 {
-            r#type: FWP_UINT8,
-            Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
+        let mut exact_weight = rule.exact_weight();
+        filter.weight = match &mut exact_weight {
+            Some(weight) => FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 { uint64: weight },
+            },
+            None => FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
+            },
         };
         filter.numFilterConditions = conditions.len() as u32;
         filter.filterCondition = if conditions.is_empty() {
@@ -585,7 +595,8 @@ impl Engine {
         };
         filter.Anonymous = FWPM_FILTER0_0 { rawContext: 0 };
         let mut id = 0u64;
-        // SAFETY: valid engine handle; `filter`, and `storage` with its values, outlive the call.
+        // SAFETY: valid engine handle; `filter`, `exact_weight` and `storage`
+        // with its values outlive the call.
         check(unsafe { FwpmFilterAdd0(self.0, &filter, ptr::null_mut(), &mut id) })?;
         drop(storage);
         Ok(id)
@@ -991,6 +1002,56 @@ fn unasked_rules(luid: u64) -> Vec<Rule> {
         .collect()
 }
 
+/// The name of the permits of [`incoming_rules`].
+const INCOMING_CONNECTIONS: &str = "MasterVPN permit connections from the tunnel";
+
+/// Lets in TCP, UDP and pings that begin at the other end of the tunnel and are
+/// for one of its `addresses`: above [`unasked_rules`] only, and below what
+/// blocks a helper's account ([`Rule::exact_weight`]). Windows' own firewall
+/// still decides about each.
+fn incoming_rules(luid: u64, addresses: &[IpAddr]) -> Vec<Rule> {
+    const ECHO: u16 = 8;
+    const ECHO_V6: u16 = 128;
+    let mut rules = Vec::new();
+    for layer in LAYERS.into_iter().filter(|layer| !layer.connect) {
+        let own: Vec<Condition> = addresses
+            .iter()
+            .filter(|address| address.is_ipv6() == layer.v6)
+            .map(|address| Condition::LocalAddress(*address))
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let (icmp, echo) = if layer.v6 {
+            (IPPROTO_ICMPV6, ECHO_V6)
+        } else {
+            (IPPROTO_ICMP, ECHO)
+        };
+        for kind in [
+            vec![
+                Condition::Protocol(IPPROTO_TCP as u8),
+                Condition::Protocol(IPPROTO_UDP as u8),
+            ],
+            vec![Condition::Protocol(icmp as u8), Condition::IcmpType(echo)],
+        ] {
+            let mut conditions = vec![
+                Condition::LocalInterface(luid),
+                Condition::ArrivalInterface(luid),
+            ];
+            conditions.extend(own.iter().cloned());
+            conditions.extend(kind);
+            rules.push(Rule {
+                name: INCOMING_CONNECTIONS,
+                layer,
+                weight: 14,
+                action: FWP_ACTION_PERMIT,
+                conditions,
+            });
+        }
+    }
+    rules
+}
+
 /// The rules installed when protection is armed, before any adapter exists.
 /// `dns_client` is the security descriptor only [`DNS_CLIENT_SID`] passes.
 fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
@@ -1002,7 +1063,9 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
             rules.push(Rule {
                 name: "MasterVPN block all else of a VPN helper's account",
                 layer,
-                weight: 14,
+                // What arrives has no permit of the account's own, and this is
+                // above the one for incoming connections.
+                weight: if layer.connect { 14 } else { 15 },
                 action: FWP_ACTION_BLOCK,
                 conditions: vec![Condition::User(account.clone()), Condition::NotLoopback],
             });
@@ -1100,6 +1163,14 @@ impl Rule {
     /// after: one on an interface, or Tailscale's outside the tunnel.
     fn watched(&self) -> bool {
         self.permitted_interface().is_some() || self.name == TAILSCALE_PACKETS
+    }
+
+    /// Its place where the 16 steps of `weight` do not suffice. Windows gives a
+    /// filter some weight within its step, each 2^60 wide; this is the end of
+    /// step 14, above every filter there and below step 15.
+    fn exact_weight(&self) -> Option<u64> {
+        const STEP: u64 = 1 << 60;
+        (self.name == INCOMING_CONNECTIONS).then_some(15 * STEP - 1)
     }
 
     /// The LUID of the interface it lets packets through, if it names one.
@@ -1287,6 +1358,9 @@ pub struct Guard {
     tunnel: Vec<u64>,
     /// The permits among `tunnel`.
     tunnel_permits: BTreeSet<u64>,
+    /// The addresses `tunnel` protects.
+    addresses: Vec<IpAddr>,
+    incoming: bool,
     /// The LUID of a kept VPN and a filter that permits something on it, or
     /// Tailscale's own packets. These are in `base` too.
     kept: Vec<(u64, u64)>,
@@ -1330,6 +1404,8 @@ impl Guard {
             base,
             tunnel: Vec::new(),
             tunnel_permits: BTreeSet::new(),
+            addresses: Vec::new(),
+            incoming: policy.incoming,
             kept,
             lookups: None,
             lookup_permits: BTreeSet::new(),
@@ -1358,17 +1434,22 @@ impl Guard {
             Ok(added)
         })?;
         self.tunnel_permits.clear();
+        self.addresses = addresses.to_vec();
         Ok(())
     }
 
     /// Lets this computer's traffic out through the adapter that
     /// [`Self::protect_tunnel`] was called for. Only DNS reaches the `dns_only`
-    /// resolvers through it.
+    /// resolvers through it. With `Policy::incoming`, connections to its own
+    /// addresses come in.
     pub fn permit_tunnel(&mut self, luid: NET_LUID_LH, dns_only: &[IpAddr]) -> io::Result<()> {
         if self.tunnel.is_empty() || !self.tunnel_permits.is_empty() {
             return Err(io::Error::other("not a tunnel that was just protected"));
         }
-        let rules = tunnel_rules(net::luid_value(luid), dns_only);
+        let mut rules = tunnel_rules(net::luid_value(luid), dns_only);
+        if self.incoming {
+            rules.extend(incoming_rules(net::luid_value(luid), &self.addresses));
+        }
         let added = self.engine.transaction(|engine| {
             rules
                 .iter()
@@ -1884,6 +1965,7 @@ mod tests {
             endpoints,
             local: Vec::new(),
             others: Others::default(),
+            incoming: false,
         }
     }
 
@@ -2016,7 +2098,7 @@ mod tests {
                 }));
             }
             assert!(below.iter().all(|rule| {
-                rule.weight == 14
+                rule.weight == if rule.layer.connect { 14 } else { 15 }
                     && rule.conditions == [Condition::User(user.clone()), Condition::NotLoopback]
             }));
             // Loopback aside, every other permit is below that block.
@@ -2042,6 +2124,12 @@ mod tests {
         }
         // Nor does what is permitted later: the tunnel, or a sign-in's pages.
         assert!(tunnel_rules(7, &[]).iter().all(|rule| rule.weight < 14));
+        // Incoming connections are only permitted where the block is at 15.
+        assert!(
+            incoming_rules(7, &["10.8.0.2".parse().unwrap()])
+                .iter()
+                .all(|rule| rule.weight == 14 && !rule.layer.connect)
+        );
     }
 
     #[test]
@@ -2453,6 +2541,55 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn incoming_connections_reach_only_the_tunnels_own_addresses() {
+        let v4: IpAddr = "10.8.0.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8:8::2".parse().unwrap();
+        let rules = incoming_rules(7, &[v4, v6]);
+        assert_eq!(rules.len(), 4);
+        for (is_v6, address, icmp, echo) in [
+            (false, v4, IPPROTO_ICMP as u8, 8),
+            (true, v6, IPPROTO_ICMPV6 as u8, 128),
+        ] {
+            let conditions: Vec<_> = rules
+                .iter()
+                .filter(|rule| rule.layer.v6 == is_v6)
+                .map(|rule| rule.conditions.clone())
+                .collect();
+            let on_tunnel = [
+                Condition::LocalInterface(7),
+                Condition::ArrivalInterface(7),
+                Condition::LocalAddress(address),
+            ];
+            let with = |kind: [Condition; 2]| [&on_tunnel[..], &kind].concat();
+            assert_eq!(
+                conditions,
+                [
+                    with([
+                        Condition::Protocol(IPPROTO_TCP as u8),
+                        Condition::Protocol(IPPROTO_UDP as u8),
+                    ]),
+                    with([Condition::Protocol(icmp), Condition::IcmpType(echo)]),
+                ]
+            );
+        }
+        for rule in &rules {
+            assert!(!rule.layer.connect && rule.action == FWP_ACTION_PERMIT);
+            // Above the whole of step 14 and below step 15.
+            assert_eq!(rule.exact_weight(), Some(0xEFFF_FFFF_FFFF_FFFF));
+            // Withdrawn with the tunnel's other permits.
+            assert_eq!(rule.permitted_interface(), Some(7));
+        }
+        assert!(
+            unasked_rules(7)
+                .iter()
+                .all(|rule| rule.exact_weight().is_none())
+        );
+        // A tunnel without a family has nothing to reach in it.
+        assert!(incoming_rules(7, &[v4]).iter().all(|rule| !rule.layer.v6));
+        assert!(incoming_rules(7, &[]).is_empty());
     }
 
     #[test]

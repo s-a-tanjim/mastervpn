@@ -117,6 +117,7 @@ fn input() -> OpenVpnConnectInput {
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),

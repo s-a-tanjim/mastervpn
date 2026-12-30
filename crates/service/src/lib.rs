@@ -849,6 +849,7 @@ impl Controller {
                     allow_bootstrap_dns,
                     destinations,
                     allow_lan,
+                    allow_incoming,
                     other_vpns,
                     app_rules,
                     apps,
@@ -873,7 +874,7 @@ impl Controller {
                         .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
                     let summary = format!(
-                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} other VPNs, {} name rules.",
+                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, incoming {}, {} other VPNs, {} name rules.",
                         destinations
                             .as_ref()
                             .map_or("profile routes".into(), |d| format!(
@@ -881,6 +882,7 @@ impl Controller {
                                 d.len()
                             )),
                         if allow_lan { "direct" } else { "tunneled" },
+                        incoming_word(allow_incoming),
                         other_vpns.len(),
                         domains
                             .as_ref()
@@ -902,6 +904,7 @@ impl Controller {
                         );
                         ErrorCode::InvalidProfile
                     })?;
+                    let config = config.with_incoming(allow_incoming);
                     #[cfg(target_os = "linux")]
                     let config = config.with_app_rules(app_rules);
                     #[cfg(not(target_os = "linux"))]
@@ -944,7 +947,7 @@ impl Controller {
                         .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
                     let summary = format!(
-                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
+                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, incoming {}, {} other VPNs, {} name rules.",
                         configuration
                             .remote
                             .map_or("random".into(), |index| index.to_string()),
@@ -954,6 +957,7 @@ impl Controller {
                         } else {
                             "tunneled"
                         },
+                        incoming_word(configuration.allow_incoming),
                         configuration.other_vpns.len(),
                         configuration
                             .domains
@@ -1024,7 +1028,7 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     }
                     let summary = format!(
-                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, {} other VPNs.",
+                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, incoming {}, {} other VPNs.",
                         request.protocol().label(),
                         request.routes.destinations().len(),
                         if request.local.is_empty() {
@@ -1032,6 +1036,7 @@ impl Controller {
                         } else {
                             "direct"
                         },
+                        incoming_word(request.routes.admits_incoming()),
                         request.other_vpns.allowed().len(),
                     );
                     let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
@@ -1363,6 +1368,12 @@ fn local_networks() -> Vec<ipnet::IpNet> {
     mastervpn_core::policy::local_networks(&macos::interface_addresses())
 }
 
+/// For the log's line about a connect request.
+#[cfg(desktop)]
+fn incoming_word(allowed: bool) -> &'static str {
+    if allowed { "allowed" } else { "blocked" }
+}
+
 #[cfg(target_os = "linux")]
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
@@ -1604,6 +1615,7 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                allow_incoming: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
                 apps: Vec::new(),

@@ -131,6 +131,7 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget, others: Vec<Ot
         }),
         others,
         dns_only: Vec::new(),
+        incoming: config.routes.admits_incoming(),
     }
 }
 
@@ -1130,6 +1131,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

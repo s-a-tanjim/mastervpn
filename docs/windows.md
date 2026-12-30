@@ -35,10 +35,11 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 15 | permit | connections to port 53 on the tunnel to a session's DNS server inside another VPN's networks |
 | 15 | permit | AnyConnect, GlobalProtect and Fortinet: the server's one TCP port, `openconnect-helper.exe` under its own account only |
 | 14 | block | anything else on the tunnel to that server |
-| 14 | block | everything else of the OpenConnect helper's account except loopback, whatever is routed |
+| 14, receive/accept 15 | block | everything else of the OpenConnect helper's account except loopback, whatever is routed |
 | 14 | permit | loopback |
 | 14 | block | the server's address on the interface of a dialled VPN or unidentified tunnel |
 | 14 | block | connections that begin at the other end of the tunnel (receive/accept layers, by local or arrival interface), loopback excepted |
+| 14, last | permit | with "Allow incoming connections", TCP, UDP and echo requests that arrive on the tunnel for one of its addresses; the 64-bit weight `15·2^60 − 1` puts them above the block and below 15. Windows Defender Firewall still decides about each |
 | 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted |
 | 13 | permit | connections this computer opens on the tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |

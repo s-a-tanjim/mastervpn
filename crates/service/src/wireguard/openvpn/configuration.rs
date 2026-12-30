@@ -92,7 +92,8 @@ impl Configuration {
             RoutePlan::from_destinations(&destinations)
         }
         .and_then(|routes| routes.excluding(local))
-        .map_err(|_| EngineError::InvalidConfiguration)?;
+        .map_err(|_| EngineError::InvalidConfiguration)?
+        .admitting_incoming(input.allow_incoming);
         let choice = input.dns.unwrap_or_default();
         // Replacement servers, used instead of the ones the server assigns.
         let mut dns_servers = Vec::new();
@@ -287,6 +288,7 @@ mod tests {
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

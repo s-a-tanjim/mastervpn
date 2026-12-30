@@ -104,7 +104,7 @@ sequenceDiagram
   end
 ```
 
-1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, domain rules and the DNS choice.
+1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, incoming connections, domain rules and the DNS choice.
 2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. An automatic connection sends the choices saved in Settings through the same commands. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
 4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.

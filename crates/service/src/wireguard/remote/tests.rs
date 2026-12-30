@@ -629,6 +629,7 @@ fn request(document: serde_json::Value) -> Configuration {
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

@@ -261,6 +261,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

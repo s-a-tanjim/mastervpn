@@ -140,6 +140,7 @@ export const ALL_FEATURES: ControllerFeature[] = [
   "otherVpns",
   "dnsRoutes",
   "appRules",
+  "incomingConnections",
 ];
 
 /**
@@ -150,14 +151,16 @@ export function supportedFeatures(
   status: RuntimeStatus | null,
 ): ControllerFeature[] {
   if (status?.controllerReachable) return status.supportedFeatures;
-  // Only Linux and Android can tell apps apart.
-  return ALL_FEATURES.filter(
-    (feature) =>
-      feature !== "appRules" ||
-      !status ||
-      status.platform === "linux" ||
-      status.platform === "android",
-  );
+  // Only Linux and Android can tell apps apart, and no phone's guard decides
+  // about what comes in.
+  return ALL_FEATURES.filter((feature) => {
+    if (!status) return true;
+    if (feature === "appRules")
+      return status.platform === "linux" || status.platform === "android";
+    return (
+      feature !== "incomingConnections" || !isPhonePlatform(status.platform)
+    );
+  });
 }
 
 /** What the controller builds of a routing map for a profile of `protocol`. */

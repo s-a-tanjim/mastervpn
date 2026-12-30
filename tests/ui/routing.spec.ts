@@ -212,6 +212,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                     : "split",
                   destinationCount: input.destinations?.length ?? 2,
                   localNetworksExcluded: false,
+                  incomingAllowed: false,
                   dns: window.__SESSION_DNS__,
                   ...(input.domains && {
                     domains: {

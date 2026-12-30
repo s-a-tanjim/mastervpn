@@ -219,8 +219,9 @@ describe("controller features", () => {
     expect(supportedFeatures({ ...unreachable, platform: "linux" })).toEqual(
       ALL_FEATURES,
     );
+    // No phone's guard decides about what comes in.
     expect(supportedFeatures({ ...unreachable, platform: "android" })).toEqual(
-      ALL_FEATURES,
+      ALL_FEATURES.filter((feature) => feature !== "incomingConnections"),
     );
     // The others cannot have it, so there it is not unknown.
     for (const platform of ["macos", "windows", "ios"])
@@ -252,6 +253,7 @@ describe("controller snapshot presentation", () => {
         mode: "split",
         destinationCount: 2,
         localNetworksExcluded: false,
+        incomingAllowed: false,
       },
     };
     const html = render(session, true, profile);
@@ -268,6 +270,7 @@ describe("controller snapshot presentation", () => {
           mode: "full",
           destinationCount: 46,
           localNetworksExcluded: true,
+          incomingAllowed: false,
         },
       },
       true,
@@ -282,6 +285,7 @@ describe("controller snapshot presentation", () => {
           mode: "exceptSelected",
           destinationCount: 17,
           localNetworksExcluded: false,
+          incomingAllowed: false,
           domains: {
             patterns: 4,
             tunnelAddresses: 12,
@@ -307,6 +311,7 @@ describe("controller snapshot presentation", () => {
               mode: "exceptSelected",
               destinationCount: 20,
               localNetworksExcluded: true,
+              incomingAllowed: false,
               domains: {
                 patterns: 1,
                 tunnelAddresses: 1,

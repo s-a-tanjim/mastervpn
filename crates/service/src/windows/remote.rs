@@ -139,6 +139,7 @@ fn policy(
             .collect(),
         local: config.local.clone(),
         others,
+        incoming: config.routes.admits_incoming(),
     }
 }
 
@@ -1247,6 +1248,7 @@ mod tests {
             // PPTP is always legacy: the stored record carries the consent.
             allow_legacy_crypto: protocol == "PPTP",
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

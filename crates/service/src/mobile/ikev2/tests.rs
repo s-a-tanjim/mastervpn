@@ -137,6 +137,7 @@ fn input(document: &Value, destinations: &[&str]) -> RemoteAccessInput {
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),

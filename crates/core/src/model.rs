@@ -97,6 +97,8 @@ pub enum ControllerFeature {
     WebSignIn,
     /// Apps with an exit of their own (`app_rules`).
     AppRules,
+    /// Letting connections in that begin at the other end of the tunnel.
+    IncomingConnections,
 }
 
 impl ControllerFeature {
@@ -111,6 +113,7 @@ impl ControllerFeature {
         Self::HostNetwork,
         Self::WebSignIn,
         Self::AppRules,
+        Self::IncomingConnections,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[
@@ -122,6 +125,7 @@ impl ControllerFeature {
         Self::DnsRoutes,
         Self::WebSignIn,
         Self::AppRules,
+        Self::IncomingConnections,
     ];
 }
 
@@ -528,6 +532,9 @@ pub struct WireGuardConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Let the other end of the tunnel connect to this computer.
+    #[serde(default)]
+    pub allow_incoming: bool,
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
@@ -613,6 +620,9 @@ pub struct OpenVpnConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Let the other end of the tunnel connect to this computer.
+    #[serde(default)]
+    pub allow_incoming: bool,
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
@@ -675,6 +685,9 @@ pub struct RemoteAccessConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Let the other end of the tunnel connect to this computer.
+    #[serde(default)]
+    pub allow_incoming: bool,
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,

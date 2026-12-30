@@ -88,6 +88,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

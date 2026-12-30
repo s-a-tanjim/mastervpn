@@ -57,6 +57,8 @@ pub(crate) struct Policy {
     /// The session's resolvers inside another VPN's networks, known once the
     /// tunnel is up: only DNS reaches them through it.
     pub dns_only: Vec<IpAddr>,
+    /// The other end of the tunnel may connect to this Mac.
+    pub incoming: bool,
 }
 
 impl Policy {
@@ -246,12 +248,10 @@ fn write_reassembly(rules: &mut String, tunnels: &[Tunnel]) {
 /// it evaluates rules. A floating state matches on any link, so the tunnel's
 /// states are bound to it, or a packet forged to fit an open connection would
 /// never meet the block of its address.
-fn write_tunnel_rules(
-    rules: &mut String,
-    tunnels: &[Tunnel],
-    permitted: bool,
-    dns_only: &[IpAddr],
-) {
+///
+/// With `incoming`, TCP, UDP and pings for the tunnel's own addresses come in as
+/// well once it is permitted.
+fn write_tunnel_rules(rules: &mut String, tunnels: &[Tunnel], permitted: bool, policy: &Policy) {
     for Tunnel {
         interface,
         addresses,
@@ -264,11 +264,29 @@ fn write_tunnel_rules(
                 family_of(*address)
             );
         }
+        if permitted && policy.incoming {
+            for address in addresses {
+                let on = format!("pass in quick on {interface} {}", family_of(*address));
+                let (icmp, icmp_type) = if address.is_ipv4() {
+                    ("icmp", "icmp-type")
+                } else {
+                    ("icmp6", "icmp6-type")
+                };
+                let _ = writeln!(
+                    rules,
+                    "{on} proto {{ tcp udp }} to {address} {TUNNEL_STATE}"
+                );
+                let _ = writeln!(
+                    rules,
+                    "{on} proto {icmp} to {address} {icmp_type} echoreq {TUNNEL_STATE}"
+                );
+            }
+        }
         let _ = writeln!(rules, "block drop in quick on {interface} all");
         if !permitted {
             continue;
         }
-        for server in dns_only {
+        for server in &policy.dns_only {
             let on = format!("on {interface} {}", family_of(*server));
             let _ = writeln!(
                 rules,
@@ -399,7 +417,7 @@ pub(crate) fn render(anchor: Anchor<'_>) -> String {
             let _ = writeln!(rules, "pass out quick {family} proto {protocol} to {host}");
         }
     }
-    write_tunnel_rules(&mut rules, tunnels, permitted, &policy.dns_only);
+    write_tunnel_rules(&mut rules, tunnels, permitted, policy);
     // Only the forwarder, as root, asks another VPN's DNS servers.
     for vpn in &policy.others {
         for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
@@ -526,6 +544,7 @@ mod tests {
             names: None,
             others: Vec::new(),
             dns_only: Vec::new(),
+            incoming: false,
         }
     }
 
@@ -827,6 +846,43 @@ mod tests {
             }
         }
         assert!(!render(&policy(Scope::Full), &[]).contains("block drop in"));
+    }
+
+    #[test]
+    fn incoming_connections_reach_only_the_tunnels_own_addresses_while_it_is_permitted() {
+        let policy = Policy {
+            incoming: true,
+            ..policy(Scope::Full)
+        };
+        let links = [tunnel("utun4", &["10.8.0.2", "2001:db8:8::2"])];
+        let of = |permitted| {
+            super::render(Anchor {
+                policy: &policy,
+                user: None,
+                tunnels: &links,
+                permitted,
+                sign_in: false,
+            })
+        };
+        assert!(!of(false).contains("pass in"));
+        let open = of(true);
+        let lines: Vec<_> = open
+            .lines()
+            .filter(|line| line.contains(" on utun4 "))
+            .collect();
+        assert_eq!(
+            lines[1..6],
+            [
+                "pass in quick on utun4 inet proto { tcp udp } to 10.8.0.2 keep state (if-bound)",
+                "pass in quick on utun4 inet proto icmp to 10.8.0.2 icmp-type echoreq keep state (if-bound)",
+                "pass in quick on utun4 inet6 proto { tcp udp } to 2001:db8:8::2 keep state (if-bound)",
+                "pass in quick on utun4 inet6 proto icmp6 to 2001:db8:8::2 icmp6-type echoreq keep state (if-bound)",
+                "block drop in quick on utun4 all",
+            ]
+        );
+        // They go with the rest of the tunnel's passes.
+        assert!(!without_tunnels(&open).0.contains("pass in"));
+        assert!(passed_links(&open).contains("utun4"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Eye, EyeOff, Power } from "lucide-react";
 import type {
+  ControllerFeature,
   DnsChoice,
   RemoteAccessConnectInput,
   RemoteAccessConnectionOptions,
@@ -25,6 +26,8 @@ import {
 } from "@/components/app/form-field";
 import { settingsList } from "./ProfileEditor";
 import { errorMessage } from "./bridge";
+import { IncomingConnections } from "./IncomingConnections";
+import { incomingAllowed } from "./incoming-access";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { RoutingMapReview } from "./RoutingMapReview";
 import {
@@ -56,6 +59,7 @@ export function RemoteAccessConnect({
   routing = null,
   dns,
   otherVpns,
+  features,
   unavailable,
   onClose,
   onConnect,
@@ -65,6 +69,7 @@ export function RemoteAccessConnect({
   dns: DnsChoice;
   /** Interfaces of other VPN software to keep reachable. */
   otherVpns: string[];
+  features: ControllerFeature[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: RemoteAccessConnectInput) => Promise<string | null>;
@@ -123,6 +128,7 @@ export function RemoteAccessConnect({
       expectedRevision: options.profile.revision,
       allowBootstrapDns: needsDns && allowDns,
       allowLan,
+      allowIncoming: incomingAllowed(options.profile.id, features),
       otherVpns,
       destinations: remoteDestinations(mode, ipv6, mapped, destinations),
       domains: mode === "map" ? (routing?.domains ?? null) : null,
@@ -271,6 +277,12 @@ export function RemoteAccessConnect({
           title={LAN_ACCESS_TITLE}
           description={LAN_ACCESS_DESCRIPTION}
         />
+        {features.includes("incomingConnections") && (
+          <IncomingConnections
+            profileId={options.profile.id}
+            disabled={busy || !!blocked}
+          />
+        )}
         {options.requiresPassword && (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
             <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>

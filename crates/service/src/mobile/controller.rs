@@ -257,6 +257,7 @@ impl Phone {
             input.dns.as_ref(),
             &input.other_vpns,
             false,
+            input.allow_incoming,
         )
         .map_err(|error| refused(error.to_string()))?;
         // The system's own client takes no app rules and no resolver of ours.
@@ -266,6 +267,7 @@ impl Phone {
             input.dns.as_ref(),
             &input.other_vpns,
             false,
+            input.allow_incoming,
         )
         .map_err(|error| error.to_string());
         let request = remote_access::Request::parse(input, &local, self.host.profile_platform())
@@ -552,6 +554,7 @@ impl Controller {
                 allow_bootstrap_dns,
                 destinations,
                 allow_lan,
+                allow_incoming,
                 other_vpns,
                 app_rules,
                 apps,
@@ -588,7 +591,8 @@ impl Controller {
                     ErrorCode::InvalidProfile
                 };
                 let features = features(phone.host.as_ref());
-                refuse_unsupported(features, None, None, &other_vpns, false).map_err(refused)?;
+                refuse_unsupported(features, None, None, &other_vpns, false, allow_incoming)
+                    .map_err(refused)?;
                 let config = Session::parse_supported(
                     features,
                     source,

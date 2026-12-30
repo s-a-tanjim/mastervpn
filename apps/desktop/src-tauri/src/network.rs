@@ -200,6 +200,7 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
+    let allow_incoming = input.as_ref().is_some_and(|input| input.allow_incoming);
     let (destinations, domains, dns, other_vpns, app_rules, apps) = input
         .map(|input| {
             (
@@ -247,6 +248,7 @@ async fn connect_with_input(
             allow_bootstrap_dns,
             destinations,
             allow_lan,
+            allow_incoming,
             other_vpns,
             app_rules,
             apps,

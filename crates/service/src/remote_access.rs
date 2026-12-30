@@ -147,7 +147,8 @@ impl Request {
             RoutePlan::from_destinations(&destinations)
         }
         .and_then(|routes| routes.excluding(&local))
-        .map_err(|_| RequestError::Routing)?;
+        .map_err(|_| RequestError::Routing)?
+        .admitting_incoming(input.allow_incoming);
         let dns = input.dns.unwrap_or_default();
         let lookup = LookupPolicy::from_choice(&dns).map_err(|_| RequestError::Routing)?;
         let mut dns_servers = Vec::new();
@@ -314,6 +315,7 @@ mod tests {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

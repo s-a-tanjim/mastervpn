@@ -314,6 +314,7 @@ pub(super) async fn connect_using(
                     .is_some_and(|proxy| proxy.basic_auth),
                 web_sign_in: record.summary.web_sign_in,
                 allow_lan: input.allow_lan,
+                allow_incoming: input.allow_incoming,
                 other_vpns: input.other_vpns,
                 app_rules: input.app_rules,
                 apps: input.apps,

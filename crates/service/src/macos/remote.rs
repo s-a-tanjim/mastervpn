@@ -190,6 +190,7 @@ fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
         }),
         others: other_vpns::guarded(&config.other_vpns)?,
         dns_only: Vec::new(),
+        incoming: config.routes.admits_incoming(),
     })
 }
 

@@ -86,6 +86,7 @@ impl Configuration {
             }),
             others,
             dns_only: Vec::new(),
+            incoming: self.routes.admits_incoming(),
         }
     }
 

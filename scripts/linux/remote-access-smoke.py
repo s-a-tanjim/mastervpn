@@ -210,11 +210,13 @@ def send(command):
     return reply["response"]["Ok"]["connection"]
 
 
-def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None, domains=None, code=""):
+def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None, domains=None, code="",
+            allow_incoming=False):
     source_json, user, secret = PROFILES[case]()
     if source is not None:
         source_json = source
-    common = {"source": source_json, "allowLan": allow_lan, "destinations": destinations, "domains": domains, "dns": dns}
+    common = {"source": source_json, "allowLan": allow_lan, "allowIncoming": allow_incoming, "destinations": destinations,
+              "domains": domains, "dns": dns}
     sign_in = {"username": user if username is None else username, "password": secret if password is None else password}
     if case == "wireguard":
         return send({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1, **common})
@@ -950,19 +952,19 @@ def way_to_page6():
 
 # A network namespace that stands for a container, its address and this computer's on its link.
 CONTAINER, CONTAINER_ADDRESS, CONTAINER_GATEWAY = "racontainer", "172.31.20.2", "172.31.20.1"
-PUBLISHED = f"""table ip lab_published {{
+PUBLISHED = """table ip lab_published {{
   chain incoming {{
     type nat hook prerouting priority dstnat; policy accept;
-    ip daddr {NEIGHBOURS[4][1]} tcp dport 9 dnat to {CONTAINER_ADDRESS}
+    ip daddr {address} tcp dport 9 dnat to {container}
   }}
 }}
 """
 
 
 @contextlib.contextmanager
-def published_container():
-    """A container whose TCP port 9 is published on this computer's address on rd0. Nothing listens
-    there: its refusal is an answer."""
+def published_container(address=NEIGHBOURS[4][1]):
+    """A container whose TCP port 9 is published on this computer's `address`, the one on rd0 unless
+    another is given. Nothing listens there: its refusal is an answer."""
     inside = ("ip", "-n", CONTAINER)
     rules = Path("/run/lab-published.nft")
     try:
@@ -973,7 +975,7 @@ def published_container():
         sh(*inside, "addr", "add", f"{CONTAINER_ADDRESS}/24", "dev", "rc1", check=True)
         sh(*inside, "link", "set", "rc1", "up", check=True)
         sh(*inside, "route", "add", "default", "via", CONTAINER_GATEWAY, check=True)
-        rules.write_text(PUBLISHED)
+        rules.write_text(PUBLISHED.format(address=address, container=CONTAINER_ADDRESS))
         sh("nft", "-f", str(rules), check=True)
         with ipv6_only_cases.setting(ipv6_only_cases.IP_FORWARD, "1"), ipv6_only_cases.setting(ipv6_only_cases.RP_FILTER, "2"):
             yield
