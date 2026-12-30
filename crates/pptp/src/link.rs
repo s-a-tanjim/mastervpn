@@ -17,6 +17,9 @@ pub(crate) const ESTABLISH: Duration = Duration::from_secs(30);
 const ECHO_INTERVAL: Duration = Duration::from_secs(10);
 /// Unanswered LCP echoes before the server counts as gone.
 const ECHO_MISSES: u32 = 3;
+/// The least time between two answered challenges after the sign-in. A server
+/// repeats one it got no answer to.
+const RECHALLENGE: Duration = Duration::from_secs(10);
 /// MPPE's two header bytes and the inner protocol.
 const MPPE_OVERHEAD: u16 = 4;
 
@@ -26,7 +29,7 @@ const ECHO_REQUEST: u8 = 9;
 const ECHO_REPLY: u8 = 10;
 const DISCARD_REQUEST: u8 = 11;
 
-const CHAP_CHALLENGE: u8 = 1;
+pub(crate) const CHAP_CHALLENGE: u8 = 1;
 const CHAP_RESPONSE: u8 = 2;
 pub(crate) const CHAP_SUCCESS: u8 = 3;
 const CHAP_FAILURE: u8 = 4;
@@ -96,6 +99,7 @@ struct Chap {
     sent: Packet,
     challenge: [u8; 16],
     expected: [u8; 20],
+    answered: Duration,
 }
 
 pub struct Ppp {
@@ -367,6 +371,7 @@ impl Ppp {
             sent,
             challenge,
             expected: [0; 20],
+            answered: now,
         });
         Ok(())
     }
@@ -396,9 +401,16 @@ impl Ppp {
                     self.ppp(ppp::CHAP, &sent);
                     return Ok(());
                 }
+                // Each answer is one more for an offline search, and work.
+                if self.phase > Phase::Authenticating
+                    && let Some(chap) = &self.chap
+                    && now < chap.answered + RECHALLENGE
+                {
+                    return Ok(());
+                }
                 // A rechallenge once up is answered too; the MPPE keys stay
                 // those of the first exchange.
-                let chap = self.respond(packet.id, &challenge);
+                let chap = self.respond(packet.id, &challenge, now);
                 self.ppp(ppp::CHAP, &chap.sent);
                 self.chap = Some(chap);
             }
@@ -431,7 +443,7 @@ impl Ppp {
     }
 
     /// The client's response to one challenge.
-    fn respond(&self, id: u8, challenge: &[u8; 16]) -> Chap {
+    fn respond(&self, id: u8, challenge: &[u8; 16], now: Duration) -> Chap {
         let answer = mschapv2::answer(
             &self.identity.username,
             &self.identity.password,
@@ -454,6 +466,7 @@ impl Ppp {
             sent,
             challenge: *challenge,
             expected: answer.expected,
+            answered: now,
         }
     }
 
@@ -567,8 +580,8 @@ impl Ppp {
         true
     }
 
-    /// Timers: retransmissions, deadlines and keepalives. Call at least every
-    /// 100 ms.
+    /// Timers: retransmissions, deadlines and keepalives. Call at
+    /// [`Ppp::next_tick`].
     pub fn tick(&mut self, now: Duration) -> Result<(), Failure> {
         if matches!(self.phase, Phase::Idle | Phase::Closed) {
             return Ok(());
@@ -602,6 +615,24 @@ impl Ppp {
             self.ppp(ppp::LCP, &request);
         }
         Ok(())
+    }
+
+    /// When [`Ppp::tick`] next has something to do, on the clock given to it.
+    pub fn next_tick(&self) -> Option<Duration> {
+        if matches!(self.phase, Phase::Idle | Phase::Closed) {
+            return None;
+        }
+        let network = self.phase >= Phase::Network;
+        [
+            (self.phase < Phase::Up).then(|| self.since + ESTABLISH),
+            self.lcp.next_tick(),
+            self.ccp.next_tick().filter(|_| network),
+            self.ipcp.next_tick().filter(|_| network),
+            self.lcp.opened().then_some(self.echo_next),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Ends the link, telling the peer when it was open.

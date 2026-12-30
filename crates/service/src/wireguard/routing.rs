@@ -50,6 +50,8 @@ const PRIORITY: u32 = SESSION_PRIORITY;
 const HELPER_PRIORITY: u32 = PRIORITY - 1;
 const METRIC: u32 = 100;
 const MAIN_TABLE: u32 = 254;
+/// Where the kernel notes this computer's own addresses.
+const LOCAL_TABLE: u32 = 255;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
 /// What one dump may hold of the messages it is asked to keep. More refuses a
 /// session or ends it; cleanup keeps only the session's own.
@@ -597,6 +599,20 @@ impl LinuxRoutes {
             if !apps_match(&rules, &all_routes, index, family, apps) {
                 return Err(EngineError::RoutingVerification);
             }
+            // Those in the session's tables are compared one by one.
+            if let Some(index) = index
+                && all_routes.iter().any(|route| {
+                    leaves_by(route, index)
+                        && !in_session_tables(route, table)
+                        && !follows_an_address(route)
+                })
+            {
+                crate::log_error!(
+                    "engine",
+                    "The tunnel's link has a route of another program."
+                );
+                return Err(EngineError::RoutingVerification);
+            }
             let relevant: Vec<_> = rules
                 .iter()
                 .filter(|rule| rule_table(rule) == table)
@@ -666,10 +682,12 @@ impl LinuxRoutes {
         Ok(())
     }
 
+    /// See [`check_addresses`].
     pub async fn verify_addresses(
         &self,
         index: u32,
         expected: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError> {
         let addresses = self
             .dump(
@@ -685,7 +703,7 @@ impl LinuxRoutes {
                 true,
             )
             .await?;
-        check_addresses(&addresses, index, expected)
+        check_addresses(&addresses, index, expected, alone)
     }
 
     /// Removes the owned policy rules, then the owned unreachable and throw
@@ -1021,6 +1039,34 @@ fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
     route_table(route) == table
         && matches!(route.header.kind, RouteType::Unreachable | RouteType::Throw)
         && route.header.protocol == PROTOCOL
+}
+
+/// Whether `route` uses the interface at `index`, alone or beside others.
+fn leaves_by(route: &RouteMessage, index: u32) -> bool {
+    route.attributes.iter().any(|attribute| match attribute {
+        RouteAttribute::Oif(output) => *output == index,
+        RouteAttribute::MultiPath(hops) => hops.iter().any(|hop| hop.interface_index == index),
+        _ => false,
+    })
+}
+
+/// Whether the kernel keeps `route` of its own accord, with an address or for
+/// multicast on any IPv6 link. `check_addresses` answers for the addresses.
+fn follows_an_address(route: &RouteMessage) -> bool {
+    let multicast = || {
+        route.header.destination_prefix_length == 8
+            && route.attributes.iter().any(|attribute| {
+                matches!(attribute, RouteAttribute::Destination(RouteAddress::Inet6(network))
+                    if network.is_multicast())
+            })
+    };
+    route_table(route) == LOCAL_TABLE
+        && (multicast()
+            || (route.header.protocol == RouteProtocol::Kernel
+                && matches!(
+                    route.header.kind,
+                    RouteType::Local | RouteType::Broadcast | RouteType::Anycast
+                )))
 }
 
 fn in_session_tables(route: &RouteMessage, table: u32) -> bool {
@@ -1657,28 +1703,57 @@ fn is_lan(link: &LinkMessage) -> bool {
     )
 }
 
+/// The link at `index` has the addresses of `expected`, ready, and no other:
+/// not even a link-local one, which the session keeps the kernel from adding.
+/// With `alone`, no other link has one of them: the server chose them, and
+/// whoever may connect to them would reach what listens on that link only.
 fn check_addresses(
     messages: &[AddressMessage],
     index: u32,
     expected: &[ipnet::IpNet],
+    alone: bool,
 ) -> Result<(), EngineError> {
-    for address in expected {
-        let message = messages
+    let on_link = || {
+        messages
             .iter()
-            .find(|message| {
-                message.header.index == index
-                    && message.header.family == address_family(address.addr())
-                    && message.header.prefix_len == address.prefix_len()
-                    && message.attributes.iter().any(|attribute| match attribute {
-                        AddressAttribute::Local(value) if address.addr().is_ipv4() => {
-                            *value == address.addr()
-                        }
-                        AddressAttribute::Address(value) if address.addr().is_ipv6() => {
-                            *value == address.addr()
-                        }
-                        _ => false,
-                    })
+            .filter(|message| message.header.index == index)
+    };
+    let names = |message: &AddressMessage, address: &ipnet::IpNet| {
+        message.header.family == address_family(address.addr())
+            && message.attributes.iter().any(|attribute| match attribute {
+                AddressAttribute::Local(value) if address.addr().is_ipv4() => {
+                    *value == address.addr()
+                }
+                AddressAttribute::Address(value) if address.addr().is_ipv6() => {
+                    *value == address.addr()
+                }
+                _ => false,
             })
+    };
+    let holds = |message: &AddressMessage, address: &ipnet::IpNet| {
+        message.header.prefix_len == address.prefix_len() && names(message, address)
+    };
+    if alone
+        && messages.iter().any(|message| {
+            message.header.index != index && expected.iter().any(|address| names(message, address))
+        })
+    {
+        crate::log_error!(
+            "engine",
+            "Another interface has the tunnel's address, so incoming connections cannot be allowed."
+        );
+        return Err(EngineError::RoutingVerification);
+    }
+    if on_link().any(|message| !expected.iter().any(|address| holds(message, address))) {
+        crate::log_error!(
+            "engine",
+            "The tunnel's link has an address the session did not set."
+        );
+        return Err(EngineError::RoutingVerification);
+    }
+    for address in expected {
+        let message = on_link()
+            .find(|message| holds(message, address))
             .ok_or(EngineError::RoutingVerification)?;
         let flags = message
             .attributes

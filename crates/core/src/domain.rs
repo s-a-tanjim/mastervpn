@@ -908,21 +908,16 @@ impl AutomaticNames {
         &self.network
     }
 
-    /// The source ruling `name`, longest match first; equal lengths use the
-    /// tunnel. `name` must be normalized.
+    /// The source ruling `name`. Every name under a domain of the VPN's uses
+    /// the tunnel: a local network that lists a longer one, such as
+    /// `intranet.corp.example`, cannot take it out. `name` must be normalized.
     pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
-        let best = |patterns: &[DomainPattern]| {
-            patterns
-                .iter()
-                .filter(|pattern| pattern.matches(name))
-                .map(|pattern| pattern.name.len())
-                .max()
-        };
-        match (best(&self.vpn), best(&self.network)) {
-            (Some(vpn), Some(network)) if network > vpn => Some(DomainExit::Direct),
-            (Some(_), _) => Some(DomainExit::Tunnel),
-            (None, Some(_)) => Some(DomainExit::Direct),
-            (None, None) => None,
+        let listed =
+            |patterns: &[DomainPattern]| patterns.iter().any(|pattern| pattern.matches(name));
+        if listed(&self.vpn) {
+            Some(DomainExit::Tunnel)
+        } else {
+            listed(&self.network).then_some(DomainExit::Direct)
         }
     }
 }
@@ -1584,6 +1579,18 @@ mod tests {
             Some(DomainExit::Tunnel)
         );
         assert_eq!(names.exit_for("example.com"), None);
+        let claimed = AutomaticNames::new(
+            &strings(&["corp.example"]),
+            &strings(&["intranet.corp.example", "corp.example", "example"]),
+        );
+        for name in [
+            "intranet.corp.example",
+            "a.intranet.corp.example",
+            "corp.example",
+        ] {
+            assert_eq!(claimed.exit_for(name), Some(DomainExit::Tunnel), "{name}");
+        }
+        assert_eq!(claimed.exit_for("notcorp.example"), None);
         let many: Vec<String> = (0..100).map(|index| format!("n{index}.example")).collect();
         assert_eq!(AutomaticNames::new(&many, &[]).vpn().len(), MAX_AUTOMATIC);
     }

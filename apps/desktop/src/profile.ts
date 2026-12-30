@@ -234,7 +234,7 @@ export function transportLabel(transport: string): string {
 export function protocolTags(
   summary: Pick<
     ProfileSummary,
-    "protocol" | "legacyCrypto" | "proxy" | "webSignIn"
+    "protocol" | "legacyCrypto" | "proxy" | "webSignIn" | "sharedKey"
   >,
 ): string[] {
   if (isOpenConnect(summary.protocol)) {
@@ -247,8 +247,12 @@ export function protocolTags(
   }
   // PPTP is always legacy; "Insecure" says it once.
   if (summary.protocol === "PPTP") return ["Insecure"];
-  if (summary.legacyCrypto && isRemoteAccess(summary.protocol))
-    return ["Legacy crypto"];
+  if (isRemoteAccess(summary.protocol))
+    return [
+      // Whoever knows the key can stand in for the server.
+      ...(summary.sharedKey ? ["Shared key"] : []),
+      ...(summary.legacyCrypto ? ["Legacy crypto"] : []),
+    ];
   return summary.proxy?.basicAuth ? ["Basic proxy auth"] : [];
 }
 

@@ -21,6 +21,7 @@ use mastervpn_core::host_edit::{
 use mastervpn_ipc::{ErrorCode, HostNetworkRequest, Reply};
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -42,6 +43,9 @@ const REVERT_REPLY: Duration = Duration::from_secs(4);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 /// Leaves room for the envelope in the client's 128 KiB reply limit.
 const MAX_REPLY: usize = 96 * 1024;
+/// Kept while the service restarts, and gone after a reboot, as are polkit's
+/// password entries.
+const RUNTIME: &str = "/run/mastervpn/host-network";
 /// How long Status repeats whether NetworkManager runs.
 const PRESENCE: Duration = Duration::from_secs(10);
 const MAX_REPORTED: usize = 16;
@@ -126,7 +130,10 @@ impl HostNetwork {
             engaged: Box::new(engaged),
             connect,
             working: tokio::sync::Mutex::default(),
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                grants: Grants::kept_in(Path::new(RUNTIME), 0, now()),
+                ..State::default()
+            }),
             wake: Notify::new(),
             attempts: watch::Sender::new(0),
         })
@@ -155,7 +162,7 @@ impl HostNetwork {
             ),
         }
         let shared = Arc::new(shared);
-        tokio::spawn(shared.clone().keep_watch());
+        crate::vital::spawn("watch over network edits", shared.clone().keep_watch());
         Self(shared)
     }
 
@@ -607,7 +614,7 @@ impl Shared {
     }
 
     /// Reverts the change that nobody kept, however often that takes.
-    async fn keep_watch(self: Arc<Self>) {
+    async fn keep_watch(self: Arc<Self>) -> Infallible {
         loop {
             let revert_at = self
                 .state()

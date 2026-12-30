@@ -21,6 +21,7 @@ fn policy() -> GuardPolicy {
         uncarried: Vec::new(),
         resolver_user: None,
         wireguard_link: None,
+        incoming: false,
     }
 }
 
@@ -87,7 +88,15 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         let negotiated = negotiated
             .with_tunnel_addresses(&["10.8.0.2/24".parse().unwrap()])
             .unwrap();
-        assert_eq!(policy.objects(id, None), negotiated.objects(id, None));
+        // Known addresses are guarded at once, and nothing else is changed.
+        let before_tunnel = negotiated.objects(id, None);
+        assert!(has_address_chain(&before_tunnel));
+        assert!(
+            policy
+                .objects(id, None)
+                .iter()
+                .all(|object| before_tunnel.contains(object))
+        );
         // A server may assign a resolver outside the selection; the session
         // routes it through the tunnel and the guard's objects do not change.
         let outside: DnsPlan = serde_json::from_value(json!({"servers": ["192.0.2.53"]})).unwrap();
@@ -102,6 +111,7 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         // WireGuard resolvers come from the profile and must be selected.
         let wireguard = GuardPolicy::compile(&routes, &[target.address()]).unwrap();
         assert!(wireguard.with_dns(outside).is_err());
+        firewall.block(id, &negotiated, None).await.unwrap();
         firewall.permit(id, &negotiated, 42).await.unwrap();
         let objects = negotiated.objects(id, Some(42));
         let tunnel = objects
@@ -1994,6 +2004,7 @@ async fn counters_verify_whatever_they_hold_and_are_read_in_one_listing() {
         (SOURCES_REFUSED, 9),
         (SOURCES_DROPPED, 10),
         (ADDRESSES_DROPPED, 11),
+        (UNASKED_DROPPED, 12),
     ];
     for object in firewall.nft.objects.borrow_mut().iter_mut() {
         if let Some(counter) = object.get_mut("counter") {
@@ -3601,8 +3612,19 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
                 .unwrap();
             assert_eq!(chain["chain"]["hook"], "prerouting");
             assert_eq!(chain["chain"]["prio"], -300);
-            // Without its tunnel the session has no address to protect.
-            assert!(!has_address_chain(&policy.objects(id, None)), "{engine}");
+            // Before the tunnel is admitted and after, whatever its link is.
+            for address in addresses {
+                let address = address.split('/').next().unwrap();
+                for (interface, reaches) in [(1, true), (42, false), (2, false)] {
+                    assert_eq!(
+                        delivered(&policy, id, None, address, interface),
+                        reaches,
+                        "{engine} {address} on {interface}"
+                    );
+                }
+                assert!(!asked(&policy, id, None, address, 2) || address.contains(':'));
+            }
+            assert!(delivered(&policy, id, None, "192.0.2.10", 2), "{engine}");
             // ARP is a family of its own, whose table is there in every state.
             for index in [None, Some(42)] {
                 let objects = policy.objects(id, index);
@@ -3613,6 +3635,203 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
                 );
             }
         }
+    }
+}
+
+/// What arrives by the link named `arriving` or with the index 42: its place in
+/// a tracked flow, and its ICMP type.
+#[derive(Clone, Copy)]
+struct Arriving<'a> {
+    link: &'a str,
+    direction: Option<u8>,
+    icmp: Option<u8>,
+}
+
+/// Whether the chain for what comes out of the tunnel lets the packet on.
+fn let_in(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Arriving) -> bool {
+    for object in policy.objects(id, index) {
+        let rule = &object["rule"];
+        if rule["chain"] != ARRIVING_CHAIN {
+            continue;
+        }
+        let statements = rule["expr"].as_array().unwrap();
+        let matches = statements.iter().all(|statement| {
+            let Some(condition) = statement.get("match") else {
+                return true;
+            };
+            assert_eq!(condition["op"], "==");
+            let (left, right) = (&condition["left"], &condition["right"]);
+            if *left == meta("iifname") {
+                right == packet.link
+            } else if *left == meta("iif") {
+                right == 42 && packet.link == "the tunnel"
+            } else if *left == payload("icmp", "type") {
+                packet.icmp.is_some_and(|kind| right == kind)
+            } else {
+                assert_eq!(condition, &answers()["match"]);
+                packet.direction.is_some_and(|direction| right == direction)
+            }
+        });
+        if matches {
+            return statements.last().unwrap().get("accept").is_some();
+        }
+    }
+    true
+}
+
+#[test]
+fn incoming_connections_reach_only_this_computers_tunnel_addresses() {
+    let id = Uuid::new_v4();
+    let closed = addressed(policy(), &["10.8.0.2/24", "2001:db8:8::2/64"]);
+    let open = GuardPolicy {
+        incoming: true,
+        ..closed.clone()
+    };
+    // A guard recorded before the option existed is one without it.
+    let recorded = serde_json::to_value(&closed).unwrap();
+    assert!(recorded.get("incoming").is_none());
+    let read: GuardPolicy = serde_json::from_value(recorded).unwrap();
+    assert_eq!(read, closed);
+    let recorded = serde_json::to_value(&open).unwrap();
+    assert_eq!(
+        serde_json::from_value::<GuardPolicy>(recorded).unwrap(),
+        open
+    );
+    // The link's name is not recorded.
+    let [closed, open] = [closed, open].map(|policy| policy.on_wireguard_link("mvpn0123456789a"));
+    // Nothing more comes in until the tunnel is admitted.
+    assert_eq!(open.objects(id, None), closed.objects(id, None));
+
+    let added: Vec<Value> = {
+        let without = closed.objects(id, Some(42));
+        let mut with = open.objects(id, Some(42));
+        with.retain(|object| !without.contains(object));
+        with
+    };
+    let from_tunnel = equal(meta("iifname"), json!("mvpn0123456789a"));
+    let mut wanted = Vec::new();
+    // A ping, and the errors about what this computer answers.
+    for (family, address, icmp, types) in [
+        ("ip", "10.8.0.2", "icmp", &[8, 3, 11, 12][..]),
+        ("ip6", "2001:db8:8::2", "icmpv6", &[128, 1, 2, 3, 4]),
+    ] {
+        let transports = [6, 17].map(|protocol| equal(meta("l4proto"), json!(protocol)));
+        let messages = types
+            .iter()
+            .map(|kind| equal(payload(icmp, "type"), json!(kind)));
+        for kind in transports.into_iter().chain(messages) {
+            wanted.push(json!([
+                from_tunnel,
+                equal(meta("iif"), json!(42)),
+                equal(payload(family, "daddr"), json!(address)),
+                equal(json!({"ct": {"key": "direction"}}), json!(0)),
+                kind,
+                {"accept": null},
+            ]));
+        }
+    }
+    let accepts: Vec<_> = added
+        .iter()
+        .filter(|object| object["rule"]["chain"] == ARRIVING_CHAIN)
+        .map(|object| object["rule"]["expr"].clone())
+        .collect();
+    assert_eq!(accepts, wanted);
+    // They come before the drop of everything else, and after a redirect's.
+    let objects = open.objects(id, Some(42));
+    let arriving: Vec<_> = objects
+        .iter()
+        .filter(|object| object["rule"]["chain"] == ARRIVING_CHAIN)
+        .map(|object| object["rule"]["expr"].as_array().unwrap())
+        .collect();
+    assert!(arriving[0].contains(&equal(payload("icmp", "type"), json!(5))));
+    assert_eq!(arriving.len(), wanted.len() + 3);
+    assert_eq!(
+        arriving.last().unwrap()[1..],
+        [json!({"counter": UNASKED_DROPPED}), json!({"drop": null})]
+    );
+    // What a published port sends on to a container goes no further.
+    let forwarded: Vec<_> = added
+        .iter()
+        .filter(|object| {
+            object["chain"]["name"] == FORWARDED_CHAIN || object["rule"]["chain"] == FORWARDED_CHAIN
+        })
+        .collect();
+    assert_eq!(forwarded.len(), 2);
+    assert_eq!(forwarded[0]["chain"]["hook"], "forward");
+    assert_eq!(
+        forwarded[1]["rule"]["expr"],
+        json!([
+            equal(meta("iif"), json!(42)),
+            begun_beyond(),
+            {"counter": UNASKED_DROPPED},
+            {"drop": null},
+        ])
+    );
+    assert_eq!(added.len(), wanted.len() + forwarded.len());
+}
+
+#[test]
+fn only_answers_come_out_of_the_tunnel() {
+    const ORIGINAL: u8 = 0;
+    const REPLY: u8 = 1;
+    const UNREACHABLE: u8 = 3;
+    const REDIRECT: u8 = 5;
+    let id = Uuid::new_v4();
+    let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+    let link = GuardRemote {
+        link: "mvpp0123456789a".into(),
+        reqid: Some(7),
+        helpers: Vec::new(),
+    };
+    let server = ["192.0.2.2:500".parse().unwrap()];
+    let remote = GuardPolicy::remote_access(&routes, &server, link).unwrap();
+    for (policy, link) in [
+        (
+            policy().on_wireguard_link("mvpn0123456789a"),
+            "mvpn0123456789a",
+        ),
+        (remote, "mvpp0123456789a"),
+        // A guard journalled before WireGuard's link had its name in it.
+        (policy(), "the tunnel"),
+    ] {
+        let packet = |direction, icmp| Arriving {
+            link,
+            direction,
+            icmp,
+        };
+        let admitted = |packet| let_in(&policy, id, Some(42), packet);
+        assert!(admitted(packet(Some(REPLY), None)));
+        // An error about what was sent, which path MTU discovery needs.
+        assert!(admitted(packet(Some(REPLY), Some(UNREACHABLE))));
+        assert!(!admitted(packet(Some(REPLY), Some(REDIRECT))));
+        // A new connection, or one of the server's from before the tunnel.
+        assert!(!admitted(packet(Some(ORIGINAL), None)));
+        // Router advertisements, IPv6 redirects and neighbour discovery.
+        assert!(!admitted(packet(None, None)));
+        // On the uplink nothing changes.
+        for direction in [None, Some(ORIGINAL), Some(REPLY)] {
+            let elsewhere = Arriving {
+                link: "eth0",
+                ..packet(direction, Some(REDIRECT))
+            };
+            assert!(admitted(elsewhere));
+            assert!(let_in(&policy, id, None, elsewhere));
+        }
+        // Up but not admitted, a named link brings nothing at all.
+        if link != "the tunnel" {
+            for direction in [None, Some(ORIGINAL), Some(REPLY)] {
+                assert!(!let_in(&policy, id, None, packet(direction, None)));
+            }
+        }
+        let objects = policy.objects(id, Some(42));
+        let chain = objects
+            .iter()
+            .find(|object| object["chain"]["name"] == ARRIVING_CHAIN)
+            .unwrap();
+        // Behind connection tracking and before the routes, so before anything
+        // is forwarded.
+        assert_eq!(chain["chain"]["hook"], "prerouting");
+        assert_eq!(chain["chain"]["prio"], -150);
     }
 }
 
@@ -4574,10 +4793,11 @@ fn ipv4_the_tunnel_does_not_carry_is_refused_on_it_and_never_forwarded_into_it()
         let mut before = policy.clone();
         before.uncarried.clear();
         assert_eq!(policy.objects(id, None), before.objects(id, None));
+        before.tunnel_addresses.clear();
         if engine != "WireGuard" {
             let retried = policy.clone().transport_only().unwrap();
             assert!(retried.uncarried.is_empty());
-            assert_eq!(policy.objects(id, None), retried.objects(id, None));
+            assert_eq!(before.objects(id, None), retried.objects(id, None));
         }
     }
     // A tunnel that carries IPv4 has none of it.
@@ -4737,14 +4957,16 @@ async fn the_tunnels_index_on_another_link_is_a_change() {
 }
 
 #[test]
-fn a_sign_in_window_protects_only_its_own_links_address() {
+fn a_sign_in_window_protects_its_own_links_address_too() {
     let id = Uuid::new_v4();
     let window = policy().signing_in(window_resolver());
     assert!(delivered(&window, id, None, "192.0.0.8", 1));
     assert!(!delivered(&window, id, None, "192.0.0.8", 2));
-    assert!(delivered(&window, id, None, "10.8.0.2", 2));
+    assert!(delivered(&window, id, None, "10.8.0.3", 2));
     assert!(!asked(&window, id, None, "192.0.0.8", 2));
-    assert!(asked(&window, id, None, "10.8.0.2", 2));
+    assert!(asked(&window, id, None, "10.8.0.3", 2));
+    // Beside an address the tunnel already has.
+    assert!(!delivered(&window, id, None, "10.8.0.2", 2));
 }
 
 #[test]
@@ -4795,7 +5017,7 @@ fn tunnel_addresses_are_bounded_and_optional_in_the_journal() {
 }
 
 #[tokio::test]
-async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunnel() {
+async fn a_missing_or_changed_address_chain_is_found_and_stands_until_the_release() {
     let id = Uuid::new_v4();
     let policy = addressed(policy(), &["10.8.0.2/32", "2001:db8:8::2/128"]);
     for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN, LEAVING_CHAIN]
@@ -4835,10 +5057,17 @@ async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunn
         );
         firewall.block(id, &policy, Some(42)).await.unwrap();
         firewall.verify(id, &policy, None).await.unwrap();
-        assert!(!has_address_chain(&firewall.nft.objects.borrow()));
+        // The link still has its addresses while it is taken down.
+        for chain in [ADDRESS_CHAIN, ARP_CHAIN, LEAVING_CHAIN] {
+            let objects = firewall.nft.objects.borrow();
+            assert!(objects.iter().any(|o| o["chain"]["name"] == chain));
+        }
 
-        // A reconnect that is given another address installs that one.
+        // A reconnect that is given another address guards that one first.
         let moved = addressed(policy.clone(), &["10.8.0.77/32"]);
+        firewall.block(id, &moved, None).await.unwrap();
+        firewall.verify(id, &moved, None).await.unwrap();
+        assert!(!delivered(&moved, id, None, "10.8.0.77", 2));
         firewall.permit(id, &moved, 43).await.unwrap();
         firewall.verify(id, &moved, Some(43)).await.unwrap();
         assert!(firewall.verify(id, &policy, Some(43)).await.is_err());

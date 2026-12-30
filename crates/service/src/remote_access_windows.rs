@@ -852,6 +852,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: true,
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

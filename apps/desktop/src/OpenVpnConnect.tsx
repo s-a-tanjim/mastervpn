@@ -8,6 +8,7 @@ import {
 } from "react";
 import { Eye, EyeOff, Power } from "lucide-react";
 import type {
+  ControllerFeature,
   DnsChoice,
   OpenVpnConnectInput,
   OpenVpnConnectionOptions,
@@ -34,6 +35,8 @@ import {
 } from "@/components/app/form-field";
 import { remoteDestinations } from "./RemoteAccessConnect";
 import { errorMessage } from "./bridge";
+import { IncomingConnections } from "./IncomingConnections";
+import { incomingAllowed } from "./incoming-access";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { protocolTags, transportLabel } from "./profile";
 import { RoutingMapReview } from "./RoutingMapReview";
@@ -50,6 +53,7 @@ export function OpenVpnConnect({
   routing = null,
   dns,
   otherVpns,
+  features,
   unavailable,
   onClose,
   onConnect,
@@ -61,6 +65,7 @@ export function OpenVpnConnect({
   dns: DnsChoice;
   /** Interfaces of other VPN software to keep reachable. */
   otherVpns: string[];
+  features: ControllerFeature[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: OpenVpnConnectInput) => Promise<string | null>;
@@ -130,6 +135,7 @@ export function OpenVpnConnect({
       remote,
       allowBootstrapDns: needsDns && allowDns,
       allowLan,
+      allowIncoming: incomingAllowed(options.profile.id, features),
       otherVpns,
       destinations: remoteDestinations(mode, true, mapped, destinations),
       domains: mode === "map" ? (routing?.domains ?? null) : null,
@@ -335,6 +341,12 @@ export function OpenVpnConnect({
           title={LAN_ACCESS_TITLE}
           description={LAN_ACCESS_DESCRIPTION}
         />
+        {features.includes("incomingConnections") && (
+          <IncomingConnections
+            profileId={options.profile.id}
+            disabled={busy || !!unavailable}
+          />
+        )}
         {requiresPassword ? (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
             <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>

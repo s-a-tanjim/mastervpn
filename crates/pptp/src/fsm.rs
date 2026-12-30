@@ -185,6 +185,11 @@ impl<P: Policy> Fsm<P> {
         }
         Ok(Some(self.request(now, false)))
     }
+
+    /// When [`Fsm::tick`] next has something to do.
+    pub fn next_tick(&self) -> Option<Duration> {
+        (!self.opened && self.sent.is_some()).then(|| self.last_sent + RESTART)
+    }
 }
 
 #[cfg(test)]

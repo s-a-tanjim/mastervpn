@@ -487,6 +487,7 @@ describe("saved routing map in the connection review", () => {
         routing={{ destinations: ["10.8.0.0/24"], domains: null }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -512,6 +513,7 @@ describe("saved routing map in the connection review", () => {
         }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -529,6 +531,7 @@ describe("saved routing map in the connection review", () => {
         routing={{ destinations: null, domains: null }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -562,6 +565,7 @@ describe("saved routing map in the connection review", () => {
         }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}

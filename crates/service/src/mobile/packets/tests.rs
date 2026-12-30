@@ -270,6 +270,64 @@ fn a_source_route_is_not_followed() {
     assert!(!swap(&mut packet, End::Destination, told, "2001:db8::5"));
 }
 
+/// The packet with these IPv4 options, and a right header checksum.
+fn with_options(packet: &[u8], options: &[u8]) -> Vec<u8> {
+    let mut packet = [&packet[..20], options, &packet[20..]].concat();
+    packet[0] += (options.len() / 4) as u8;
+    let length = packet.len() as u16;
+    put(&mut packet, 2, length.to_be_bytes()).unwrap();
+    put(&mut packet, 10, [0; 2]).unwrap();
+    let checksum = !plain_sum(&[&packet[..20 + options.len()]]);
+    put(&mut packet, 10, checksum.to_be_bytes()).unwrap();
+    packet
+}
+
+#[test]
+fn an_ipv4_source_route_or_malformed_option_is_dropped() {
+    let (told, real) = ("198.18.0.2", "203.0.113.5");
+    let goes_on = |options: &[u8], from: &str| {
+        let packet = whole(APP, told, TCP, &tcp(ACK, b"data"));
+        let mut packet = with_options(&packet, options);
+        let sent = swap(&mut packet, End::Destination, from, real);
+        assert!(parse_udp(&packet).is_none());
+        sent
+    };
+    // No operation, the end, router alert and a timestamp.
+    for options in [
+        &[1, 1, 1, 0][..],
+        &[0, 131, 0, 0],
+        &[148, 4, 0, 0],
+        &[1, 1, 1, 1, 68, 4, 5, 0],
+    ] {
+        assert!(goes_on(options, told), "{options:?}");
+    }
+    let (loose, strict) = ([131, 7, 4, 192, 0, 2, 1, 0], [137, 7, 4, 192, 0, 2, 1, 0]);
+    let after_others = [148, 4, 0, 0, 1, 131, 3, 4];
+    for options in [
+        &loose[..],
+        &strict,
+        &after_others,
+        // Without a length, with one too small and with one too large.
+        &[1, 1, 1, 7],
+        &[7, 0, 0, 0],
+        &[7, 1, 0, 0],
+        &[7, 5, 4, 0],
+    ] {
+        assert!(!goes_on(options, told), "{options:?}");
+        // Also where no address of the packet changes.
+        assert!(!goes_on(options, "192.0.2.77"), "{options:?}");
+    }
+
+    // Nor does an error go on that quotes such a packet.
+    let quoted = whole(APP, real, TCP, &tcp(ACK, b""));
+    for (options, sent) in [(&[1, 1, 1, 0][..], true), (&loose, false), (&[7; 4], false)] {
+        let mut body = vec![3, 4, 0, 0, 0, 0, 5, 0];
+        body.extend(with_options(&quoted, options));
+        let mut error = whole("10.8.0.1", APP, ICMP, &body);
+        assert_eq!(swap(&mut error, End::Source, real, told), sent);
+    }
+}
+
 #[test]
 fn an_address_of_the_other_family_is_refused() {
     let mut packet = whole(APP, "198.18.0.2", TCP, &tcp(ACK, b""));

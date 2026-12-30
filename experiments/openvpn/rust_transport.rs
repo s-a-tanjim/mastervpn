@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const RawTarget) -> i32;
     fn mvp_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;

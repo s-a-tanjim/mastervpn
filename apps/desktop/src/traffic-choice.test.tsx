@@ -96,6 +96,7 @@ describe("remembered traffic choice", () => {
           }
           dns={dns}
           otherVpns={[]}
+          features={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

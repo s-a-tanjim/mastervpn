@@ -28,6 +28,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(crate) mod openconnect;
+pub(crate) mod pf_key;
 
 /// The bundled charon (strongSwan, GPLv2, a separate program).
 pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";
@@ -745,6 +746,7 @@ mod tests {
                 // PPTP is always legacy.
                 allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
+                allow_incoming: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
                 apps: Vec::new(),

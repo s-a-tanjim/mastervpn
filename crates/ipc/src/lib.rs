@@ -18,7 +18,7 @@ use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 42;
+pub const PROTOCOL_VERSION: u16 = 43;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -70,6 +70,10 @@ pub enum Command {
         /// Leave the networks this computer is attached to off the tunnel.
         #[serde(default)]
         allow_lan: bool,
+        /// Let the other end of the tunnel connect to this computer's address
+        /// on it. Never set from a profile's text.
+        #[serde(default)]
+        allow_incoming: bool,
         /// Interfaces of other VPN software to keep reachable.
         #[serde(default)]
         other_vpns: Vec<String>,
@@ -228,6 +232,9 @@ pub struct OpenVpnInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// As in `Connect`.
+    #[serde(default)]
+    pub allow_incoming: bool,
     /// Interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
@@ -270,6 +277,9 @@ pub struct RemoteAccessInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// As in `Connect`.
+    #[serde(default)]
+    pub allow_incoming: bool,
     /// Interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
@@ -365,7 +375,8 @@ pub struct ControllerStatus {
 }
 
 /// The features a connect request needs: name rules only when it lists names,
-/// each DNS option only when it is turned on, other VPNs only when it keeps
+/// incoming connections only when it lets them in, each DNS option only
+/// when it is turned on, other VPNs only when it keeps
 /// any reachable, web sign-in only when the profile allows it, and app rules
 /// only when it sets apps apart.
 pub fn required_features(
@@ -374,6 +385,7 @@ pub fn required_features(
     other_vpns: &[String],
     web_sign_in: bool,
     app_rules: Option<AppMode>,
+    allow_incoming: bool,
 ) -> Vec<ControllerFeature> {
     let mut needed = Vec::new();
     if web_sign_in {
@@ -381,6 +393,9 @@ pub fn required_features(
     }
     if app_rules.is_some() {
         needed.push(ControllerFeature::AppRules);
+    }
+    if allow_incoming {
+        needed.push(ControllerFeature::IncomingConnections);
     }
     if !other_vpns.is_empty() {
         needed.push(ControllerFeature::OtherVpns);
@@ -455,7 +470,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(Some(&names), None, &[], false, None),
+            required_features(Some(&names), None, &[], false, None, false),
             [ControllerFeature::NameRules]
         );
         let choice = |split, block_app_dns, servers: &[&str]| DnsChoice {
@@ -465,11 +480,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(None, Some(&choice(true, false, &[])), &[], false, None),
+            required_features(
+                None,
+                Some(&choice(true, false, &[])),
+                &[],
+                false,
+                None,
+                false
+            ),
             [ControllerFeature::SplitDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, true, &[])), &[], false, None),
+            required_features(
+                None,
+                Some(&choice(false, true, &[])),
+                &[],
+                false,
+                None,
+                false
+            ),
             [ControllerFeature::BlockAppDns]
         );
         assert_eq!(
@@ -478,7 +507,8 @@ mod tests {
                 Some(&choice(false, false, &["192.0.2.53"])),
                 &[],
                 false,
-                None
+                None,
+                false
             ),
             [ControllerFeature::DnsServers]
         );
@@ -506,7 +536,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                required_features(None, Some(&routes), &[], false, None),
+                required_features(None, Some(&routes), &[], false, None, false),
                 [ControllerFeature::DnsRoutes]
             );
         }
@@ -520,22 +550,27 @@ mod tests {
                 Some(&choice(false, false, &[])),
                 &[],
                 false,
-                None
+                None,
+                false
             )
             .is_empty()
         );
-        assert!(required_features(None, None, &[], false, None).is_empty());
+        assert!(required_features(None, None, &[], false, None, false).is_empty());
         assert_eq!(
-            required_features(None, None, &["wg0".into()], false, None),
+            required_features(None, None, &["wg0".into()], false, None, false),
             [ControllerFeature::OtherVpns]
         );
         assert_eq!(
-            required_features(None, None, &[], true, None),
+            required_features(None, None, &[], true, None, false),
             [ControllerFeature::WebSignIn]
         );
         assert_eq!(
-            required_features(None, None, &[], false, Some(AppMode::Direct)),
+            required_features(None, None, &[], false, Some(AppMode::Direct), false),
             [ControllerFeature::AppRules]
+        );
+        assert_eq!(
+            required_features(None, None, &[], false, None, true),
+            [ControllerFeature::IncomingConnections]
         );
     }
 }

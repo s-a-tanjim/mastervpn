@@ -1,4 +1,6 @@
+use crate::text::printable;
 use mastervpn_core::{
+    authentication::displayable,
     import::{ImportedProfile, ProfileSource, parse_import_with},
     model::{ProfileRecord, ProfileSummary, Protocol, ProxySummary, StorageMode},
     openvpn::{profile::Consents, web_sign_in},
@@ -21,6 +23,8 @@ mod keychain;
 pub(crate) mod memory_keychain;
 #[cfg(any(mobile, test))]
 mod saved_settings;
+#[cfg(target_os = "linux")]
+mod secret_service;
 mod secret_text;
 #[cfg(any(mobile, test))]
 mod system_start;
@@ -158,12 +162,22 @@ fn valid_id(id: &str) -> Result<String, String> {
         .map(|id| id.to_string())
         .ok_or_else(|| "Select a saved profile before continuing.".into())
 }
+const MAX_NAME: usize = 80;
 fn valid_name(name: &str) -> Result<String, String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+    if name.is_empty() || name.chars().count() > MAX_NAME || !displayable(name) {
         return Err("Use a profile name of 1–80 characters, without control characters.".into());
     }
     Ok(name.into())
+}
+/// A name as it was stored, which can be older than [`valid_name`]'s rule.
+fn shown_name(name: &str) -> String {
+    let shown = printable(name, MAX_NAME);
+    if shown.trim().is_empty() {
+        "Unnamed".into()
+    } else {
+        shown
+    }
 }
 
 fn credential_id(id: &str) -> Result<String, String> {
@@ -189,13 +203,15 @@ fn decode(id: &str, row: StoredRow) -> Result<(ProfileRecord, String), String> {
     if summary.protocol == Protocol::OpenVPN {
         summary.warnings.retain(|warning| warning != "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.");
     }
+    // Every L2TP profile has one, those saved before the field too.
+    summary.shared_key |= summary.protocol == Protocol::L2TP;
     if revision == 0 {
         return Err("Stored profile revision is invalid.".into());
     }
     Ok((
         ProfileRecord {
             id: id.into(),
-            name,
+            name: shown_name(&name),
             summary,
             storage: StorageMode::Keychain,
             revision,
@@ -205,7 +221,7 @@ fn decode(id: &str, row: StoredRow) -> Result<(ProfileRecord, String), String> {
 }
 
 fn parse_stored(
-    record: ProfileRecord,
+    mut record: ProfileRecord,
     source: Zeroizing<String>,
 ) -> Result<LoadedProfile, LoadError> {
     // Consent comes from the record; the summary comparison below then
@@ -213,6 +229,8 @@ fn parse_stored(
     let profile = parse_import_with(source, Consents::from(&record.summary)).map_err(|_| {
         LoadError::Damaged("Stored profile settings are invalid. Import the profile again.".into())
     })?;
+    // Only for the tag; records older than the field do not have it.
+    record.summary.shared_key |= profile.summary().shared_key;
     if *profile.summary() != record.summary {
         return Err(LoadError::Damaged(
             "Stored profile settings have changed. Import the profile again to review them.".into(),
@@ -545,7 +563,7 @@ impl<V: CredentialStore> ProfileStore<V> {
             .load(&credential)?
             .ok_or_else(|| LoadError::Damaged(LOAD_FAILED.into()))?;
         let Some(source) = secret_text::decode(&stored) else {
-            let loaded = parse_stored(record, stored)?;
+            let loaded = self.load_stored(record, stored)?;
             if REWRITE_ON_READ {
                 // The old value stays when this fails; the next read retries.
                 let _ = self
@@ -554,7 +572,28 @@ impl<V: CredentialStore> ProfileStore<V> {
             }
             return Ok(loaded);
         };
-        parse_stored(record, source)
+        self.load_stored(record, source)
+    }
+
+    /// As [`parse_stored`], and completes a summary older than its tag for a
+    /// pre-shared key.
+    fn load_stored(
+        &self,
+        record: ProfileRecord,
+        source: Zeroizing<String>,
+    ) -> Result<LoadedProfile, LoadError> {
+        let had_tag = record.summary.shared_key;
+        let loaded = parse_stored(record, source)?;
+        if loaded.record.summary.shared_key != had_tag
+            && let Ok(summary) = serde_json::to_string(&loaded.record.summary)
+        {
+            // Failed, the next load retries.
+            let _ = self.db.execute(
+                "UPDATE profiles SET summary = ?1 WHERE id = ?2 AND revision = ?3",
+                params![summary, loaded.record.id, loaded.record.revision],
+            );
+        }
+        Ok(loaded)
     }
 
     /// Only profiles kept in the keychain can remember a sign-in.

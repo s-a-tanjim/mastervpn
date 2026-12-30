@@ -299,7 +299,7 @@ impl Session {
     }
 
     /// Timers: retransmissions, deadlines, keepalives and delayed
-    /// acknowledgements. Call at least every 100 ms.
+    /// acknowledgements. Call at [`Session::next_tick`].
     pub fn tick(&mut self, now: Duration) -> Result<(), Failure> {
         if self.phase == Phase::Closed {
             return Ok(());
@@ -312,6 +312,22 @@ impl Session {
         result?;
         self.channel.tick(now);
         Ok(())
+    }
+
+    /// When [`Session::tick`] next has something to do, on the clock given to
+    /// it. Input and sent packets may move it.
+    pub fn next_tick(&self) -> Option<Duration> {
+        if self.phase == Phase::Closed {
+            return None;
+        }
+        [
+            (self.phase < Phase::Linked).then(|| self.since + ESTABLISH),
+            self.ppp.next_tick(),
+            self.channel.ack_due.map(|due| due + ACK_DELAY),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Ends the call politely; send what [`Session::poll`] returns, then

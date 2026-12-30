@@ -33,6 +33,17 @@ idle_remote_journal() {
     done
 }
 
+used_password_entries() {
+    # What the controller keeps of unlocks for editing this computer's network.
+    # It says nothing of a session, and goes with the next restart.
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        present "$entry" || continue
+        [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+        case "${entry##*/}" in spent.json|spent.json.new) ;; *) return 1 ;; esac
+    done
+}
+
 require_idle() {
     # No session owns networking. The argument is an internal test seam;
     # installed scripts always pass /run.
@@ -59,6 +70,11 @@ require_idle() {
                 remote-access)
                     idle_remote_journal "$entry" || {
                         printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
+                        return 1
+                    } ;;
+                host-network)
+                    used_password_entries "$entry" || {
+                        printf '%s\n' 'MasterVPN runtime state remains in an unsafe path.' >&2
                         return 1
                     } ;;
                 *) printf '%s\n' 'MasterVPN runtime state remains. Stop the controller and finish recovery first.' >&2; return 1 ;;

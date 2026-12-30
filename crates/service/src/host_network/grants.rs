@@ -1,12 +1,23 @@
 //! Which processes have unlocked editing, and until when.
 use super::Review;
-use crate::linux::polkit::Caller;
+use crate::{linux::polkit::Caller, private_file};
 use mastervpn_core::host_edit::UNLOCK_SECONDS;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const UNLOCK: Duration = Duration::from_secs(UNLOCK_SECONDS as u64);
 /// Longer than polkit remembers a password entry.
 const REMEMBER_SPENT: Duration = Duration::from_secs(3600);
+const SPENT: &str = "spent.json";
+/// Far above what a user enters in an hour. More are refused.
+const MAX_SPENT: usize = 64;
+const MAX_ENTRY_ID: usize = 128;
+const MAX_BYTES: u64 = 16 * 1024;
 
 struct Grant {
     caller: Caller,
@@ -14,21 +25,112 @@ struct Grant {
     review: Option<Review>,
 }
 
+/// One of polkit's password entries that was used, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Entry {
+    id: String,
+    at: Duration,
+}
+
+/// The used entries. polkit keeps one for the whole login session; here it
+/// unlocks one process, once, also when the controller restarts in between.
+#[derive(Default)]
+struct Spent {
+    entries: Vec<Entry>,
+    /// Where they are kept, and whose file it is; in memory only without it.
+    kept: Option<(PathBuf, u32)>,
+    /// An earlier run's could not be read: until then any entry may be used.
+    unknown_until: Option<Duration>,
+}
+
+impl Spent {
+    fn kept_in(directory: &Path, owner: u32, now: Duration) -> Self {
+        let mut spent = Self {
+            kept: Some((directory.to_owned(), owner)),
+            ..Self::default()
+        };
+        match spent.load(directory, owner) {
+            Ok(entries) => spent.entries = entries,
+            Err(error) => {
+                crate::log_error!(
+                    "host-network",
+                    "The used password entries cannot be read: {error}. Editing stays locked for an hour."
+                );
+                spent.unknown_until = Some(now.saturating_add(REMEMBER_SPENT));
+            }
+        }
+        spent
+    }
+
+    fn load(&self, directory: &Path, owner: u32) -> io::Result<Vec<Entry>> {
+        match fs::DirBuilder::new().mode(0o700).create(directory) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        let Some(contents) = private_file::read(directory, SPENT, owner, MAX_BYTES)? else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_slice(&contents).map_err(io::Error::from)
+    }
+
+    fn prune(&mut self, now: Duration) {
+        self.entries
+            .retain(|entry| now < entry.at.saturating_add(REMEMBER_SPENT));
+        self.unknown_until = self.unknown_until.filter(|until| now < *until);
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.id == id)
+    }
+
+    /// Whether the entry `id` was unused and is now used, for later runs too.
+    fn spend(&mut self, id: String, now: Duration) -> bool {
+        if self.unknown_until.is_some()
+            || self.contains(&id)
+            || self.entries.len() >= MAX_SPENT
+            || id.len() > MAX_ENTRY_ID
+        {
+            return false;
+        }
+        self.entries.push(Entry { id, at: now });
+        let Some((directory, owner)) = &self.kept else {
+            return true;
+        };
+        let saved = serde_json::to_vec(&self.entries)
+            .map_err(io::Error::from)
+            .and_then(|contents| private_file::replace(directory, SPENT, *owner, &contents));
+        if let Err(error) = &saved {
+            crate::log_error!(
+                "host-network",
+                "A used password entry cannot be saved: {error}. Editing stays locked."
+            );
+        }
+        saved.is_ok()
+    }
+}
+
 /// Times are the boot clock's, so a suspended computer's unlocks end too.
 #[derive(Default)]
 pub(super) struct Grants {
     held: Vec<Grant>,
-    /// polkit's password entries that were used, and when. polkit keeps one
-    /// for the whole login session; here it unlocks one process, once.
-    spent: Vec<(String, Duration)>,
+    spent: Spent,
 }
 
 impl Grants {
+    /// Remembers used password entries in `directory`, which belongs to
+    /// `owner` alone and is made if missing. It must not outlive a reboot.
+    pub(super) fn kept_in(directory: &Path, owner: u32, now: Duration) -> Self {
+        Self {
+            held: Vec::new(),
+            spent: Spent::kept_in(directory, owner, now),
+        }
+    }
+
     pub(super) fn prune(&mut self, now: Duration, alive: impl Fn(Caller) -> bool) {
         self.held
             .retain(|grant| now < grant.until && alive(grant.caller));
-        self.spent
-            .retain(|(_, at)| now < at.saturating_add(REMEMBER_SPENT));
+        self.spent.prune(now);
     }
 
     /// Whether `caller` holds an unlock afterwards. `temporary` names the
@@ -40,10 +142,13 @@ impl Grants {
         now: Duration,
     ) -> bool {
         if let Some(entry) = temporary {
-            if self.spent.iter().any(|(spent, _)| *spent == entry) {
+            self.spent.prune(now);
+            if self.spent.contains(&entry) {
                 return self.remaining(caller, now).is_some();
             }
-            self.spent.push((entry, now));
+            if !self.spent.spend(entry, now) {
+                return false;
+            }
         }
         self.lock(caller);
         self.held.push(Grant {
@@ -134,6 +239,79 @@ mod tests {
         assert!(!grants.unlock(app, entry(), at(201)));
         assert!(grants.unlock(app, Some("b".into()), at(202)));
         assert_eq!(grants.remaining(app, at(202)), Some(at(300)));
+    }
+
+    /// A private directory of the test's own.
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            let name = format!("mastervpn-grants-{}", uuid::Uuid::new_v4());
+            Self(std::env::temp_dir().join(name))
+        }
+        fn grants(&self, now: Duration) -> Grants {
+            // SAFETY: geteuid has no arguments.
+            Grants::kept_in(&self.0, unsafe { libc::geteuid() }, now)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_restarted_controller_does_not_take_a_used_entry_again() {
+        let directory = Directory::new();
+        let app = process(10, 7);
+        let entry = || Some("a".to_owned());
+        assert!(directory.grants(at(100)).unlock(app, entry(), at(100)));
+        let mut restarted = directory.grants(at(110));
+        assert_eq!(restarted.remaining(app, at(110)), None);
+        assert!(!restarted.unlock(app, entry(), at(110)));
+        assert!(restarted.unlock(app, Some("b".into()), at(110)));
+        // Dropped after an hour.
+        let mut later = directory.grants(at(3701));
+        assert!(later.unlock(app, entry(), at(3701)));
+        assert!(!later.unlock(process(11, 9), Some("b".into()), at(3702)));
+    }
+
+    #[test]
+    fn unreadable_or_unwritable_entries_keep_editing_locked() {
+        let directory = Directory::new();
+        let app = process(10, 7);
+        drop(directory.grants(at(0)));
+        // SAFETY: geteuid has no arguments.
+        private_file::replace(&directory.0, SPENT, unsafe { libc::geteuid() }, b"[{").unwrap();
+        let mut grants = directory.grants(at(100));
+        assert!(!grants.unlock(app, Some("a".into()), at(100)));
+        assert!(!grants.unlock(app, Some("a".into()), at(3699)));
+        assert!(grants.unlock(app, Some("a".into()), at(3700)));
+
+        fs::remove_dir_all(&directory.0).unwrap();
+        assert!(!grants.unlock(app, Some("b".into()), at(3800)));
+        assert_eq!(grants.remaining(app, at(3800)), Some(at(200)), "as before");
+    }
+
+    #[test]
+    fn the_used_entries_are_bounded() {
+        let mut grants = Grants::default();
+        let app = process(10, 7);
+        for number in 0..MAX_SPENT {
+            assert!(grants.unlock(app, Some(number.to_string()), at(100)));
+        }
+        assert!(!grants.unlock(app, Some("more".into()), at(100)));
+        assert!(!Grants::default().unlock(app, Some("x".repeat(129)), at(100)));
+        // The largest list is within what a restarted controller reads.
+        let entries = vec![
+            Entry {
+                id: "x".repeat(MAX_ENTRY_ID),
+                at: Duration::MAX,
+            };
+            MAX_SPENT
+        ];
+        assert!(serde_json::to_vec(&entries).unwrap().len() as u64 <= MAX_BYTES);
     }
 
     #[test]

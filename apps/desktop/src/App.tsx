@@ -26,6 +26,12 @@ import { Input } from "@/components/ui/input";
 import { backStack, visit } from "./back-stack";
 import { backend, errorMessage, isDesktop, type AlwaysOnVpn } from "./bridge";
 import { onDesktopChange } from "./desktop-changes";
+import {
+  incomingAllowed,
+  loadIncomingEnabled,
+  storeIncomingEnabled,
+  storeProfileIncoming,
+} from "./incoming-access";
 import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
@@ -82,7 +88,8 @@ import { ImportDialog } from "./ImportDialog";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { QuitManager } from "./QuitDialog";
 import { desktopQuit } from "./quit";
-import { watchTray, validateTrayAction } from "./tray";
+import { watchTray, validateTrayAction, type PauseAction } from "./tray";
+import { AllowTraffic } from "./AllowTraffic";
 import type { TrayAction } from "./bindings/models";
 import { Sidebar, navigation, type Page } from "./views/Sidebar";
 import { Overview } from "./views/Overview";
@@ -192,6 +199,10 @@ export function App() {
     sessionId: string;
     sequence: string;
   } | null>(null);
+  /** The tray's pause of the blocking, until the user confirms it here. */
+  const [allowingTraffic, setAllowingTraffic] = useState<PauseAction | null>(
+    null,
+  );
   const openingConnection = useRef(false);
   const [credentialCleanup, setCredentialCleanup] = useState(false);
   const [name, setName] = useState("");
@@ -289,6 +300,13 @@ export function App() {
     features.includes("otherVpns"),
     sessionVpns,
   );
+  const [incomingEnabled, setIncomingEnabled] = useState(loadIncomingEnabled);
+  // The guard of a session stays as it was made.
+  const incomingStale =
+    !!connection?.session &&
+    !!connection.routing &&
+    connection.routing.incomingAllowed !==
+      incomingAllowed(connection.session.profileId, features);
   const conflicting = vpnConflict(hostNetwork, features.includes("otherVpns"));
   const conflict = conflicting ? failureLabel(conflicting) : "";
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
@@ -399,7 +417,9 @@ export function App() {
         } else if (action.type === "disconnect") {
           await controller.disconnect(action.sessionId);
         } else if (action.type === "pauseLockdown") {
-          await controller.pauseLockdown(action.seconds);
+          // To block again needs no question.
+          if (action.seconds > 0) setAllowingTraffic(action);
+          else await controller.pauseLockdown(0);
         } else {
           setAuthentication({
             sessionId: action.sessionId,
@@ -490,6 +510,7 @@ export function App() {
           settings.knownVpns,
           supportedFeatures(status).includes("otherVpns"),
         ),
+        incomingAllowed(id, supportedFeatures(status)),
       );
       const applied = {
         destinations: input.destinations,
@@ -538,6 +559,7 @@ export function App() {
         routing,
         dnsFor(profile),
         [],
+        incomingAllowed(profile.id, features),
       );
     },
     (error) => setError(errorMessage(error)),
@@ -832,6 +854,7 @@ export function App() {
           storeRouting(withoutProfile(routingMap, id));
         if (dnsSettings.servers[id])
           changeDns(withServers(dnsSettings, id, []));
+        storeProfileIncoming(id, false);
         setMessage("Local profile and stored credentials removed.");
       } else {
         await backend.rename(managed.id, name.trim());
@@ -1257,6 +1280,19 @@ export function App() {
                   storeLockdownAllowLan(allowLan);
                   void controller.setLockdown(true, allowLan);
                 }}
+                incoming={
+                  features.includes("incomingConnections")
+                    ? { enabled: incomingEnabled, stale: incomingStale }
+                    : undefined
+                }
+                onIncoming={(enabled) => {
+                  try {
+                    storeIncomingEnabled(enabled);
+                    setIncomingEnabled(enabled);
+                  } catch (err) {
+                    setError(errorMessage(err));
+                  }
+                }}
                 closeToTray={closeToTray ?? undefined}
                 trayName={status?.platform === "macos" ? "menu bar" : "tray"}
                 onCloseToTray={(enabled) => {
@@ -1327,6 +1363,7 @@ export function App() {
           )}
           dns={dnsFor(wireguard.profile)}
           otherVpns={wantedVpns(others)}
+          features={features}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason ||
             conflict
@@ -1353,6 +1390,7 @@ export function App() {
           routing={connectRouting(routingMap, openVpn.profile, features, phone)}
           dns={dnsFor(openVpn.profile)}
           otherVpns={wantedVpns(others)}
+          features={features}
           unavailable={
             connectionControl(status, true, false, "OpenVPN").reason || conflict
           }
@@ -1382,6 +1420,7 @@ export function App() {
           routing={routingFor(remoteAccess.profile)}
           dns={dnsFor(remoteAccess.profile)}
           otherVpns={wantedVpns(others)}
+          features={features}
           unavailable={
             connectionControl(
               status,
@@ -1423,6 +1462,13 @@ export function App() {
             onClose={() => setAuthentication(null)}
           />
         )}
+      {allowingTraffic && (
+        <AllowTraffic
+          action={allowingTraffic}
+          controller={controller}
+          onClose={() => setAllowingTraffic(null)}
+        />
+      )}
       {editing && managed && (
         <Modal
           title={

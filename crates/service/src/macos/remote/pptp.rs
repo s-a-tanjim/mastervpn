@@ -6,7 +6,10 @@
 //! Nothing outlives the controller: the utun goes with its descriptor, and
 //! the thread's sockets with the process. The endpoint route, the guard and
 //! the DNS entry are [`super::MacRemote`]'s, as for the other protocols.
-use crate::macos::utun::Utun;
+use crate::{
+    macos::utun::Utun,
+    stop_signal::{StopSignal, Stopper, poll_for, stop_signal, wait},
+};
 use mastervpn_core::connection::model::FailureCode;
 use mastervpn_pptp::{Config, Failure, Link, Output, Session, gre};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -14,11 +17,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
-    os::fd::AsRawFd,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -27,8 +26,6 @@ use zeroize::Zeroizing;
 const CONTROL_PORT: u16 = 1723;
 const GRE: i32 = 47;
 const CONNECT: Duration = Duration::from_secs(10);
-/// The session's timers want a turn at least this often.
-const TURN: Duration = Duration::from_millis(100);
 /// How long the last GRE packets may trail the end of the call.
 const GRACE: Duration = Duration::from_millis(200);
 /// The utun's 4-byte address-family header for IPv4.
@@ -54,7 +51,8 @@ pub(in crate::macos) struct Pptp {
     /// The profile's MTU, when lower than what PPP agreed.
     mtu: Option<u16>,
     shared: Arc<Mutex<Shared>>,
-    stop: Arc<AtomicBool>,
+    /// Dropped to stop the thread, which then ends by itself.
+    stop: Option<Stopper>,
     /// Gives the utun back when it is joined, so the link outlives the call
     /// until the controller stops it: one that went by itself would fail a
     /// check before the end is seen.
@@ -93,9 +91,9 @@ impl Pptp {
             challenge: random()?,
         };
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stopper, stop) = stop_signal()?;
         let thread = std::thread::Builder::new().name("pptp".into()).spawn({
-            let (shared, stop) = (shared.clone(), stop.clone());
+            let shared = shared.clone();
             move || {
                 let ended = match run(server, config, &utun, &shared, &stop) {
                     Ok(()) => FailureCode::ControllerStopped,
@@ -125,7 +123,7 @@ impl Pptp {
             interface,
             mtu,
             shared,
-            stop,
+            stop: Some(stopper),
             thread: Some(thread),
         })
     }
@@ -154,7 +152,7 @@ impl Pptp {
     /// Ends the call politely, waits for the thread and closes the utun, with
     /// which its addresses and routes go.
     pub async fn stop(&mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::Release);
+        self.stop = None;
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
@@ -163,13 +161,6 @@ impl Pptp {
             .map_err(io::Error::other)?
             .map(drop)
             .map_err(|_| io::Error::other("the PPTP thread panicked"))
-    }
-}
-
-impl Drop for Pptp {
-    fn drop(&mut self) {
-        // Never left running without an owner; the thread exits within a turn.
-        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -202,7 +193,7 @@ fn run(
     config: Config,
     utun: &Utun,
     shared: &Mutex<Shared>,
-    stop: &AtomicBool,
+    stop: &StopSignal,
 ) -> Result<(), Stop> {
     let started = Instant::now();
     let control = TcpStream::connect_timeout(
@@ -224,11 +215,11 @@ fn run(
     };
     let mut session = Session::client(config, started.elapsed())?;
     let result = loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.asked() {
             break Ok(());
         }
-        if let Err(stop) = turn(&mut session, &mut sockets, server, started, shared) {
-            break Err(stop);
+        if let Err(end) = turn(&mut session, &mut sockets, server, started, shared, stop) {
+            break Err(end);
         }
     };
     // Best effort: tell the server, whatever ended the call.
@@ -237,13 +228,15 @@ fn run(
     result
 }
 
-/// One round: send what is queued, wait for input or the next tick, take it.
+/// One round: send what is queued, wait for input, the next tick or `stop`,
+/// take it.
 fn turn(
     session: &mut Session,
     sockets: &mut Sockets,
     server: Ipv4Addr,
     started: Instant,
     shared: &Mutex<Shared>,
+    stop: &StopSignal,
 ) -> Result<(), Stop> {
     flush(session, sockets, shared)?;
     {
@@ -253,23 +246,13 @@ fn turn(
         }
     }
     let mut fds = [
-        sockets.control.as_raw_fd(),
-        sockets.gre.as_raw_fd(),
-        sockets.device.as_raw_fd(),
-    ]
-    .map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    // SAFETY: three valid pollfd entries that outlive the call.
-    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, TURN.as_millis() as libc::c_int) };
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error.into());
-        }
-    }
+        poll_for(&sockets.control, libc::POLLIN),
+        poll_for(&sockets.gre, libc::POLLIN),
+        poll_for(&sockets.device, libc::POLLIN),
+        poll_for(stop, libc::POLLIN),
+    ];
+    let next = session.next_tick().unwrap_or_default();
+    wait(&mut fds, next.saturating_sub(started.elapsed()))?;
     let readable =
         |index: usize| fds[index].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
     let mut buffer = [0u8; 65_536];
@@ -289,13 +272,7 @@ fn turn(
         if let Err(stop) = ended {
             // The two channels race: let the server's last GRE packets
             // arrive, so they, not the hang-up, say why the call ended.
-            let mut gre = [libc::pollfd {
-                fd: sockets.gre.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            // SAFETY: one valid pollfd entry that outlives the call.
-            unsafe { libc::poll(gre.as_mut_ptr(), 1, GRACE.as_millis() as libc::c_int) };
+            wait(&mut [poll_for(&sockets.gre, libc::POLLIN)], GRACE)?;
             take_gre(session, sockets, server, started, &mut buffer)?;
             return Err(stop);
         }

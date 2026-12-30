@@ -282,6 +282,7 @@ pub(super) fn connect(source: String, destinations: Option<&[&str]>, allow_lan: 
         allow_bootstrap_dns: false,
         destinations: destinations.map(|all| all.iter().map(|one| (*one).into()).collect()),
         allow_lan,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),
@@ -971,6 +972,25 @@ async fn local_networks_come_from_the_host() {
         host.system().established[0].routes,
         networks(&["10.8.0.1/32", "192.168.6.0/24"])
     );
+}
+
+/// No phone's guard decides about what comes in, so none may be told that it does.
+#[tokio::test]
+async fn incoming_connections_are_refused_before_anything_starts() {
+    let host = FakeHost::new();
+    let controller = controller(&host);
+    let mut command = connect(profile(BOTH_FAMILIES, 51820), None, false);
+    if let Command::Connect { allow_incoming, .. } = &mut command {
+        *allow_incoming = true;
+    }
+    assert!(ask(&controller, command).await.is_err());
+    let status = ask(&controller, Command::Status {}).await.unwrap();
+    assert!(
+        !status
+            .supported_features
+            .contains(&ControllerFeature::IncomingConnections)
+    );
+    assert!(host.system().established.is_empty());
 }
 
 const BROWSER: &str = "org.example.browser";

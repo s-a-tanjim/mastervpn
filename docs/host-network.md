@@ -30,7 +30,7 @@ The saved connection is written with `Update`, and the device takes it over with
 
 - polkit action `app.mastervpn.host-network`: `auth_admin_keep` at the active local session, `no` elsewhere. The desktop shows the password dialog; the controller never prompts.
 - The controller asks polkit and logind on every command. It requires the caller's own, active, local session whatever a polkit rule says. Root needs neither.
-- An unlock belongs to one process (PID and start time) and lasts 5 minutes. It ends on Lock, when the window hides, when the process exits, when the session is left and when the controller stops. One password entry unlocks one process, once.
+- An unlock belongs to one process (PID and start time) and lasts 5 minutes. It ends on Lock, when the window hides, when the process exits, when the session is left and when the controller stops. One password entry unlocks one process, once: used ones are kept for an hour in `/run/mastervpn/host-network`, also across a controller restart.
 - Everything but Unlock and Lock is refused without it, reading included.
 
 ## Review, apply, keep

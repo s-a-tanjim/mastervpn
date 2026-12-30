@@ -22,6 +22,7 @@ fn profile(id: u128, protocol: Protocol) -> ProfileRecord {
             legacy_crypto: false,
             proxy: None,
             web_sign_in: None,
+            shared_key: false,
             random_server: false,
         },
     }
@@ -254,7 +255,7 @@ fn lockdown_offers_a_pause_after_the_profiles_and_names_its_state() {
     let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
     assert_eq!(layout.protection, Some("Blocking traffic"));
     let last = layout.entries.last().unwrap();
-    assert_eq!(last.label, "Allow traffic for 5 minutes");
+    assert_eq!(last.label, "Allow traffic for 5 minutes…");
     assert_eq!(
         last.action,
         Some(TrayAction::PauseLockdown { seconds: 300 })

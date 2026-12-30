@@ -556,6 +556,11 @@ impl RemoteAccessProfile {
                 .map(|section| OpenVpnWebSignIn {
                     sites: section.sign_in_sites.clone(),
                 }),
+            shared_key: document.l2tp.is_some()
+                || document
+                    .ikev2
+                    .as_ref()
+                    .is_some_and(|ikev2| ikev2.auth == Ikev2Auth::Psk),
         };
         let source = Zeroizing::new(
             serde_json::to_string_pretty(&document)

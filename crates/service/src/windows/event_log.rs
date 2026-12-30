@@ -56,6 +56,7 @@ pub(super) fn start() {
         return;
     }
     let (records, queue) = mpsc::sync_channel::<Record>(QUEUE);
+    // Carries nothing: its end tells that the thread is gone.
     let (running, ended) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("event-log".into())
@@ -89,7 +90,7 @@ pub(crate) fn report(level: LogLevel, source: &'static str, message: &str) {
 }
 
 /// Writes what is queued, before the service reports that it has stopped.
-pub(super) fn finish() {
+pub(crate) fn finish() {
     let writer = WRITER.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(Writer { records, ended }) = writer {
         drop(records);

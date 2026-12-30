@@ -42,6 +42,7 @@ pub(crate) fn request(protocol: &str, section: serde_json::Value, mtu: Option<u1
         allow_bootstrap_dns: true,
         allow_legacy_crypto: true,
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),

@@ -23,7 +23,7 @@
 //! the restarted service (or the installer's restore step) releases them.
 
 use super::{
-    SERVICE_NAME, installation,
+    SERVICE_NAME, ceiling, installation, instance,
     openvpn::{Libraries, WindowsOpenVpn},
     pipe, ras,
     remote::{self, WindowsRemote},
@@ -36,6 +36,7 @@ use crate::{
     executor::Executor,
     hosts_windows::{self, KeptRecord},
     remote_access_windows::openconnect::Unfit,
+    vital,
 };
 use mastervpn_core::{
     connection::ConnectionManager,
@@ -285,6 +286,8 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     )?;
 
     let result = (|| -> Result<(), Box<dyn Error>> {
+        let _instance = crate::instance::wait_for(instance::claim)?;
+        let ceiling = ceiling::set();
         let (directory, moved) = store::ensure_directory()?;
         if let Err(error) = crate::logging::log_to_file(&directory.join("service.log")) {
             crate::log_warn!("service", "The log file is unavailable: {error}");
@@ -305,10 +308,14 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 "Enabling restart after an error stop failed: {error}"
             );
         }
+        if let Err(error) = &ceiling {
+            crate::log_warn!(
+                "service",
+                "Limiting the service's memory and processes failed: {error}"
+            );
+        }
         // A service has no console: without this a panic in a task vanishes.
-        std::panic::set_hook(Box::new(|info| {
-            crate::log_error!("service", "Panic: {info}");
-        }));
+        crate::logging::log_panics();
         crate::log_info!(
             "service",
             "Starting version {}, IPC protocol {}.",
@@ -319,6 +326,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             .enable_all()
             .build()?;
         runtime.block_on(async {
+            crate::watchdog::start()?;
             // First: a pass left by a crashed run must not outlive it.
             super::lockdown::start(directory.clone());
             super::sign_in::remove_left().await?;
@@ -430,7 +438,11 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             // executor), which then cancels and reconciles before returning.
             let openvpn_stopped = async move {
                 match openvpn_executor {
-                    Some(executor) => executor.run_with_network_changes().await.cleanup_required,
+                    Some(executor) => {
+                        vital::run("OpenVPN executor", executor.run_with_network_changes())
+                            .await
+                            .cleanup_required
+                    }
                     None => false,
                 }
             };
@@ -442,9 +454,12 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             };
             let (served, stopped_with, openvpn_cleanup, remote_stopped) = tokio::join!(
                 served,
-                executor.run_with_network_changes(),
+                vital::run("WireGuard executor", executor.run_with_network_changes()),
                 openvpn_stopped,
-                remote_executor.run_with_network_changes()
+                vital::run(
+                    "remote-access executor",
+                    remote_executor.run_with_network_changes()
+                )
             );
             if stopped_with.cleanup_required || openvpn_cleanup || remote_stopped.cleanup_required
             {

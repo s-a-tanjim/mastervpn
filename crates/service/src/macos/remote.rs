@@ -43,7 +43,8 @@
 use super::{
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
-    net, other_vpns,
+    net::{self, ForeignRoutes},
+    other_vpns,
     sign_in::{self, Window},
     steps::Steps,
 };
@@ -79,6 +80,7 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 
 mod charon;
+mod ipsec;
 mod l2tp;
 mod openconnect;
 mod pptp;
@@ -87,6 +89,8 @@ mod sstp;
 /// How long a link may take to come up.
 const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(250);
+/// For a killed helper to be gone. One inside a kernel call that hangs stays.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
 /// its hook are installed, the OpenConnect protocols only with their helper;
@@ -146,7 +150,7 @@ pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
         steps.note("charon's directory", charon::remove_dir(dir));
     }
     // Services with our name go even without a record.
-    let services = l2tp::remove_services(leftovers.l2tp_service.as_slice());
+    let services = l2tp::remove_services(leftovers.l2tp_service.as_slice()).await;
     steps.note("L2TP service", services);
     steps.note("OpenConnect helper", end_left_helpers().await);
     steps.finish()?;
@@ -186,6 +190,7 @@ fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
         }),
         others: other_vpns::guarded(&config.other_vpns)?,
         dns_only: Vec::new(),
+        incoming: config.routes.admits_incoming(),
     })
 }
 
@@ -238,6 +243,8 @@ struct Link {
     /// The selection narrowed to the families the link carries, less what
     /// other VPNs take.
     routes: Vec<IpNet>,
+    /// What charon proposed, and routes all or part of itself.
+    negotiated: Vec<IpNet>,
     /// What is published: the forwarder, else the tunnel's servers.
     dns: Vec<IpAddr>,
 }
@@ -483,6 +490,7 @@ impl MacRemote {
                     leftovers.l2tp_service = Some(id.to_owned());
                     leftovers.write(&directory)
                 })
+                .await
                 .map_err(failed)?;
                 let started = service.start(&config.username, &config.password, psk);
                 self.engine = Some(Engine::L2tp(service));
@@ -577,6 +585,7 @@ impl MacRemote {
                 let address = up.link.address;
                 if !*addressed {
                     let host = IpNet::from(IpAddr::V4(address));
+                    guard::protect_link(self.guard.as_mut(), &up.interface, [host.addr()]).await?;
                     net::configure_interface(&up.interface, &[host], up.link.mtu)
                         .await
                         .map_err(|error| {
@@ -594,14 +603,19 @@ impl MacRemote {
                     dns: up.link.dns.into_iter().map(IpAddr::V4).collect(),
                 }))
             }
-            Engine::Sstp(client) => client.poll().await,
-            Engine::OpenConnect(client) => client.poll().await,
+            Engine::Sstp(client) => client.poll(self.guard.as_mut()).await,
+            Engine::OpenConnect(client) => client.poll(self.guard.as_mut()).await,
         }
     }
 
     /// Routes, DNS and the guard's permit for a link that came up.
     async fn configure(&mut self, config: &Request, up: Up) -> Result<(), FailureCode> {
         let protocol = config.protocol();
+        if matches!(protocol, RemoteProtocol::Ikev2 | RemoteProtocol::L2tp) {
+            // charon and macOS address their links themselves, so this is as
+            // early as their addresses can be protected.
+            guard::protect_links(self.guard.as_mut(), guard::Tunnel::of_links(&up.links)).await?;
+        }
         let carries_v4 = interface_for(&up.links, true).is_some();
         let carries_v6 = protocol.carries_ipv6() && interface_for(&up.links, false).is_some();
         // The request's replacements, else the profile's own, replace the
@@ -650,7 +664,16 @@ impl MacRemote {
         let yielded = Yield::to(&config.other_vpns, &dns, self.domains.as_deref());
         let routes = yielded.destinations(&routes);
         let permitted = interfaces(&up.links);
+        let negotiated = if protocol == RemoteProtocol::Ikev2 {
+            plan::proposed(config)
+                .iter()
+                .filter_map(|selector| selector.parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.link = Some(Link {
+            negotiated,
             forwarder: None,
             priming: None,
             links: up.links.clone(),
@@ -713,7 +736,7 @@ impl MacRemote {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit(guard::Tunnel::of_links(&up.links), yielded.dns_only())
+            .permit(yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the link: {error}");
@@ -837,6 +860,17 @@ impl MacRemote {
                     return Err(FailureCode::Transport);
                 }
             }
+        }
+        // macOS' own L2TP link gets routes from macOS and, through it, from the
+        // server, at any time.
+        let foreign = if matches!(self.engine, Some(Engine::L2tp(_))) {
+            ForeignRoutes::Remove
+        } else {
+            ForeignRoutes::Fail
+        };
+        for held in guard::Tunnel::of_links(&link.links) {
+            let names = self.domains.as_deref();
+            net::check_link(&held, &link.routes, &link.negotiated, names, foreign).await?;
         }
         for ipv4 in [true, false] {
             let destinations: Vec<IpNet> = link
@@ -964,7 +998,7 @@ impl MacRemote {
     async fn stop_engine(&mut self) -> std::io::Result<()> {
         match self.engine.take() {
             Some(Engine::Ikev2(mut charon)) => charon.stop().await,
-            Some(Engine::L2tp(mut service)) => service.stop(),
+            Some(Engine::L2tp(mut service)) => service.stop().await,
             Some(Engine::Pptp(mut client, _)) => client.stop().await,
             Some(Engine::Sstp(mut client)) => client.stop().await,
             Some(Engine::OpenConnect(mut client)) => client.stop().await,

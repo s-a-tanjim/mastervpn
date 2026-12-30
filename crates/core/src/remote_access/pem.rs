@@ -65,7 +65,8 @@ fn blocks(text: &str) -> Result<Vec<Block>, ImportError> {
             .ok_or_else(bad)?
             .to_owned();
         let end = format!("-----END {label}-----");
-        let mut encoded = Zeroizing::new(String::new());
+        // Never grown, which would leave a copy of a key behind.
+        let mut encoded = Zeroizing::new(String::with_capacity(text.len()));
         loop {
             let line = lines.next().ok_or_else(bad)?;
             if line == end {

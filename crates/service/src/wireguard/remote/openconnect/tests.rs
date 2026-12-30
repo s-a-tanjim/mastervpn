@@ -34,6 +34,7 @@ fn request(
         allow_bootstrap_dns: true,
         allow_legacy_crypto,
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),
@@ -164,6 +165,8 @@ fn the_tls_settings_leave_out_sha1_and_the_exchange_without_forward_secrecy() {
     let parts: Vec<_> = parts.collect();
     assert!(parts.iter().all(|part| part.starts_with(['-', '+', '%'])));
     assert!(!PRIORITY.contains(char::is_whitespace));
+    // RSA keys and DH primes of 2048 bits or more.
+    assert!(parts.contains(&"%PROFILE_MEDIUM"));
     let added: Vec<_> = parts.iter().filter(|part| part.starts_with('+')).collect();
     assert_eq!(added, [&"+VERS-TLS1.3", &"+VERS-TLS1.2"]);
     for removed in [
@@ -608,7 +611,8 @@ async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
     let directory = Directory::new();
     let mut engine = engine(
         &directory,
-        "connected\nprintf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n",
+        "connected\nprintf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n\
+         while [ ! -e \"$here/end\" ]; do sleep 0.01; done\n",
         password(),
     );
     // Reads as closed once the last descriptor of the device is.
@@ -624,6 +628,8 @@ async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
     };
     engine.start(&session).await.unwrap();
     drop(session);
+    finished(&mut engine).await.unwrap();
+    std::fs::write(directory.path.join("end"), "").unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Err(error) = finished(&mut engine).await {
@@ -647,7 +653,18 @@ async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
         io::ErrorKind::WouldBlock
     );
     engine.stop().await;
-    assert_eq!(read(network.as_raw_fd(), &mut packet).unwrap(), 0);
+    // A child that another test starts just now holds a copy until it runs.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match read(network.as_raw_fd(), &mut packet) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    });
+    assert_eq!(closed.await.unwrap().unwrap(), 0);
 }
 
 #[tokio::test]

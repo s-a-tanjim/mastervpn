@@ -134,6 +134,7 @@ pub(crate) struct Orders(mpsc::Receiver<Command>);
 
 impl Keeper {
     pub fn new() -> (Self, Orders) {
+        // Without a limit of its own: each sender waits for its answer.
         let (commands, orders) = mpsc::channel();
         (Self(commands), Orders(orders))
     }

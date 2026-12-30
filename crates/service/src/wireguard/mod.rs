@@ -211,10 +211,12 @@ trait Backend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
+    /// With `alone`, no other link has one of them either.
     async fn verify_addresses(
         &mut self,
         index: u32,
         addresses: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError>;
     async fn verify_routes_removed(&mut self, table: u32) -> Result<(), EngineError>;
     async fn guard_available(&mut self, id: Uuid) -> Result<(), EngineError>;
@@ -231,6 +233,8 @@ trait Backend {
         policy: &GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError>;
+    /// Makes `policy`'s blocking guard the one in place, whatever was: without a
+    /// tunnel admitted, and holding any addresses it names to the tunnel's link.
     async fn block_guard(
         &mut self,
         id: Uuid,
@@ -527,7 +531,8 @@ impl<B: Backend> Device<B> {
         }
         if let Some(guard) = &self.guard {
             if self.guard_armed {
-                self.backend.verify_guard(self.id, guard, None).await?;
+                // `prepare` checked the retained guard, which names the last link.
+                self.backend.block_guard(self.id, guard, None).await?;
             } else {
                 self.backend.arm_guard(self.id, guard).await?;
             }
@@ -750,7 +755,7 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::NotRunning);
         }
         self.backend
-            .verify_addresses(identity.index, config.addresses())
+            .verify_addresses(identity.index, config.addresses(), routes.admits_incoming())
             .await?;
         self.backend
             .verify_routes(

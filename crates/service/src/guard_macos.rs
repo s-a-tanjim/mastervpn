@@ -2,8 +2,8 @@
 //! read from pf's listings. Compiled for tests on every host; loading it is
 //! `macos::guard`.
 //!
-//! NOT YET RUN on a Mac: the tunnel address rules and the state bound to the
-//! tunnel, see [`write_tunnel_rules`]; the stateless passes outside it, see
+//! NOT YET RUN on a Mac: the tunnel address rules, the block of what arrives
+//! through the tunnel and the state bound to it, see [`write_tunnel_rules`]; the stateless passes outside it, see
 //! [`render`]; and what is taken from a saved anchor, see [`without_tunnels`]
 //! and [`hosts_with_state`].
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -57,6 +57,8 @@ pub(crate) struct Policy {
     /// The session's resolvers inside another VPN's networks, known once the
     /// tunnel is up: only DNS reaches them through it.
     pub dns_only: Vec<IpAddr>,
+    /// The other end of the tunnel may connect to this Mac.
+    pub incoming: bool,
 }
 
 impl Policy {
@@ -116,7 +118,10 @@ pub(crate) struct Anchor<'a> {
     /// engine's unprivileged helper runs as. It reaches nothing else but
     /// loopback. `None` lets any process.
     pub user: Option<&'a str>,
+    /// The session's own links, from before they have an address.
     pub tunnels: &'a [Tunnel],
+    /// Whether anything leaves through `tunnels` yet.
+    pub permitted: bool,
     /// A web sign-in's window is open.
     pub sign_in: bool,
 }
@@ -223,15 +228,30 @@ pub(crate) fn write_bonjour_rules(rules: &mut String, local: &[IpNet]) {
     }
 }
 
+/// Has fragments that arrive on the session's own links put together: pf finds
+/// no state for one, so [`write_tunnel_rules`] would drop every reply that comes
+/// in parts. pf takes these rules only before all others.
+fn write_reassembly(rules: &mut String, tunnels: &[Tunnel]) {
+    for Tunnel { interface, .. } in tunnels {
+        let _ = writeln!(rules, "scrub in on {interface} all fragment reassemble");
+    }
+}
+
 /// The session's own links. Nobody on another link reaches a tunnel address
 /// (CVE-2019-14899): a packet for it that arrives elsewhere is dropped. The
 /// host's own traffic to it passes, over lo0 by the basic rules before these
 /// and over the tunnel as its own link.
 ///
-/// pf looks for a state before it evaluates rules, and a floating state
-/// matches on any link. So the tunnel's states are bound to it, or a packet
-/// forged to fit an open connection would never meet the block.
-fn write_tunnel_rules(rules: &mut String, tunnels: &[Tunnel], dns_only: &[IpAddr]) {
+/// Nothing that begins at the other end of the tunnel comes in: no connection,
+/// nothing to forward, no router advertisement. Replies and the ICMP errors for
+/// what this Mac sent fit the state its packets made, which pf looks for before
+/// it evaluates rules. A floating state matches on any link, so the tunnel's
+/// states are bound to it, or a packet forged to fit an open connection would
+/// never meet the block of its address.
+///
+/// With `incoming`, TCP, UDP and pings for the tunnel's own addresses come in as
+/// well once it is permitted.
+fn write_tunnel_rules(rules: &mut String, tunnels: &[Tunnel], permitted: bool, policy: &Policy) {
     for Tunnel {
         interface,
         addresses,
@@ -244,7 +264,29 @@ fn write_tunnel_rules(rules: &mut String, tunnels: &[Tunnel], dns_only: &[IpAddr
                 family_of(*address)
             );
         }
-        for server in dns_only {
+        if permitted && policy.incoming {
+            for address in addresses {
+                let on = format!("pass in quick on {interface} {}", family_of(*address));
+                let (icmp, icmp_type) = if address.is_ipv4() {
+                    ("icmp", "icmp-type")
+                } else {
+                    ("icmp6", "icmp6-type")
+                };
+                let _ = writeln!(
+                    rules,
+                    "{on} proto {{ tcp udp }} to {address} {TUNNEL_STATE}"
+                );
+                let _ = writeln!(
+                    rules,
+                    "{on} proto {icmp} to {address} {icmp_type} echoreq {TUNNEL_STATE}"
+                );
+            }
+        }
+        let _ = writeln!(rules, "block drop in quick on {interface} all");
+        if !permitted {
+            continue;
+        }
+        for server in &policy.dns_only {
             let on = format!("on {interface} {}", family_of(*server));
             let _ = writeln!(
                 rules,
@@ -339,16 +381,18 @@ pub(crate) fn hosts_with_state(text: &str) -> BTreeSet<IpAddr> {
 ///
 /// What may leave outside the tunnel for more than one host keeps no state, or
 /// a connection would outlive the session and lockdown would close around it.
-/// Replies need no pass: nothing here blocks what arrives but for the tunnel's
-/// addresses.
+/// Replies need no pass: nothing here blocks what arrives but on the tunnel,
+/// where every pass keeps a state, and for the tunnel's addresses.
 pub(crate) fn render(anchor: Anchor<'_>) -> String {
     let Anchor {
         policy,
         user,
         tunnels,
+        permitted,
         sign_in,
     } = anchor;
     let mut rules = String::new();
+    write_reassembly(&mut rules, tunnels);
     let _ = writeln!(rules, "{LOOPBACK}");
     if user.is_some() {
         // Before the DHCP passes, which name ports and no user.
@@ -373,7 +417,7 @@ pub(crate) fn render(anchor: Anchor<'_>) -> String {
             let _ = writeln!(rules, "pass out quick {family} proto {protocol} to {host}");
         }
     }
-    write_tunnel_rules(&mut rules, tunnels, &policy.dns_only);
+    write_tunnel_rules(&mut rules, tunnels, permitted, policy);
     // Only the forwarder, as root, asks another VPN's DNS servers.
     for vpn in &policy.others {
         for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
@@ -473,6 +517,7 @@ mod tests {
             policy,
             user: None,
             tunnels,
+            permitted: true,
             sign_in: false,
         })
     }
@@ -482,6 +527,7 @@ mod tests {
             policy,
             user: None,
             tunnels: &[],
+            permitted: false,
             sign_in: true,
         })
     }
@@ -498,6 +544,7 @@ mod tests {
             names: None,
             others: Vec::new(),
             dns_only: Vec::new(),
+            incoming: false,
         }
     }
 
@@ -718,8 +765,12 @@ mod tests {
         assert_eq!(
             blocks,
             [
+                "scrub in on utun4 all fragment reassemble",
+                "scrub in on utun5 all fragment reassemble",
                 "block drop in quick on ! utun4 inet to 10.8.0.2",
+                "block drop in quick on utun4 all",
                 "block drop in quick on ! utun5 inet6 to 2001:db8:8::2",
+                "block drop in quick on utun5 all",
             ]
         );
     }
@@ -783,14 +834,96 @@ mod tests {
                 let first = lines.iter().position(|l| *l == blocks[0]).unwrap();
                 assert_eq!(&lines[first..first + blocks.len()], blocks);
                 // Loopback was passed before; the tunnel's own pass follows.
-                assert_eq!(lines[0], "pass quick on lo0 all no state");
+                assert_eq!(lines[1], "pass quick on lo0 all no state");
                 assert_eq!(
                     lines[first + blocks.len()],
+                    format!("block drop in quick on {interface} all")
+                );
+                assert_eq!(
+                    lines[first + blocks.len() + 1],
                     format!("pass out quick on {interface} all keep state (if-bound)")
                 );
             }
         }
         assert!(!render(&policy(Scope::Full), &[]).contains("block drop in"));
+    }
+
+    #[test]
+    fn incoming_connections_reach_only_the_tunnels_own_addresses_while_it_is_permitted() {
+        let policy = Policy {
+            incoming: true,
+            ..policy(Scope::Full)
+        };
+        let links = [tunnel("utun4", &["10.8.0.2", "2001:db8:8::2"])];
+        let of = |permitted| {
+            super::render(Anchor {
+                policy: &policy,
+                user: None,
+                tunnels: &links,
+                permitted,
+                sign_in: false,
+            })
+        };
+        assert!(!of(false).contains("pass in"));
+        let open = of(true);
+        let lines: Vec<_> = open
+            .lines()
+            .filter(|line| line.contains(" on utun4 "))
+            .collect();
+        assert_eq!(
+            lines[1..6],
+            [
+                "pass in quick on utun4 inet proto { tcp udp } to 10.8.0.2 keep state (if-bound)",
+                "pass in quick on utun4 inet proto icmp to 10.8.0.2 icmp-type echoreq keep state (if-bound)",
+                "pass in quick on utun4 inet6 proto { tcp udp } to 2001:db8:8::2 keep state (if-bound)",
+                "pass in quick on utun4 inet6 proto icmp6 to 2001:db8:8::2 icmp6-type echoreq keep state (if-bound)",
+                "block drop in quick on utun4 all",
+            ]
+        );
+        // They go with the rest of the tunnel's passes.
+        assert!(!without_tunnels(&open).0.contains("pass in"));
+        assert!(passed_links(&open).contains("utun4"));
+    }
+
+    #[test]
+    fn a_link_is_closed_both_ways_until_it_is_permitted_and_after() {
+        let mut policy = everything();
+        policy.dns_only = vec!["203.0.113.9".parse().unwrap()];
+        let links = [tunnel("utun4", &["10.8.0.2", "2001:db8:8::2"])];
+        let of = |permitted| {
+            super::render(Anchor {
+                policy: &policy,
+                user: None,
+                tunnels: &links,
+                permitted,
+                sign_in: false,
+            })
+        };
+        let (closed, open) = (of(false), of(true));
+        // Whoever listens on this Mac is not reached through the link, nor are
+        // its addresses on another; only what leaves differs.
+        for block in [
+            "block drop in quick on ! utun4 inet to 10.8.0.2\n",
+            "block drop in quick on ! utun4 inet6 to 2001:db8:8::2\n",
+            "block drop in quick on utun4 all\n",
+        ] {
+            assert!(closed.contains(block) && open.contains(block), "{block}");
+        }
+        assert!(!passed_links(&closed).contains("utun4"));
+        let rest: Vec<_> = open
+            .lines()
+            .filter(|line| !line.contains("quick on utun4") || line.contains(" in "))
+            .collect();
+        assert_eq!(closed.lines().collect::<Vec<_>>(), rest);
+        // pf refuses a rule for fragments after any other.
+        let scrub = "scrub in on utun4 all fragment reassemble\n";
+        assert!(closed.starts_with(scrub) && open.starts_with(scrub));
+        // Nothing passes inward but on loopback.
+        assert!(
+            open.lines().all(|line| !line.starts_with("pass")
+                || line.contains(" out ")
+                || line == LOOPBACK)
+        );
     }
 
     #[test]
@@ -968,6 +1101,7 @@ mod tests {
                             policy,
                             user,
                             tunnels,
+                            permitted: true,
                             sign_in,
                         })
                     };
@@ -1045,7 +1179,8 @@ mod tests {
 
     #[test]
     fn a_helpers_user_reaches_loopback_and_its_server_alone() {
-        const LINK: &str = "pass quick on lo0 all no state\n";
+        const LINK: &str =
+            "scrub in on utun4 all fragment reassemble\npass quick on lo0 all no state\n";
         let passes = [
             "pass out quick inet proto tcp to 192.0.2.1 port 443",
             "pass out quick inet6 proto tcp to 2001:db8::1 port 443",
@@ -1070,6 +1205,7 @@ mod tests {
                         policy: &policy,
                         user,
                         tunnels: &tunnels,
+                        permitted: true,
                         sign_in,
                     })
                 };

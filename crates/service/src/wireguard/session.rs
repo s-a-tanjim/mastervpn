@@ -161,6 +161,12 @@ impl Configuration {
         Ok(self)
     }
 
+    /// Whether the other end of the tunnel may connect to this computer.
+    pub(crate) fn with_incoming(mut self, allowed: bool) -> Self {
+        self.routes = self.routes.admitting_incoming(allowed);
+        self
+    }
+
     pub(crate) fn with_app_rules(mut self, rules: Option<AppRules>) -> Self {
         self.app_rules = rules;
         self

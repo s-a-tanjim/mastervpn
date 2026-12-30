@@ -29,6 +29,8 @@ mod held_sign_in;
 mod host_network;
 #[cfg(any(windows, all(test, desktop)))]
 mod hosts_windows;
+#[cfg(desktop)]
+mod instance;
 #[cfg(any(windows, test))]
 mod interface_end;
 /// Tunnel latency, on the platforms that report it.
@@ -78,6 +80,9 @@ mod openvpn_session_config;
     allow(dead_code, reason = "a phone's sessions only carry its types")
 )]
 mod other_vpns;
+/// macOS' userspace WireGuard runs on it; tested on every desktop.
+#[cfg(any(target_os = "macos", all(test, desktop)))]
+mod packet_runtime;
 /// How the Windows pipe takes connections, tested on every host.
 #[cfg(any(windows, all(test, desktop)))]
 mod pipe_windows;
@@ -95,8 +100,16 @@ mod remote_access_macos;
 mod remote_access_windows;
 #[cfg(any(windows, all(test, desktop)))]
 mod restore_windows;
+/// The macOS routing socket's messages, tested on every Unix host.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod route_messages;
+/// What a session's link holds on macOS, tested on every host.
+#[cfg(any(target_os = "macos", all(test, desktop)))]
+mod routes_macos;
 #[cfg(any(windows, test))]
 mod routes_windows;
+#[cfg(networked)]
+mod session_age;
 #[cfg(any(windows, target_os = "macos", mobile, test))]
 mod session_config;
 #[cfg(any(windows, target_os = "macos", all(test, desktop)))]
@@ -115,6 +128,8 @@ mod slots;
 /// The SSTP engine of the Linux, macOS and phone controllers.
 #[cfg(any(target_os = "linux", target_os = "macos", mobile))]
 mod sstp;
+#[cfg(any(target_os = "linux", target_os = "macos", mobile))]
+mod stop_signal;
 #[cfg(any(windows, all(test, desktop)))]
 mod store_windows;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -124,6 +139,10 @@ mod unix_socket;
 /// gotatun, the userspace WireGuard of the macOS and phone controllers.
 #[cfg(any(target_os = "macos", mobile))]
 mod userspace_wireguard;
+#[cfg(desktop)]
+mod vital;
+#[cfg(desktop)]
+mod watchdog;
 /// What the Windows and macOS engines do next in a web sign-in.
 #[cfg(any(windows, target_os = "macos", test))]
 mod web_sign_in_step;
@@ -830,6 +849,7 @@ impl Controller {
                     allow_bootstrap_dns,
                     destinations,
                     allow_lan,
+                    allow_incoming,
                     other_vpns,
                     app_rules,
                     apps,
@@ -853,9 +873,8 @@ impl Controller {
                     let app_rules = app_rules
                         .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
-                    log_info!(
-                        "request",
-                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} other VPNs, {} name rules.",
+                    let summary = format!(
+                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, incoming {}, {} other VPNs, {} name rules.",
                         destinations
                             .as_ref()
                             .map_or("profile routes".into(), |d| format!(
@@ -863,6 +882,7 @@ impl Controller {
                                 d.len()
                             )),
                         if allow_lan { "direct" } else { "tunneled" },
+                        incoming_word(allow_incoming),
                         other_vpns.len(),
                         domains
                             .as_ref()
@@ -878,14 +898,19 @@ impl Controller {
                         other_vpns,
                     )
                     .map_err(|error| {
-                        log_warn!("request", "Refused the WireGuard profile: {error}");
+                        self.log_refusal(
+                            caller,
+                            format_args!("Refused the WireGuard profile: {error}"),
+                        );
                         ErrorCode::InvalidProfile
                     })?;
+                    let config = config.with_incoming(allow_incoming);
                     #[cfg(target_os = "linux")]
                     let config = config.with_app_rules(app_rules);
                     #[cfg(not(target_os = "linux"))]
                     let _ = app_rules;
                     let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
+                    log_info!("request", "{summary}");
                     handle
                         .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
@@ -900,7 +925,10 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     if networks.lacks_engine(&mastervpn_core::model::Protocol::OpenVPN) {
-                        log_warn!("request", "Refused OpenVPN: this controller cannot run it.");
+                        self.log_refusal(
+                            caller,
+                            format_args!("Refused OpenVPN: this controller cannot run it."),
+                        );
                         return Err(ErrorCode::NetworkingUnavailable);
                     }
                     self.throttle()?;
@@ -918,9 +946,8 @@ impl Controller {
                         .app_rules
                         .map(|mode| request_app_rules(mode, caller.uid, &local))
                         .transpose()?;
-                    log_info!(
-                        "request",
-                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
+                    let summary = format!(
+                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, incoming {}, {} other VPNs, {} name rules.",
                         configuration
                             .remote
                             .map_or("random".into(), |index| index.to_string()),
@@ -930,6 +957,7 @@ impl Controller {
                         } else {
                             "tunneled"
                         },
+                        incoming_word(configuration.allow_incoming),
                         configuration.other_vpns.len(),
                         configuration
                             .domains
@@ -938,10 +966,14 @@ impl Controller {
                     );
                     let config = parse_openvpn(configuration, &local, caller.account(), app_rules)
                         .map_err(|error| {
-                            log_warn!("request", "Refused the OpenVPN profile: {error}");
+                            self.log_refusal(
+                                caller,
+                                format_args!("Refused the OpenVPN profile: {error}"),
+                            );
                             ErrorCode::InvalidProfile
                         })?;
                     let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
+                    log_info!("request", "{summary}");
                     handle
                         .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
@@ -973,7 +1005,10 @@ impl Controller {
                     let request =
                         parse_remote_access(configuration, &local, caller.account(), app_rules)
                             .map_err(|error| {
-                                log_warn!("request", "Refused the remote-access profile: {error}");
+                                self.log_refusal(
+                                    caller,
+                                    format_args!("Refused the remote-access profile: {error}"),
+                                );
                                 ErrorCode::InvalidProfile
                             })?;
                     let protocol = request.protocol().model();
@@ -983,16 +1018,17 @@ impl Controller {
                         .available
                         .contains(&protocol)
                     {
-                        log_warn!(
-                            "request",
-                            "Refused {}: this controller cannot run it.",
-                            request.protocol().label()
+                        self.log_refusal(
+                            caller,
+                            format_args!(
+                                "Refused {}: this controller cannot run it.",
+                                request.protocol().label()
+                            ),
                         );
                         return Err(ErrorCode::NetworkingUnavailable);
                     }
-                    log_info!(
-                        "request",
-                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, {} other VPNs.",
+                    let summary = format!(
+                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, incoming {}, {} other VPNs.",
                         request.protocol().label(),
                         request.routes.destinations().len(),
                         if request.local.is_empty() {
@@ -1000,20 +1036,27 @@ impl Controller {
                         } else {
                             "direct"
                         },
+                        incoming_word(request.routes.admits_incoming()),
                         request.other_vpns.allowed().len(),
                     );
                     let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
+                    log_info!("request", "{summary}");
                     handle
                         .connect(owner, profile, ProtectionMode::WhileActive, request)
                         .await
                         .map_err(control_error)?
                 }
                 Command::Disconnect { session_id } => {
-                    log_info!("request", "Disconnect session {session_id}.");
-                    networks
+                    // The caller's text: only a session's own ID enters the log.
+                    let session = uuid::Uuid::parse_str(&session_id);
+                    let snapshot = networks
                         .disconnect(owner, session_id)
                         .await
-                        .map_err(control_error)?
+                        .map_err(control_error)?;
+                    if let Ok(session) = session {
+                        log_info!("request", "Disconnect session {session}.");
+                    }
+                    snapshot
                 }
                 Command::Authentication { session_id } => {
                     let prompt = networks.authentication(owner, session_id).await?;
@@ -1325,6 +1368,12 @@ fn local_networks() -> Vec<ipnet::IpNet> {
     mastervpn_core::policy::local_networks(&macos::interface_addresses())
 }
 
+/// For the log's line about a connect request.
+#[cfg(desktop)]
+fn incoming_word(allowed: bool) -> &'static str {
+    if allowed { "allowed" } else { "blocked" }
+}
+
 #[cfg(target_os = "linux")]
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
@@ -1566,6 +1615,7 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                allow_incoming: false,
                 other_vpns: Vec::new(),
                 app_rules: None,
                 apps: Vec::new(),

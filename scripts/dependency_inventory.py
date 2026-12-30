@@ -166,7 +166,7 @@ def add_phone_engine(bom, root=ROOT):
     script = 'packaging/mobile/build-openvpn.sh'
     source = (root / script).read_text()
     commits = re.findall(r'^vcpkg_commit=([0-9a-f]{40})$', source, re.M)
-    versions = re.findall(r'^# vcpkg release \S+ \(OpenSSL (\S+), LZ4 (\S+), Asio (\S+)\)\.$', source, re.M)
+    versions = re.findall(r'^# vcpkg of \S+ \(OpenSSL (\S+), LZ4 (\S+), Asio (\S+)\)\.$', source, re.M)
     require(len(commits) == 1 and len(versions) == 1, 'The phone engine build no longer names its vcpkg pin and versions.')
     core = next(c for c in bom['components'] if c['name'] == 'openvpn3')
     edge = next(edge for edge in bom['dependencies'] if edge['ref'] == core['bom-ref'])

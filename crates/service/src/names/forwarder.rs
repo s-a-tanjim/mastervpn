@@ -67,6 +67,8 @@ const INSTALL_WAIT: Duration = Duration::from_secs(30);
 const TCP_IDLE: Duration = Duration::from_secs(3);
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_TCP_CONNECTIONS: usize = 16;
+/// Before a socket is asked again after two errors in a row.
+const ERROR_PAUSE: Duration = Duration::from_millis(250);
 const MAX_UDP: usize = 4096;
 /// The TTL of an answer relayed without its CNAMEs (see [`without_aliases`]).
 const PLAIN_TTL: u32 = 60;
@@ -154,13 +156,27 @@ struct Shared<H> {
     installs: Installs,
 }
 
+/// Tasks that serve until this is dropped; none ends by itself.
+#[derive(Default)]
+pub(super) struct Tasks {
+    set: JoinSet<()>,
+    started: Vec<AbortHandle>,
+}
+
+impl Tasks {
+    fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.started.push(self.set.spawn(task));
+    }
+
+    fn all_run(&self) -> bool {
+        self.started.iter().all(|task| !task.is_finished())
+    }
+}
+
 /// Owns the listener, installer and expiry tasks; dropping it stops serving.
 /// Its address is free for the next forwarder only after [`Self::stop`].
 pub(crate) struct Forwarder<H> {
-    tasks: JoinSet<()>,
-    /// The installer and expiry tasks among them.
-    #[cfg_attr(not(mobile), allow(dead_code))]
-    background: [AbortHandle; 2],
+    tasks: Tasks,
     shared: Arc<Shared<H>>,
 }
 
@@ -179,14 +195,13 @@ impl<H> Forwarder<H> {
     }
 
     /// Whether its own tasks still run; they never end by themselves.
-    #[cfg(mobile)]
     pub(crate) fn is_running(&self) -> bool {
-        self.background.iter().all(|task| !task.is_finished())
+        self.tasks.all_run()
     }
 
     /// Ends the lookups under way too, and returns once the sockets are closed.
     pub async fn stop(mut self) {
-        self.tasks.shutdown().await;
+        self.tasks.set.shutdown().await;
     }
 }
 
@@ -222,7 +237,7 @@ impl<H: Host> Forwarder<H> {
             index: 0,
             host,
         };
-        Ok(Self::run(context, |_| JoinSet::new()))
+        Ok(Self::run(context, |_| Tasks::default()))
     }
 
     /// The reply for one query, or `None` to stay silent (malformed input).
@@ -232,7 +247,7 @@ impl<H: Host> Forwarder<H> {
     }
 
     /// `serve` starts the tasks that take queries.
-    fn run(context: Context<H>, serve: impl FnOnce(Arc<Shared<H>>) -> JoinSet<()>) -> Self {
+    fn run(context: Context<H>, serve: impl FnOnce(Arc<Shared<H>>) -> Tasks) -> Self {
         context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
@@ -244,30 +259,24 @@ impl<H: Host> Forwarder<H> {
         let installer = shared.clone();
         let sweeper = shared.clone();
         let mut tasks = serve(shared.clone());
-        let background = [
-            tasks.spawn(async move {
-                installer.installs.run(&installer.context.host).await;
-            }),
-            tasks.spawn(async move {
-                let mut ticker =
-                    tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                loop {
-                    ticker.tick().await;
-                    sweep(
-                        &sweeper.context.state,
-                        &sweeper.installs,
-                        Instant::now().into_std(),
-                    )
-                    .await;
-                }
-            }),
-        ];
-        Self {
-            tasks,
-            background,
-            shared,
-        }
+        tasks.spawn(async move {
+            installer.installs.run(&installer.context.host).await;
+        });
+        tasks.spawn(async move {
+            let mut ticker =
+                tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                sweep(
+                    &sweeper.context.state,
+                    &sweeper.installs,
+                    Instant::now().into_std(),
+                )
+                .await;
+            }
+        });
+        Self { tasks, shared }
     }
 }
 
@@ -316,7 +325,7 @@ impl Listener {
 
     /// The tasks that serve it. They own the sockets and every query under
     /// way, so all of it ends with them.
-    pub fn serve(self, answers: Arc<impl Answers>) -> JoinSet<()> {
+    pub fn serve(self, answers: Arc<impl Answers>) -> Tasks {
         let Self {
             udp,
             tcp,
@@ -324,7 +333,7 @@ impl Listener {
             loopback,
             index,
         } = self;
-        let mut tasks = JoinSet::new();
+        let mut tasks = Tasks::default();
         tasks.spawn(serve_udp(udp, answers.clone(), listen, [loopback, index]));
         tasks.spawn(serve_tcp(tcp, answers));
         tasks
@@ -379,6 +388,40 @@ async fn contained(work: impl Future<Output = ()>) {
     let _ = AssertUnwindSafe(work).catch_unwind().await;
 }
 
+/// Errors of a socket. It is asked again at once after one, as a single
+/// connection that failed is no fault of the socket, and otherwise only after
+/// a pause.
+#[derive(Default)]
+struct Faults {
+    in_a_row: u32,
+    resume: Option<Instant>,
+}
+
+impl Faults {
+    /// What `taken` holds, after counting it.
+    fn seen<T>(&mut self, taken: io::Result<T>) -> Option<T> {
+        match taken {
+            Ok(taken) => {
+                self.in_a_row = 0;
+                Some(taken)
+            }
+            Err(_) => {
+                self.in_a_row = self.in_a_row.saturating_add(1);
+                self.resume = (self.in_a_row > 1).then(|| Instant::now() + ERROR_PAUSE);
+                None
+            }
+        }
+    }
+
+    /// Goes on where it was when it is dropped and asked again.
+    async fn pause(&mut self) {
+        if let Some(resume) = self.resume {
+            tokio::time::sleep_until(resume).await;
+            self.resume = None;
+        }
+    }
+}
+
 async fn serve_udp<A: Answers>(
     socket: UdpSocket,
     answers: Arc<A>,
@@ -387,13 +430,17 @@ async fn serve_udp<A: Answers>(
 ) {
     let mut queries = FuturesUnordered::new();
     let mut buffer = vec![0u8; MAX_UDP];
+    let mut faults = Faults::default();
     loop {
         let received = tokio::select! {
             biased;
             Some(()) = queries.next() => continue,
-            received = receive(&socket, &mut buffer, listen) => received,
+            received = async {
+                faults.pause().await;
+                receive(&socket, &mut buffer, listen).await
+            } => received,
         };
-        let Ok((length, source, arrived)) = received else {
+        let Some((length, source, arrived)) = faults.seen(received) else {
             continue;
         };
         // Only this computer: the resolver's queries come from loopback, and
@@ -421,13 +468,17 @@ async fn serve_udp<A: Answers>(
 
 async fn serve_tcp<A: Answers>(listener: TcpListener, answers: Arc<A>) {
     let mut connections = FuturesUnordered::new();
+    let mut faults = Faults::default();
     loop {
         let accepted = tokio::select! {
             biased;
             Some(()) = connections.next() => continue,
-            accepted = listener.accept() => accepted,
+            accepted = async {
+                faults.pause().await;
+                listener.accept().await
+            } => accepted,
         };
-        let Ok((stream, peer)) = accepted else {
+        let Some((stream, peer)) = faults.seen(accepted) else {
             continue;
         };
         // A connection still closing would keep the next listener from the
@@ -614,9 +665,11 @@ async fn settle<H: Host>(
     };
     let ruling = strictest([ruled, tunneled_names(state, &answer)]);
     // The client asks for a tunnel-ruled name itself, or its addresses would
-    // not be placed. A cached DNAME would lead names there unseen.
+    // not be placed. A cached DNAME would lead names there unseen. Nor is an
+    // address told beside the answer placed.
     let unasked = |name: &str| state.ruling(name).as_ref().is_some_and(tunneled);
-    if answer.renames || answer.strays.iter().any(|stray| unasked(&stray.name)) {
+    let unplaced = answer.addressed_beside && ruling.as_ref().is_some_and(tunneled);
+    if answer.renames || unplaced || answer.strays.iter().any(|stray| unasked(&stray.name)) {
         let Ok(clean) = without_strays(query, &reply, &answer) else {
             return servfail();
         };
@@ -2097,17 +2150,25 @@ mod tests {
         Listener::bind_to(address, 9).unwrap();
     }
 
-    #[cfg(mobile)]
     #[tokio::test]
     async fn a_forwarder_that_lost_a_task_is_not_running() {
-        for lost in 0..2 {
-            let rules = state(&["example.com"], &[], &[], &["10.200.0.0/24"], false);
-            let forwarder =
-                Forwarder::without_listener(rules, vec![ip(VPN_DNS)], Unanswered::default())
-                    .unwrap();
+        // The two that take queries, the installer and the expiry.
+        for lost in 0..4 {
+            let (listener, _) = free_listener();
+            let forwarder = Forwarder::serving(
+                listener,
+                Context {
+                    state: state(&["example.com"], &[], &[], &["10.200.0.0/24"], false),
+                    upstream: vec![ip(VPN_DNS)],
+                    listen: LOCALHOST,
+                    index: 9,
+                    host: Unanswered::default(),
+                },
+            );
             tokio::task::yield_now().await;
             assert!(forwarder.is_running());
-            forwarder.background[lost].abort();
+            assert_eq!(forwarder.tasks.started.len(), 4);
+            forwarder.tasks.started[lost].abort();
             tokio::time::timeout(Duration::from_secs(5), async {
                 while forwarder.is_running() {
                     tokio::task::yield_now().await;
@@ -2116,6 +2177,30 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_goes_on_failing_is_asked_only_after_pauses() {
+        let mut faults = Faults::default();
+        let failed = || Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionReset));
+        let start = Instant::now();
+        // One error, and one after a success, delay nothing.
+        for taken in [failed(), Ok(()), failed()] {
+            faults.seen(taken);
+            faults.pause().await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for _ in 0..8 {
+            faults.seen(failed());
+            faults.pause().await;
+        }
+        assert_eq!(start.elapsed(), 8 * ERROR_PAUSE);
+        // An answer that is ready meanwhile ends the wait, but not the pause.
+        faults.seen(failed());
+        let cut = tokio::time::timeout(ERROR_PAUSE / 2, faults.pause()).await;
+        assert!(cut.is_err());
+        faults.pause().await;
+        assert_eq!(start.elapsed(), 9 * ERROR_PAUSE);
     }
 
     /// Answers with the query itself, once the gate is open.
@@ -3530,6 +3615,49 @@ mod tests {
         })
         .await;
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_ruled_names_service_target_keeps_its_exit() {
+        let shared = wired(None, &["10.8.0.0/24"]).await;
+        let mut service = vec![0, 1];
+        service.extend(wire_name(UNRULED));
+        let (query, mut reply) = exchange_of(
+            TYPE_HTTPS,
+            TUNNELED,
+            &[
+                (TUNNELED, TYPE_HTTPS, service),
+                (UNRULED, TYPE_A, vec![198, 51, 100, 7]),
+            ],
+        );
+        // The target's address is an additional record.
+        (reply[7], reply[11]) = (1, 1);
+        *shared.context.host.replies.lock().unwrap() =
+            [(ip(VPN_DNS), reply.clone()), (ip(HOME_DNS), reply)].into();
+        let state = &shared.context.state;
+        assert_eq!(state.ruling(UNRULED), None);
+        let relayed = answer(&shared, &query, false).await.unwrap();
+        let read = inspect_answer(&parse_query(&query).unwrap(), &relayed).unwrap();
+        assert_eq!(read.aliases, [UNRULED]);
+        assert!(read.stray_addresses.is_empty());
+        assert_eq!(state.ruling(UNRULED), Some(DomainExit::Tunnel.into()));
+    }
+
+    #[tokio::test]
+    async fn a_name_of_the_vpns_stays_its_own_when_the_network_lists_a_longer_one() {
+        let shared = wired(None, &["10.8.0.0/24"]).await;
+        let state = &shared.context.state;
+        state.set_vpn_names(vec!["corp.example".into()]);
+        state.set_network_names(vec!["intranet.corp.example".into(), "lan".into()]);
+        for name in ["intranet.corp.example", "wiki.intranet.corp.example"] {
+            let lookup = state.lookup_for(Some(name)).await;
+            assert_eq!(lookup.target, LookupTarget::Tunnel, "{name}");
+            assert!(state.ruling(name).is_some_and(|ruling| tunneled(&ruling)));
+        }
+        // The tunnel's link claims the name too, and completes no word with it.
+        let domains = state.link_domains().await;
+        assert!(domains.names.contains(&"intranet.corp.example".to_owned()));
+        assert_eq!(domains.completing, ["lan"]);
     }
 
     #[tokio::test]

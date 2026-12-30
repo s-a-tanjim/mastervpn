@@ -15,16 +15,24 @@
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <!-- No core dumps: the controller and its helpers hold keys. -->
+  <!-- No core dumps: the controller and its helpers hold keys.
+       NumberOfProcesses counts a user's processes and never binds root: it is
+       for the OpenConnect helper, whose user runs one. The controller limits
+       its own memory: launchd's limits count reserved address space, of which
+       every process has hundreds of gigabytes. -->
   <key>SoftResourceLimits</key>
   <dict>
     <key>Core</key>
     <integer>0</integer>
+    <key>NumberOfProcesses</key>
+    <integer>64</integer>
   </dict>
   <key>HardResourceLimits</key>
   <dict>
     <key>Core</key>
     <integer>0</integer>
+    <key>NumberOfProcesses</key>
+    <integer>64</integer>
   </dict>
   <!-- No StandardErrorPath: launchd would never rotate that file. Records,
        panics and start errors go to /Library/Logs/MasterVPN/service.log. -->

@@ -99,6 +99,7 @@ impl OpenVpnSession {
             input.dns.as_ref(),
             &input.other_vpns,
             input.web_sign_in.is_some(),
+            input.allow_incoming,
         )?;
         let names_only = input.destinations.is_empty();
         if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
@@ -149,7 +150,8 @@ impl OpenVpnSession {
         } else {
             RoutePlan::from_destinations(&destinations)?
         }
-        .excluding(&local)?;
+        .excluding(&local)?
+        .admitting_incoming(input.allow_incoming);
         // Reaching here means the platform builds them.
         let choice = input.dns.unwrap_or_default();
         let dns_servers = replacement_dns(&choice.servers)?;
@@ -278,6 +280,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),
@@ -349,6 +352,7 @@ mod tests {
                     ..Default::default()
                 }),
                 &[],
+                false,
                 false,
             )
             .is_ok()

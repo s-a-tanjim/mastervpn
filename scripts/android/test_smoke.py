@@ -218,7 +218,7 @@ class Lab:
         with zipfile.ZipFile(self.apk, "w") as apk:
             apk.writestr("lib/x86_64/libapp.so", "")
         self.initial = {"fixtures": str(FIXTURES), "devices": {"emulator-5554": "device"}, "emulator": "1", "sdk": "34", "abis": "x86_64,arm64-v8a",
-                        "dialogs": True, "installed": False, "granted": False, "consent": None, "settings": {}, "forwards": 0, "running": False,
+                        "dialogs": True, "installed": False, "granted": False, "consent": None, "settings": {}, "forwards": 0, "forward_seconds": 0, "running": False,
                         "vpn": None, "dialog": False, "ipv6": True, "leak": None, "refuses_install": False, "calls": [], "unknown": []}
         self.write(self.initial)
 
@@ -370,6 +370,14 @@ class Rehearsal(WithLab):
 class Interrupted(WithLab):
     def test_sigterm_cleans_up(self):
         """In a process of its own, at the point where it waits for the page that the fake device does not have."""
+        self.terminate_after_forward()
+
+    def test_sigterm_before_adb_told_the_port_cleans_up(self):
+        self.lab.initial |= {"forward_seconds": 1}
+        self.lab.write(self.lab.initial)
+        self.terminate_after_forward()
+
+    def terminate_after_forward(self):
         process = subprocess.Popen([sys.executable, str(HERE / "smoke.py"), *self.lab.arguments()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         deadline = time.monotonic() + 20
         while not (self.lab.folder / "device.json").read_text().count("forward tcp:0") and time.monotonic() < deadline:

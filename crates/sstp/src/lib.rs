@@ -5,14 +5,16 @@
 //! made with [`tls::config`], gives [`Session::client`] the SHA-256 of the
 //! certificate that handshake verified, feeds the decrypted stream to
 //! [`Session::received`] and IPv4 packets from the tunnel to
-//! [`Session::send_ip`], calls [`Session::tick`] at least every 100 ms, and
-//! sends what [`Session::poll`] returns.
+//! [`Session::send_ip`], calls [`Session::tick`] at the time
+//! [`Session::next_tick`] names, and sends what [`Session::poll`] returns.
 //!
 //! The server's certificate is proven by TLS for the name the user entered;
 //! no setting turns that off. Inside, only MS-CHAPv2 is accepted, with the
 //! server's proof checked. The keys it yields sign the certificate this side
 //! saw (the crypto binding, SHA-256 only), so a server detects a relay that
 //! ended the TLS connection with a certificate of its own.
+#![forbid(unsafe_code)]
+
 pub mod binding;
 pub mod http;
 pub mod packet;

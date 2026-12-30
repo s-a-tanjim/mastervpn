@@ -241,10 +241,21 @@ impl LinuxBackend {
     ) -> Result<(), EngineError> {
         self.netlink(self.handle.link().set(settings.build()).execute(), true)
             .await?;
-        // A raw-IP TUN otherwise gets a kernel link-local address when it comes up,
-        // which adds fe80::/64 to the shared main table. Disable that before
-        // activation; kernels without IPv6 on the device reject this and also never
-        // generate a link-local address, so only cancellation is propagated.
+        self.without_link_local(index).await
+    }
+
+    /// Keeps the kernel from giving a link without hardware addresses, which is
+    /// still down, a link-local one when it comes up: that adds fe80::/64 to the
+    /// shared main table. Kernels without IPv6 on the device reject this and also
+    /// never generate a link-local address, so only cancellation is propagated.
+    ///
+    /// Router advertisements could add addresses and routes all the same. The
+    /// kernel offers no way to refuse them but `/proc/sys`, which the service
+    /// may not write, so the guard drops them (`GuardPolicy::tunnel_arrivals`).
+    pub(in crate::wireguard) async fn without_link_local(
+        &mut self,
+        index: u32,
+    ) -> Result<(), EngineError> {
         let disabled = self
             .netlink(
                 self.handle

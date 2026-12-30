@@ -2,10 +2,15 @@
 //! of it (`SystemStart` in Kotlin).
 use super::bridge;
 use mastervpn_service::mobile::TunnelHost;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicU32, Ordering},
+};
 use tokio::sync::Notify;
 
 static NETWORK_CHANGES: AtomicU32 = AtomicU32::new(0);
+/// The session that the user disconnected last.
+static USER_DISCONNECTED: Mutex<Option<String>> = Mutex::new(None);
 static CHANGED: Notify = Notify::const_new();
 
 /// The start, the session, the network or what to connect with changed.
@@ -21,6 +26,24 @@ pub(super) fn network_changed() {
 /// How often the network changed since Rust was loaded.
 pub fn network_changes() -> u32 {
     NETWORK_CHANGES.load(Ordering::Relaxed)
+}
+
+/// Before the controller hears of it, so that no start takes the end of the
+/// session for its own.
+pub fn user_disconnects(session_id: &str) {
+    let mut last = USER_DISCONNECTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *last = Some(session_id.to_owned());
+    drop(last);
+    wake();
+}
+
+pub fn user_disconnected(session_id: &str) -> bool {
+    let last = USER_DISCONNECTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    last.as_deref() == Some(session_id)
 }
 
 /// Returns after a [`wake`], also one since the last call. For one waiter.

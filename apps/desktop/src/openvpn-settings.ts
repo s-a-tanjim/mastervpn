@@ -24,12 +24,12 @@ export const mssModeLabel: Record<MssfixMode, string> = {
   fixed: "TCP segment",
 };
 
-type Limits = { min: number; max: number; unit: string; zero?: true };
-/** `zero`: 0 is allowed below the minimum. The importer checks them again. */
+type Limits = { min: number; max: number; unit: string };
+/** The importer checks them again. */
 export const LIMITS = {
   tunMtu: { min: 1280, max: 1500, unit: "bytes" },
   mssfix: { min: 576, max: 1500, unit: "bytes" },
-  renegotiateSeconds: { min: 300, max: 86400, unit: "s", zero: true },
+  renegotiateSeconds: { min: 300, max: 43200, unit: "s" },
   connectTimeoutSeconds: { min: 5, max: 120, unit: "s" },
   silenceSeconds: { min: 20, max: 600, unit: "s" },
 } satisfies Record<string, Limits>;
@@ -48,10 +48,10 @@ export function numberErrors(settings: OpenVpnAdvanced): SettingsErrors {
   const errors: SettingsErrors = {};
   for (const name of Object.keys(LIMITS) as NumberSetting[]) {
     const value = numberOf(settings, name);
-    const { min, max, zero }: Limits = LIMITS[name];
-    if (value === null || (zero && value === 0)) continue;
+    const { min, max }: Limits = LIMITS[name];
+    if (value === null) continue;
     if (!Number.isInteger(value) || value < min || value > max)
-      errors[name] = `Use ${zero ? "0, or " : ""}${min} to ${max}.`;
+      errors[name] = `Use ${min} to ${max}.`;
   }
   return errors;
 }
@@ -179,11 +179,7 @@ export function settingsChanges(
         ? `${measured(s, "mssfix")} · ${mssModeLabel[s.mssfix.mode]}`
         : "Automatic",
     ),
-    row(
-      "Renew keys",
-      (s) => measured(s, "renegotiateSeconds"),
-      now.renegotiateSeconds === 0 && "Up to 7 days per key",
-    ),
+    row("Renew keys", (s) => measured(s, "renegotiateSeconds")),
     row("Connect timeout", (s) => measured(s, "connectTimeoutSeconds")),
     row("Silence limit", (s) => measured(s, "silenceSeconds")),
     row("Random server", (s) => onOff(s.remoteRandom)),

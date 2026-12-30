@@ -6,7 +6,11 @@
 //! and the socket with the process. Addresses, routes, DNS and the guard are
 //! the platform's, as for the other protocols, and so is what keeps the
 //! connection out of the tunnel.
-use crate::remote_access::{Request, ppp_failure};
+use crate::{
+    remote_access::{Request, ppp_failure},
+    session_age::{RENEWAL, SessionAge},
+    stop_signal::{StopSignal, Stopper, poll_for, stop_signal, wait},
+};
 use mastervpn_core::connection::model::FailureCode;
 use mastervpn_sstp::{
     Config, Failure, Identity, Link, Output, Session,
@@ -20,10 +24,7 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
     os::fd::{AsRawFd, OwnedFd},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -33,8 +34,6 @@ const CONNECT: Duration = Duration::from_secs(10);
 const HANDSHAKE: Duration = Duration::from_secs(15);
 /// How long ending the call may take, the server's acknowledgment included.
 const CLOSE: Duration = Duration::from_millis(1500);
-/// The session's timers want a turn at least this often.
-const TURN: Duration = Duration::from_millis(100);
 /// Packets read from the device per turn, so the server is never starved.
 const BURST: usize = 64;
 /// Encrypted bytes waiting for the server above which the tunnel waits too.
@@ -126,7 +125,8 @@ struct Shared {
 /// One running call.
 pub(crate) struct Client {
     shared: Arc<Mutex<Shared>>,
-    stop: Arc<AtomicBool>,
+    /// Dropped to stop the thread, which then ends by itself.
+    stop: Option<Stopper>,
     /// Gives the device back when it is joined. The link lasts as long as its
     /// device is open, so it outlives the call until the controller stops it:
     /// a link that went by itself would fail a check before the end is seen.
@@ -155,9 +155,9 @@ impl Client {
         device: Device,
     ) -> io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stopper, stop) = stop_signal()?;
         let thread = std::thread::Builder::new().name("sstp".into()).spawn({
-            let (shared, stop) = (shared.clone(), stop.clone());
+            let shared = shared.clone();
             move || {
                 let header = device.framing.header();
                 let device = File::from(device.descriptor);
@@ -177,7 +177,7 @@ impl Client {
         })?;
         Ok(Self {
             shared,
-            stop,
+            stop: Some(stopper),
             thread: Some(thread),
         })
     }
@@ -201,7 +201,7 @@ impl Client {
     /// Ends the call politely, waits for the thread and closes its descriptor
     /// of the device.
     pub async fn stop(&mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::Release);
+        self.stop = None;
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
@@ -210,13 +210,6 @@ impl Client {
             .map_err(io::Error::other)?
             .map(drop)
             .map_err(|_| io::Error::other("the SSTP thread panicked"))
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        // Never left running without an owner; the thread ends by itself.
-        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -229,6 +222,7 @@ enum End {
     Handshake,
     Name,
     Address,
+    Aged,
     Io(io::Error),
 }
 
@@ -249,6 +243,7 @@ impl End {
             | Self::Address => FailureCode::UnsupportedConfiguration,
             Self::Session(Failure::Protocol | Failure::PeerClosed)
             | Self::Tls(TlsFailure::Broken)
+            | Self::Aged
             | Self::Io(_) => FailureCode::Transport,
         }
     }
@@ -263,6 +258,7 @@ impl std::fmt::Display for End {
             Self::Handshake => write!(formatter, "the TLS handshake took too long"),
             Self::Name => write!(formatter, "the server's name cannot be in a certificate"),
             Self::Address => write!(formatter, "the server assigned an unusable address"),
+            Self::Aged => formatter.write_str(RENEWAL),
             Self::Io(error) => error.fmt(formatter),
         }
     }
@@ -290,7 +286,9 @@ struct Call<'a> {
     header: &'static [u8],
     session: Option<Session>,
     config: Option<Config>,
+    /// The clock of the session's timers, and of its keys.
     started: Instant,
+    age: SessionAge,
 }
 
 fn run(
@@ -299,7 +297,7 @@ fn run(
     socket: Socket,
     (device, header): (&File, &'static [u8]),
     shared: &Mutex<Shared>,
-    stop: &AtomicBool,
+    stop: &StopSignal,
 ) -> Result<(), End> {
     let name: ServerName<'static> = tls::server_name(&settings.host).ok_or(End::Name)?;
     let config = tls::config(settings.trust).map_err(|error| End::Tls(tls::failure(&error)))?;
@@ -335,12 +333,13 @@ fn run(
         session: None,
         config: Some(config_session),
         started: Instant::now(),
+        age: SessionAge::start(),
     };
     let result = loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.asked() {
             break Ok(());
         }
-        if let Err(end) = call.turn(shared) {
+        if let Err(end) = call.turn(shared, Some(stop)) {
             break Err(end);
         }
     };
@@ -350,7 +349,7 @@ fn run(
 }
 
 /// Connects without blocking, so a stop is noticed: `None` then.
-fn connect(socket: Socket, server: SocketAddrV4, stop: &AtomicBool) -> io::Result<Option<Socket>> {
+fn connect(socket: Socket, server: SocketAddrV4, stop: &StopSignal) -> io::Result<Option<Socket>> {
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
     match socket.connect(&server.into()) {
@@ -358,13 +357,16 @@ fn connect(socket: Socket, server: SocketAddrV4, stop: &AtomicBool) -> io::Resul
         Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(error) => return Err(error),
     }
-    let started = Instant::now();
-    while started.elapsed() < CONNECT {
-        if stop.load(Ordering::Acquire) {
+    let deadline = Instant::now() + CONNECT;
+    while Instant::now() < deadline {
+        if stop.asked() {
             return Ok(None);
         }
-        let mut fds = [poll_for(&socket, libc::POLLOUT)];
-        poll(&mut fds)?;
+        let mut fds = [
+            poll_for(&socket, libc::POLLOUT),
+            poll_for(stop, libc::POLLIN),
+        ];
+        wait(&mut fds, deadline.saturating_duration_since(Instant::now()))?;
         if fds[0].revents != 0 {
             return match socket.take_error()? {
                 None => Ok(Some(socket)),
@@ -375,37 +377,13 @@ fn connect(socket: Socket, server: SocketAddrV4, stop: &AtomicBool) -> io::Resul
     Err(io::ErrorKind::TimedOut.into())
 }
 
-fn poll_for(fd: &impl AsRawFd, events: libc::c_short) -> libc::pollfd {
-    libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events,
-        revents: 0,
-    }
-}
-
-/// Waits for one of the events, or the next turn.
-fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
-    // SAFETY: valid pollfd entries that outlive the call, and their count.
-    let ready = unsafe {
-        libc::poll(
-            fds.as_mut_ptr(),
-            fds.len() as libc::nfds_t,
-            TURN.as_millis() as libc::c_int,
-        )
-    };
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
 impl Call<'_> {
-    /// One round: send what is queued, wait for input or the next tick, take
-    /// it.
-    fn turn(&mut self, shared: &Mutex<Shared>) -> Result<(), End> {
+    /// One round: send what is queued, wait for input, the next tick or
+    /// `stop`, take it.
+    fn turn(&mut self, shared: &Mutex<Shared>, stop: Option<&StopSignal>) -> Result<(), End> {
+        if self.age.expired() {
+            return Err(End::Aged);
+        }
         self.flush(shared)?;
         if let Some(session) = &self.session {
             let mut shared = lock(shared);
@@ -431,8 +409,22 @@ impl Call<'_> {
         let mut fds = [
             poll_for(&self.stream, stream),
             poll_for(self.device, tunnel),
+            // `poll` ignores a negative descriptor.
+            stop.map_or(
+                libc::pollfd {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                },
+                |stop| poll_for(stop, libc::POLLIN),
+            ),
         ];
-        poll(&mut fds)?;
+        let next = match &self.session {
+            Some(session) => session.next_tick(),
+            None => Some(HANDSHAKE),
+        };
+        let next = next.unwrap_or_default();
+        wait(&mut fds, next.saturating_sub(self.started.elapsed()))?;
         let ended = libc::POLLHUP | libc::POLLERR;
         if fds[0].revents & (libc::POLLIN | ended) != 0 {
             self.take_stream()?;
@@ -548,12 +540,15 @@ impl Call<'_> {
             session.close(self.started.elapsed());
             while Instant::now() < deadline
                 && self.session.as_ref().is_some_and(|open| !open.closed())
-                && self.turn(shared).is_ok()
+                && self.turn(shared, None).is_ok()
             {}
         }
         self.tls.send_close_notify();
         while self.flush(shared).is_ok() && !self.pending.is_empty() && Instant::now() < deadline {
-            let _ = poll(&mut [poll_for(&self.stream, libc::POLLOUT)]);
+            let _ = wait(
+                &mut [poll_for(&self.stream, libc::POLLOUT)],
+                deadline.saturating_duration_since(Instant::now()),
+            );
         }
     }
 }

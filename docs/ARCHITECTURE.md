@@ -104,7 +104,7 @@ sequenceDiagram
   end
 ```
 
-1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, domain rules and the DNS choice.
+1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, incoming connections, domain rules and the DNS choice.
 2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. An automatic connection sends the choices saved in Settings through the same commands. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
 4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
@@ -142,6 +142,7 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 - **VerifyPolicy.** Every 250 ms, re-check addresses, routes, guard and DNS, and wait for a WireGuard handshake. With no handshake after 45 s, the attempt fails with `peerUnreachable`, which is retried.
 - **Connected.** Every second the executor reads the link's byte counters (one netlink request). Every 5 s (`HEARTBEAT`), and at once when the kernel reports a link, address, route, rule or nftables change or systemd-resolved changes, it repeats the full check of guard, routes, addresses and DNS.
 - **Disconnect.** `reconcile` runs in reverse: switch the guard to blocking, clear DNS, remove rules, delete the link and confirm it is gone, confirm the table is empty, then remove the guard and clear the journal. After a failure the guard is *kept* and the journal stays. The next session gets a new random link name.
+- **Watchdog.** The process ends as a failure, guard kept, when an executor or the lockdown check panics, when its main thread gives no sign of life for 3 minutes, or when a step takes 10 minutes (3 once told to stop; a sign-in page's time does not count). The service manager starts it again.
 
 ### Other VPN software
 
@@ -162,7 +163,7 @@ On Linux a session can set chosen apps apart: they go direct while everything el
 - **Pause.** `PauseLockdown` (at most 300 s) puts an `accept` rule first. The controller times it and removes the rule when it ends; the pause is not stored, so a restart ends it.
 - **Setting.** `/var/lib/mastervpn/lockdown.json`, root-only (`StateDirectory=`). An unreadable or invalid file counts as lockdown on without local networks.
 - **Boot.** `mastervpn-lockdown.service` runs `mastervpn-service lockdown restore` before `network-pre.target`, so the table is in place before any network is up. The controller takes it over when it starts.
-- **Off.** `SetLockdown` off, or `mastervpn-service lockdown off` (as root it works with no controller running). Package removal runs `lockdown off --offline`.
+- **Off.** `SetLockdown` off, or `mastervpn-service lockdown off` (as root it works with no controller running). Package removal runs `lockdown off --offline`. Both refuse while a controller runs.
 
 Changes replace the whole table in one nftables transaction, so there is never a moment without it.
 
@@ -311,7 +312,7 @@ flowchart LR
   place --> resolved
 ```
 
-- **Choosing the exit.** The first match wins: the user's domain rules, then automatic names (the VPN's search domains go to the tunnel, this network's go direct), then names tied to an exit through a CNAME earlier in the session, then reverse lookups by the route plan for their address, then the map's "everything else" exit (`domain.rs`). A CNAME target is tied to Direct only by an answer from the tunnel's resolvers.
+- **Choosing the exit.** The first match wins: the user's domain rules, then automatic names (the VPN's search domains go to the tunnel, this network's go direct; a VPN's domain wins over a longer one of this network), then names tied to an exit through a CNAME earlier in the session, then reverse lookups by the route plan for their address, then the map's "everything else" exit (`domain.rs`). A CNAME target is tied to Direct only by an answer from the tunnel's resolvers. The target of an HTTPS or SVCB record is followed like a CNAME.
 - **Choosing the resolver.** The exit's own, unless the map wires the name to another (`domain/lookup.rs`): the VPN's, this network's, one the user added, or none (NXDOMAIN). "Everything else" can be wired too, for names nothing above decides. The exit still places the answer's addresses. A wired name is asked at its resolver only: if that fails the reply is SERVFAIL.
 - **What an answer may place.** Domains an OpenVPN server pushes place only local addresses (private, CGNAT, link-local, unique-local) into the tunnel, and so do their CNAME targets; public answers follow the selection. A Direct rule never takes a local address out of the tunnel. One answer adds at most 64 new addresses.
 - **Answers that cross exits.** A Direct answer whose CNAME chain reaches a tunnel name, or whose address falls inside a network wired to the tunnel, is asked again through the tunnel. With a wired resolver nobody else is asked: the answer it gave is placed in the tunnel.

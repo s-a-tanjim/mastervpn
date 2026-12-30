@@ -338,6 +338,10 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.current()?;
             self.retry_ready = false;
             self.policy = self.journal.prepare_remote_retry()?;
+            // Without the addresses of the last link, which is gone.
+            self.backend
+                .block_guard(self.id, &self.policy, None)
+                .await?;
         } else {
             let pinned = self.backend.pin_other_vpns().await?;
             let resolver = self.backend.resolver_user().await?;
@@ -509,6 +513,12 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         self.current()?;
         self.policy = self.journal.prepare_link(dns, &addresses, &routes)?;
         self.journal.record_index(index)?;
+        // Holds the addresses to the tunnel before the link has them, or for
+        // pppd, which sets its own, as soon as they are known.
+        self.backend
+            .block_guard(self.id, &self.policy, None)
+            .await?;
+        self.current()?;
         if let Some(mtu) = report.mtu.filter(|mtu| *mtu < self.mtu()) {
             self.owned(index).await?;
             self.backend.limit_mtu(index, mtu).await?;
@@ -525,10 +535,15 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.owned(index).await?;
             self.backend.activate(index).await?;
         }
+        let alone = routes.admits_incoming();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             self.owned(index).await?;
-            match self.backend.verify_addresses(index, &addresses).await {
+            match self
+                .backend
+                .verify_addresses(index, &addresses, alone)
+                .await
+            {
                 Err(EngineError::AddressNotReady) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
@@ -666,7 +681,9 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         };
         let (index, addresses, routes) = (link.index, link.addresses.clone(), link.routes.clone());
         self.owned(index).await?;
-        self.backend.verify_addresses(index, &addresses).await?;
+        self.backend
+            .verify_addresses(index, &addresses, routes.admits_incoming())
+            .await?;
         let table = self.mark();
         self.backend
             .verify_routes(Some(index), table, &routes)
@@ -783,7 +800,15 @@ async fn cleanup<B: LinkBackend>(
     for child in record.remote.iter().flat_map(|remote| &remote.children) {
         helpers::terminate(*child).await?;
     }
-    journal.clear_children()?;
+    // The helpers are gone, whether or not that can be written down: on a full
+    // disk the old record still says all that recovery needs, since it checks
+    // each process before it signals one.
+    if journal.clear_children().is_err() {
+        crate::log_warn!(
+            "engine",
+            "The recovery journal could not be updated; cleanup goes on."
+        );
+    }
     let found = backend.inspect_link(&remote.link, None).await?;
     if let Some(dns) = policy.link_dns()
         && let Some((found, _)) = found

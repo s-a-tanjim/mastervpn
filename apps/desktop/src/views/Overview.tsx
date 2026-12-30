@@ -357,6 +357,9 @@ export function Overview({
                   <Badge variant="outline">
                     {routeCount(connection.routing.destinationCount)}
                   </Badge>
+                  {connection.routing.incomingAllowed && (
+                    <Badge variant="outline">Incoming allowed</Badge>
+                  )}
                 </>
               ) : (
                 <Badge variant="outline">Routing unverified</Badge>

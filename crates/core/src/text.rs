@@ -1,15 +1,16 @@
 //! Text that comes from other programs, made safe to show and log.
 
-/// `text` for a menu or the window: without control and bidirectional
-/// characters, at most `limit` characters.
+/// A control character, a line separator or a bidirectional control: text with
+/// one does not read as it is written.
+pub fn misleads(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` for a menu or the window: without the characters that [`misleads`]
+/// names, at most `limit` characters.
 pub fn printable(text: &str, limit: usize) -> String {
-    text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(*c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(limit)
-        .collect()
+    text.chars().filter(|c| !misleads(*c)).take(limit).collect()
 }
 
 #[cfg(test)]

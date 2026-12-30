@@ -29,6 +29,8 @@ struct Info {
     static_challenge: u32,
     challenge_echo: u32,
 }
+// Every call copies what it borrows before it returns, and accepts any value of a
+// plain argument. The handle must be live and used by one thread at a time.
 unsafe extern "C" {
     fn mvp_ovpn_abi_version() -> u32;
     fn mvp_ovpn_create(
@@ -74,6 +76,7 @@ unsafe extern "C" {
     fn mvp_ovpn_destroy(handle: *mut c_void) -> i32;
 }
 pub struct Native {
+    /// Live until `stop_join` takes it. `_serialized` keeps it on one thread.
     handle: Option<NonNull<c_void>>,
     target: TransportTarget,
     /// The failure's cause is logged once, when a snapshot first shows it.
@@ -117,6 +120,7 @@ impl Native {
             return Err(EngineError::InvalidConfiguration);
         }
         if info.requires_password != 0 || info.static_challenge != 0 {
+            // SAFETY: live handle; each pointer has its length from the same string.
             checked(unsafe {
                 mvp_ovpn_credentials(
                     self.ptr()?,
@@ -144,6 +148,7 @@ impl Native {
         } else {
             0
         };
+        // SAFETY: `source` outlives the call; both outputs are ours.
         checked(unsafe {
             mvp_ovpn_create(source.as_ptr(), source.len(), flags, &mut info, &mut handle)
         })?;
@@ -156,6 +161,7 @@ impl Native {
             reason_logged: false,
             _serialized: PhantomData,
         };
+        // SAFETY: live handle; `pin` outlives the call, with the credentials a proxy names.
         checked(unsafe {
             match pin {
                 Pin::Numeric(target) => mvp_ovpn_transport_pin(session.ptr()?, target),
@@ -193,6 +199,7 @@ impl Native {
     /// says when it ends the session is dropped.
     pub fn failure_reason(&self) -> Result<String, EngineError> {
         let mut text = [0u8; FAILURE_REASON_SIZE];
+        // SAFETY: live handle; `text` has the length passed.
         checked(unsafe { mvp_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
         let length = text
             .iter()
@@ -217,24 +224,29 @@ impl Native {
 }
 impl TransportEngine for Native {
     fn start(&mut self) -> Result<(), EngineError> {
+        // SAFETY: live handle.
         checked(unsafe { mvp_ovpn_start(self.ptr()?) })
     }
     fn auth_offer(&mut self) -> Result<AuthOffer, EngineError> {
         let mut auth = AuthOffer::default();
+        // SAFETY: live handle; the record has the ABI's layout.
         checked(unsafe { mvp_ovpn_auth_read(self.ptr()?, &mut auth) })?;
         Ok(auth)
     }
     fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
         let mut offer = SignInOffer::default();
+        // SAFETY: live handle; the record has the ABI's layout.
         checked(unsafe { mvp_ovpn_sign_in_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         let mut offer = TransportOffer::default();
+        // SAFETY: live handle; the record has the ABI's layout.
         checked(unsafe { mvp_ovpn_transport_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError> {
+        // SAFETY: live handle.
         checked(unsafe { mvp_ovpn_transport_approve(self.ptr()?, generation, mark) })
     }
     fn failure(
@@ -245,6 +257,7 @@ impl TransportEngine for Native {
             .map_err(|_| EngineError::OpenVpn)
     }
     fn stop_join(&mut self) {
+        // SAFETY: taken from `handle`, so nothing uses or destroys it again.
         if let Some(handle) = self.handle.take()
             && unsafe { mvp_ovpn_destroy(handle.as_ptr()) } != 0
         {
@@ -260,15 +273,18 @@ impl TransportEngine for Native {
 impl TunnelEngine for Native {
     fn tun_offer(&mut self) -> Result<TunOffer, EngineError> {
         let mut offer = TunOffer::default();
+        // SAFETY: live handle; the record has the ABI's layout.
         checked(unsafe { mvp_ovpn_tun_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn approve_tun(&mut self, generation: u64, fd: BorrowedFd<'_>) -> Result<(), EngineError> {
+        // SAFETY: live handle; the engine duplicates `fd`, which is open for the call.
         checked(unsafe { mvp_ovpn_tun_approve(self.ptr()?, generation, fd.as_raw_fd()) })
     }
 }
 impl ObservedEngine for Native {
     fn join_authentication(&mut self, generation: u64) -> Result<(), EngineError> {
+        // SAFETY: live handle.
         checked(unsafe { mvp_ovpn_auth_join(self.ptr()?, generation) })
     }
     fn continue_authentication(
@@ -292,6 +308,7 @@ impl ObservedEngine for Native {
         // No original password or static response is submitted to this handle.
         // Core independently binds its byte-identical profile and joined source.
         let (next, _) = Self::create_configured(config)?;
+        // SAFETY: both handles are live and distinct; `response` outlives the call.
         checked(unsafe {
             mvp_ovpn_auth_reply(
                 self.ptr()?,
@@ -305,6 +322,7 @@ impl ObservedEngine for Native {
     }
     fn snapshot(&mut self) -> Result<Snapshot, EngineError> {
         let mut snapshot = Snapshot::default();
+        // SAFETY: live handle; the record has the ABI's layout.
         checked(unsafe { mvp_ovpn_snapshot(self.ptr()?, &mut snapshot) })?;
         if snapshot.failure != 0 && !self.reason_logged {
             self.reason_logged = true;

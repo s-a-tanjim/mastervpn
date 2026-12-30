@@ -27,6 +27,7 @@ pub use crate::unix_socket::require_root;
 use crate::{
     slots::{Rank, Slots},
     unix_socket::validate_directory,
+    vital,
 };
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
@@ -43,13 +44,7 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new() -> io::Result<Self> {
         require_root()?;
-        validate_directory(Path::new("/run"))?;
-        match fs::DirBuilder::new().mode(0o755).create(RUN_DIRECTORY) {
-            Ok(()) => fs::set_permissions(RUN_DIRECTORY, fs::Permissions::from_mode(0o755))?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        validate_directory(Path::new(RUN_DIRECTORY))?;
+        ensure_run_directory()?;
         let startup = startup::acquire(Path::new(RUN_DIRECTORY), 0)?;
         Ok(Self {
             _listener: startup::acquire_listener(Path::new(RUN_DIRECTORY), 0)?,
@@ -60,6 +55,29 @@ impl Runtime {
     pub(crate) async fn serve(&self, controller: Controller) -> io::Result<()> {
         serve_locked(controller).await
     }
+}
+
+fn ensure_run_directory() -> io::Result<()> {
+    validate_directory(Path::new("/run"))?;
+    match fs::DirBuilder::new().mode(0o755).create(RUN_DIRECTORY) {
+        Ok(()) => fs::set_permissions(RUN_DIRECTORY, fs::Permissions::from_mode(0o755))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    validate_directory(Path::new(RUN_DIRECTORY))
+}
+
+/// `mastervpn-service lockdown off` without a controller: turns lockdown off,
+/// and refuses while one runs. It takes no startup lease, which package removal
+/// holds meanwhile.
+pub async fn turn_lockdown_off() -> Result<(), Box<dyn std::error::Error>> {
+    require_root()?;
+    let _instance = crate::instance::unless_running(crate::instance::wait_for(|| {
+        ensure_run_directory()?;
+        startup::acquire_listener(Path::new(RUN_DIRECTORY), 0)
+    }))?;
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    crate::wireguard::lockdown::turn_off(state).await
 }
 
 async fn serve_locked(controller: Controller) -> io::Result<()> {
@@ -137,10 +155,11 @@ pub async fn serve_lab(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     crate::wireguard::require_isolation()?;
     let mut controller = Controller::new(uid)?;
     let runtime = Runtime::new()?;
-    let (handle, worker) = crate::wireguard::controller(uid, crate::wireguard::Deployment::Lab)?;
+    let (handle, mut worker) =
+        crate::wireguard::controller(uid, crate::wireguard::Deployment::Lab)?;
     controller.networks.wireguard = Some(handle);
     controller.networks.changes = Some(crate::changes::NetworkCounter::start());
-    let result = runtime.serve(controller).await;
+    let result = vital::while_running(runtime.serve(controller), [&mut worker]).await;
     // All transport handles have dropped. Join cancellation/reconciliation even
     // after a listener failure; never abandon an in-flight network operation.
     let stopped = worker
@@ -170,18 +189,20 @@ pub async fn serve_network(
     };
     let uid = controller.executor_owner();
     let runtime = Runtime::new()?;
+    crate::logging::log_panics();
+    crate::watchdog::start()?;
     // The host's own networking only: lab controllers never enforce lockdown.
     if deployment == crate::wireguard::Deployment::System {
         crate::wireguard::lockdown::start(crate::lockdown::STATE_DIRECTORY.into()).await;
     }
     crate::wireguard::process::check_capabilities();
     crate::wireguard::app_rules::probe();
-    let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
+    let (handle, mut worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
     controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     // Always attached, so a saved session is recovered even when its
     // helpers have been uninstalled since.
-    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment).await?;
+    let (handle, mut remote_worker) = crate::wireguard::remote::controller(uid, deployment).await?;
     controller.networks.remote = Some(handle);
     controller.networks.remote_protocols =
         crate::RemoteProtocols::Detected(crate::wireguard::remote::availability);
@@ -223,13 +244,26 @@ pub async fn serve_network(
             crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)
                 .await?;
         controller.networks.openvpn = Some(handle);
-        let (result, stopped) =
-            tokio::join!(serve_with_edits(&runtime, controller, deployment), executor);
+        let (result, stopped) = tokio::join!(
+            serve_with_edits(
+                &runtime,
+                controller,
+                deployment,
+                [&mut worker, &mut remote_worker],
+            ),
+            vital::run("OpenVPN executor", executor)
+        );
         (result, stopped.cleanup_required)
     };
     #[cfg(not(feature = "openvpn-native"))]
     let (result, openvpn_retained) = (
-        serve_with_edits(&runtime, controller, deployment).await,
+        serve_with_edits(
+            &runtime,
+            controller,
+            deployment,
+            [&mut worker, &mut remote_worker],
+        )
+        .await,
         false,
     );
     // Join cancellation/reconciliation even after a listener failure.
@@ -250,15 +284,18 @@ pub async fn serve_network(
 
 /// Serves `controller`, with edits of this computer's own connections where
 /// polkit can ask for an administrator and the connections are the host's.
-async fn serve_with_edits(
+/// `executors` must run while it serves. They end with it, so an unkept edit is
+/// reverted without them.
+async fn serve_with_edits<S, const N: usize>(
     runtime: &Runtime,
     mut controller: Controller,
     deployment: crate::wireguard::Deployment,
+    executors: [&mut tokio::task::JoinHandle<S>; N],
 ) -> io::Result<()> {
     if matches!(controller.access, crate::Access::User(_))
         || deployment != crate::wireguard::Deployment::System
     {
-        return runtime.serve(controller).await;
+        return vital::while_running(runtime.serve(controller), executors).await;
     }
     let host = crate::host_network::HostNetwork::start(
         Path::new(crate::lockdown::STATE_DIRECTORY),
@@ -266,7 +303,7 @@ async fn serve_with_edits(
         controller.networks.engagement(),
     );
     controller.networks.host = Some(host.clone());
-    let result = runtime.serve(controller).await;
+    let result = vital::while_running(runtime.serve(controller), executors).await;
     host.stop().await;
     result
 }

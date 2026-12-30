@@ -22,7 +22,9 @@
 #
 # The OpenConnect helper is optional: when build-openconnect.ps1 has left
 # target\openconnect-stage, the MSI carries it as a service of its own
-# (openconnect-fragment.wxs). This then needs Python 3 as `python`.
+# (openconnect-fragment.wxs).
+#
+# Needs Python 3 as `python`, which checks the hardening of our binaries.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -62,6 +64,11 @@ function Assert-StaticCrt([string] $path) {
     if ($text -match '(?i)(vcruntime140(_1)?|msvcp140)\.dll') {
         throw "$path imports $($Matches[0]); it would not start without the Visual C++ Redistributable."
     }
+}
+
+function Assert-Hardened([string] $path) {
+    python (Join-Path $root 'packaging\binary_hardening.py') $path | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$path lacks hardening." }
 }
 
 # The service refuses an OpenVPN engine of another ABI version when it runs, and
@@ -147,6 +154,7 @@ if (-not $openvpn) {
     $openvpn = (& (Join-Path $PSScriptRoot 'build-openvpn.ps1') | Select-Object -Last 1)
 }
 Assert-StaticCrt $openvpn
+Assert-Hardened $openvpn
 Assert-EngineAbi $openvpn
 Copy-Item $openvpn (Join-Path $stage 'mastervpn_openvpn.dll')
 Sign-File (Join-Path $stage 'mastervpn_openvpn.dll')
@@ -158,6 +166,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for mastervpn-service.' }
 } finally { Pop-Location }
 Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
+Assert-Hardened (Join-Path $root 'target\release\mastervpn-service.exe')
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
@@ -185,6 +194,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
 Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
+Assert-Hardened (Join-Path $root 'target\release\mastervpn-desktop.exe')
 # Tauri downloads this program, which the MSI runs where Windows has no WebView2, without a check.
 $webview = Join-Path $root 'target\release\wix\x64\MicrosoftEdgeWebview2Setup.exe'
 $signature = Get-AuthenticodeSignature $webview

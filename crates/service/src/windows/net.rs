@@ -9,7 +9,7 @@
 //! ordering, mirroring the Linux design where systemd-resolved routing domains
 //! are not treated as a leak barrier.
 
-use crate::routes_windows::laid;
+use crate::routes_windows::{foreign_address, foreign_route, laid};
 use ipnet::IpNet;
 use std::{io, mem, net::IpAddr};
 use windows_sys::{
@@ -20,9 +20,9 @@ use windows_sys::{
                 ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid,
                 ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
                 DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-                DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2,
-                GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
-                InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+                DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+                FreeMibTable, GetBestRoute2, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
+                GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
                 InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
                 MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
                 MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings, SetIpInterfaceEntry,
@@ -31,7 +31,7 @@ use windows_sys::{
         },
         Networking::WinSock::{
             ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, MIB_IPPROTO_NETMGMT,
-            SOCKADDR_INET,
+            RouterDiscoveryDisabled, SOCKADDR_INET,
         },
     },
     core::GUID,
@@ -82,6 +82,7 @@ fn from_sockaddr(socket: &SOCKADDR_INET) -> Option<IpAddr> {
 pub fn add_address(luid: NET_LUID_LH, network: IpNet) -> io::Result<()> {
     // SAFETY: Initialize* fills defaults (infinite lifetimes, etc.).
     let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { mem::zeroed() };
+    // SAFETY: `row` is a valid out-parameter.
     unsafe { InitializeUnicastIpAddressEntry(&mut row) };
     row.InterfaceLuid = luid;
     row.Address = sockaddr(network.addr());
@@ -216,9 +217,11 @@ pub fn default_routes(ipv6: bool) -> io::Result<Vec<(u64, IpAddr)>> {
 fn connected_metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> Option<u32> {
     // SAFETY: Initialize* then Get* fill the row for this interface/family.
     let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+    // SAFETY: `row` is a valid out-parameter.
     unsafe { InitializeIpInterfaceEntry(&mut row) };
     row.Family = family;
     row.InterfaceLuid = luid;
+    // SAFETY: `row` is initialized and names an interface and family.
     check(unsafe { GetIpInterfaceEntry(&mut row) }).ok()?;
     row.Connected.then_some(row.Metric)
 }
@@ -294,8 +297,7 @@ pub fn host_routes() -> io::Result<Vec<HostRoute>> {
 
 /// Destinations currently routed on the adapter, for verification.
 pub fn routes_on(luid: NET_LUID_LH) -> io::Result<Vec<IpNet>> {
-    // SAFETY: reading the integer view of the LUID union.
-    let wanted = unsafe { luid.Value };
+    let wanted = luid_value(luid);
     Ok(routes()?
         .into_iter()
         .filter(|(luid, ..)| *luid == wanted)
@@ -312,9 +314,11 @@ pub fn set_interface_metric(
 ) -> io::Result<()> {
     // SAFETY: Initialize* then Get* fill the row for this interface/family.
     let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+    // SAFETY: `row` is a valid out-parameter.
     unsafe { InitializeIpInterfaceEntry(&mut row) };
     row.Family = family;
     row.InterfaceLuid = luid;
+    // SAFETY: `row` is initialized and names an interface and family.
     check(unsafe { GetIpInterfaceEntry(&mut row) })?;
     row.UseAutomaticMetric = false;
     row.Metric = metric;
@@ -322,21 +326,90 @@ pub fn set_interface_metric(
     if family == AF_INET {
         row.SitePrefixLength = 0;
     }
+    // SAFETY: `row` was filled by the read above.
     check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+/// Keeps Windows from configuring the tunnel's interface by what arrives
+/// through it: no router discovery, and no DHCP because a router said so.
+/// A family that is off on the interface has nothing to refuse.
+pub fn refuse_autoconfiguration(luid: NET_LUID_LH) -> io::Result<()> {
+    for family in [AF_INET, AF_INET6] {
+        // SAFETY: Initialize* then Get* fill the row for this interface/family.
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+        // SAFETY: `row` is a valid out-parameter.
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.Family = family;
+        row.InterfaceLuid = luid;
+        // SAFETY: `row` is initialized and names an interface and family.
+        match unsafe { GetIpInterfaceEntry(&mut row) } {
+            ERROR_NOT_FOUND => continue,
+            code => check(code)?,
+        }
+        row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+        row.ManagedAddressConfigurationSupported = false;
+        row.OtherStatefulConfigurationSupported = false;
+        if family == AF_INET {
+            row.SitePrefixLength = 0;
+        }
+        // SAFETY: `row` was filled by the read above.
+        check(unsafe { SetIpInterfaceEntry(&mut row) })?;
+    }
+    Ok(())
+}
+
+/// Takes the addresses and routes off the tunnel's interface that are neither
+/// one of `addresses` nor Windows' own: a connection of Windows' can have been
+/// given some before the guard knew its interface.
+pub fn keep_only(luid: NET_LUID_LH, addresses: &[IpNet]) -> io::Result<()> {
+    let tunnel = luid_value(luid);
+    for (_, address, prefix) in unicast_addresses()?
+        .into_iter()
+        .filter(|(luid, address, _)| *luid == tunnel && foreign_address(*address, addresses))
+    {
+        // SAFETY: Initialize* fills defaults.
+        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { mem::zeroed() };
+        // SAFETY: `row` is a valid out-parameter.
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceLuid = luid;
+        row.Address = sockaddr(address);
+        row.OnLinkPrefixLength = prefix;
+        // SAFETY: fully initialized row.
+        match unsafe { DeleteUnicastIpAddressEntry(&row) } {
+            ERROR_NOT_FOUND => {}
+            code => check(code)?,
+        }
+    }
+    for (_, _, network, next_hop) in table()?
+        .into_iter()
+        .filter(|(luid, _, network, _)| *luid == tunnel && foreign_route(network, &[], addresses))
+    {
+        let mut row = route_row(luid, network, 0);
+        row.NextHop = sockaddr(next_hop);
+        // SAFETY: fully initialized row.
+        match unsafe { DeleteIpForwardEntry2(&row) } {
+            ERROR_NOT_FOUND => {}
+            code => check(code)?,
+        }
+    }
+    Ok(())
 }
 
 /// Set the tunnel's link MTU for one family (IPv6 needs at least 1280).
 pub fn set_mtu(luid: NET_LUID_LH, family: ADDRESS_FAMILY, mtu: u32) -> io::Result<()> {
     // SAFETY: Initialize* then Get* fill the row for this interface/family.
     let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+    // SAFETY: `row` is a valid out-parameter.
     unsafe { InitializeIpInterfaceEntry(&mut row) };
     row.Family = family;
     row.InterfaceLuid = luid;
+    // SAFETY: `row` is initialized and names an interface and family.
     check(unsafe { GetIpInterfaceEntry(&mut row) })?;
     row.NlMtu = mtu;
     if family == AF_INET {
         row.SitePrefixLength = 0;
     }
+    // SAFETY: `row` was filled by the read above.
     check(unsafe { SetIpInterfaceEntry(&mut row) })
 }
 
@@ -379,6 +452,7 @@ pub fn interface_up(index: u32, luid: NET_LUID_LH) -> bool {
     let mut row: MIB_IF_ROW2 = unsafe { mem::zeroed() };
     row.InterfaceLuid = luid;
     // IfOperStatusUp is 1.
+    // SAFETY: as above; `row` is a valid out-parameter.
     let found = unsafe { GetIfEntry2(&mut row) };
     found == NO_ERROR && row.InterfaceIndex == index && row.OperStatus == 1
 }
@@ -393,6 +467,7 @@ pub fn index_of(luid: NET_LUID_LH) -> io::Result<u32> {
 
 /// The LUID value of the interface with this GUID, if it exists.
 pub fn luid_of(guid: &GUID) -> io::Result<u64> {
+    // SAFETY: an all-zero LUID is valid.
     let mut luid: NET_LUID_LH = unsafe { mem::zeroed() };
     // SAFETY: valid pointers.
     check(unsafe { ConvertInterfaceGuidToLuid(guid, &mut luid) })?;
@@ -401,6 +476,7 @@ pub fn luid_of(guid: &GUID) -> io::Result<u64> {
 }
 
 pub fn interface_guid(luid: NET_LUID_LH) -> io::Result<GUID> {
+    // SAFETY: an all-zero GUID is valid.
     let mut guid: GUID = unsafe { mem::zeroed() };
     // SAFETY: valid out-pointer.
     check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) })?;

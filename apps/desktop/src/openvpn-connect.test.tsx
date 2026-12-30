@@ -53,6 +53,7 @@ describe("OpenVPN connection review", () => {
         }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -82,6 +83,7 @@ describe("OpenVPN connection review", () => {
             ...NO_DNS_ROUTES,
           }}
           otherVpns={[]}
+          features={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}
@@ -102,6 +104,7 @@ describe("OpenVPN connection review", () => {
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -140,6 +143,7 @@ describe("OpenVPN connection review", () => {
         options={{ ...options, remotes: options.remotes.slice(1) }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -157,6 +161,7 @@ describe("OpenVPN connection review", () => {
         options={{ ...options, requiresPassword: false }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
@@ -183,6 +188,7 @@ describe("OpenVPN remembered credentials", () => {
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -194,6 +200,7 @@ describe("OpenVPN remembered credentials", () => {
         options={kept}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -212,6 +219,7 @@ describe("OpenVPN remembered credentials", () => {
         options={{ ...kept, savedUsername: "synthetic-user" }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -233,6 +241,7 @@ describe("OpenVPN servers and proxy", () => {
         options={{ ...options, ...changed }}
         dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
+        features={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -307,6 +316,7 @@ describe("OpenVPN legacy encryption reminder", () => {
             ...NO_DNS_ROUTES,
           }}
           otherVpns={[]}
+          features={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

@@ -15,6 +15,7 @@
 //! ([`standing`]).
 use super::{
     commands::{self, PFCTL, feed, run},
+    net,
     store::{remove_file, write_private},
 };
 use crate::guard_macos::{
@@ -30,6 +31,7 @@ use crate::names::{
     state::{DomainState, GuardSets, guard_sets},
 };
 use crate::other_vpns::OtherVpn;
+use mastervpn_core::connection::model::FailureCode;
 use std::{
     collections::BTreeSet,
     io,
@@ -78,6 +80,30 @@ pub(super) async fn intact(guard: Option<&Guard>) -> bool {
         Some(guard) => guard.verify().await,
         None => retained().await.unwrap_or(false) && enforced().await.is_ok(),
     }
+}
+
+/// Has the guard protect `addresses` on `interface`, before it has them.
+pub(super) async fn protect_link(
+    guard: Option<&mut Guard>,
+    interface: &str,
+    addresses: impl IntoIterator<Item = IpAddr>,
+) -> Result<(), FailureCode> {
+    let link = Tunnel {
+        interface: interface.to_owned(),
+        addresses: addresses.into_iter().collect(),
+    };
+    protect_links(guard, vec![link]).await
+}
+
+pub(super) async fn protect_links(
+    guard: Option<&mut Guard>,
+    links: Vec<Tunnel>,
+) -> Result<(), FailureCode> {
+    let guard = guard.ok_or(FailureCode::ProtectionLost)?;
+    guard.protect(links).await.map_err(|error| {
+        crate::log_error!("guard", "Protecting the tunnel's addresses failed: {error}");
+        FailureCode::ProtectionLost
+    })
 }
 
 /// What pf lists for our anchor; empty without rules. An error when pf does
@@ -140,8 +166,10 @@ pub(super) struct Guard {
     policy: Policy,
     /// The only user who reaches the policy's TCP servers, if not everyone.
     user: Option<&'static str>,
-    /// The links permitted.
+    /// The session's own links, whose addresses are guarded.
     tunnels: Vec<Tunnel>,
+    /// Whether anything leaves through them.
+    permitted: bool,
     /// Every link this session was permitted, for the states left on them.
     used: BTreeSet<String>,
     /// What pf reported for the anchor right after we loaded it. pf expands
@@ -192,6 +220,7 @@ impl Guard {
             policy: policy.clone(),
             user,
             tunnels: Vec::new(),
+            permitted: false,
             used: BTreeSet::new(),
             loaded: String::new(),
             domains: None,
@@ -221,6 +250,7 @@ impl Guard {
             policy: &self.policy,
             user: self.user,
             tunnels: &self.tunnels,
+            permitted: self.permitted,
             sign_in: false,
         }
     }
@@ -375,13 +405,11 @@ impl Guard {
             .unwrap_or(false)
     }
 
-    /// Passes everything out of `tunnels`, but only DNS to the `dns_only`
-    /// resolvers, and drops packets for their addresses on any other link.
-    pub(super) async fn permit(
-        &mut self,
-        tunnels: Vec<Tunnel>,
-        dns_only: Vec<IpAddr>,
-    ) -> io::Result<()> {
+    /// Before `tunnels` have their addresses: packets for those are dropped on
+    /// any other link, and what begins at the other end of a tunnel comes in
+    /// nowhere. Replaces the links of an earlier attempt, and permits nothing
+    /// yet.
+    pub(super) async fn protect(&mut self, tunnels: Vec<Tunnel>) -> io::Result<()> {
         if tunnels.is_empty()
             || !tunnels
                 .iter()
@@ -389,9 +417,34 @@ impl Guard {
         {
             return Err(io::Error::other("not a tunnel with an address"));
         }
-        self.used
-            .extend(tunnels.iter().map(|tunnel| tunnel.interface.clone()));
+        if self.permitted {
+            return Err(io::Error::other("another tunnel is still permitted"));
+        }
         self.tunnels = tunnels;
+        self.load(Change::Closes).await
+    }
+
+    /// Passes everything out of the links that [`Self::protect`] was called
+    /// for, but only DNS to the `dns_only` resolvers.
+    pub(super) async fn permit(&mut self, dns_only: Vec<IpAddr>) -> io::Result<()> {
+        if self.tunnels.is_empty() {
+            return Err(io::Error::other("no tunnel is protected"));
+        }
+        if self.policy.incoming {
+            // The server chose the addresses. With one of another interface it
+            // would reach what listens on that alone.
+            let interfaces = net::all_interfaces().await?;
+            let others = net::addresses_beside(&interfaces, &self.tunnels);
+            let mut own = self.tunnels.iter().flat_map(|tunnel| &tunnel.addresses);
+            if own.any(|address| others.contains(address)) {
+                return Err(io::Error::other(
+                    "another interface has the tunnel's address, so incoming connections cannot be allowed",
+                ));
+            }
+        }
+        self.used
+            .extend(self.tunnels.iter().map(|tunnel| tunnel.interface.clone()));
+        self.permitted = true;
         self.policy.dns_only = dns_only;
         self.load(Change::Opens).await
     }
@@ -459,17 +512,17 @@ impl Guard {
     }
 
     /// Before a link is closed: pf matches it by name, and the next program
-    /// that asks for a tunnel may be given the same one. After a failure the
-    /// link is still permitted, and the next call tries again.
+    /// that asks for a tunnel may be given the same one. The blocks of
+    /// [`Self::protect`] stay until the next link's replace them, or the
+    /// release: the link still has its addresses. After a failure it is still
+    /// permitted, and the next call tries again.
     pub(super) async fn revoke_tunnel(&mut self) -> io::Result<()> {
-        if self.tunnels.is_empty() {
+        if !self.permitted {
             return Ok(());
         }
-        let tunnels = std::mem::take(&mut self.tunnels);
+        self.permitted = false;
         let revoked = self.load(Change::Closes).await;
-        if revoked.is_err() {
-            self.tunnels = tunnels;
-        }
+        self.permitted = revoked.is_err();
         revoked
     }
 
@@ -481,7 +534,7 @@ impl Guard {
             return Ok(());
         }
         let hosts = hosts_with_state(&render(self.ordinary()));
-        self.tunnels.clear();
+        self.permitted = false;
         for vpn in &mut self.policy.others {
             vpn.reachable = None;
         }

@@ -1,6 +1,7 @@
-// Core's switch to a renewed key, as this build patches it: both ends run in
-// memory on a simulated clock.
+// Core's switch to a renewed key, as this build patches it, and what it does with
+// forged data packets: both ends run in memory on a simulated clock.
 #include "adapter.cpp"
+#include "test_peer.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -16,65 +17,6 @@ static void print_keys(const char *name) {
 #define CHECK(expr) do { if (!(expr)) { print_keys("Failed"); std::fprintf(stderr, "Rekey check failed at line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (false)
 
 namespace {
-using namespace openvpn;
-
-struct Peer : ProtoContextCallbackInterface {
-    ProtoContext proto;
-    std::vector<BufferPtr> outgoing;
-    bool control_lost = false; // On the way to the other end.
-    explicit Peer(const ProtoContext::ProtoConfig::Ptr &config) : proto(this, config, new SessionStats()) { proto.reset(); }
-    void active(bool) override {}
-    bool supports_epoch_data() override { return false; }
-    void control_net_send(const Buffer &packet) override { outgoing.push_back(BufferAllocatedRc::Create(packet, 0)); }
-    void control_recv(BufferPtr &&) override {}
-    void client_auth(Buffer &buffer) override {
-        ProtoContext::write_auth_string(std::string("user"), buffer);
-        ProtoContext::write_auth_string(std::string("synthetic"), buffer);
-    }
-    void server_auth(const std::string &, const SafeString &, const std::string &, const AuthCert::Ptr &) override {}
-};
-
-ProtoContext::ProtoConfig::Ptr configuration(const std::string &certificates, bool server, Time &now) {
-    const std::string name = server ? "server" : "client";
-    Frame::Ptr frame = new Frame(Frame::Context(128, 378, 128, 0, 16, 0));
-    StrongRandomAPI::Ptr random = new SSLLib::RandomAPI();
-    SSLLib::SSLAPI::Config::Ptr ssl = new SSLLib::SSLAPI::Config();
-    ssl->set_mode(Mode(server ? Mode::SERVER : Mode::CLIENT));
-    ssl->set_frame(frame);
-    ssl->set_rng(random);
-    ssl->load_ca(read_text(certificates + "/ca.crt"), true);
-    ssl->load_cert(read_text(certificates + "/" + name + ".crt"));
-    ssl->load_private_key(read_text(certificates + "/" + name + ".key"));
-    if (server) ssl->load_dh(read_text(certificates + "/dh.pem"));
-    ssl->set_tls_version_min(TLSVersion::Type::V1_2);
-    ProtoContext::ProtoConfig::Ptr config = new ProtoContext::ProtoConfig();
-    config->ssl_factory = ssl->new_factory();
-    CryptoAlgs::allow_default_dc_algs<SSLLib::CryptoAPI>(config->ssl_factory->libctx(), true, false);
-    config->dc.set_factory(new CryptoDCSelect<SSLLib::CryptoAPI>(config->ssl_factory->libctx(), frame, new SessionStats(), random));
-    config->tlsprf_factory.reset(new CryptoTLSPRFFactory<SSLLib::CryptoAPI>());
-    config->frame = frame;
-    config->now = &now;
-    config->rng = random;
-    config->prng = random;
-    config->protocol = Protocol(Protocol::UDPv4);
-    config->layer = Layer(Layer::OSI_LAYER_3);
-    config->comp_ctx = CompressContext(CompressContext::NONE, false);
-    config->dc.set_cipher(CryptoAlgs::lookup("AES-256-GCM"));
-    config->dc.set_digest(CryptoAlgs::lookup("SHA256"));
-    config->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
-    // Core's defaults for a profile without reneg-sec, hand-window or tran-window.
-    config->handshake_window = config->become_primary = Time::Duration::seconds(60);
-    config->tls_timeout = Time::Duration::seconds(1);
-    config->renegotiate = Time::Duration::seconds(3600);
-    config->expire = Time::Duration::seconds(7200);
-    // The server switches at once, as OpenVPN 2 does, so its next renewal drops
-    // the key before that one.
-    if (server) config->become_primary = Time::Duration::seconds(1);
-    config->keepalive_ping = Time::Duration::seconds(5);
-    config->keepalive_timeout = config->keepalive_timeout_early = Time::Duration::seconds(30);
-    return config;
-}
-
 void deliver(Peer &from, Peer &to) {
     std::vector<BufferPtr> packets;
     packets.swap(from.outgoing);
@@ -104,6 +46,29 @@ unsigned send(Peer &client) {
     if (keys.empty() || keys.back() != key) keys.push_back(key);
     CHECK(std::is_sorted(keys.begin(), keys.end()));
     return key;
+}
+
+// Whoever can send to the client's port can send these. None may come out as a
+// packet for the TUN, and none may end the session.
+void forge(Peer &client, bool epoch) {
+    const auto refused = [&](const std::string &wire) {
+        BufferPtr packet = BufferAllocatedRc::Create();
+        (*client.proto.conf().frame)[Frame::READ_LINK_UDP].prepare(*packet);
+        packet->write(reinterpret_cast<const unsigned char *>(wire.data()), wire.size());
+        const auto type = client.proto.packet_type(*packet);
+        if (type.is_data()) client.proto.data_decrypt(type, *packet);
+        CHECK(!type.is_data() || packet->empty());
+        CHECK(!client.proto.invalidated());
+    };
+    const std::string payload("\x45synthetic packet that nobody encrypted", 40);
+    const std::string data_v1(1, char(6 << 3)), data_v2("\x48\0\0\0", 4);
+    for (const std::string &op : {data_v1, data_v2}) {
+        for (size_t size = 0; size <= payload.size(); ++size) refused(op + payload.substr(0, size));
+        // Epochs the client has no key for, one it expects next, and the present one.
+        for (const char *number : {"\0\0\0\0\0\0\0\1", "\0\1\0\0\0\0\0\1", "\0\2\0\0\0\0\0\1", "\xff\xff\0\0\0\0\0\1"})
+            refused(op + std::string(number, 8) + payload);
+    }
+    std::printf("Forged packets, %s keys: refused\n", epoch ? "epoch" : "usual");
 }
 
 void run(Peer &client, Peer &server, Time &now, unsigned seconds) {
@@ -183,6 +148,39 @@ int main(int argc, char **argv) {
         request_renewal(client, server);
         CHECK(send(client) == 7);
     });
+    check("Server asks for renewals without pause", [&](Peer &client, Peer &server) {
+        request_renewal(client, server);
+        server.proto.renegotiate();
+        server.proto.flush(true);
+        deliver(server, client);
+        CHECK(client.outgoing.empty());
+        // It repeats the request, which is answered once the pause is over.
+        now += Time::Duration::seconds(3);
+        server.proto.housekeeping();
+        deliver(server, client);
+        CHECK(!client.outgoing.empty());
+        client.outgoing.clear();
+        CHECK(send(client) == 1);
+    });
+    check("Forged renewals come first", [&](Peer &client, Peer &server) {
+        client.outgoing.clear();
+        server.proto.renegotiate();
+        server.proto.flush(true);
+        CHECK(server.outgoing.size() == 1);
+        // The first byte alone says that it asks for the next key.
+        BufferPtr forged = BufferAllocatedRc::Create();
+        (*client.proto.conf().frame)[Frame::READ_LINK_UDP].prepare(*forged);
+        forged->write(server.outgoing.front()->c_data(), 1);
+        const auto type = client.proto.packet_type(*forged);
+        CHECK(type.is_soft_reset());
+        client.proto.control_net_recv(type, std::move(forged));
+        client.proto.flush(true);
+        CHECK(client.outgoing.empty());
+        deliver(server, client);
+        CHECK(!client.outgoing.empty());
+        client.outgoing.clear();
+        CHECK(send(client) == 1);
+    });
     check("Renewals never finish", [&](Peer &client, Peer &server) {
         client.control_lost = server.control_lost = true;
         // Key 1 was ready before the first, and nothing is after it.
@@ -196,5 +194,25 @@ int main(int argc, char **argv) {
             CHECK(send(client) == 1);
         }
     });
+    for (const bool epoch : {false, true}) {
+        keys.clear();
+        const auto client_config = configuration(argv[1], false, now), server_config = configuration(argv[1], true, now);
+        for (const auto &config : {client_config, server_config}) {
+            // Epoch keys come only with the peer ID that a server pushes along.
+            config->enable_op32 = true;
+            config->remote_peer_id = 0;
+            config->dc.set_use_epoch_keys(epoch);
+        }
+        Peer client(client_config), server(server_config);
+        client.epoch_data = server.epoch_data = epoch;
+        server.proto.start();
+        client.proto.start();
+        client.proto.flush(true);
+        run(client, server, now, 5);
+        CHECK(client.proto.data_channel_ready());
+        forge(client, epoch);
+        // The session still carries what the server encrypted.
+        send(client);
+    }
     std::puts("OpenVPN rekeying: the newest ready key is used and never an older one.");
 }

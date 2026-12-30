@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
     fn mvp_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;
@@ -31,6 +33,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),
@@ -81,6 +84,7 @@ pub(super) fn check() {
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),
@@ -112,6 +116,7 @@ pub(super) fn check() {
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

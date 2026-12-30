@@ -787,12 +787,14 @@ export function autoConnectInput(
   routing: ConnectRouting | null,
   dns: DnsChoice,
   otherVpns: string[],
+  allowIncoming: boolean,
 ): ConnectInput {
   const mapped = settings.traffic === "map";
   const common = {
     expectedRevision: profile.revision,
     allowBootstrapDns: settings.lookupApproved,
     allowLan: settings.allowLan,
+    allowIncoming,
     otherVpns,
     domains: mapped ? (routing?.domains ?? null) : null,
     appRules: mapped ? (routing?.appRules ?? null) : null,

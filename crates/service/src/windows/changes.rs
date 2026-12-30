@@ -2,9 +2,10 @@
 //!
 //! Best-effort wake-ups only, like the Linux netlink monitor: the executor's
 //! heartbeat and full policy checks stay authoritative. Callbacks run on a
-//! system thread, so they do nothing but nudge a watch channel.
+//! system thread, so they do nothing but nudge a watch channel, which a task
+//! passes on at a limited rate.
 use std::{ffi::c_void, io, ptr, sync::LazyLock};
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::Win32::{
     Foundation::{HANDLE, NO_ERROR},
     NetworkManagement::IpHelper::{
@@ -29,6 +30,8 @@ pub(crate) fn resumes() -> watch::Receiver<()> {
 
 pub struct Monitor {
     changes: watch::Receiver<()>,
+    /// Passes the callbacks' notices on. Ends once the sender below is gone.
+    _pacer: JoinHandle<()>,
     handles: Vec<HANDLE>,
     /// Owned by the callbacks until every registration is cancelled.
     sender: *mut watch::Sender<()>,
@@ -71,10 +74,12 @@ unsafe extern "system" fn route_changed(
 
 impl Monitor {
     pub fn start() -> io::Result<Self> {
-        let (sender, changes) = watch::channel(());
+        let (sender, notices) = watch::channel(());
+        let (paced, changes) = watch::channel(());
         let sender = Box::into_raw(Box::new(sender));
         let mut monitor = Self {
             changes,
+            _pacer: tokio::spawn(crate::changes::pace(notices, paced)),
             handles: Vec::new(),
             sender,
         };

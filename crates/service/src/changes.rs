@@ -3,6 +3,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+#[cfg(desktop)]
+use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
 #[cfg(target_os = "macos")]
@@ -11,6 +13,20 @@ use crate::macos::changes::Monitor;
 use crate::network_changes::Monitor;
 #[cfg(windows)]
 use crate::windows::changes::Monitor;
+
+/// Between two wake-ups of one source: at most 4 a second.
+#[cfg(desktop)]
+pub(crate) const NOTICE_PAUSE: Duration = Duration::from_millis(250);
+
+/// Passes notices on at that rate, the first at once and none lost: those that
+/// come during a pause are one notice after it. Ends with `source`.
+#[cfg(any(windows, all(test, desktop)))]
+pub(crate) async fn pace(mut source: watch::Receiver<()>, paced: watch::Sender<()>) {
+    while source.changed().await.is_ok() {
+        paced.send_replace(());
+        tokio::time::sleep(NOTICE_PAUSE).await;
+    }
+}
 
 /// Closing a source wakes once; it must not create a busy loop or stop polling.
 pub(crate) async fn changed(changes: &mut Option<watch::Receiver<()>>) {
@@ -75,6 +91,38 @@ async fn tally(mut changes: watch::Receiver<()>, count: &AtomicU32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_wakes_at_once_and_then_four_times_a_second() {
+        let (flood, source) = watch::channel(());
+        let (sender, mut paced) = watch::channel(());
+        let task = tokio::spawn(pace(source, sender));
+        let start = tokio::time::Instant::now();
+        flood.send_replace(());
+        paced.changed().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let mut wakes = 1;
+        while start.elapsed() < Duration::from_secs(10) {
+            flood.send_replace(());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if paced.has_changed().unwrap() {
+                paced.borrow_and_update();
+                wakes += 1;
+            }
+        }
+        assert!((38..=41).contains(&wakes), "{wakes}");
+        // The last notice comes through although it came during a pause.
+        tokio::time::sleep(NOTICE_PAUSE).await;
+        paced.borrow_and_update();
+        flood.send_replace(());
+        paced.changed().await.unwrap();
+        flood.send_replace(());
+        paced.changed().await.unwrap();
+        drop(flood);
+        task.await.unwrap();
+        assert!(paced.changed().await.is_err());
+    }
 
     #[tokio::test]
     async fn each_notice_moves_the_counter_until_the_source_closes() {

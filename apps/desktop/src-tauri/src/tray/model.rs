@@ -1,3 +1,4 @@
+use crate::text::printable;
 use mastervpn_core::{
     connection::model::{ConnectionPhase as Phase, ProtectionState as Protection},
     model::{MAX_LOCKDOWN_PAUSE_SECONDS, ProfileRecord, Protocol, RuntimeStatus, TrayAction},
@@ -95,7 +96,7 @@ impl Model {
             } else {
                 (
                     "mastervpn-lockdown-pause",
-                    "Allow traffic for 5 minutes",
+                    "Allow traffic for 5 minutes…",
                     MAX_LOCKDOWN_PAUSE_SECONDS,
                 )
             };
@@ -223,8 +224,7 @@ impl Model {
 }
 
 fn menu_name(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        .take(60).collect::<String>().replace('&', "&&")
+    printable(name, 60).replace('&', "&&")
 }
 
 #[cfg(test)]

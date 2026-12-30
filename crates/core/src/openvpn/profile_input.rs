@@ -293,6 +293,11 @@ fn parse_lines(
             return Err(invalid(number, "Set more than once."));
         }
     }
+    if let Some(tokens) = options.get_mut("reneg-sec")
+        && let Some(latest) = tunables::latest_renewal(&tokens[1])
+    {
+        tokens[1] = Zeroizing::new(latest);
+    }
     if !options.contains_key("client") || !options.contains_key("dev") || remotes.is_empty() {
         return Err(ImportError::new(
             "Require client, dev tun, and a remote server.",
@@ -371,7 +376,15 @@ fn parse_lines(
             }
         }
     }
-    if options.get("auth").is_some_and(|v| *v[1] == "SHA1") {
+    // Without `auth`, Core signs the packets of tls-auth and AES-CBC with SHA1.
+    let default_sha1 = !options.contains_key("auth") && (has("tls-auth") || !legacy.is_empty());
+    if default_sha1 && allow_files && !allow_legacy {
+        return Err(ImportError::new(
+            "This profile uses SHA1 for packet authentication.",
+        ));
+    }
+    // A profile stored before that rule keeps working without the consent.
+    if (default_sha1 && allow_legacy) || options.get("auth").is_some_and(|v| *v[1] == "SHA1") {
         legacy.push("SHA1");
     }
     let default_protocol = options
@@ -493,6 +506,7 @@ fn parse_lines(
             }),
             random_server: options.contains_key("remote-random"),
             web_sign_in: web_sign_in.clone(),
+            shared_key: false,
         },
         advanced: Box::new(OpenVpnAdvanced {
             web_sign_in,

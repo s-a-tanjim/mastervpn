@@ -2,7 +2,7 @@
 
 Import takes `.ovpn` and `.conf` files; a file whose first non-comment line starts with `[` is read as WireGuard instead. Code and tests: `crates/core/src/openvpn/profile_*.rs`.
 
-Import does no file access, DNS lookup or network activity. It stores a canonical form: comments removed, directives sorted and quoted, remote ports and transports explicit, `tls-version-min 1.2` added when missing, material inline. Errors name the line, the option if it is a known one, and a fixed reason, never the value. Certificates are checked locally; trust path and server identity are checked by OpenVPN 3 Core when connecting. Revocation is checked only against an inline `<crl-verify>` list.
+Import does no file access, DNS lookup or network activity. It stores a canonical form: comments removed, directives sorted and quoted, remote ports and transports explicit, `tls-version-min 1.2` added when missing, material inline. Errors name the line, the option if it is a known one, and a fixed reason, never the value. Certificates are checked locally, RSA keys below 2048 bits refused; trust path and server identity are checked by OpenVPN 3 Core when connecting. Revocation is checked only against an inline `<crl-verify>` list.
 
 ## Accepted configuration
 
@@ -19,13 +19,13 @@ A profile needs `client`, `dev tun`, at least one `remote`, CA material and a se
 | `verify-x509-name` | 1–256 bytes, optional type `subject` (default), `name` (exact CN) or `name-prefix`. No wildcards. |
 | `cipher` | `AES-128-GCM`, `AES-256-GCM`, `CHACHA20-POLY1305`. Legacy: also `AES-128-CBC`, `AES-192-CBC`, `AES-256-CBC`. |
 | `data-ciphers` | 1–3 distinct accepted ciphers separated by `:` (up to 6 with legacy). |
-| `auth` | `SHA256`, `SHA384`, `SHA512`. Legacy: also `SHA1`. |
+| `auth` | `SHA256`, `SHA384`, `SHA512`. Legacy: also `SHA1`, which `tls-auth` and AES-CBC use without `auth`. |
 | `tls-version-min` | `1.2` or `1.3`. |
 | `static-challenge` | Prompt of at most 1024 bytes, no control characters, then echo flag `0` or `1`. |
 | `key-direction` | `0` or `1`, only with `tls-auth`. |
 | `tun-mtu` | 1280–1500. A pushed `tun-mtu` replaces it, and servers from 2.6 always push theirs: 576 (1280 with IPv6) to 1600, with up to 9000 lowered to 1600. Others end the session. |
 | `mssfix` | 576–1500, optionally followed by `mtu` or `fixed`. |
-| `reneg-sec` | `0` (the server decides; Core renews after 7 days at most) or 300–86400 seconds. |
+| `reneg-sec` | 300–43200 seconds. `0` and up to 86400 are read as 43200: Core drops a key at twice this age. |
 | `server-poll-timeout` | 5–120 seconds for a whole connection attempt. |
 | `ping-restart` | 20–600 seconds of silence before reconnecting. Replaces the server's value. |
 | `remote-random`, `remote-random-hostname` | No arguments. The controller picks one server per session, and puts a random label before its name for the lookup. |
@@ -88,6 +88,7 @@ Older OpenVPN and SoftEther servers (many VPN Gate relays) offer only AES-CBC wi
 
 - When legacy algorithms are the only problem, the preview returns `needsLegacyCrypto`; the dialog warns and rechecks with `allowLegacyCrypto`.
 - Consent widens only `cipher`/`data-ciphers` to AES-CBC and `auth` to `SHA1`. `BF-CBC`, other 64-bit ciphers, `MD5` and `none` stay refused.
+- Core uses SHA1 for `tls-auth` and AES-CBC packets when the file has no `auth`, so an import asks then too. A profile stored before that rule keeps working.
 - Such a profile stores `legacyCrypto: true`, which is the consent record; Connect repeats the warning. A stored source that gains a legacy algorithm without the flag no longer loads.
 - The controller enables Core's CBC data channels only for that session. Server pushes stay AEAD-only.
 

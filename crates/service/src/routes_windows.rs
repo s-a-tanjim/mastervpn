@@ -26,6 +26,38 @@ pub fn laid(destinations: &[IpNet], own: &[IpAddr]) -> Vec<IpNet> {
     without_own_addresses(&routes, own)
 }
 
+/// Whether a session whose interface is to have `addresses` did not set
+/// `address` on it. Windows gives every interface a link-local one of its own.
+pub fn foreign_address(address: IpAddr, addresses: &[IpNet]) -> bool {
+    !link_local(address) && !addresses.iter().any(|own| own.addr() == address)
+}
+
+/// Whether `route` on the session's interface is neither one of those `made`
+/// for it nor one that Windows adds with an address or to every interface.
+pub fn foreign_route(route: &IpNet, made: &[IpNet], addresses: &[IpNet]) -> bool {
+    let of_an_address = addresses.iter().any(|own| {
+        *route == own.trunc()
+            || *route == IpNet::from(own.addr())
+            || *route == IpNet::from(own.broadcast())
+    });
+    let everywhere = link_local(route.addr()) && route.prefix_len() >= 10
+        || match route {
+            IpNet::V4(route) => {
+                (route.addr().is_multicast() && route.prefix_len() >= 4)
+                    || (route.addr().is_broadcast() && route.prefix_len() == 32)
+            }
+            IpNet::V6(route) => route.addr().is_multicast() && route.prefix_len() >= 8,
+        };
+    !made.contains(route) && !of_an_address && !everywhere
+}
+
+fn link_local(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.is_link_local(),
+        IpAddr::V6(address) => address.is_unicast_link_local(),
+    }
+}
+
 /// Addresses that Windows may treat apart from its routes: this host,
 /// loopback, link-local, multicast and reserved ones, and all IPv6 that is
 /// neither global nor unique local.
@@ -105,6 +137,59 @@ mod tests {
 
     fn address(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn what_the_session_did_not_set_on_its_interface_is_foreign() {
+        let addresses = nets(&["10.8.0.2/24", "2001:db8:8::2/128"]);
+        let made = nets(&["0.0.0.0/1", "128.0.0.0/1", "192.0.2.7/32"]);
+        for own in [
+            "0.0.0.0/1",
+            "192.0.2.7/32",
+            "10.8.0.0/24",
+            "10.8.0.2/32",
+            "10.8.0.255/32",
+            "2001:db8:8::2/128",
+            // On every interface of Windows.
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "169.254.0.0/16",
+            "169.254.9.1/32",
+            "fe80::/64",
+            "fe80::9/128",
+            "ff00::/8",
+        ] {
+            assert!(
+                !foreign_route(&own.parse().unwrap(), &made, &addresses),
+                "{own}"
+            );
+        }
+        for foreign in [
+            "0.0.0.0/0",
+            "::/0",
+            "192.0.2.0/24",
+            "192.0.2.8/32",
+            "2001:db8:8::/64",
+            "255.0.0.0/8",
+            "224.0.0.0/3",
+            "f000::/4",
+            "fe00::/7",
+        ] {
+            assert!(
+                foreign_route(&foreign.parse().unwrap(), &made, &addresses),
+                "{foreign}"
+            );
+        }
+        for (held, foreign) in [
+            ("10.8.0.2", false),
+            ("2001:db8:8::2", false),
+            ("169.254.9.1", false),
+            ("fe80::9", false),
+            ("10.8.0.3", true),
+            ("2001:db8:9::2", true),
+        ] {
+            assert_eq!(foreign_address(address(held), &addresses), foreign);
+        }
     }
 
     const EVERYTHING: [&str; 2] = ["0.0.0.0/0", "::/0"];

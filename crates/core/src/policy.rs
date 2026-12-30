@@ -289,6 +289,8 @@ pub struct RoutePlan {
     blocked: Vec<IpNet>,
     /// The mode the user chose, kept when local networks were cut out of it.
     before_local: Option<crate::model::RoutingMode>,
+    /// The other end of the tunnel may connect to this computer.
+    incoming: bool,
 }
 
 impl RoutePlan {
@@ -298,6 +300,7 @@ impl RoutePlan {
             destinations,
             blocked,
             before_local: None,
+            incoming: false,
         }
     }
 
@@ -353,7 +356,7 @@ impl RoutePlan {
         Ok(Self {
             destinations,
             blocked,
-            before_local: self.before_local,
+            ..self
         })
     }
 
@@ -605,8 +608,19 @@ impl RoutePlan {
         }
         Ok(Self {
             before_local: Some(chosen),
+            incoming: self.incoming,
             ..Self::new(destinations)
         })
+    }
+
+    /// Whether the guard lets in what begins at the other end of the tunnel and
+    /// is for this computer's own address on it. Off unless the user asked.
+    pub fn admitting_incoming(self, incoming: bool) -> Self {
+        Self { incoming, ..self }
+    }
+
+    pub fn admits_incoming(&self) -> bool {
+        self.incoming
     }
 
     /// Prefixes that are neither carried by the tunnel nor allowed around it.
@@ -659,6 +673,7 @@ impl RoutePlan {
             mode: self.before_local.clone().unwrap_or_else(|| self.mode()),
             destination_count: self.destinations.len() as u32,
             local_networks_excluded: self.before_local.is_some(),
+            incoming_allowed: self.incoming,
             domains: None,
             dns: None,
             other_vpns: Vec::new(),
@@ -784,6 +799,15 @@ mod tests {
         // Full tunnel: the IPv6 LAN leaves too, and nothing is blocked.
         let full = plan(&["0.0.0.0/0", "::/0"]).excluding(&local).unwrap();
         assert!(full.blocked().is_empty());
+        // Whether connections may come in is kept, and off unless asked for.
+        assert!(!full.admits_incoming() && !full.summary().incoming_allowed);
+        let incoming = plan(&["0.0.0.0/0"])
+            .admitting_incoming(true)
+            .excluding(&local)
+            .unwrap()
+            .carried_by(true, false)
+            .unwrap();
+        assert!(incoming.admits_incoming() && incoming.summary().incoming_allowed);
         // The summary still names the user's choice and says the LAN was left out.
         let summary = full.summary();
         assert_eq!(summary.mode, crate::model::RoutingMode::Full);

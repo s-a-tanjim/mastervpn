@@ -21,7 +21,8 @@ export type ControllerFeature =
   | "dnsRoutes"
   | "hostNetwork"
   | "webSignIn"
-  | "appRules";
+  | "appRules"
+  | "incomingConnections";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -119,6 +120,11 @@ export type ProfileSummary = {
    * OpenVPN and AnyConnect: the user signs in at a web page.
    */
   webSignIn?: OpenVpnWebSignIn;
+  /**
+   * IPsec: a pre-shared key proves the server, so whoever knows it can stand
+   * in for the server. Absent in older records.
+   */
+  sharedKey?: boolean;
 };
 
 export type ProfileRecord = {
@@ -389,6 +395,10 @@ export type WireGuardConnectInput = {
    */
   allowLan: boolean;
   /**
+   * Let the other end of the tunnel connect to this computer.
+   */
+  allowIncoming: boolean;
+  /**
    * The interfaces of other VPN software to keep reachable.
    */
   otherVpns: Array<string>;
@@ -459,6 +469,10 @@ export type OpenVpnConnectInput = {
    */
   allowLan: boolean;
   /**
+   * Let the other end of the tunnel connect to this computer.
+   */
+  allowIncoming: boolean;
+  /**
    * The interfaces of other VPN software to keep reachable.
    */
   otherVpns: Array<string>;
@@ -513,6 +527,10 @@ export type RemoteAccessConnectInput = {
    * Leave the networks this computer is attached to off the tunnel.
    */
   allowLan: boolean;
+  /**
+   * Let the other end of the tunnel connect to this computer.
+   */
+  allowIncoming: boolean;
   /**
    * The interfaces of other VPN software to keep reachable.
    */
@@ -1247,6 +1265,10 @@ export type SessionRouting = {
   mode: RoutingMode;
   destinationCount: number;
   localNetworksExcluded: boolean;
+  /**
+   * The other end of the tunnel may connect to this computer.
+   */
+  incomingAllowed: boolean;
   /**
    * Present when the session enforces domain rules.
    */

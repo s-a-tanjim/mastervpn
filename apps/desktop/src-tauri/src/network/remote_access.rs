@@ -103,14 +103,6 @@ async fn saved(
     access(state, move |state| Ok(state.profiles.saved_login(&id)?)).await
 }
 
-pub(crate) async fn connect(
-    state: SharedState,
-    id: String,
-    input: RemoteAccessConnectInput,
-) -> Result<RuntimeStatus, String> {
-    connect_using(state, id, input, &SystemController).await
-}
-
 pub(super) async fn connect_using(
     state: SharedState,
     id: String,
@@ -231,6 +223,7 @@ pub(super) async fn connect_using(
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
                 allow_legacy_crypto: record.summary.legacy_crypto,
                 allow_lan: input.allow_lan,
+                allow_incoming: input.allow_incoming,
                 other_vpns: input.other_vpns,
                 app_rules: input.app_rules,
                 apps: input.apps,
@@ -331,6 +324,7 @@ mod tests {
             allow_bootstrap_dns: false,
             destinations: vec!["0.0.0.0/0".into()],
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

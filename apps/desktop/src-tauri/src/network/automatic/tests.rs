@@ -149,6 +149,10 @@ struct Server {
     fates: Mutex<VecDeque<Fate>>,
     connection: Mutex<ConnectionSnapshot>,
     sent: Mutex<Vec<Command>>,
+    /// The session a command ended last, and whether the user's Disconnect
+    /// comes with it.
+    disconnected: Mutex<Option<String>>,
+    joined_by_user: Mutex<bool>,
     /// Told of each change, as a phone's own controller does.
     phone: Arc<FakePhone>,
 }
@@ -163,6 +167,8 @@ impl Server {
             fates: Mutex::new(fates.into_iter().collect()),
             connection: Mutex::default(),
             sent: Mutex::default(),
+            disconnected: Mutex::default(),
+            joined_by_user: Mutex::default(),
             phone,
         })
     }
@@ -240,7 +246,13 @@ impl ControllerClient for Arc<Server> {
                 self.goes_on();
                 return Ok(status(shown));
             }
-            Command::Disconnect { .. } => self.user_disconnects(),
+            Command::Disconnect { session_id } => {
+                *self.disconnected.lock().unwrap() = Some(session_id.clone());
+                if *self.joined_by_user.lock().unwrap() {
+                    *self.phone.disconnected.lock().unwrap() = Some(session_id.clone());
+                }
+                self.user_disconnects();
+            }
             Command::Connect {
                 profile_id,
                 profile_revision,
@@ -269,6 +281,8 @@ struct FakePhone {
     held: AtomicBool,
     online: AtomicBool,
     network: AtomicU32,
+    /// The session the user disconnected.
+    disconnected: Mutex<Option<String>>,
     notices: Mutex<Vec<Notice>>,
     changed: Notify,
 }
@@ -279,6 +293,7 @@ impl FakePhone {
             held: true.into(),
             online: true.into(),
             network: 0.into(),
+            disconnected: Mutex::default(),
             notices: Mutex::default(),
             changed: Notify::new(),
         })
@@ -306,6 +321,9 @@ impl Phone for Arc<FakePhone> {
     }
     fn network_changes(&self) -> u32 {
         self.network.load(Ordering::Relaxed)
+    }
+    fn user_disconnected(&self, session_id: &str) -> bool {
+        self.disconnected.lock().unwrap().as_deref() == Some(session_id)
     }
     fn show(&self, notice: Notice) {
         self.notices.lock().unwrap().push(notice);
@@ -957,6 +975,37 @@ async fn a_refused_session_stays_with_its_block_and_its_reason() {
     // The user clears it.
     start.server.user_disconnects();
     assert_eq!(start.end().await, End::Over);
+}
+
+/// Runs until the start has ended a failed session for its next one, and
+/// returns the ended session's name.
+async fn after_its_own_disconnect(start: &Start) -> String {
+    start
+        .until(|start| start.server.disconnected.lock().unwrap().is_some())
+        .await;
+    start.server.disconnected.lock().unwrap().clone().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_users_disconnect_counts_also_when_it_meets_the_starts_own() {
+    let state = state();
+    signed_in(&state);
+    let fails = Fate::Fails(FailureCode::PeerUnreachable);
+    // In the same moment: the start's own reaches the controller first.
+    let start = Start::new(&state, [fails, Fate::Connects]);
+    *start.server.joined_by_user.lock().unwrap() = true;
+    assert_eq!(start.end().await, End::Over);
+
+    // A moment later, when the next session is already there.
+    let start = Start::new(&state, [fails, Fate::Connects]);
+    let ended = after_its_own_disconnect(&start).await;
+    start.until(|start| start.server.sessions() == 2).await;
+    *start.phone.disconnected.lock().unwrap() = Some(ended);
+    start.phone.changed.notify_one();
+    let server = start.server.clone();
+    assert_eq!(start.end().await, End::Over);
+    assert_eq!(server.sessions(), 2);
+    assert!(server.connection.lock().unwrap().session.is_none());
 }
 
 #[tokio::test(start_paused = true)]

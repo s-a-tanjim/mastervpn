@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(super) mod authentication;
 #[cfg(any(mobile, test))]
 pub(super) mod automatic;
+pub(super) mod by_user;
 pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
@@ -59,6 +60,10 @@ impl ControllerClient for SystemController {
         }
         #[cfg(mobile)]
         let connects = needs_consent(&command);
+        #[cfg(target_os = "android")]
+        if let Command::Disconnect { session_id } = &command {
+            mastervpn_mobile::android::system_start::user_disconnects(session_id);
+        }
         let answer = mastervpn_ipc::client::request(command).await;
         #[cfg(mobile)]
         if connects {
@@ -113,10 +118,6 @@ async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, S
     Ok(status)
 }
 
-pub(super) async fn connect(state: SharedState, id: String) -> Result<RuntimeStatus, String> {
-    connect_using(state, id, &SystemController).await
-}
-
 pub(super) async fn wireguard_options(
     state: SharedState,
     id: String,
@@ -158,14 +159,7 @@ async fn options_using(
     })
 }
 
-pub(super) async fn connect_reviewed(
-    state: SharedState,
-    id: String,
-    input: WireGuardConnectInput,
-) -> Result<RuntimeStatus, String> {
-    connect_with_input(state, id, Some(input), &SystemController).await
-}
-
+#[cfg(test)]
 async fn connect_using(
     state: SharedState,
     id: String,
@@ -206,6 +200,7 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
+    let allow_incoming = input.as_ref().is_some_and(|input| input.allow_incoming);
     let (destinations, domains, dns, other_vpns, app_rules, apps) = input
         .map(|input| {
             (
@@ -253,6 +248,7 @@ async fn connect_with_input(
             allow_bootstrap_dns,
             destinations,
             allow_lan,
+            allow_incoming,
             other_vpns,
             app_rules,
             apps,

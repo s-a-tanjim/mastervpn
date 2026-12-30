@@ -30,6 +30,8 @@ export function Settings({
   closeToTray,
   trayName = "tray",
   onCloseToTray,
+  incoming,
+  onIncoming,
   openAtLogin,
   onOpenAtLogin,
   autoConnect,
@@ -47,6 +49,13 @@ export function Settings({
   closeToTray?: boolean;
   trayName?: string;
   onCloseToTray?: (value: boolean) => void;
+  /** Absent where the controller does not build it. */
+  incoming?: {
+    enabled: boolean;
+    /** The current session was made with another choice. */
+    stale: boolean;
+  };
+  onIncoming?: (enabled: boolean) => void;
   /** Absent outside the desktop app. */
   openAtLogin?: boolean;
   onOpenAtLogin?: (value: boolean) => void;
@@ -56,6 +65,7 @@ export function Settings({
   onVpnSettings?: () => void;
 }) {
   const trayId = useId();
+  const incomingId = useId();
   const lockdownId = useId();
   const lanId = useId();
   const loginId = useId();
@@ -161,6 +171,27 @@ export function Settings({
                   id={trayId}
                   checked={closeToTray}
                   onCheckedChange={onCloseToTray}
+                />
+              </div>
+            </>
+          )}
+          {incoming && onIncoming && (
+            <>
+              <Separator />
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Label htmlFor={incomingId}>Allow incoming connections</Label>
+                  {incoming.enabled && (
+                    <Badge variant="secondary">Per profile</Badge>
+                  )}
+                  {incoming.stale && (
+                    <Badge variant="secondary">Reconnect to apply</Badge>
+                  )}
+                </div>
+                <Switch
+                  id={incomingId}
+                  checked={incoming.enabled}
+                  onCheckedChange={onIncoming}
                 />
               </div>
             </>

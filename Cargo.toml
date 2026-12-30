@@ -17,6 +17,8 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros", "process"] }
 
 [profile.release]
+# The controller calculates with lengths a server sent: end, never wrap around.
+overflow-checks = true
 lto = "thin"
 codegen-units = 1
 strip = true

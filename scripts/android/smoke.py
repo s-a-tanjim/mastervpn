@@ -174,7 +174,8 @@ class Smoke:
             self.wait_for("DevTools of the WebView", lambda: self.pid in device.devtools_sockets(self.adb.shell("cat /proc/net/unix", check=False)))
         except Failed as error:
             raise Failed(f"{error}. Is this a debug build, and does the app still run?") from None
-        self.port = int(self.adb.run("forward", "tcp:0", f"localabstract:webview_devtools_remote_{self.pid}").strip())
+        with interruption_held():
+            self.port = int(self.adb.run("forward", "tcp:0", f"localabstract:webview_devtools_remote_{self.pid}").strip())
         self.page = self.wait_for("the app's page", functools.partial(self.find_page, self.port))
 
     def detach(self):
@@ -495,6 +496,20 @@ def prepare(arguments):
 
 def interrupted(*_):
     raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def interruption_held():
+    """An interruption waits until the block has ended, so that what the block makes is known to the cleanup."""
+    held = []
+    before = {number: signal.signal(number, lambda *_: held.append(True)) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        if held:
+            raise KeyboardInterrupt
 
 
 def main(arguments=None):

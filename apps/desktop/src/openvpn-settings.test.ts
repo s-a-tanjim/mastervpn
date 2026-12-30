@@ -57,10 +57,12 @@ describe("OpenVPN settings", () => {
     ).toEqual({
       tunMtu: "Use 1280 to 1500.",
       mssfix: "Use 576 to 1500.",
-      renegotiateSeconds: "Use 0, or 300 to 86400.",
+      renegotiateSeconds: "Use 300 to 43200.",
       connectTimeoutSeconds: "Use 5 to 120.",
     });
-    expect(numberErrors({ ...defaults, renegotiateSeconds: 0 })).toEqual({});
+    expect(numberErrors({ ...defaults, renegotiateSeconds: 0 })).toEqual({
+      renegotiateSeconds: "Use 300 to 43200.",
+    });
     expect(blankServers(settings({}, "192.0.2.1:1194", " "))).toEqual({
       remote1: "Enter an address and port.",
     });
@@ -122,7 +124,6 @@ describe("OpenVPN settings", () => {
       [{}, { dataCiphers: ["AES-256-GCM", "AES-128-CBC"] }],
       [{}, { cipher: "AES-128-CBC" }],
       [{}, { auth: "SHA1" }],
-      [{}, { renegotiateSeconds: 0 }],
       [{}, { webSignIn: { sites: [] } }],
     ];
     for (const [strong, weak] of weakening) {

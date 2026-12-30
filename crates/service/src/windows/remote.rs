@@ -25,7 +25,8 @@
 //! 3. `StartTunnel`: hang up and delete anything left from an earlier
 //!    attempt, pin an IKEv2 or SSTP server name in the hosts file, write the
 //!    private phonebook (and L2TP's pre-shared key), and start `RasDialW`.
-//! 4. `VerifyPolicy`: poll the dial. Once connected, read the negotiated
+//! 4. `VerifyPolicy`: poll the dial. Once connected, see that an L2TP session
+//!    runs inside IPsec ([`super::ipsec`]), read the negotiated
 //!    addresses, find the connection's interface, choose DNS (the profile's
 //!    servers, else the server's; none reachable fails as `dnsMissing`),
 //!    route the user's selection over it with the server's address and this
@@ -38,6 +39,7 @@
 //! service's phonebook) is recovered like retained filters: Disconnect hangs
 //! it up and removes the same pieces.
 use super::{
+    ipsec,
     names::{self, WinHost},
     net,
     openconnect::{self, Assigned, Connection},
@@ -59,6 +61,7 @@ use crate::{
     openconnect_session::{check_sign_in, sign_in_request},
     other_vpns::{Pace, Yield},
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
+    session_age::{RENEWAL, SessionAge},
     session_config::FEATURES,
     sign_in::SignIn,
 };
@@ -136,6 +139,7 @@ fn policy(
             .collect(),
         local: config.local.clone(),
         others,
+        incoming: config.routes.admits_incoming(),
     }
 }
 
@@ -174,6 +178,7 @@ struct Link {
     /// Ruled names looked up once the link is permitted.
     priming: Option<JoinHandle<()>>,
     luid: NET_LUID_LH,
+    addresses: Vec<IpNet>,
     routes: Vec<IpNet>,
     /// Measures latency to the tunnel's DNS servers.
     latency: Option<Probe>,
@@ -189,6 +194,8 @@ impl Drop for Link {
 
 pub struct WindowsRemote {
     dial: Option<ras::Dial>,
+    /// Since the dial.
+    age: SessionAge,
     /// Relays through the link.
     forwarder: Option<Forwarder<WinHost>>,
     // Before the connection whose adapter it uses.
@@ -228,6 +235,7 @@ impl WindowsRemote {
     pub fn new(directory: &Path) -> Self {
         Self {
             dial: None,
+            age: SessionAge::start(),
             forwarder: None,
             link: None,
             connection: None,
@@ -307,6 +315,18 @@ impl WindowsRemote {
         }
         if config.protocol().is_openconnect() {
             self.prepare_helper(config)?;
+        }
+        if config.protocol() == RemoteProtocol::L2tp
+            && ipsec::l2tp_unprotected().map_err(step_failed(
+                "Reading whether Windows protects L2TP with IPsec",
+                FailureCode::EngineFailed,
+            ))?
+        {
+            crate::log_error!(
+                "engine",
+                "Windows is set to run L2TP without IPsec (ProhibitIpSec)."
+            );
+            return Err(FailureCode::UnsupportedConfiguration);
         }
         let link = self.link.as_ref().map(|link| link.luid);
         other_vpns::pin_found(&config.other_vpns, link, self.guard.as_mut())?;
@@ -460,6 +480,7 @@ impl WindowsRemote {
             },
         )?;
         self.dial = Some(dial);
+        self.age = SessionAge::start();
         self.received = Total::default();
         self.sent = Total::default();
         Ok(Event::TunnelStarted)
@@ -500,6 +521,15 @@ impl WindowsRemote {
             return Err(failed(error));
         }
         match status.state {
+            // Windows' SSTP never renews the keys of its TLS connection.
+            state
+                if state == RASCS_Connected
+                    && self.protocol == Some(RemoteProtocol::Sstp)
+                    && self.age.expired() =>
+            {
+                crate::log_error!("engine", "SSTP: {RENEWAL}.");
+                Err(FailureCode::Transport)
+            }
             state if state == RASCS_Connected => Ok(true),
             state if state == RASCS_Disconnected => Err(FailureCode::Transport),
             state if state as u32 & RASCS_PAUSED != 0 => {
@@ -508,6 +538,29 @@ impl WindowsRemote {
             }
             _ => Ok(false),
         }
+    }
+
+    /// RAS reports an L2TP connection alike with and without IPsec, so the
+    /// association to the server is looked for before anything uses the link.
+    fn check_ipsec(&self) -> Result<(), FailureCode> {
+        if self.protocol != Some(RemoteProtocol::L2tp) || self.dial.is_none() {
+            return Ok(());
+        }
+        let Some(IpAddr::V4(server)) = self.server else {
+            return Err(FailureCode::EngineFailed);
+        };
+        let protected = ipsec::protects(server).map_err(step_failed(
+            "Reading the IPsec associations",
+            FailureCode::PolicyVerificationFailed,
+        ))?;
+        if !protected {
+            crate::log_error!(
+                "engine",
+                "L2TP connected, but no IPsec association encrypts it."
+            );
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        Ok(())
     }
 
     /// The interface RAS connected and what the server assigned to it.
@@ -569,6 +622,35 @@ impl WindowsRemote {
         })
     }
 
+    /// Windows addressed the interface itself, so this is as early as the
+    /// guard can protect it. What it or the server set besides goes.
+    fn protect_dialled(&mut self, assigned: &Assigned) -> Result<(), FailureCode> {
+        let Assigned {
+            luid, addresses, ..
+        } = assigned;
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .protect_tunnel(*luid, addresses)
+            .map_err(step_failed(
+                "Protecting the tunnel's addresses",
+                FailureCode::ProtectionLost,
+            ))?;
+        if let Err(error) = net::refuse_autoconfiguration(*luid) {
+            // The guard drops the advertisements, and the check finds what one
+            // changed.
+            crate::log_warn!(
+                "engine",
+                "Router discovery stays on for the connection: {error}"
+            );
+        }
+        let own: Vec<IpNet> = addresses.iter().copied().map(IpNet::from).collect();
+        net::keep_only(*luid, &own).map_err(step_failed(
+            "Taking foreign addresses and routes off the connection",
+            FailureCode::PolicyVerificationFailed,
+        ))
+    }
+
     /// Routes, DNS and the guard permit on the connected interface.
     async fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
         if self.link.is_some() {
@@ -578,11 +660,22 @@ impl WindowsRemote {
         let assigned = match &mut self.connection {
             Some(connection) => {
                 let library = self.wintun.clone().ok_or(FailureCode::EngineFailed)?;
-                connection.open_adapter(config, library)?
+                let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
+                connection.open_adapter(config, library, guard)?
             }
-            None => self.dialled_interface(config)?,
+            None => {
+                let assigned = self.dialled_interface(config)?;
+                self.protect_dialled(&assigned)?;
+                assigned
+            }
         };
         let Assigned { luid, index, .. } = assigned;
+        let addresses: Vec<IpNet> = assigned
+            .addresses
+            .iter()
+            .copied()
+            .map(IpNet::from)
+            .collect();
         let ipv4 = assigned.addresses.iter().any(IpAddr::is_ipv4);
         let ipv6 =
             config.protocol().carries_ipv6() && assigned.addresses.iter().any(IpAddr::is_ipv6);
@@ -622,12 +715,6 @@ impl WindowsRemote {
                 crate::log_error!("engine", "The DNS forwarder could not start: {error}");
                 FailureCode::PolicyVerificationFailed
             };
-            let addresses: Vec<IpNet> = assigned
-                .addresses
-                .iter()
-                .copied()
-                .map(IpNet::from)
-                .collect();
             state.set_carriable(Carriable::new(&addresses, None));
             if !assigned.domains.is_empty() {
                 state.set_vpn_names(assigned.domains);
@@ -657,7 +744,7 @@ impl WindowsRemote {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &assigned.addresses, &yielded.dns_only())
+            .permit_tunnel(luid, &yielded.dns_only())
             .map_err(step_failed(
                 "Permitting the tunnel in the guard",
                 FailureCode::ProtectionLost,
@@ -667,6 +754,7 @@ impl WindowsRemote {
             latency: Probe::start(index, &servers),
             priming,
             luid,
+            addresses,
             routes,
         });
         // Last: packets pass only once the guard permits the adapter.
@@ -721,6 +809,8 @@ impl WindowsRemote {
         {
             return Err(FailureCode::Transport);
         }
+        let names = self.domains.as_deref();
+        route_check::only_ours(link.luid, &link.addresses, &link.routes, names).await?;
         route_check::followed(link.luid, &link.routes).await
     }
 
@@ -797,6 +887,7 @@ impl WindowsRemote {
             }
             if self.progress()? {
                 self.attempt(config).leave().await?;
+                self.check_ipsec()?;
                 self.configure(config).await?;
                 // First: a conflict explains whatever else it breaks.
                 self.check_others(config)?;
@@ -1157,6 +1248,7 @@ mod tests {
             // PPTP is always legacy: the stored record carries the consent.
             allow_legacy_crypto: protocol == "PPTP",
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

@@ -122,6 +122,7 @@ async function networkFixture(
             "blockAppDns",
             "dnsServers",
             "lockdown",
+            "incomingConnections",
           ],
           appRules: null,
           controllerReachable: true,
@@ -229,6 +230,7 @@ async function networkFixture(
                     remote: number | null;
                     allowBootstrapDns: boolean;
                     allowLan: boolean;
+                    allowIncoming: boolean;
                     destinations: string[];
                     domains: null;
                     dns: unknown;
@@ -241,8 +243,9 @@ async function networkFixture(
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns,password,proxyPassword,proxyUsername,rememberCredentials,remote,response,username" ||
+                      "allowBootstrapDns,allowIncoming,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns,password,proxyPassword,proxyUsername,rememberCredentials,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
+                    typeof input.allowIncoming !== "boolean" ||
                     typeof input.rememberCredentials !== "boolean" ||
                     !dnsChoice(input.dns, true) ||
                     input.expectedRevision !== 1 ||
@@ -266,6 +269,7 @@ async function networkFixture(
                     expectedRevision: number;
                     allowBootstrapDns: boolean;
                     allowLan: boolean;
+                    allowIncoming: boolean;
                     destinations: string[] | null;
                     domains: null;
                     dns: unknown;
@@ -275,10 +279,11 @@ async function networkFixture(
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns" ||
+                      "allowBootstrapDns,allowIncoming,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     !dnsChoice(input.dns, false) ||
                     typeof input.allowLan !== "boolean" ||
+                    typeof input.allowIncoming !== "boolean" ||
                     (input.destinations !== null &&
                       !Array.isArray(input.destinations)) ||
                     input.domains !== null ||
@@ -306,6 +311,8 @@ async function networkFixture(
                         .destinations ?? records[0].summary.routes
                     ).length,
                     localNetworksExcluded: false,
+                    incomingAllowed: (args.input as { allowIncoming: boolean })
+                      .allowIncoming,
                   },
                   history: { events: [], truncated: false },
                   sequence: "1",
@@ -406,8 +413,8 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect Office" });
   await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("profile");
-  // Only the local network choice: this profile needs no DNS lookup approval.
-  await expect(dialog.getByRole("checkbox")).toHaveCount(1);
+  // The local network and incoming choices: this profile needs no DNS lookup approval.
+  await expect(dialog.getByRole("checkbox")).toHaveCount(2);
   await expect(
     dialog.getByLabel("Allow access to my local network"),
   ).not.toBeChecked();
@@ -451,6 +458,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
         expectedRevision: 1,
         allowBootstrapDns: false,
         allowLan: false,
+        allowIncoming: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
         domains: null,
         otherVpns: [],
@@ -503,6 +511,7 @@ test("hostname lookup is ticked to begin with and a WireGuard connect request ne
           expectedRevision: 1,
           allowBootstrapDns: true,
           allowLan: false,
+          allowIncoming: false,
           destinations: null,
           domains: null,
           otherVpns: [],
@@ -611,6 +620,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
           expectedRevision: 1,
           allowBootstrapDns: false,
           allowLan: false,
+          allowIncoming: false,
           destinations: null,
           domains: null,
           otherVpns: [],
@@ -702,6 +712,20 @@ test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses
   await expect(
     page.getByRole("button", { name: "Allow 5 min", exact: true }),
   ).toBeVisible();
+  // From the tray, only after a question.
+  const question = page.getByRole("dialog", {
+    name: "Allow traffic without VPN?",
+  });
+  for (const answer of ["Cancel", "Allow"]) {
+    await page.evaluate(() =>
+      window.__QUIT__.tray({ type: "pauseLockdown", seconds: 300 }),
+    );
+    await expect(question).toBeVisible();
+    await expect(tag).toHaveText("Blocking");
+    await question.getByRole("button", { name: answer, exact: true }).click();
+    await expect(question).toHaveCount(0);
+  }
+  await expect(tag).toHaveText("Blocking paused · 5 min");
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toEqual([
@@ -711,7 +735,64 @@ test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses
     { command: "set_lockdown", args: { enabled: true, allowLan: false } },
     { command: "pause_lockdown", args: { seconds: 300 } },
     { command: "pause_lockdown", args: { seconds: 0 } },
+    { command: "pause_lockdown", args: { seconds: 300 } },
   ]);
+});
+
+test("incoming connections need the switch in Settings and the profile's own choice", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  const incoming = dialog.getByLabel("Allow incoming connections");
+  await connect.click();
+  await expect(incoming).toBeDisabled();
+  await expect(incoming).not.toBeChecked();
+  await expect(dialog.getByText("Off in Settings")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  const everyProfile = page.getByRole("switch", {
+    name: "Allow incoming connections",
+  });
+  const switchAll = async (enabled: boolean) => {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await everyProfile.click();
+    await expect(everyProfile).toBeChecked({ checked: enabled });
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+  };
+  await switchAll(true);
+  await connect.click();
+  await expect(incoming).not.toBeChecked();
+  await incoming.click();
+  await expect(incoming).toBeChecked();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  // Off for every profile, which keeps its own choice.
+  await switchAll(false);
+  await connect.click();
+  await expect(incoming).toBeDisabled();
+  await expect(incoming).toBeChecked();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await switchAll(true);
+  await connect.click();
+  await expect(incoming).toBeEnabled();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByLabel("Session routing")).toContainText(
+    "Incoming allowed",
+  );
+  const calls = await page.evaluate(() =>
+    Reflect.get(window, "__CONNECTION_CALLS__"),
+  );
+  expect(calls.at(-1).args.input.allowIncoming).toBe(true);
+
+  // The session stays as it was made.
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await everyProfile.click();
+  await expect(page.getByText("Reconnect to apply")).toBeVisible();
 });
 
 const OFFICE = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
@@ -771,6 +852,7 @@ test("a marked profile connects at start with its stored choices, and not again 
           expectedRevision: 1,
           allowBootstrapDns: true,
           allowLan: true,
+          allowIncoming: false,
           destinations: null,
           domains: null,
           otherVpns: [],
@@ -1268,6 +1350,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         remote: 1,
         allowBootstrapDns: false,
         allowLan: false,
+        allowIncoming: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
         domains: null,
         otherVpns: [],
@@ -1339,6 +1422,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
           expectedRevision: 1,
           allowBootstrapDns: false,
           allowLan: false,
+          allowIncoming: false,
           destinations: null,
           domains: null,
           otherVpns: [],

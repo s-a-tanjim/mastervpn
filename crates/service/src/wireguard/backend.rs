@@ -361,6 +361,7 @@ impl super::remote::LinkBackend for LinuxBackend {
         if identity.name != name || identity.wireguard {
             return Err(EngineError::OwnershipChanged);
         }
+        self.without_link_local(identity.index).await?;
         Ok(identity.index)
     }
 
@@ -532,8 +533,11 @@ impl Backend for LinuxBackend {
         &mut self,
         index: u32,
         addresses: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError> {
-        self.routes().verify_addresses(index, addresses).await
+        self.routes()
+            .verify_addresses(index, addresses, alone)
+            .await
     }
     async fn verify_routes(
         &mut self,
@@ -792,8 +796,12 @@ impl Backend for LinuxBackend {
             super::app_rules::hold(apps)?;
         }
         if let Some(index) = index
-            && self.forwarder.is_some()
+            && let Some(forwarder) = &self.forwarder
         {
+            if !forwarder.is_running() {
+                crate::log_error!("dns", "The DNS forwarder is not running.");
+                return Err(EngineError::DnsUnavailable);
+            }
             self.refresh_direct_dns(id, policy, index).await?;
         }
         let passes = self.sign_in.as_ref().map(super::sign_in::Window::passes);

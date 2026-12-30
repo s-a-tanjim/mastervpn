@@ -41,6 +41,7 @@ pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
     ControllerFeature::DnsRoutes,
     ControllerFeature::OtherVpns,
     ControllerFeature::WebSignIn,
+    ControllerFeature::IncomingConnections,
 ];
 /// The features the macOS controller builds: the same.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
@@ -62,10 +63,18 @@ pub(crate) fn refuse_unsupported(
     dns: Option<&mastervpn_core::model::DnsChoice>,
     other_vpns: &[String],
     web_sign_in: bool,
+    allow_incoming: bool,
 ) -> Result<(), Box<dyn Error>> {
-    match mastervpn_ipc::required_features(domains, dns, other_vpns, web_sign_in, None)
-        .into_iter()
-        .find(|feature| !supported.contains(feature))
+    match mastervpn_ipc::required_features(
+        domains,
+        dns,
+        other_vpns,
+        web_sign_in,
+        None,
+        allow_incoming,
+    )
+    .into_iter()
+    .find(|feature| !supported.contains(feature))
     {
         None => Ok(()),
         Some(ControllerFeature::NameRules) => {
@@ -88,6 +97,9 @@ pub(crate) fn refuse_unsupported(
         }
         Some(ControllerFeature::WebSignIn) => {
             Err("Web sign-in is not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::IncomingConnections) => {
+            Err("Incoming connections cannot be allowed on this platform.".into())
         }
         // Decided before a profile is parsed (`request_app_rules`, and `apps`
         // of the phones' controller).
@@ -153,7 +165,7 @@ impl Session {
         domains: Option<DomainSelection>,
         dns: Option<mastervpn_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
-        refuse_unsupported(supported, domains.as_ref(), dns.as_ref(), &[], false)?;
+        refuse_unsupported(supported, domains.as_ref(), dns.as_ref(), &[], false, false)?;
         if dns
             .as_ref()
             .is_some_and(|choice| !choice.servers.is_empty())
@@ -248,9 +260,15 @@ impl Session {
         self
     }
 
+    /// Whether the other end of the tunnel may connect to this computer.
+    pub(crate) fn with_incoming(mut self, allowed: bool) -> Self {
+        self.routes = self.routes.admitting_incoming(allowed);
+        self
+    }
+
     /// The other VPNs to keep reachable. Their names need the forwarder.
     pub(crate) fn with_other_vpns(mut self, allowed: Vec<String>) -> Result<Self, Box<dyn Error>> {
-        refuse_unsupported(FEATURES, None, None, &allowed, false)?;
+        refuse_unsupported(FEATURES, None, None, &allowed, false, false)?;
         self.other_vpns =
             OtherVpns::new(allowed).ok_or("The other VPNs to keep reachable are not valid.")?;
         if self.domains.is_none() && !self.other_vpns.allowed().is_empty() {
@@ -435,24 +453,36 @@ pub(crate) mod tests {
                     domains.as_ref(),
                     dns.as_ref(),
                     &[],
+                    false,
                     false
                 )
                 .is_ok()
             );
             assert!(
-                refuse_unsupported(MACOS_FEATURES, domains.as_ref(), dns.as_ref(), &[], false)
-                    .is_ok(),
+                refuse_unsupported(
+                    MACOS_FEATURES,
+                    domains.as_ref(),
+                    dns.as_ref(),
+                    &[],
+                    false,
+                    false
+                )
+                .is_ok(),
                 "macOS {feature:?}"
             );
         }
         for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
-            assert!(refuse_unsupported(supported, None, None, &["wg0".into()], false).is_ok());
+            assert!(
+                refuse_unsupported(supported, None, None, &["wg0".into()], false, false).is_ok()
+            );
             let without: Vec<_> = supported
                 .iter()
                 .copied()
                 .filter(|feature| *feature != ControllerFeature::OtherVpns)
                 .collect();
-            assert!(refuse_unsupported(&without, None, None, &["wg0".into()], false).is_err());
+            assert!(
+                refuse_unsupported(&without, None, None, &["wg0".into()], false, false).is_err()
+            );
         }
         // What the desktop sends to a controller without these features:
         // empty rule lists, fixed networks and a neutral DNS choice.
@@ -474,12 +504,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn incoming_connections_need_their_feature() {
+        for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
+            assert!(refuse_unsupported(supported, None, None, &[], false, true).is_ok());
+        }
+        assert!(refuse_unsupported(&[], None, None, &[], false, true).is_err());
+    }
+
+    #[test]
     fn a_web_sign_in_needs_its_feature() {
         for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
             assert!(supported.contains(&ControllerFeature::WebSignIn));
-            assert!(refuse_unsupported(supported, None, None, &[], true).is_ok());
+            assert!(refuse_unsupported(supported, None, None, &[], true, false).is_ok());
         }
-        assert!(refuse_unsupported(&[], None, None, &[], true).is_err());
+        assert!(refuse_unsupported(&[], None, None, &[], true, false).is_err());
     }
 
     #[test]

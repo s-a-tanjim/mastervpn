@@ -160,6 +160,7 @@ describe("diagnostic presentation", () => {
           mode: "split",
           destinationCount: 0,
           localNetworksExcluded: false,
+          incomingAllowed: false,
           dns: {
             tunnel: [{ address: "10.8.0.1", answered: 40, failed: 2 }],
             direct: [],

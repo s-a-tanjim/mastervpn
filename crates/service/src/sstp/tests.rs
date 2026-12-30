@@ -375,7 +375,33 @@ async fn a_silent_server_does_not_hold_up_a_stop() {
     let (_silent, _) = listener.accept().unwrap();
     let started = Instant::now();
     client.stop().await.unwrap();
+    // The TLS handshake alone may take 15 s.
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_session_past_its_age_ends_as_a_lost_connection() {
+    let (address, server) = HONEST.listen();
+    let mut call = Call {
+        stream: Socket::from(std::net::TcpStream::connect(address).unwrap()),
+        tls: ClientConnection::new(
+            tls::config(authority()).unwrap(),
+            tls::server_name("vpn.example.com").unwrap(),
+        )
+        .unwrap(),
+        pending: Vec::new(),
+        device: &File::open("/dev/null").unwrap(),
+        header: FRAMING.header(),
+        session: None,
+        config: None,
+        started: Instant::now(),
+        age: SessionAge::past(),
+    };
+    let end = call.turn(&Mutex::default(), None).unwrap_err();
+    assert!(matches!(end, End::Aged));
+    assert_eq!(end.code(), FailureCode::Transport);
+    drop(call);
+    assert!(!server.join().unwrap());
 }
 
 #[test]
@@ -390,6 +416,7 @@ fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() 
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
             allow_lan: false,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

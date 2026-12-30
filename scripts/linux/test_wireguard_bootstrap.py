@@ -175,7 +175,7 @@ class StreamFixture(unittest.IsolatedAsyncioTestCase):
 class ControllerAssertions(unittest.TestCase):
     def test_selected_scope_requires_matching_summary_journal_and_guard(self):
         destinations = ["10.200.0.2/32", "fdc0:200::2/128"]
-        snapshot = {"routing": {"mode": "split", "destinationCount": 2, "localNetworksExcluded": False}}
+        snapshot = {"routing": {"mode": "split", "destinationCount": 2, "localNetworksExcluded": False, "incomingAllowed": False}}
         record = {"routing": True, "guard": {"destinations": destinations}}
         controller.check_selected_policy(snapshot, record, destinations)
         for summary in [None, {"mode": "full", "destinationCount": 2}, {"mode": "split", "destinationCount": 1}]:

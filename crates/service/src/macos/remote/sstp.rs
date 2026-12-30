@@ -1,7 +1,11 @@
 //! SSTP on a utun: this service's own client ([`crate::sstp`]).
 use super::{Up, charon::system_authorities};
 use crate::{
-    macos::{net, utun::Utun},
+    macos::{
+        guard::{self, Guard},
+        net,
+        utun::Utun,
+    },
     remote_access::Request,
     sstp::{Client, Device, Framing, Settings, socket},
 };
@@ -47,14 +51,16 @@ impl Sstp {
         })
     }
 
-    /// The addressed link once PPP is up; `None` while negotiating.
-    pub async fn poll(&mut self) -> Result<Option<Up>, FailureCode> {
+    /// The link once PPP is up, addressed behind `guard`'s blocks for that;
+    /// `None` while negotiating.
+    pub async fn poll(&mut self, guard: Option<&mut Guard>) -> Result<Option<Up>, FailureCode> {
         let Some(link) = self.client.poll()? else {
             return Ok(None);
         };
         let address = IpAddr::V4(link.address);
         if !self.addressed {
             let mtu = self.mtu.map_or(link.mtu, |mtu| mtu.min(link.mtu));
+            guard::protect_link(guard, &self.interface, [address]).await?;
             net::configure_interface(&self.interface, &[address.into()], mtu)
                 .await
                 .map_err(|error| {

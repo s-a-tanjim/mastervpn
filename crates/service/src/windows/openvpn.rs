@@ -163,6 +163,7 @@ fn policy(
         }],
         local: config.local.clone(),
         others,
+        incoming: config.routes.admits_incoming(),
     }
 }
 
@@ -174,6 +175,8 @@ struct Tunnel {
     session: wintun::Session,
     adapter: wintun::Adapter,
     generation: u64,
+    /// What was set on the adapter.
+    addresses: Vec<IpNet>,
     routes: Vec<IpNet>,
     /// Measures latency to the tunnel's DNS servers.
     latency: Option<Probe>,
@@ -608,8 +611,23 @@ impl WindowsOpenVpn {
                     FailureCode::EngineFailed
                 })?;
         let luid = adapter.luid();
-        for address in plan.addresses() {
-            net::add_address(luid, address.address).map_err(failed)?;
+        let addresses: Vec<IpNet> = plan
+            .addresses()
+            .iter()
+            .map(|address| address.address)
+            .collect();
+        let held: Vec<IpAddr> = addresses.iter().map(IpNet::addr).collect();
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .protect_tunnel(luid, &held)
+            .map_err(step_failed(
+                "Protecting the tunnel's addresses",
+                FailureCode::ProtectionLost,
+            ))?;
+        net::refuse_autoconfiguration(luid).map_err(failed)?;
+        for address in &addresses {
+            net::add_address(luid, *address).map_err(failed)?;
         }
         for (ipv4, family) in [(true, AF_INET), (false, AF_INET6)] {
             if plan.carries(ipv4) {
@@ -629,11 +647,6 @@ impl WindowsOpenVpn {
                 crate::log_error!("engine", "The DNS forwarder could not start: {error}");
                 FailureCode::PolicyVerificationFailed
             };
-            let addresses: Vec<IpNet> = plan
-                .addresses()
-                .iter()
-                .map(|address| address.address)
-                .collect();
             state.set_carriable(Carriable::new(&addresses, None));
             state.set_vpn_names(plan.domains().to_vec());
             let host = WinHost::new(
@@ -660,15 +673,10 @@ impl WindowsOpenVpn {
             FailureCode::EngineFailed
         })?;
         dns.confirm().await.map_err(failed)?;
-        let addresses: Vec<IpAddr> = plan
-            .addresses()
-            .iter()
-            .map(|address| address.address.addr())
-            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &addresses, &yielded.dns_only())
+            .permit_tunnel(luid, &yielded.dns_only())
             .map_err(step_failed(
                 "Permitting the tunnel in the guard",
                 FailureCode::ProtectionLost,
@@ -678,6 +686,7 @@ impl WindowsOpenVpn {
             session,
             adapter,
             generation: plan.generation(),
+            addresses,
             routes,
             latency: net::index_of(luid)
                 .ok()
@@ -727,7 +736,10 @@ impl WindowsOpenVpn {
         {
             return Err(FailureCode::Transport);
         }
-        route_check::followed(tunnel.adapter.luid(), &tunnel.routes).await
+        let luid = tunnel.adapter.luid();
+        let names = config.domains.as_deref();
+        route_check::only_ours(luid, &tunnel.addresses, &tunnel.routes, names).await?;
+        route_check::followed(luid, &tunnel.routes).await
     }
 
     async fn verify(
@@ -1168,6 +1180,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan,
+            allow_incoming: false,
             other_vpns: Vec::new(),
             app_rules: None,
             apps: Vec::new(),

@@ -148,6 +148,7 @@ impl ObservedEngine for Engine {
             return Err(error);
         }
         if let Some(fd) = state.borrowed_fd.take() {
+            // SAFETY: only reads the flags of a descriptor number.
             assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
         }
         state.auth_joins += 1;
@@ -250,6 +251,7 @@ fn configuration() -> Configuration {
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),
@@ -478,6 +480,7 @@ async fn negotiated_policy_is_durable_and_verified_before_tun_handoff_and_cleanu
     let history = &host.backend.history;
     let at = |name| history.iter().position(|v| *v == name).unwrap();
     assert!(at("dns_available") < at("create_tun"));
+    assert!(at("block_guard") < at("create_tun"));
     assert!(at("create_tun") < at("address"));
     assert!(at("apply_dns") < at("apply_routes"));
     assert!(at("apply_routes") < at("permit_guard"));
@@ -489,7 +492,8 @@ async fn negotiated_policy_is_durable_and_verified_before_tun_handoff_and_cleanu
     assert!(host.journal.record().is_none());
     let history = &host.backend.history;
     let at = |name| history.iter().position(|v| *v == name).unwrap();
-    assert!(at("block_guard") < at("clear_dns"));
+    let blocked = history.iter().rposition(|v| *v == "block_guard").unwrap();
+    assert!(at("permit_guard") < blocked && blocked < at("clear_dns"));
     assert!(at("clear_dns") < at("remove_rules"));
     assert!(at("remove_rules") < at("close_tun"));
     assert!(at("close_tun") < at("dns_removed"));
@@ -960,6 +964,7 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan,
+        allow_incoming: false,
         other_vpns: Vec::new(),
         app_rules: None,
         apps: Vec::new(),

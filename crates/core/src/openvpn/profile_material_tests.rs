@@ -66,6 +66,16 @@ fn matches_real_rsa_ec_and_ed25519_keys_in_supported_pem_encodings() {
 }
 
 #[test]
+fn an_authority_with_a_short_rsa_key_is_refused_before_connecting() {
+    let weak = include_str!("../../../../tests/fixtures/openvpn/weak-ca.crt");
+    let (prefix, _) = FIXTURE.split_once("<ca>").unwrap();
+    // It still parses, so that a stored profile is shown.
+    let profile = OpenVpnProfile::parse(format!("{prefix}<ca>\n{weak}</ca>\n").into()).unwrap();
+    let error = profile.validate_at(std::time::SystemTime::now()).err();
+    assert!(error.unwrap().message.contains("2048 bits"));
+}
+
+#[test]
 fn enforces_ca_leaf_and_intermediate_usage_without_assuming_client_and_server_share_an_issuer() {
     for cert in [
         include_str!("../../../../tests/fixtures/openvpn/server-only.crt"),

@@ -213,7 +213,7 @@ def option_case(lab, binary, service, directory, name):
 
 def one_time_code_case(lab, binary, service, directory):
     """`reneg-sec 0` with a one-time code: nothing renews the keys, so the used code is never asked
-    for again. The renewal Core still makes after 7 days is out of reach here."""
+    for again. The importer reads 0 as 12 hours, and that renewal is out of reach here."""
     # Short: the path of the server's hook must fit one OpenVPN configuration line.
     own = directory / 'code'
     own.mkdir(mode=0o700)

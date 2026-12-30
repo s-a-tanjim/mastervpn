@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 
 import app_leftovers
+import arrival_cases
 import hostile_network
 import ipc_client
 import ipv6_only_cases as ipv6_only
@@ -826,7 +827,7 @@ class PathMtuHints(unittest.TestCase):
         neighbours = ["10.200.0.0/24", *(f"10.100.{number}.0/24" for number in range(255))]
         self.assertEqual(smoke.listed_exceptions(neighbours, smoke.HINTED), (9, 360))
 
-    def test_each_message_quotes_an_echo_reply_of_the_client(self):
+    def test_each_message_quotes_the_senders_datagram(self):
         raw = mock.MagicMock()
         raw.__enter__.return_value = raw
         with mock.patch.object(sys, "argv", ["-c", "192.0.2.7", "198.51.100.1", "198.51.100.2"]), \
@@ -838,8 +839,53 @@ class PathMtuHints(unittest.TestCase):
             self.assertEqual((message[0], message[1], int.from_bytes(message[6:8], "big")), (3, 4, 1000))
             self.assertEqual(sum(struct.unpack(">18H", message)) % 0xffff, 0)
             quoted = message[8:]
-            self.assertEqual((quoted[0], quoted[9], quoted[20]), (0x45, 1, 0))
+            self.assertEqual((quoted[0], quoted[9]), (0x45, socket.IPPROTO_UDP))
+            self.assertEqual(struct.unpack(">HH", quoted[20:24]), (smoke.HINTED_FROM, smoke.HINTED_PORT))
             self.assertEqual((quoted[12:16], quoted[16:20]), (socket.inet_aton("192.0.2.7"), socket.inet_aton(address)))
+
+
+    def test_the_sender_is_valid(self):
+        compile(smoke.SENDER, "sender", "exec")
+
+
+class Arrivals(unittest.TestCase):
+    CLIENT, SERVER = "2001:db8:204::2", "fe80::5afe"
+
+    def test_the_forged_messages_are_valid(self):
+        packets = arrival_cases.forged(self.CLIENT)
+        self.assertEqual(set(packets), {"router advertisement", "IPv6 redirect"})
+        for (name, packet), kind in zip(packets.items(), (134, 137)):
+            with self.subTest(name=name):
+                source, target = (ipaddress.ip_address(address).packed for address in (self.SERVER, self.CLIENT))
+                self.assertEqual((packet[0] >> 4, packet[6], packet[7]), (6, 58, 255))
+                self.assertEqual((packet[8:24], packet[24:40]), (source, target))
+                message = packet[40:]
+                self.assertEqual((message[0], int.from_bytes(packet[4:6], "big")), (kind, len(message)))
+                covered = source + target + struct.pack("!II", len(message), 58) + message
+                self.assertEqual(sum(struct.unpack(f"!{len(covered) // 2}H", covered)) % 0xffff, 0)
+
+    def test_the_advertisement_offers_a_default_route_and_a_network(self):
+        message = arrival_cases.forged(self.CLIENT)["router advertisement"][40:]
+        self.assertGreater(int.from_bytes(message[6:8], "big"), 0)
+        self.assertIn(ipaddress.ip_address(arrival_cases.OFFERED).packed, message)
+
+    def test_the_programs_sent_to_the_server_are_valid(self):
+        for name in ("SEND", "DATAGRAM"):
+            with self.subTest(name=name):
+                compile(getattr(arrival_cases, name), name, "exec")
+
+    def test_a_published_port_leads_to_the_container(self):
+        rules = smoke.PUBLISHED.format(address="10.204.0.2", container=smoke.CONTAINER_ADDRESS)
+        self.assertIn(f"ip daddr 10.204.0.2 tcp dport 9 dnat to {smoke.CONTAINER_ADDRESS}", rules)
+        self.assertEqual(rules.count("{"), rules.count("}"))
+        self.assertNotIn("{{", rules)
+
+    def test_an_answered_probe_counts_and_one_never_sent_fails(self):
+        sent = "PING 10.204.0.2\n400 packets transmitted, 0 received"
+        self.assertEqual(arrival_cases.answered(smoke, sent), 0)
+        self.assertEqual(arrival_cases.answered(smoke, f"64 bytes from 10.204.0.2: icmp_seq=9\n{sent}"), 1)
+        with self.assertRaises(smoke.Failure):
+            arrival_cases.answered(smoke, "connect: Network is unreachable")
 
 
 class HostNetworkOriginals(unittest.TestCase):

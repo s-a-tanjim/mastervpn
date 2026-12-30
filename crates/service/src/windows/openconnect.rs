@@ -14,7 +14,7 @@
 //! Threads: one reads the helper's messages; two carry packets once the guard
 //! permits the adapter. They end with their pipes, and are joined before the
 //! adapter goes.
-use super::{installation, net, pipe::Descriptor, uplink, wintun};
+use super::{installation, net, pipe::Descriptor, uplink, wfp::Guard, wintun};
 use crate::{
     openconnect_session::{
         self, Link, log_replaced_settings, requested_mtu, start_message, unexplained_end,
@@ -23,6 +23,7 @@ use crate::{
     remote_access_windows::openconnect::{
         self as plan, GivenUp, Helper as _, Installed, NotStarted, SERVICE, Unfit,
     },
+    session_age::{RENEWAL, SessionAge},
 };
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -71,8 +72,9 @@ use windows_sys::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
                 JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject, SetInformationJobObject,
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                SetInformationJobObject,
             },
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
@@ -666,7 +668,12 @@ impl plan::Helper for Process {
     }
 
     fn confine(&mut self) -> io::Result<()> {
-        const LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        const LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        // It takes some tens for its queues of packets, and parses what a
+        // server sends.
+        const MEMORY: usize = 256 * 1024 * 1024;
         let process = self.held()?;
         // SAFETY: a job without name or attributes; the result is checked.
         let job = Handle::new(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })?;
@@ -674,6 +681,7 @@ impl plan::Helper for Process {
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
         limits.BasicLimitInformation.LimitFlags = LIMITS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.ProcessMemoryLimit = MEMORY;
         let size = mem::size_of_val(&limits) as u32;
         // SAFETY: live handles and a record of the size given.
         checked(unsafe {
@@ -684,9 +692,11 @@ impl plan::Helper for Process {
                 size,
             )
         })?;
+        // SAFETY: two live handles.
         checked(unsafe { AssignProcessToJobObject(job.0, process) })?;
         // SAFETY: as above.
         let mut found: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
+        // SAFETY: a live job, and a record of the size given to write into.
         checked(unsafe {
             QueryInformationJobObject(
                 job.0,
@@ -697,10 +707,15 @@ impl plan::Helper for Process {
             )
         })?;
         let mut inside = 0;
+        // SAFETY: two live handles and a valid out-pointer.
         checked(unsafe { IsProcessInJob(process, job.0, &mut inside) })?;
         self.job = Some(job);
-        let found = found.BasicLimitInformation;
-        if inside == 0 || found.LimitFlags != LIMITS || found.ActiveProcessLimit != 1 {
+        let basic = found.BasicLimitInformation;
+        if inside == 0
+            || basic.LimitFlags != LIMITS
+            || basic.ActiveProcessLimit != 1
+            || found.ProcessMemoryLimit != MEMORY
+        {
             return Err(io::Error::other("its job is not as it was made"));
         }
         Ok(())
@@ -903,6 +918,7 @@ pub struct Connection {
     /// Taken only while it is being ended.
     helper: Option<Process>,
     told: Arc<Mutex<Told>>,
+    age: SessionAge,
     /// The physical interface the helper's sockets are bound to.
     bound: (u32, NET_LUID_LH),
 }
@@ -954,6 +970,7 @@ impl Connection {
             tunnel: None,
             helper: Some(helper),
             told,
+            age: SessionAge::start(),
             bound,
         })
     }
@@ -974,6 +991,11 @@ impl Connection {
             .and_then(Relay::ended)
             .is_some_and(|ended| ended.elapsed() >= LAST_WORD)
         {
+            return Err(FailureCode::Transport);
+        }
+        // The helper renews the keys only as often as its server asks.
+        if carried && self.age.expired() {
+            crate::log_error!("engine", "OpenConnect: {RENEWAL}.");
             return Err(FailureCode::Transport);
         }
         Ok(carried)
@@ -998,12 +1020,13 @@ impl Connection {
         lock(&self.told).page.clone()
     }
 
-    /// Makes the adapter with what the server assigned. Nothing is carried
-    /// yet.
+    /// Makes the adapter with what the server assigned, behind `guard`'s blocks
+    /// for its addresses. Nothing is carried yet.
     pub fn open_adapter(
         &mut self,
         config: &Request,
         library: Arc<wintun::Library>,
+        guard: &mut Guard,
     ) -> Result<Assigned, FailureCode> {
         let report = lock(&self.told)
             .tunnel
@@ -1030,6 +1053,13 @@ impl Connection {
                 FailureCode::EngineFailed
             })?;
         let luid = adapter.luid();
+        guard
+            .protect_tunnel(luid, &link.addresses)
+            .map_err(|error| {
+                crate::log_error!("guard", "Protecting the tunnel's addresses failed: {error}");
+                FailureCode::ProtectionLost
+            })?;
+        net::refuse_autoconfiguration(luid).map_err(failed)?;
         for address in &link.addresses {
             net::add_address(luid, (*address).into()).map_err(failed)?;
         }

@@ -81,6 +81,7 @@ def build_desktop(epoch):
     run('npm', 'ci')  # the workspace root owns the lockfile
     run('npm', 'run', 'tauri', '--', 'build', '--bundles', 'deb', cwd=DESKTOP,
         env={'SOURCE_DATE_EPOCH': str(epoch)})
+    controller.binary_hardening.check(ROOT / 'target/release/mastervpn-desktop')
     bundles = sorted((ROOT / 'target/release/bundle/deb').glob('*.deb'), key=lambda path: path.stat().st_mtime)
     if not bundles:
         raise SystemExit('The desktop build produced no .deb.')

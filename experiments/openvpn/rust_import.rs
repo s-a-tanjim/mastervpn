@@ -10,6 +10,8 @@ use mastervpn_core::{
 };
 use std::ffi::c_void;
 
+// SAFETY, of every call here: the handle is live and owned by the test, or null
+// where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
     fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
     fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
