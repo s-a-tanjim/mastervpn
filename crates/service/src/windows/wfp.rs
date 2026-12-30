@@ -1448,6 +1448,14 @@ impl Guard {
         }
         let mut rules = tunnel_rules(net::luid_value(luid), dns_only);
         if self.incoming {
+            // The server chose the addresses. With one of another interface it
+            // would reach what listens on that alone.
+            let others = net::addresses_beside(luid)?;
+            if self.addresses.iter().any(|own| others.contains(own)) {
+                return Err(io::Error::other(
+                    "another interface has the tunnel's address, so incoming connections cannot be allowed",
+                ));
+            }
             rules.extend(incoming_rules(net::luid_value(luid), &self.addresses));
         }
         let added = self.engine.transaction(|engine| {

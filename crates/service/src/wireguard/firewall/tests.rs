@@ -3710,15 +3710,16 @@ fn incoming_connections_reach_only_this_computers_tunnel_addresses() {
     };
     let from_tunnel = equal(meta("iifname"), json!("mvpn0123456789a"));
     let mut wanted = Vec::new();
-    for (family, address, icmp, echo) in [
-        ("ip", "10.8.0.2", "icmp", 8),
-        ("ip6", "2001:db8:8::2", "icmpv6", 128),
+    // A ping, and the errors about what this computer answers.
+    for (family, address, icmp, types) in [
+        ("ip", "10.8.0.2", "icmp", &[8, 3, 11, 12][..]),
+        ("ip6", "2001:db8:8::2", "icmpv6", &[128, 1, 2, 3, 4]),
     ] {
-        for kind in [
-            equal(meta("l4proto"), json!(6)),
-            equal(meta("l4proto"), json!(17)),
-            equal(payload(icmp, "type"), json!(echo)),
-        ] {
+        let transports = [6, 17].map(|protocol| equal(meta("l4proto"), json!(protocol)));
+        let messages = types
+            .iter()
+            .map(|kind| equal(payload(icmp, "type"), json!(kind)));
+        for kind in transports.into_iter().chain(messages) {
             wanted.push(json!([
                 from_tunnel,
                 equal(meta("iif"), json!(42)),

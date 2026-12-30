@@ -170,7 +170,7 @@ def routing_scope(snapshot):
 
 def check_selected_policy(snapshot, record, destinations):
     require(routing_scope(snapshot) == {"mode": "split", "destinationCount": len(destinations),
-                                       "localNetworksExcluded": False},
+                                       "localNetworksExcluded": False, "incomingAllowed": False},
             "Controller did not report the selected session scope.")
     require(record["routing"] is True and record["guard"]["destinations"] == destinations,
             "Selected destinations did not reach the owned routing and guard policy.")
@@ -310,7 +310,7 @@ def isolated_test(binary, profile_path, counts_path):
                 check_dns_blocked()
             else:
                 require(routing_scope(connected) == {"mode": "full", "destinationCount": 2,
-                                                     "localNetworksExcluded": False},
+                                                     "localNetworksExcluded": False, "incomingAllowed": False},
                         "Controller omitted the full-session routing summary.")
             require(record["version"] == 6, "Missing session ownership journal.")
             require(record["session"] == {"uid": OWNER, "sessionId": session,

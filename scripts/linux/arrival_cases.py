@@ -131,7 +131,17 @@ def case_inbound_allowed(lab, case):
         echo = lab.sh(*inside, "ping", "-n", "-c", "2", "-W", "1", "-I", INSIDE_SERVER, addresses[4])
         lab.expect(answered(lab, echo) == 2, "this computer did not answer the server's pings")
         lab.sh(*inside, sys.executable, "-c", DATAGRAM, addresses[4], INSIDE_SERVER, check=True)
-        lab.expect(datagrams.recvfrom(16)[0] == b"knock", "the server's datagram did not arrive")
+        content, sender = datagrams.recvfrom(16)
+        lab.expect(content == b"knock", "the server's datagram did not arrive")
+        # Nobody waits for the answer: the server's error about it has to arrive.
+        datagrams.connect(sender)
+        datagrams.send(b"answer")
+        try:
+            datagrams.recv(16)
+        except ConnectionRefusedError:
+            pass
+        except TimeoutError:
+            raise lab.Failure("the server's ICMP error about an answer did not arrive") from None
         with lab.published_container(addresses[4]):
             dropped = ipv6_only_cases.counted(lab, "unasked_dropped")
             answer = lab.sh(*knock).strip()
@@ -141,6 +151,26 @@ def case_inbound_allowed(lab, case):
         # A full check runs at least every 5 s.
         time.sleep(6)
         lab.expect(lab.status()["phase"] == "connected", "the session did not stay")
+
+
+def case_inbound_shared_address(lab, case):
+    """Another link gets the tunnel's address while connections are let in: the server would reach
+    what listens there alone, so the session ends. Without the option it stays."""
+    needs_namespaces(lab)
+    for allow_incoming in (False, True):
+        with lab.session(case, ["10.200.0.0/24"], allow_incoming=allow_incoming):
+            address = lab.tunnel_link()[1].get(4)
+            lab.expect(address, "the tunnel has no IPv4 address")
+            try:
+                lab.sh("ip", "link", "add", "lab-shared", "type", "dummy", check=True)
+                lab.sh("ip", "addr", "add", f"{address}/32", "dev", "lab-shared", check=True)
+                # A full check runs at least every 5 s.
+                time.sleep(8)
+                phase = lab.status()["phase"]
+            finally:
+                lab.sh("ip", "link", "del", "lab-shared")
+            lab.expect((phase == "connected") != allow_incoming,
+                       f"incoming {'allowed' if allow_incoming else 'blocked'}, and the session is {phase}")
 
 
 # Half a second of the neighbour's questions.
@@ -193,6 +223,7 @@ CASES = {
     "router-advertisement-allowed": case_router_advertisement_allowed,
     "inbound": case_inbound,
     "inbound-allowed": case_inbound_allowed,
+    "inbound-shared-address": case_inbound_shared_address,
     "probe-during-connect": case_probe_during_connect,
 }
 # The advertisement needs a server that carries IPv6.

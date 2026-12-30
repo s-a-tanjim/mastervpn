@@ -533,8 +533,11 @@ impl Backend for LinuxBackend {
         &mut self,
         index: u32,
         addresses: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError> {
-        self.routes().verify_addresses(index, addresses).await
+        self.routes()
+            .verify_addresses(index, addresses, alone)
+            .await
     }
     async fn verify_routes(
         &mut self,

@@ -81,13 +81,13 @@ fn address_verification_distinguishes_pending_dad_from_missing_or_failed_address
             message
         })
         .collect();
-    assert_eq!(check_addresses(&messages, 42, &expected), Ok(()));
+    assert_eq!(check_addresses(&messages, 42, &expected, false), Ok(()));
     assert_eq!(
-        check_addresses(&messages, 99, &expected),
+        check_addresses(&messages, 99, &expected, false),
         Err(EngineError::RoutingVerification)
     );
     assert_eq!(
-        check_addresses(&messages[..1], 42, &expected),
+        check_addresses(&messages[..1], 42, &expected, false),
         Err(EngineError::RoutingVerification)
     );
     // One nobody set, such as from a router advertisement; the same on another
@@ -104,19 +104,30 @@ fn address_verification_distinguishes_pending_dad_from_missing_or_failed_address
         }];
         more.push(message);
         assert_eq!(
-            check_addresses(&more, 42, &expected),
+            check_addresses(&more, 42, &expected, false),
             Err(EngineError::RoutingVerification),
             "{added}"
         );
         more.last_mut().unwrap().header.index = 43;
-        assert_eq!(check_addresses(&more, 42, &expected), Ok(()));
+        assert_eq!(check_addresses(&more, 42, &expected, false), Ok(()));
+        // Unless the tunnel's end may connect to it: whatever its prefix, it
+        // is the address of something else.
+        let shared = expected
+            .iter()
+            .any(|address| address.addr() == added.addr());
+        assert_eq!(
+            check_addresses(&more, 42, &expected, true).is_err(),
+            shared,
+            "{added}"
+        );
     }
+    assert_eq!(check_addresses(&messages, 42, &expected, true), Ok(()));
     let mut pending = messages.clone();
     pending[1]
         .attributes
         .push(AddressAttribute::Flags(AddressFlags::Tentative));
     assert_eq!(
-        check_addresses(&pending, 42, &expected),
+        check_addresses(&pending, 42, &expected, false),
         Err(EngineError::AddressNotReady)
     );
     pending[1].attributes.pop();
@@ -124,7 +135,7 @@ fn address_verification_distinguishes_pending_dad_from_missing_or_failed_address
         AddressFlags::Tentative | AddressFlags::Dadfailed,
     ));
     assert_eq!(
-        check_addresses(&pending, 42, &expected),
+        check_addresses(&pending, 42, &expected, false),
         Err(EngineError::RoutingVerification)
     );
 }
@@ -867,7 +878,7 @@ async fn every_dump_passes_the_kernels_strict_checking() {
     assert!(!kernel.dump_links().await.unwrap().is_empty());
     // Loopback has an address, so the listing was read to its end.
     assert_eq!(
-        kernel.verify_addresses(1, &[]).await,
+        kernel.verify_addresses(1, &[], false).await,
         Err(EngineError::RoutingVerification)
     );
     connection.abort();

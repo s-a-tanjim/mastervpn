@@ -211,10 +211,12 @@ trait Backend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
+    /// With `alone`, no other link has one of them either.
     async fn verify_addresses(
         &mut self,
         index: u32,
         addresses: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError>;
     async fn verify_routes_removed(&mut self, table: u32) -> Result<(), EngineError>;
     async fn guard_available(&mut self, id: Uuid) -> Result<(), EngineError>;
@@ -753,7 +755,7 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::NotRunning);
         }
         self.backend
-            .verify_addresses(identity.index, config.addresses())
+            .verify_addresses(identity.index, config.addresses(), routes.admits_incoming())
             .await?;
         self.backend
             .verify_routes(

@@ -621,13 +621,28 @@ pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
 }
 
 pub(super) fn parse_addresses(text: &str) -> Vec<(IpAddr, u8)> {
+    listed_addresses(text, |name| name == "lo0" || is_tunnel(name))
+}
+
+/// The addresses in `ifconfig -a`'s `text` of every interface but `tunnels`.
+pub(super) fn addresses_beside(text: &str, tunnels: &[guard::Tunnel]) -> Vec<IpAddr> {
+    let own = |name: &str| tunnels.iter().any(|tunnel| tunnel.interface == name);
+    listed_addresses(text, own)
+        .into_iter()
+        .map(|(address, _)| address)
+        .collect()
+}
+
+/// The addresses in `ifconfig -a`'s `text`, without those of the interfaces
+/// whose name is `skipped`.
+fn listed_addresses(text: &str, skipped: impl Fn(&str) -> bool) -> Vec<(IpAddr, u8)> {
     let mut found = Vec::new();
     let mut skip = false;
     for line in text.lines() {
         if !line.starts_with([' ', '\t']) {
             // "en0: flags=8863<UP,...> mtu 1500"
             let name = line.split(':').next().unwrap_or("");
-            skip = name == "lo0" || is_tunnel(name);
+            skip = skipped(name);
             continue;
         }
         if skip {
@@ -936,6 +951,20 @@ mod tests {
                 ("192.0.2.10".parse().unwrap(), 24)
             ]
         );
+        // Every interface counts for who else has a tunnel's address.
+        let tunnel = guard::Tunnel {
+            interface: "utun4".into(),
+            addresses: vec!["198.51.100.1".parse().unwrap()],
+        };
+        let beside = |tunnels: &[guard::Tunnel]| {
+            addresses_beside(text, tunnels)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let others = ["127.0.0.1", "fe80::1", "192.0.2.10", "203.0.113.9"];
+        assert_eq!(beside(&[tunnel]), others);
+        assert!(beside(&[]).contains(&"198.51.100.1".to_owned()));
     }
 
     #[test]

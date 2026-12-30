@@ -15,6 +15,7 @@
 //! ([`standing`]).
 use super::{
     commands::{self, PFCTL, feed, run},
+    net,
     store::{remove_file, write_private},
 };
 use crate::guard_macos::{
@@ -428,6 +429,18 @@ impl Guard {
     pub(super) async fn permit(&mut self, dns_only: Vec<IpAddr>) -> io::Result<()> {
         if self.tunnels.is_empty() {
             return Err(io::Error::other("no tunnel is protected"));
+        }
+        if self.policy.incoming {
+            // The server chose the addresses. With one of another interface it
+            // would reach what listens on that alone.
+            let interfaces = net::all_interfaces().await?;
+            let others = net::addresses_beside(&interfaces, &self.tunnels);
+            let mut own = self.tunnels.iter().flat_map(|tunnel| &tunnel.addresses);
+            if own.any(|address| others.contains(address)) {
+                return Err(io::Error::other(
+                    "another interface has the tunnel's address, so incoming connections cannot be allowed",
+                ));
+            }
         }
         self.used
             .extend(self.tunnels.iter().map(|tunnel| tunnel.interface.clone()));

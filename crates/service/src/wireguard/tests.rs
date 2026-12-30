@@ -353,6 +353,7 @@ impl Backend for FakeBackend {
         &mut self,
         _index: u32,
         _addresses: &[ipnet::IpNet],
+        _alone: bool,
     ) -> Result<(), EngineError> {
         self.step("verify_addresses")
     }

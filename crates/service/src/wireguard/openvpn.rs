@@ -313,7 +313,10 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
                 return Err(EngineError::NotRunning);
             }
             let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
-            self.backend.verify_addresses(index, &addresses).await?;
+            let alone = tunnel.routes.admits_incoming();
+            self.backend
+                .verify_addresses(index, &addresses, alone)
+                .await?;
             self.backend
                 .verify_routes(
                     Some(index),
@@ -669,10 +672,15 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         }
         self.owned_tun(index).await?;
         self.backend.activate(index).await?;
+        let alone = self.tunnel.as_ref().unwrap().routes.admits_incoming();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             self.owned_tun(index).await?;
-            match self.backend.verify_addresses(index, &addresses).await {
+            match self
+                .backend
+                .verify_addresses(index, &addresses, alone)
+                .await
+            {
                 Err(EngineError::AddressNotReady) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await
                 }

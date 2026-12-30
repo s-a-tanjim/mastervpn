@@ -1260,7 +1260,9 @@ impl GuardPolicy {
     /// being tracked. No link of ours needs neighbour discovery.
     ///
     /// With `incoming`, what begins there comes in as well if it is TCP, UDP or
-    /// a ping for one of the tunnel's own addresses.
+    /// a ping for one of the tunnel's own addresses. So do the ICMP errors about
+    /// the answers, which have the direction of whoever began the flow; one
+    /// that is about no known flow is not tracked and has none.
     ///
     /// By the link's name, which is known before the link exists: the server
     /// can send as soon as it is up, and until the session has an `index`
@@ -1295,12 +1297,9 @@ impl GuardPolicy {
             rule(vec![answers(), json!({"accept": null})]);
         }
         if let Some(index) = index.filter(|_| self.incoming) {
-            for (to_address, ping) in self.own_destinations() {
-                for kind in [
-                    equal(meta("l4proto"), json!(TCP)),
-                    equal(meta("l4proto"), json!(UDP)),
-                    ping,
-                ] {
+            for (to_address, messages) in self.own_destinations() {
+                let transports = [TCP, UDP].map(|protocol| equal(meta("l4proto"), json!(protocol)));
+                for kind in transports.into_iter().chain(messages) {
                     rule(vec![
                         equal(meta("iif"), json!(index)),
                         to_address.clone(),
@@ -1314,20 +1313,24 @@ impl GuardPolicy {
         rule(dropped());
     }
 
-    /// A match on each of the tunnel's addresses as the destination, with one
-    /// on an echo request of its family.
-    fn own_destinations(&self) -> impl Iterator<Item = (Value, Value)> {
-        const ECHO: u8 = 8;
-        const ECHO_V6: u8 = 128;
+    /// A match on each of the tunnel's addresses as the destination, with those
+    /// on its family's echo request and errors: unreachable, time exceeded and
+    /// parameter problem, and IPv6's packet too big.
+    fn own_destinations(&self) -> impl Iterator<Item = (Value, Vec<Value>)> {
+        const MESSAGES: &[u8] = &[8, 3, 11, 12];
+        const MESSAGES_V6: &[u8] = &[128, 1, 2, 3, 4];
         self.tunnel_addresses.iter().map(|address| {
-            let (family, icmp, echo) = if address.is_ipv4() {
-                ("ip", "icmp", ECHO)
+            let (family, icmp, types) = if address.is_ipv4() {
+                ("ip", "icmp", MESSAGES)
             } else {
-                ("ip6", "icmpv6", ECHO_V6)
+                ("ip6", "icmpv6", MESSAGES_V6)
             };
             (
                 equal(payload(family, "daddr"), json!(address.to_string())),
-                equal(payload(icmp, "type"), json!(echo)),
+                types
+                    .iter()
+                    .map(|kind| equal(payload(icmp, "type"), json!(kind)))
+                    .collect(),
             )
         })
     }

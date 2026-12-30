@@ -535,10 +535,15 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.owned(index).await?;
             self.backend.activate(index).await?;
         }
+        let alone = routes.admits_incoming();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             self.owned(index).await?;
-            match self.backend.verify_addresses(index, &addresses).await {
+            match self
+                .backend
+                .verify_addresses(index, &addresses, alone)
+                .await
+            {
                 Err(EngineError::AddressNotReady) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
@@ -676,7 +681,9 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         };
         let (index, addresses, routes) = (link.index, link.addresses.clone(), link.routes.clone());
         self.owned(index).await?;
-        self.backend.verify_addresses(index, &addresses).await?;
+        self.backend
+            .verify_addresses(index, &addresses, routes.admits_incoming())
+            .await?;
         let table = self.mark();
         self.backend
             .verify_routes(Some(index), table, &routes)

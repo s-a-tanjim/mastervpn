@@ -682,10 +682,12 @@ impl LinuxRoutes {
         Ok(())
     }
 
+    /// See [`check_addresses`].
     pub async fn verify_addresses(
         &self,
         index: u32,
         expected: &[ipnet::IpNet],
+        alone: bool,
     ) -> Result<(), EngineError> {
         let addresses = self
             .dump(
@@ -701,7 +703,7 @@ impl LinuxRoutes {
                 true,
             )
             .await?;
-        check_addresses(&addresses, index, expected)
+        check_addresses(&addresses, index, expected, alone)
     }
 
     /// Removes the owned policy rules, then the owned unreachable and throw
@@ -1703,19 +1705,21 @@ fn is_lan(link: &LinkMessage) -> bool {
 
 /// The link at `index` has the addresses of `expected`, ready, and no other:
 /// not even a link-local one, which the session keeps the kernel from adding.
+/// With `alone`, no other link has one of them: the server chose them, and
+/// whoever may connect to them would reach what listens on that link only.
 fn check_addresses(
     messages: &[AddressMessage],
     index: u32,
     expected: &[ipnet::IpNet],
+    alone: bool,
 ) -> Result<(), EngineError> {
     let on_link = || {
         messages
             .iter()
             .filter(|message| message.header.index == index)
     };
-    let holds = |message: &AddressMessage, address: &ipnet::IpNet| {
+    let names = |message: &AddressMessage, address: &ipnet::IpNet| {
         message.header.family == address_family(address.addr())
-            && message.header.prefix_len == address.prefix_len()
             && message.attributes.iter().any(|attribute| match attribute {
                 AddressAttribute::Local(value) if address.addr().is_ipv4() => {
                     *value == address.addr()
@@ -1726,6 +1730,20 @@ fn check_addresses(
                 _ => false,
             })
     };
+    let holds = |message: &AddressMessage, address: &ipnet::IpNet| {
+        message.header.prefix_len == address.prefix_len() && names(message, address)
+    };
+    if alone
+        && messages.iter().any(|message| {
+            message.header.index != index && expected.iter().any(|address| names(message, address))
+        })
+    {
+        crate::log_error!(
+            "engine",
+            "Another interface has the tunnel's address, so incoming connections cannot be allowed."
+        );
+        return Err(EngineError::RoutingVerification);
+    }
     if on_link().any(|message| !expected.iter().any(|address| holds(message, address))) {
         crate::log_error!(
             "engine",
