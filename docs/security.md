@@ -1,6 +1,6 @@
 # Security status
 
-Pyxis is in early development and has had no independent security review. Do not use it as a security control. What works on which system is in the [README](../README.md#protocols). The requirements are in the [security checklist](security-checklist.md); its item IDs are used below.
+Pyxis is in early development and has had no independent security review. Do not use it as a security control. What works on which system is in the [README](../README.md#compatibility). The requirements are in the [security checklist](security-checklist.md); its item IDs are used below.
 
 ## Where it is described
 

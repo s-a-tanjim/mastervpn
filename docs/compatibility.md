@@ -1,6 +1,6 @@
 # Compatibility
 
-What runs where today. The [README protocol table](../README.md#protocols) is the short version.
+What runs where today. The [README table](../README.md#compatibility) is the short version.
 
 ## Platforms
 

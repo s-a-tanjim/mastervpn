@@ -6,14 +6,19 @@
 </p>
 
 <p align="center">
-  A VPN client that lets you choose what goes through the tunnel.<br>
-  Linux, Windows and macOS. Android and iOS in development.
+  A VPN client that lets you choose what goes through the tunnel:<br>
+  by domain, network or app, with split DNS.
+</p>
+
+<p align="center">
+  Linux · Windows · macOS · Android · iOS<br>
+  See the <a href="#compatibility">compatibility table</a> for what works where.
 </p>
 
 <p align="center">
   <a href="#install-or-update">Install</a> ·
   <a href="#use-it">Use it</a> ·
-  <a href="#protocols">Protocols</a> ·
+  <a href="#compatibility">Compatibility</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="#build-from-source">Build</a>
 </p>
@@ -23,18 +28,20 @@
 
 ![Pyxis: send a work domain, a network and a chosen app through the tunnel and everything else direct, connect and watch live traffic](docs/images/demo.gif)
 
-## Protocols
+## Compatibility
 
-|                         | Linux    | Windows  | macOS          | Android        | iOS            |
-| ----------------------- | -------- | -------- | -------------- | -------------- | -------------- |
-| WireGuard               | Works    | Works    | CI only        | In development | In development |
-| OpenVPN                 | Works    | Works    | CI only        | In development | In development |
-| IKEv2/IPsec             | Works    | Works    | CI only        | In development | —              |
-| L2TP/IPsec              | Works    | Works    | In development | —              | —              |
-| PPTP                    | Works    | Works    | CI only        | —              | —              |
-| SSTP                    | Works    | Works    | In development | In development | In development |
-| AnyConnect              | Works    | Works    | CI only        | —              | —              |
-| GlobalProtect, Fortinet | Untested | Untested | Untested       | —              | —              |
+|                           | Linux    | Windows  | macOS          | Android        | iOS            |
+| ------------------------- | -------- | -------- | -------------- | -------------- | -------------- |
+| WireGuard                 | Works    | Works    | CI only        | In development | In development |
+| OpenVPN                   | Works    | Works    | CI only        | In development | In development |
+| IKEv2/IPsec               | Works    | Works    | CI only        | In development | —              |
+| L2TP/IPsec                | Works    | Works    | In development | —              | —              |
+| PPTP                      | Works    | Works    | CI only        | —              | —              |
+| SSTP                      | Works    | Works    | In development | In development | In development |
+| AnyConnect                | Works    | Works    | CI only        | —              | —              |
+| GlobalProtect, Fortinet   | Untested | Untested | Untested       | —              | —              |
+| Domain routing, split DNS | Works    | Works    | CI only        | In development | —              |
+| App routing               | Works    | —        | —              | In development | —              |
 
 **Works**: passes leak tests in VMs. **CI only**: passes a smoke test on a hosted Mac. **In development**: not ready to use. **Untested**: no server to test against.
 
@@ -43,7 +50,7 @@
 - **Windows IKEv2** cannot reach servers that refuse 1024-bit key exchange ([details](docs/remote-access.md)).
 - **Android IKEv2** runs without Pyxis's traffic protection ([details](docs/android.md#ikev2)).
 
-More on each system: [Linux](docs/linux-controller.md), [Windows](docs/windows.md), [macOS](docs/macos.md), [Android](docs/android.md), [iOS](docs/ios.md).
+[Full compatibility list](docs/compatibility.md). More on each system: [Linux](docs/linux-controller.md), [Windows](docs/windows.md), [macOS](docs/macos.md), [Android](docs/android.md), [iOS](docs/ios.md).
 
 ## Install or update
 
