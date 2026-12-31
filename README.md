@@ -30,18 +30,21 @@
 
 ## Compatibility
 
-|                           | Linux    | Windows  | macOS          | Android        | iOS            |
-| ------------------------- | -------- | -------- | -------------- | -------------- | -------------- |
-| WireGuard                 | Works    | Works    | CI only        | In development | In development |
-| OpenVPN                   | Works    | Works    | CI only        | In development | In development |
-| IKEv2/IPsec               | Works    | Works    | CI only        | In development | —              |
-| L2TP/IPsec                | Works    | Works    | In development | —              | —              |
-| PPTP                      | Works    | Works    | CI only        | —              | —              |
-| SSTP                      | Works    | Works    | In development | In development | In development |
-| AnyConnect                | Works    | Works    | CI only        | —              | —              |
-| GlobalProtect, Fortinet   | Untested | Untested | Untested       | —              | —              |
-| Domain routing, split DNS | Works    | Works    | CI only        | In development | —              |
-| App routing               | Works    | —        | —              | In development | —              |
+| Protocol                | Linux    | Windows  | macOS          | Android        | iOS            |
+| ----------------------- | -------- | -------- | -------------- | -------------- | -------------- |
+| WireGuard               | Works    | Works    | CI only        | In development | In development |
+| OpenVPN                 | Works    | Works    | CI only        | In development | In development |
+| IKEv2/IPsec             | Works    | Works    | CI only        | In development | —              |
+| L2TP/IPsec              | Works    | Works    | In development | —              | —              |
+| PPTP                    | Works    | Works    | CI only        | —              | —              |
+| SSTP                    | Works    | Works    | In development | In development | In development |
+| AnyConnect              | Works    | Works    | CI only        | —              | —              |
+| GlobalProtect, Fortinet | Untested | Untested | Untested       | —              | —              |
+
+| Routing                   | Linux | Windows | macOS   | Android        | iOS |
+| ------------------------- | ----- | ------- | ------- | -------------- | --- |
+| Domain routing, split DNS | Works | Works   | CI only | In development | —   |
+| App routing               | Works | —       | —       | In development | —   |
 
 **Works**: passes leak tests in VMs. **CI only**: passes a smoke test on a hosted Mac. **In development**: not ready to use. **Untested**: no server to test against.
 
