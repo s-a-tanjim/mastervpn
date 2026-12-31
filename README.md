@@ -36,18 +36,14 @@
 | AnyConnect              | Works    | Works    | CI only        | —              | —              |
 | GlobalProtect, Fortinet | Untested | Untested | Untested       | —              | —              |
 
-- **Works:** connects and passes leak tests in Linux and Windows VMs. AnyConnect's one-time codes, sleep/wake and servers beyond the test servers are not yet qualified.
-- **CI only:** passes a smoke test against a local peer on a hosted Mac.
-- **In development:** written and unit-tested, never connected to a server.
-- **Untested:** written, with no server to test against.
-- **—:** not offered.
-- PPTP is insecure; use it only when nothing else is offered.
-- On Linux, IKEv2, L2TP, PPTP, AnyConnect, GlobalProtect and Fortinet need strongSwan, xl2tpd, pptp and openconnect packages that Pyxis does not install; the app shows the command for what is missing.
-- Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [remote access](docs/remote-access.md).
-- The phone apps need Android 10 or iOS 15. CI builds them. On Android, WireGuard has passed a smoke test on an emulator; nothing has run on a phone or an iOS simulator.
-- IKEv2 on Android needs Android 14 and runs in the system's client, without Pyxis's traffic protection and without rules for apps or hostnames.
-- The phone apps refuse OpenVPN profiles that sign in at a web page.
-- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM. On Android they are in development and refused while Private DNS names a provider; iOS has neither.
+**Works**: passes leak tests in VMs. **CI only**: passes a smoke test on a hosted Mac. **In development**: not ready to use. **Untested**: no server to test against.
+
+- **PPTP** is insecure; use it only when nothing else is offered.
+- **Linux:** some protocols need extra packages; the app shows the command to install them.
+- **Windows IKEv2** cannot reach servers that refuse 1024-bit key exchange ([details](docs/remote-access.md)).
+- **Android IKEv2** runs without Pyxis's traffic protection ([details](docs/android.md#ikev2)).
+
+More on each system: [Linux](docs/linux-controller.md), [Windows](docs/windows.md), [macOS](docs/macos.md), [Android](docs/android.md), [iOS](docs/ios.md).
 
 ## Install or update
 
