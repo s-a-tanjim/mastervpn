@@ -5,11 +5,11 @@
 use super::{ControllerClient, connect_with_input, openvpn, remote_access};
 use crate::{SharedState, access, auto_connect, store::CredentialStore, store::ProfileStore};
 #[cfg(any(target_os = "android", test))]
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::made_session,
     connection::model::{ConnectionPhase, ConnectionSnapshot, SessionIdentity},
 };
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::{Hold, SignIns},
     connection::model::FailureCode,
     import::ImportedProfile,
@@ -19,7 +19,7 @@ use mastervpn_core::{
     },
     openvpn::proxy::HttpProxy,
 };
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use pyxis_ipc::{Command, ControllerStatus, client::ClientError};
 #[cfg(any(target_os = "android", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "ios", test))]
@@ -330,7 +330,7 @@ mod memory {
 mod memory {
     //! In the keychain that the tunnel extension reads: it decides there.
     use super::{Profiles, SignIns};
-    use mastervpn_mobile::ios::on_demand;
+    use pyxis_mobile::ios::on_demand;
 
     pub(super) fn load(_: &Profiles) -> Result<Option<SignIns>, String> {
         on_demand::sign_ins().map_err(|error| error.to_string())

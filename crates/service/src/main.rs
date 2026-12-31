@@ -1,21 +1,21 @@
 #[cfg(desktop)]
-use mastervpn_service::Controller;
+use pyxis_service::Controller;
 use std::error::Error;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    mastervpn_ipc::crash::disable_dumps();
+    pyxis_ipc::crash::disable_dumps();
     #[cfg(target_os = "linux")]
-    if mastervpn_service::openconnect_report::is_requested() {
-        return mastervpn_service::openconnect_report::main();
+    if pyxis_service::openconnect_report::is_requested() {
+        return pyxis_service::openconnect_report::main();
     }
     match run() {
         Ok(()) => {
-            mastervpn_service::logging::finish(std::time::Duration::from_secs(2));
+            pyxis_service::logging::finish(std::time::Duration::from_secs(2));
             ExitCode::SUCCESS
         }
         Err(error) => {
-            mastervpn_service::logging::print_error(&error.to_string());
+            pyxis_service::logging::print_error(&error.to_string());
             ExitCode::FAILURE
         }
     }
@@ -33,7 +33,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "{}",
             serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "protocolVersion": mastervpn_ipc::PROTOCOL_VERSION,
+                "protocolVersion": pyxis_ipc::PROTOCOL_VERSION,
                 "serveMode": "readOnly",
                 "networkProtocols": network_protocols(),
                 "maintenanceProtocol": maintenance_protocol(),
@@ -42,11 +42,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["doctor"] => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&mastervpn_core::readiness::host_checks())?
+                serde_json::to_string_pretty(&pyxis_core::readiness::host_checks())?
             );
         }
         ["status"] => {
-            let status = runtime()?.block_on(mastervpn_ipc::client::status())?;
+            let status = runtime()?.block_on(pyxis_ipc::client::status())?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         ["logs"] | ["logs", "--follow"] => runtime()?.block_on(print_logs(args.len() == 2))?,
@@ -61,17 +61,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             use std::io::Read;
             let (destinations, dns, domains) = connect_options(options)?;
             let revision = revision.parse()?;
-            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            pyxis_core::connection::ProfileRef::new(id, revision)?;
             let mut source = zeroize::Zeroizing::new(String::new());
             std::io::stdin()
                 .lock()
-                .take((mastervpn_core::config::MAX_PROFILE_BYTES + 1) as u64)
+                .take((pyxis_core::config::MAX_PROFILE_BYTES + 1) as u64)
                 .read_to_string(&mut source)?;
-            if source.len() > mastervpn_core::config::MAX_PROFILE_BYTES {
+            if source.len() > pyxis_core::config::MAX_PROFILE_BYTES {
                 return Err("The profile exceeds the 256 KiB limit.".into());
             }
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::Connect {
+            let status =
+                runtime()?.block_on(pyxis_ipc::client::request(pyxis_ipc::Command::Connect {
                     dns,
                     profile_id: (*id).into(),
                     profile_revision: revision,
@@ -84,8 +84,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     app_rules: None,
                     apps: Vec::new(),
                     domains,
-                },
-            ))?;
+                }))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         [
@@ -97,9 +96,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         ] => {
             use std::io::Read;
             let revision = revision.parse()?;
-            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            pyxis_core::connection::ProfileRef::new(id, revision)?;
             let mut input = zeroize::Zeroizing::new(String::new());
-            let limit = mastervpn_ipc::frame::MAX_MESSAGE_BYTES;
+            let limit = pyxis_ipc::frame::MAX_MESSAGE_BYTES;
             std::io::stdin()
                 .lock()
                 .take((limit + 1) as u64)
@@ -109,8 +108,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let configuration =
                 serde_json::from_str(&input).map_err(|_| "Invalid OpenVPN input JSON.")?;
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::ConnectOpenVpn {
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::ConnectOpenVpn {
                     profile_id: (*id).into(),
                     profile_revision: revision,
                     configuration,
@@ -127,9 +126,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         ] => {
             use std::io::Read;
             let revision = revision.parse()?;
-            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            pyxis_core::connection::ProfileRef::new(id, revision)?;
             let mut input = zeroize::Zeroizing::new(String::new());
-            let limit = mastervpn_ipc::frame::MAX_MESSAGE_BYTES;
+            let limit = pyxis_ipc::frame::MAX_MESSAGE_BYTES;
             std::io::stdin()
                 .lock()
                 .take((limit + 1) as u64)
@@ -139,8 +138,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let configuration =
                 serde_json::from_str(&input).map_err(|_| "Invalid remote-access input JSON.")?;
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::ConnectRemoteAccess {
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::ConnectRemoteAccess {
                     profile_id: (*id).into(),
                     profile_revision: revision,
                     configuration,
@@ -149,8 +148,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         ["authentication", "--session", id] => {
-            let prompt =
-                runtime()?.block_on(mastervpn_ipc::client::authentication((*id).into()))?;
+            let prompt = runtime()?.block_on(pyxis_ipc::client::authentication((*id).into()))?;
             println!("{}", serde_json::to_string_pretty(&prompt)?);
         }
         [
@@ -171,8 +169,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let response =
                 zeroize::Zeroizing::new(response.trim_end_matches(['\r', '\n']).to_owned());
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::AnswerAuthentication {
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::AnswerAuthentication {
                     session_id: (*id).into(),
                     challenge_id: (*challenge).into(),
                     response,
@@ -181,8 +179,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         ["disconnect", "--session", id] => {
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::Disconnect {
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::Disconnect {
                     session_id: (*id).into(),
                 },
             ))?;
@@ -190,19 +188,19 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         ["wireguard-lab"] | ["wireguard-lab", "--retry"] => {
             #[cfg(target_os = "linux")]
-            runtime()?.block_on(mastervpn_service::wireguard::run_lab(args.len() == 2))?;
+            runtime()?.block_on(pyxis_service::wireguard::run_lab(args.len() == 2))?;
             #[cfg(not(target_os = "linux"))]
             return Err("The isolated WireGuard experiment requires Linux.".into());
         }
         ["wireguard-lab", "--recover"] => {
             #[cfg(target_os = "linux")]
-            runtime()?.block_on(mastervpn_service::wireguard::recover_lab())?;
+            runtime()?.block_on(pyxis_service::wireguard::recover_lab())?;
             #[cfg(not(target_os = "linux"))]
             return Err("The isolated WireGuard experiment requires Linux.".into());
         }
         ["openvpn-transport-lab", "--recover", "--owner", uid] => {
             #[cfg(target_os = "linux")]
-            runtime()?.block_on(mastervpn_service::openvpn::recover_lab(uid.parse()?))?;
+            runtime()?.block_on(pyxis_service::openvpn::recover_lab(uid.parse()?))?;
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = uid;
@@ -211,7 +209,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         ["wireguard-session-lab", "--owner", uid] => {
             #[cfg(target_os = "linux")]
-            runtime()?.block_on(mastervpn_service::wireguard::run_session_lab(uid.parse()?))?;
+            runtime()?.block_on(pyxis_service::wireguard::run_session_lab(uid.parse()?))?;
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = uid;
@@ -223,8 +221,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let controller = Controller::new(uid.parse()?)?;
             #[cfg(target_os = "linux")]
             {
-                mastervpn_service::linux::require_root()?;
-                runtime()?.block_on(mastervpn_service::linux::serve(controller))?;
+                pyxis_service::linux::require_root()?;
+                runtime()?.block_on(pyxis_service::linux::serve(controller))?;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -242,7 +240,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         {
             #[cfg(target_os = "linux")]
             {
-                use mastervpn_service::wireguard::Deployment;
+                use pyxis_service::wireguard::Deployment;
                 let deployment = if options.first() == Some(&"--lab") {
                     Deployment::Lab
                 } else {
@@ -252,10 +250,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     [.., "--allow-uid", uid] => Some(uid.parse()?),
                     _ => None,
                 };
-                runtime()?.block_on(mastervpn_service::linux::serve_network(
-                    allowed_uid,
-                    deployment,
-                ))?;
+                runtime()?
+                    .block_on(pyxis_service::linux::serve_network(allowed_uid, deployment))?;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -265,7 +261,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         ["serve-lab", "--allow-uid", uid] => {
             #[cfg(target_os = "linux")]
-            runtime()?.block_on(mastervpn_service::linux::serve_lab(uid.parse()?))?;
+            runtime()?.block_on(pyxis_service::linux::serve_lab(uid.parse()?))?;
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = uid;
@@ -275,32 +271,32 @@ fn run() -> Result<(), Box<dyn Error>> {
         // Windows entry point; see docs/windows.md. Started by the Service
         // Control Manager, never interactively.
         #[cfg(windows)]
-        ["windows-service"] => mastervpn_service::windows::service::run_dispatcher()?,
-        // Releases MasterVPN's retained traffic filters. For the
+        ["windows-service"] => pyxis_service::windows::service::run_dispatcher()?,
+        // Releases Pyxis's retained traffic filters. For the
         // uninstaller, which adds the option, and administrators; needs an
         // elevated prompt.
         #[cfg(windows)]
         ["windows-restore-networking", options @ ..] if matches!(options, [] | ["--uninstall"]) => {
-            use mastervpn_service::windows::{Reason, restore_networking};
+            use pyxis_service::windows::{Reason, restore_networking};
             restore_networking(if options.is_empty() {
                 Reason::Recovery
             } else {
                 Reason::Uninstall
             })?;
-            println!("MasterVPN traffic protection was released.");
+            println!("Pyxis traffic protection was released.");
         }
         // UNVERIFIED macOS entry points; see docs/macos.md. The daemon is
         // started by launchd; "restore" is for administrators and the uninstaller.
         #[cfg(target_os = "macos")]
-        ["macos-service"] => mastervpn_service::macos::service::run()?,
+        ["macos-service"] => pyxis_service::macos::service::run()?,
         #[cfg(target_os = "macos")]
         ["macos-restore-networking"] => {
-            mastervpn_service::macos::service::restore_networking()?;
-            println!("MasterVPN traffic protection was released.");
+            pyxis_service::macos::service::restore_networking()?;
+            println!("Pyxis traffic protection was released.");
         }
         // For the installer: 0 idle, 1 a session holds networking, 2 unknown.
         #[cfg(target_os = "macos")]
-        ["macos-session-active"] => match mastervpn_service::macos::service::session_active() {
+        ["macos-session-active"] => match pyxis_service::macos::service::session_active() {
             Ok(false) => {}
             Ok(true) => std::process::exit(1),
             Err(error) => {
@@ -310,8 +306,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         },
         ["lockdown", "on" | "off", options @ ..] if matches!(options, [] | ["--allow-lan"]) => {
             let enabled = args[1] == "on";
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::SetLockdown {
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::SetLockdown {
                     enabled,
                     allow_lan: !options.is_empty(),
                 },
@@ -320,8 +316,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Ok(status) => println!("{}", serde_json::to_string_pretty(&status.lockdown)?),
                 // No controller to ask: an administrator turns it off directly.
                 #[cfg(target_os = "linux")]
-                Err(mastervpn_ipc::client::ClientError::NotRunning) if !enabled => {
-                    runtime()?.block_on(mastervpn_service::linux::turn_lockdown_off())?;
+                Err(pyxis_ipc::client::ClientError::NotRunning) if !enabled => {
+                    runtime()?.block_on(pyxis_service::linux::turn_lockdown_off())?;
                     println!("Blocking traffic without VPN is off.");
                 }
                 Err(error) => return Err(error.into()),
@@ -330,13 +326,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         // For an administrator at a root terminal.
         #[cfg(target_os = "linux")]
         ["restore-host-network"] => {
-            use mastervpn_ipc::{HostNetworkRequest, client};
-            mastervpn_service::linux::require_root()?;
+            use pyxis_ipc::{HostNetworkRequest, client};
+            pyxis_service::linux::require_root()?;
             let request = HostNetworkRequest::RestoreOriginal {};
             let missing = match runtime()?.block_on(client::host_network(request)) {
                 Ok(state) => state.not_restored,
                 Err(client::ClientError::NotRunning) => {
-                    runtime()?.block_on(mastervpn_service::linux::restore_host_network())?
+                    runtime()?.block_on(pyxis_service::linux::restore_host_network())?
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -352,24 +348,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         // For package removal.
         #[cfg(target_os = "linux")]
         ["restore-host-network", "--unkept"] => {
-            runtime()?.block_on(mastervpn_service::linux::revert_unkept_host_change())?;
+            runtime()?.block_on(pyxis_service::linux::revert_unkept_host_change())?;
             println!("The network change that was not kept was reverted.");
         }
         ["lockdown", "pause", seconds] => {
             let seconds: u32 = seconds
                 .parse()
                 .map_err(|_| "Give the pause in whole seconds, at most 300.")?;
-            let status = runtime()?.block_on(mastervpn_ipc::client::request(
-                mastervpn_ipc::Command::PauseLockdown { seconds },
+            let status = runtime()?.block_on(pyxis_ipc::client::request(
+                pyxis_ipc::Command::PauseLockdown { seconds },
             ))?;
             println!("{}", serde_json::to_string_pretty(&status.lockdown)?);
         }
-        // For mastervpn-lockdown.service, before any network is up.
+        // For pyxis-lockdown.service, before any network is up.
         #[cfg(target_os = "linux")]
         ["lockdown", "restore"] => {
-            mastervpn_service::linux::require_root()?;
-            if runtime()?.block_on(mastervpn_service::wireguard::lockdown::restore(
-                std::path::Path::new(mastervpn_service::lockdown::STATE_DIRECTORY),
+            pyxis_service::linux::require_root()?;
+            if runtime()?.block_on(pyxis_service::wireguard::lockdown::restore(
+                std::path::Path::new(pyxis_service::lockdown::STATE_DIRECTORY),
             ))? {
                 println!("Blocking traffic without VPN.");
             }
@@ -377,10 +373,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         // For package removal: the controller is already stopped.
         #[cfg(target_os = "linux")]
         ["lockdown", "off", "--offline"] => {
-            runtime()?.block_on(mastervpn_service::linux::turn_lockdown_off())?;
+            runtime()?.block_on(pyxis_service::linux::turn_lockdown_off())?;
         }
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service lockdown on [--allow-lan]\nmastervpn-service lockdown off\nmastervpn-service lockdown pause <seconds>\nmastervpn-service restore-host-network\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection. lockdown blocks all traffic outside a connected session until turned off, across restarts; pause lets traffic through for at most 300 seconds (0 blocks again); with no controller running, lockdown off run as root removes it directly on Linux. restore-host-network, run as root on Linux, puts back the connection settings from before the first edit."
+            "pyxis-service --build-info\npyxis-service doctor\npyxis-service status\npyxis-service logs [--follow]\npyxis-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\npyxis-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\npyxis-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\npyxis-service authentication --session <uuid>\npyxis-service answer-authentication --session <uuid> --challenge <id> < response\npyxis-service disconnect --session <uuid>\npyxis-service lockdown on [--allow-lan]\npyxis-service lockdown off\npyxis-service lockdown pause <seconds>\npyxis-service restore-host-network\npyxis-service serve --allow-uid <ordinary-user-uid>\npyxis-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\npyxis-service serve-lab --allow-uid <ordinary-test-uid>\npyxis-service wireguard-lab [--retry] < isolated-test-profile.conf\npyxis-service wireguard-lab --recover\npyxis-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\npyxis-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.pyxis.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection. lockdown blocks all traffic outside a connected session until turned off, across restarts; pause lets traffic through for at most 300 seconds (0 blocks again); with no controller running, lockdown off run as root removes it directly on Linux. restore-host-network, run as root on Linux, puts back the connection settings from before the first edit."
         ),
         _ => {
             return Err(
@@ -395,14 +391,14 @@ fn run() -> Result<(), Box<dyn Error>> {
 async fn print_logs(follow: bool) -> Result<(), Box<dyn Error>> {
     let mut after = None;
     loop {
-        let batch = mastervpn_ipc::client::logs(after).await?;
+        let batch = pyxis_ipc::client::logs(after).await?;
         if batch.missed && after.is_some() {
             println!("… older records were dropped before they could be read …");
         }
         for record in &batch.records {
             println!(
                 "{} {:<5} {}: {}",
-                mastervpn_service::logging::utc_time(record.unix_millis.parse().unwrap_or(0)),
+                pyxis_service::logging::utc_time(record.unix_millis.parse().unwrap_or(0)),
                 record.level.label(),
                 record.source,
                 record.message
@@ -447,7 +443,7 @@ fn network_protocols() -> Vec<&'static str> {
 fn maintenance_protocol() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        mastervpn_service::linux::MAINTENANCE_PROTOCOL
+        pyxis_service::linux::MAINTENANCE_PROTOCOL
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -462,14 +458,14 @@ fn connect_options(
 ) -> Result<
     (
         Option<Vec<String>>,
-        Option<mastervpn_core::model::DnsChoice>,
-        Option<mastervpn_ipc::DomainSelection>,
+        Option<pyxis_core::model::DnsChoice>,
+        Option<pyxis_ipc::DomainSelection>,
     ),
     Box<dyn Error>,
 > {
     let mut destinations: Option<Vec<String>> = None;
-    let mut dns: Option<mastervpn_core::model::DnsChoice> = None;
-    let mut domains: Option<mastervpn_ipc::DomainSelection> = None;
+    let mut dns: Option<pyxis_core::model::DnsChoice> = None;
+    let mut domains: Option<pyxis_ipc::DomainSelection> = None;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         let mut value = || {

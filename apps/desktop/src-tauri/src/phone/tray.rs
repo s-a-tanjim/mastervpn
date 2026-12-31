@@ -1,5 +1,5 @@
 //! A phone has no tray. The VPN's notification tells its state.
-use mastervpn_core::model::{AutoConnectNotice, ReadinessCheck, RuntimeStatus, TrayAction};
+use pyxis_core::model::{AutoConnectNotice, ReadinessCheck, RuntimeStatus, TrayAction};
 use std::time::Instant;
 
 /// The system brings the window up.
@@ -20,7 +20,7 @@ pub(crate) async fn update(
     };
     if let Some(notice) = automatic::runner::Notice::of(&connection) {
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            mastervpn_mobile::android::show(notice as i32)
+            pyxis_mobile::android::show(notice as i32)
         })
         .await;
     }

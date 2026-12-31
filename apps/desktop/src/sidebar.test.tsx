@@ -20,12 +20,12 @@ const sidebar = () =>
 
 describe("quit placement", () => {
   it("offers quitting in the sidebar of the desktop app", () => {
-    expect(sidebar()).toContain("Quit MasterVPN…");
+    expect(sidebar()).toContain("Quit Pyxis…");
   });
 
   it("has nothing to quit in the browser preview", () => {
     native.isTauri.mockReturnValue(false);
-    expect(sidebar()).not.toContain("Quit MasterVPN…");
+    expect(sidebar()).not.toContain("Quit Pyxis…");
   });
 
   it("is no longer a setting", () => {

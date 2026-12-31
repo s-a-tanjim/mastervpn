@@ -52,7 +52,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the controller and the test peer
-        run: cargo build -p mastervpn-service --bins --examples --locked
+        run: cargo build -p pyxis-service --bins --examples --locked
       - name: Run the smoke test
         run: python3 scripts/macos/smoke.py
       # A key of its own: this job builds fewer packages than `protocols`, whose
@@ -92,11 +92,11 @@ jobs:
         run: ./packaging/macos/build-pkg.sh
       - name: Install, update and uninstall it
         env:
-          MASTERVPN_EXPECT_PROTOCOLS: "AnyConnect GlobalProtect Fortinet"
+          PYXIS_EXPECT_PROTOCOLS: "AnyConnect GlobalProtect Fortinet"
         run: ./scripts/macos/package-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mastervpn-macos-unsigned
+          name: pyxis-macos-unsigned
           path: target/release-artifacts
           if-no-files-found: error
 
@@ -144,8 +144,8 @@ jobs:
       - name: Build the controller, the PPTP test peer and the test servers
         id: build
         run: |
-          cargo build -p mastervpn-service --bins --locked
-          cargo build -p mastervpn-pptp --example pptp_peer --features test-peer --locked
+          cargo build -p pyxis-service --bins --locked
+          cargo build -p pyxis-pptp --example pptp_peer --features test-peer --locked
           brew install openvpn strongswan
       - name: Build and test the OpenVPN engine dylib
         id: openvpn
@@ -153,12 +153,12 @@ jobs:
           set -o pipefail
           dylib=$(./packaging/macos/build-openvpn.sh --test | tail -n 1)
           [ -f "$dylib" ]
-          echo "MASTERVPN_OPENVPN_DYLIB=$dylib" >> "$GITHUB_ENV"
+          echo "PYXIS_OPENVPN_DYLIB=$dylib" >> "$GITHUB_ENV"
       - name: Load the engine from the service
-        run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
+        run: cargo test -p pyxis-service --lib --locked -- --ignored engine_dylib
       - name: Run the OpenVPN smoke test
         env:
-          MASTERVPN_EXPECT_FEATURES: webSignIn
+          PYXIS_EXPECT_FEATURES: webSignIn
         run: python3 scripts/macos/openvpn-smoke.py
       - name: Run the PPTP smoke test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -184,7 +184,7 @@ jobs:
         if: ${{ !cancelled() && steps.openconnect.outcome == 'success' }}
         timeout-minutes: 20
         env:
-          MASTERVPN_EXPECT_PROTOCOLS: AnyConnect
+          PYXIS_EXPECT_PROTOCOLS: AnyConnect
         run: python3 scripts/macos/openconnect-smoke.py
       - name: Build and install the bundled charon
         id: charon
@@ -196,11 +196,11 @@ jobs:
           # and the controller trusts the helpers only in a directory root alone can write.
           helpers=/Library/PrivilegedHelperTools
           sudo install -d -o root -g wheel -m 755 "$helpers"
-          sudo ditto "$payload$helpers/mastervpn-strongswan" "$helpers/mastervpn-strongswan"
-          sudo chown -R root:wheel "$helpers/mastervpn-strongswan"
-          sudo install -o root -g wheel -m 755 "$payload$helpers/mastervpn-charon" "$payload$helpers/mastervpn-remote-hook" "$helpers/"
-          ls -ld "$helpers" "$helpers"/mastervpn-*
-          otool -L "$helpers/mastervpn-charon"
+          sudo ditto "$payload$helpers/pyxis-strongswan" "$helpers/pyxis-strongswan"
+          sudo chown -R root:wheel "$helpers/pyxis-strongswan"
+          sudo install -o root -g wheel -m 755 "$payload$helpers/pyxis-charon" "$payload$helpers/pyxis-remote-hook" "$helpers/"
+          ls -ld "$helpers" "$helpers"/pyxis-*
+          otool -L "$helpers/pyxis-charon"
       - name: Run the IKEv2 smoke test
         if: ${{ !cancelled() && steps.charon.outcome == 'success' }}
         run: python3 scripts/macos/ikev2-smoke.py

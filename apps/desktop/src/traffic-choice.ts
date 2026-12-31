@@ -5,7 +5,7 @@ import { saveSettings } from "./saved-settings";
  * convenience, not policy. A saved routing map is never stored here: while
  * one is applied it is the default, whatever was chosen before it existed.
  */
-const KEY = "mastervpn.trafficChoice";
+const KEY = "pyxis.trafficChoice";
 /** More than the controller accepts as destinations; a bound, not a rule. */
 const MAX_TEXT = 16_384;
 

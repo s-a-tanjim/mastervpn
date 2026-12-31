@@ -2,7 +2,7 @@
 //! Callers supply a trusted local directory, never a path from IPC or a profile.
 use super::EngineError;
 use super::firewall::GuardPolicy;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{ConnectionManager, ProfileRef},
     policy::RoutePlan,
 };
@@ -78,7 +78,7 @@ pub(super) struct Record {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RemoteRecord {
-    pub protocol: mastervpn_core::model::Protocol,
+    pub protocol: pyxis_core::model::Protocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,8 +235,8 @@ impl Journal {
         self.record.as_ref()
     }
 
-    pub fn namespace(&self) -> mastervpn_core::openvpn::transport::NetworkNamespace {
-        mastervpn_core::openvpn::transport::NetworkNamespace {
+    pub fn namespace(&self) -> pyxis_core::openvpn::transport::NetworkNamespace {
+        pyxis_core::openvpn::transport::NetworkNamespace {
             device: self.scope.namespace_device,
             inode: self.scope.namespace_inode,
         }
@@ -413,7 +413,7 @@ impl Journal {
     /// Durably authorize the remote link's DNS and routes before applying them.
     pub fn prepare_link(
         &mut self,
-        dns: mastervpn_core::policy::DnsPlan,
+        dns: pyxis_core::policy::DnsPlan,
         addresses: &[ipnet::IpNet],
         routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {
@@ -465,7 +465,7 @@ impl Journal {
     /// already-armed OpenVPN firewall objects as they are.
     pub fn prepare_tun(
         &mut self,
-        dns: mastervpn_core::policy::DnsPlan,
+        dns: pyxis_core::policy::DnsPlan,
         addresses: &[ipnet::IpNet],
         routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {

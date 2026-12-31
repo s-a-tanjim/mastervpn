@@ -1,5 +1,5 @@
 //! The listener, its raw GRE socket and the echo replies.
-use mastervpn_pptp::{Config, Output, ServerConfig, Session, gre};
+use pyxis_pptp::{Config, Output, ServerConfig, Session, gre};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io::{Read, Write},

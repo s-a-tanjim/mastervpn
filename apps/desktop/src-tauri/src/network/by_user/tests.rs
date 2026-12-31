@@ -1,7 +1,7 @@
 use super::*;
 use crate::{DesktopState, store::ProfileStore, store::SystemKeychain, store::memory_keychain};
-use mastervpn_core::{import::parse_import, model::Protocol};
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use pyxis_core::{import::parse_import, model::Protocol};
+use pyxis_ipc::{Command, ControllerStatus, client::ClientError};
 use std::sync::{Arc, Mutex};
 
 /// A controller that takes every Connect, or none.
@@ -53,7 +53,7 @@ fn reviews(state: &SharedState) -> [(String, Review); 3] {
         .replace("vpn.example.com", "192.0.2.1");
     let openvpn = include_str!("../../../../../../experiments/openvpn/fixture.ovpn").to_owned();
     let l2tp = serde_json::json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "L2TP",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "L2TP",
         "server": "192.0.2.1", "l2tp": { "psk": "shared" },
     });
     let signed_in = |remote: bool| {

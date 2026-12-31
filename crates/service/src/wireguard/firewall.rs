@@ -2,15 +2,15 @@
 use super::{EngineError, backend::trusted_program, process::run_helper_bounded, routing};
 use crate::other_vpns::{MAX_FOUND, OtherVpn};
 use ipnet::IpNet;
-use mastervpn_core::app_rules::{
+use pyxis_core::app_rules::{
     APP_MARK, AppMode, AppRules, DIRECT_MARK, FLOW_BITS, TUNNEL_ONLY_MARK,
 };
-use mastervpn_core::domain::DomainRules;
-use mastervpn_core::openvpn::remote::{TransportProtocol, TransportTarget};
-use mastervpn_core::other_vpn::{
+use pyxis_core::domain::DomainRules;
+use pyxis_core::openvpn::remote::{TransportProtocol, TransportTarget};
+use pyxis_core::other_vpn::{
     LAN_KINDS, OtherVpnProgram, TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK,
 };
-use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
+use pyxis_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -163,7 +163,7 @@ pub(super) struct GuardPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct GuardRemote {
-    /// The tunnel link's name: `mvpi…` (xfrm) or `mvpp…` (ppp).
+    /// The tunnel link's name: `pyxi…` (xfrm) or `pyxp…` (ppp).
     pub link: String,
     /// The IPsec SA's request id: plaintext our SA will encrypt may leave
     /// through the physical interface, and nothing else.
@@ -755,7 +755,7 @@ impl GuardPolicy {
         let mut rule = |tag: &str, expr: Vec<Value>| {
             objects.push(json!({"rule": {
                 "family": "inet", "table": table, "chain": CHAIN,
-                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                "comment": format!("pyxis:{id}:{tag}"), "expr": expr
             }}))
         };
         // pppd raises its link, with a route to whatever address the server
@@ -1167,7 +1167,7 @@ impl GuardPolicy {
         );
         objects.push(json!({"rule": {
             "family": "inet", "table": table, "chain": APP_CHAIN,
-            "comment": format!("mastervpn:{id}:app-flow"),
+            "comment": format!("pyxis:{id}:app-flow"),
             "expr": [
                 equal(meta("mark"), json!(DIRECT_MARK)),
                 equal(meta("skuid"), json!(apps.user)),
@@ -1215,7 +1215,7 @@ impl GuardPolicy {
                 expressions.push(json!({"drop": null}));
                 objects.push(json!({"rule": {
                     "family": family, "table": table, "chain": chain,
-                    "comment": format!("mastervpn:{id}:tunnel-address"),
+                    "comment": format!("pyxis:{id}:tunnel-address"),
                     "expr": expressions
                 }}));
             }
@@ -1286,7 +1286,7 @@ impl GuardPolicy {
             expr.extend(expressions);
             objects.push(json!({"rule": {
                 "family": INET, "table": table, "chain": ARRIVING_CHAIN,
-                "comment": format!("mastervpn:{id}:tunnel-arrival"), "expr": expr
+                "comment": format!("pyxis:{id}:tunnel-arrival"), "expr": expr
             }}));
         };
         let dropped = || vec![json!({"counter": UNASKED_DROPPED}), json!({"drop": null})];
@@ -1346,7 +1346,7 @@ impl GuardPolicy {
         );
         objects.push(json!({"rule": {
             "family": INET, "table": table, "chain": FORWARDED_CHAIN,
-            "comment": format!("mastervpn:{id}:tunnel-forwarded"),
+            "comment": format!("pyxis:{id}:tunnel-forwarded"),
             "expr": [
                 equal(meta("iif"), json!(index)),
                 begun_beyond(),
@@ -1403,7 +1403,7 @@ impl GuardPolicy {
             expr.extend(expressions);
             objects.push(json!({"rule": {
                 "family": INET, "table": table, "chain": SOURCE_CHAIN,
-                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                "comment": format!("pyxis:{id}:{tag}"), "expr": expr
             }}));
         };
         for packets in self
@@ -1472,7 +1472,7 @@ impl GuardPolicy {
         let mut rule = |tag: &str, expr: Vec<Value>| {
             objects.push(json!({"rule": {
                 "family": INET, "table": table, "chain": LEAVING_CHAIN,
-                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                "comment": format!("pyxis:{id}:{tag}"), "expr": expr
             }}));
         };
         let accept = || json!({"accept": null});
@@ -1537,7 +1537,7 @@ impl GuardPolicy {
         for helper in remote.helpers.iter().filter(|helper| helper.marked()) {
             objects.push(json!({"rule": {
                 "family": "inet", "table": table, "chain": MARK_CHAIN,
-                "comment": format!("mastervpn:{id}:mark"),
+                "comment": format!("pyxis:{id}:mark"),
                 "expr": [
                     equal(payload("ip", "daddr"), json!(helper.address().to_string())),
                     helper.protocol(),
@@ -1579,7 +1579,7 @@ impl GuardPolicy {
             let mut rule = |tag: &str, expr: Vec<Value>| {
                 objects.push(json!({"rule": {
                     "family": "inet", "table": table, "chain": chain,
-                    "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                    "comment": format!("pyxis:{id}:{tag}"), "expr": expr
                 }}))
             };
             let (interface, name, address, port) = if sent {
@@ -1930,7 +1930,7 @@ impl GuardPolicy {
         let mut rule = |tag: &str, expr: Vec<Value>| {
             objects.push(json!({"rule": {
                 "family": "inet", "table": table, "chain": LOCAL_CHAIN,
-                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                "comment": format!("pyxis:{id}:{tag}"), "expr": expr
             }}))
         };
         if self.resolver_user.is_some() {
@@ -2212,7 +2212,7 @@ const DNS_PORTS: [(&str, u16); 8] = [
 ];
 
 pub(super) fn table_name(id: Uuid) -> String {
-    format!("mvpn_{}", id.simple())
+    format!("pyxis_{}", id.simple())
 }
 
 fn meta(key: &str) -> Value {
@@ -3072,10 +3072,10 @@ pub(crate) mod standing;
 #[cfg(test)]
 pub(super) mod tests;
 
-/// `mvpi`/`mvpp` and 11 lowercase hex digits, as the remote-access engine names links.
+/// `pyxi`/`pyxp` and 11 lowercase hex digits, as the remote-access engine names links.
 fn valid_link(name: &str) -> bool {
     name.len() == 15
-        && (name.starts_with("mvpi") || name.starts_with("mvpp"))
+        && (name.starts_with("pyxi") || name.starts_with("pyxp"))
         && name[4..]
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

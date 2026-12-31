@@ -315,7 +315,7 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await save.click();
   await expect(map.locator(".routing-state")).toHaveText("Saved");
   expect(
-    await page.evaluate(() => localStorage.getItem("mastervpn-routing-map")),
+    await page.evaluate(() => localStorage.getItem("pyxis-routing-map")),
   ).toContain("192.168.7.9/16");
 
   await page.getByRole("button", { name: "Overview", exact: true }).click();
@@ -1142,7 +1142,7 @@ test("a blocked unknown VPN's networks are wired to where they go", async ({
   await routingFixture(page);
   await page.addInitScript(
     ({ host, network }) => {
-      localStorage.setItem("mastervpn.blockedVpns", '["interface:wg0"]');
+      localStorage.setItem("pyxis.blockedVpns", '["interface:wg0"]');
       window.__HOST_NETWORK__ = {
         ...host,
         routes: [
@@ -1768,7 +1768,7 @@ test.describe("the DNS lens", () => {
   }) => {
     await page.addInitScript(() =>
       localStorage.setItem(
-        "mastervpn-routing-dns",
+        "pyxis-routing-dns",
         JSON.stringify({ direct: "tunnel", blockAppDns: true, servers: {} }),
       ),
     );
@@ -1788,7 +1788,7 @@ test.describe("the DNS lens", () => {
     await page.addInitScript(() => {
       window.__NO_DNS_ROUTES__ = true;
       localStorage.setItem(
-        "mastervpn-routing-map",
+        "pyxis-routing-map",
         JSON.stringify({
           fallback: "tunnel",
           rules: [
@@ -2302,7 +2302,7 @@ test("a connection says which apps are set apart, and lost apps are held again",
 }) => {
   await page.addInitScript(() =>
     localStorage.setItem(
-      "mastervpn-routing-map",
+      "pyxis-routing-map",
       JSON.stringify({
         fallback: "direct",
         rules: [
@@ -2314,7 +2314,7 @@ test("a connection says which apps are set apart, and lost apps are held again",
   );
   const map = await appsFixture(page);
   const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
-  await expect(apps).toContainText("Open from MasterVPN");
+  await expect(apps).toContainText("Open from Pyxis");
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect Office" });
@@ -2343,7 +2343,7 @@ test("without the feature a map with apps is not used, and they can be removed",
 }) => {
   await page.addInitScript(() =>
     localStorage.setItem(
-      "mastervpn-routing-map",
+      "pyxis-routing-map",
       JSON.stringify({
         fallback: "tunnel",
         rules: [],

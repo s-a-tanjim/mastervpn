@@ -308,7 +308,7 @@ describe("this computer's resolvers", () => {
           [".", true],
         ],
       ),
-      resolver("mvpn0", ["127.77.0.1"], [[".", true]], "masterVpn"),
+      resolver("pyxn0", ["127.77.0.1"], [[".", true]], "pyxis"),
       resolver(
         "tailscale0",
         ["198.51.100.100"],

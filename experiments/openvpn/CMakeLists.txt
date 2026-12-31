@@ -1,19 +1,19 @@
 cmake_minimum_required(VERSION 3.24)
-project(mastervpn_openvpn_spike LANGUAGES C CXX)
+project(pyxis_openvpn_spike LANGUAGES C CXX)
 # Windows: the service links the C runtime statically (+crt-static), so the
 # adapter DLL and its vcpkg dependencies (x64-windows-static) do too.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(CTest)
 include(FetchContent)
-option(MVP_OVPN_RUST_TEST "Build the Rust ABI ownership test" ON)
-option(MVP_OVPN_FUZZ "Build the Clang/libFuzzer targets" OFF)
-option(MVP_OVPN_PHONE "Build the adapter of the phone apps; on a Linux host only for its tests" OFF)
+option(PYXIS_OVPN_RUST_TEST "Build the Rust ABI ownership test" ON)
+option(PYXIS_OVPN_FUZZ "Build the Clang/libFuzzer targets" OFF)
+option(PYXIS_OVPN_PHONE "Build the adapter of the phone apps; on a Linux host only for its tests" OFF)
 if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  set(MVP_OVPN_PHONE ON)
+  set(PYXIS_OVPN_PHONE ON)
 endif()
-if(MVP_OVPN_FUZZ AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  message(FATAL_ERROR "MVP_OVPN_FUZZ requires Clang with the libFuzzer runtime")
+if(PYXIS_OVPN_FUZZ AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  message(FATAL_ERROR "PYXIS_OVPN_FUZZ requires Clang with the libFuzzer runtime")
 endif()
 set(OPENVPN3_SOURCE_DIR "" CACHE PATH "Verified OpenVPN 3.11.9 source; empty downloads the pinned archive")
 if(NOT OPENVPN3_SOURCE_DIR)
@@ -21,7 +21,7 @@ if(NOT OPENVPN3_SOURCE_DIR)
     URL https://codeload.github.com/OpenVPN/openvpn3/tar.gz/268396ca6762d0fbc29f3a5fa619765c3a664fa1
     URL_HASH SHA256=ecf34812eca6f5b87a955e0b545c5d195d77a9808dfc985f0856ee32b1b4ecf6
     DOWNLOAD_EXTRACT_TIMESTAMP FALSE
-    SOURCE_SUBDIR mastervpn-no-upstream-targets)
+    SOURCE_SUBDIR pyxis-no-upstream-targets)
   FetchContent_MakeAvailable(openvpn3)
   set(OPENVPN3_SOURCE_DIR "${openvpn3_SOURCE_DIR}")
 endif()
@@ -129,30 +129,30 @@ function(configure_adapter target)
     add_core_dependencies(${target})
     set(tun_mode USE_TUN_BUILDER)
   endif()
-  if(MVP_OVPN_PHONE)
-    target_compile_definitions(${target} PUBLIC MVP_OVPN_PHONE)
+  if(PYXIS_OVPN_PHONE)
+    target_compile_definitions(${target} PUBLIC PYXIS_OVPN_PHONE)
   endif()
   use_core_overlay(${target})
   target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
   # Without LZO, Core drops a compressed frame that arrives under stub framing.
-  target_compile_definitions(${target} PRIVATE NO_LZO MVP_OVPN_BUILDING ${tun_mode} OPENVPN_CORE_API_VISIBILITY_HIDDEN)
+  target_compile_definitions(${target} PRIVATE NO_LZO PYXIS_OVPN_BUILDING ${tun_mode} OPENVPN_CORE_API_VISIBILITY_HIDDEN)
   harden(${target})
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
 endfunction()
 function(add_adapter target)
-  if(MVP_OVPN_PHONE)
+  if(PYXIS_OVPN_PHONE)
     add_library(${target} STATIC adapter.cpp)
   else()
     add_library(${target} SHARED adapter.cpp)
   endif()
   configure_adapter(${target})
 endfunction()
-add_adapter(mastervpn_openvpn)
+add_adapter(pyxis_openvpn)
 
 # Core's own test certificates.
-set(test_certificates "MVP_OVPN_TEST_CERTIFICATES=\"${OPENVPN3_SOURCE_DIR}/test/ssl\"")
-if(MVP_OVPN_FUZZ)
+set(test_certificates "PYXIS_OVPN_TEST_CERTIFICATES=\"${OPENVPN3_SOURCE_DIR}/test/ssl\"")
+if(PYXIS_OVPN_FUZZ)
   # Compile Core into this target so feedback covers the parser, not just its caller.
   add_executable(openvpn_profile_fuzz fuzz_profile.cpp adapter.cpp)
   configure_adapter(openvpn_profile_fuzz)
@@ -180,7 +180,7 @@ endif()
 if(BUILD_TESTING AND (WIN32 OR APPLE))
   # Windows and macOS run the portable ABI test; the fixtures below need Linux.
   add_executable(openvpn_abi_test test.c)
-  target_link_libraries(openvpn_abi_test PRIVATE mastervpn_openvpn)
+  target_link_libraries(openvpn_abi_test PRIVATE pyxis_openvpn)
   set_target_properties(openvpn_abi_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
   if(WIN32)
     target_compile_options(openvpn_abi_test PRIVATE /W3 /wd4996)
@@ -191,7 +191,7 @@ if(BUILD_TESTING AND (WIN32 OR APPLE))
   set_tests_properties(openvpn_abi PROPERTIES TIMEOUT 30)
 elseif(BUILD_TESTING)
   add_executable(openvpn_profile_smoke fuzz_profile.cpp fuzz_profile_smoke.cpp)
-  target_link_libraries(openvpn_profile_smoke PRIVATE mastervpn_openvpn)
+  target_link_libraries(openvpn_profile_smoke PRIVATE pyxis_openvpn)
   target_compile_options(openvpn_profile_smoke PRIVATE -Wall -Wextra -Werror)
   set_target_properties(openvpn_profile_smoke PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
   add_test(NAME openvpn_profile_mutations COMMAND openvpn_profile_smoke "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
@@ -210,27 +210,27 @@ elseif(BUILD_TESTING)
   add_test(NAME openvpn_packet_mutations COMMAND openvpn_packet_smoke "${CMAKE_CURRENT_SOURCE_DIR}/fuzz-packet-corpus" 8192)
   set_tests_properties(openvpn_packet_mutations PROPERTIES TIMEOUT 60)
   add_executable(openvpn_abi_test test.c)
-  target_link_libraries(openvpn_abi_test PRIVATE mastervpn_openvpn)
+  target_link_libraries(openvpn_abi_test PRIVATE pyxis_openvpn)
   target_compile_options(openvpn_abi_test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME openvpn_abi COMMAND openvpn_abi_test "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
   set_tests_properties(openvpn_abi PROPERTIES TIMEOUT 20)
-  add_adapter(mastervpn_openvpn_test_transport)
-  target_compile_definitions(mastervpn_openvpn_test_transport PRIVATE OPENVPN_EXTERNAL_TRANSPORT_FACTORY MVP_OVPN_TEST_TRANSPORT)
+  add_adapter(pyxis_openvpn_test_transport)
+  target_compile_definitions(pyxis_openvpn_test_transport PRIVATE OPENVPN_EXTERNAL_TRANSPORT_FACTORY PYXIS_OVPN_TEST_TRANSPORT)
   add_executable(openvpn_lifecycle_test test.c)
-  target_compile_definitions(openvpn_lifecycle_test PRIVATE MVP_OVPN_TEST_TRANSPORT)
+  target_compile_definitions(openvpn_lifecycle_test PRIVATE PYXIS_OVPN_TEST_TRANSPORT)
   target_compile_options(openvpn_lifecycle_test PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(openvpn_lifecycle_test PRIVATE mastervpn_openvpn_test_transport)
+  target_link_libraries(openvpn_lifecycle_test PRIVATE pyxis_openvpn_test_transport)
   add_test(NAME openvpn_lifecycle COMMAND openvpn_lifecycle_test "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
   set_tests_properties(openvpn_lifecycle PROPERTIES TIMEOUT 20)
   add_executable(openvpn_tun_test test_tun.cpp)
   add_core_dependencies(openvpn_tun_test)
   use_core_overlay(openvpn_tun_test)
-  if(MVP_OVPN_PHONE)
-    target_compile_definitions(openvpn_tun_test PRIVATE MVP_OVPN_PHONE)
+  if(PYXIS_OVPN_PHONE)
+    target_compile_definitions(openvpn_tun_test PRIVATE PYXIS_OVPN_PHONE)
   endif()
   target_include_directories(openvpn_tun_test BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_definitions(openvpn_tun_test PRIVATE NO_LZO MVP_OVPN_BUILDING USE_TUN_BUILDER
-    OPENVPN_CORE_API_VISIBILITY_HIDDEN OPENVPN_EXTERNAL_TRANSPORT_FACTORY MVP_OVPN_TEST_TRANSPORT MVP_OVPN_CONTROL_TEST)
+  target_compile_definitions(openvpn_tun_test PRIVATE NO_LZO PYXIS_OVPN_BUILDING USE_TUN_BUILDER
+    OPENVPN_CORE_API_VISIBILITY_HIDDEN OPENVPN_EXTERNAL_TRANSPORT_FACTORY PYXIS_OVPN_TEST_TRANSPORT PYXIS_OVPN_CONTROL_TEST)
   add_test(NAME openvpn_tun COMMAND openvpn_tun_test "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
   set_tests_properties(openvpn_tun PROPERTIES TIMEOUT 20)
   add_executable(openvpn_proxy_test test_proxy.cpp)
@@ -247,31 +247,31 @@ elseif(BUILD_TESTING)
   add_test(NAME openvpn_crl COMMAND openvpn_crl_test)
   set_tests_properties(openvpn_crl PROPERTIES TIMEOUT 20)
   # Those link a shared library and approve as Linux does.
-  if(MVP_OVPN_RUST_TEST AND NOT MVP_OVPN_PHONE)
+  if(PYXIS_OVPN_RUST_TEST AND NOT PYXIS_OVPN_PHONE)
     find_program(CARGO cargo REQUIRED)
     set(rust_test "${CMAKE_CURRENT_BINARY_DIR}/openvpn_rust_test")
     # Cargo tracks changes in the shared Rust policy dependency on every build.
     add_custom_target(openvpn_rust_abi ALL
       COMMAND "${CARGO}" rustc --locked --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
         --target-dir "${CMAKE_CURRENT_BINARY_DIR}/rust-target" --bin openvpn-rust-test -- -Dwarnings
-        -L "native=$<TARGET_FILE_DIR:mastervpn_openvpn_test_transport>"
-        -l dylib=mastervpn_openvpn_test_transport
-        -C "link-arg=-Wl,-rpath,$<TARGET_FILE_DIR:mastervpn_openvpn_test_transport>"
+        -L "native=$<TARGET_FILE_DIR:pyxis_openvpn_test_transport>"
+        -l dylib=pyxis_openvpn_test_transport
+        -C "link-arg=-Wl,-rpath,$<TARGET_FILE_DIR:pyxis_openvpn_test_transport>"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_BINARY_DIR}/rust-target/debug/openvpn-rust-test" "${rust_test}"
       BYPRODUCTS "${rust_test}"
-      DEPENDS mastervpn_openvpn_test_transport
+      DEPENDS pyxis_openvpn_test_transport
       VERBATIM)
     add_test(NAME openvpn_rust_abi COMMAND "${rust_test}")
     set_tests_properties(openvpn_rust_abi PROPERTIES TIMEOUT 20)
     add_custom_target(openvpn_guard_lab ALL
       COMMAND "${CARGO}" rustc --locked --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
         --target-dir "${CMAKE_CURRENT_BINARY_DIR}/rust-target" --bin openvpn-guard-lab -- -Dwarnings
-        -L "native=$<TARGET_FILE_DIR:mastervpn_openvpn>" -l dylib=mastervpn_openvpn
-        -C "link-arg=-Wl,-rpath,$<TARGET_FILE_DIR:mastervpn_openvpn>"
+        -L "native=$<TARGET_FILE_DIR:pyxis_openvpn>" -l dylib=pyxis_openvpn
+        -C "link-arg=-Wl,-rpath,$<TARGET_FILE_DIR:pyxis_openvpn>"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_BINARY_DIR}/rust-target/debug/openvpn-guard-lab" "${CMAKE_CURRENT_BINARY_DIR}/openvpn_guard_lab"
       BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/openvpn_guard_lab"
-      DEPENDS mastervpn_openvpn openvpn_rust_abi VERBATIM)
+      DEPENDS pyxis_openvpn openvpn_rust_abi VERBATIM)
   endif()
 endif()

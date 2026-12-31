@@ -1,9 +1,9 @@
 //! The whole client on loopback: real TCP and TLS against the test peer, with
 //! a socket pair in place of the tunnel device. No privileges are needed.
 use super::*;
-use mastervpn_core::remote_access::{Platform, pem};
-use mastervpn_pptp::link::ServerConfig;
-use mastervpn_sstp::peer::{Peer, PeerConfig, PeerOutput};
+use pyxis_core::remote_access::{Platform, pem};
+use pyxis_pptp::link::ServerConfig;
+use pyxis_sstp::peer::{Peer, PeerConfig, PeerOutput};
 use rustls::{
     ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -408,10 +408,10 @@ async fn a_session_past_its_age_ends_as_a_lost_connection() {
 fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() {
     let request = |sstp: serde_json::Value| {
         let document = serde_json::json!({
-            "format": "mastervpn-remote-access", "version": 1, "protocol": "SSTP",
+            "format": "pyxis-remote-access", "version": 1, "protocol": "SSTP",
             "server": "vpn.example.com", "sstp": sstp,
         });
-        let input = mastervpn_ipc::RemoteAccessInput {
+        let input = pyxis_ipc::RemoteAccessInput {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,

@@ -11,8 +11,8 @@ import uuid
 from ipc_client import request
 from dns_counters import read_counts as dns_counts
 
-SOCKET = Path("/run/mastervpn/control.sock")
-JOURNAL = Path("/run/mastervpn-wireguard-lab/device.json")
+SOCKET = Path("/run/pyxis/control.sock")
+JOURNAL = Path("/run/pyxis-wireguard-lab/device.json")
 OWNER = 65534
 OTHER = 65533
 PROFILE = str(uuid.uuid4())
@@ -122,17 +122,17 @@ def check_no_resources(snapshot):
     require(snapshot["protection"] == "off" and not snapshot["cleanupRequired"]
             and not JOURNAL.exists(), "Failed bootstrap left networking resources.")
     rules = json.loads(subprocess.check_output(["nft", "-j", "list", "ruleset"], timeout=5))
-    require(not any(item["table"]["name"].startswith("mvpn_") for item in rules["nftables"] if "table" in item),
+    require(not any(item["table"]["name"].startswith("pyxis_") for item in rules["nftables"] if "table" in item),
             "Failed bootstrap installed a traffic guard.")
     links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], timeout=5))
-    require(not any(link.get("ifalias", "").startswith("mastervpn:") for link in links),
+    require(not any(link.get("ifalias", "").startswith("pyxis:") for link in links),
             "Failed bootstrap left a VPN link.")
 
 
 def underlay_dns_packets():
     # wireguard-smoke.sh counts DNS on lan0 after the guard's postrouting hook.
     document = json.loads(subprocess.check_output(
-        ["nft", "-j", "list", "counter", "inet", "mastervpn_observer", "dns"], timeout=5))
+        ["nft", "-j", "list", "counter", "inet", "pyxis_observer", "dns"], timeout=5))
     records = [item["counter"] for item in document["nftables"] if "counter" in item]
     require(len(records) == 1, "Missing underlay DNS observer.")
     return records[0]["packets"]
@@ -180,7 +180,7 @@ def bootstrap_sessions(process, connect, counts_path):
     """Uses only this harness's private lan0, bus, resolver and fixed DNS fixtures."""
     numeric = "Endpoint = 192.0.2.2:51820"
     require(connect["source"].count(numeric) == 1, "Unexpected endpoint fixture.")
-    named = {**connect, "source": connect["source"].replace(numeric, "Endpoint = endpoint.mastervpn.test:51820")}
+    named = {**connect, "source": connect["source"].replace(numeric, "Endpoint = endpoint.pyxis.test:51820")}
     tables = []
     try:
         run("resolvectl", "dns", "lan0", "192.0.2.2")
@@ -198,7 +198,7 @@ def bootstrap_sessions(process, connect, counts_path):
         # A real NXDOMAIN must fail before setup, with no raw resolver error in status.
         time.sleep(0.55)
         accepted({**named, "allowBootstrapDns": True,
-                  "source": named["source"].replace("endpoint.mastervpn.test", "missing.mastervpn.test")})
+                  "source": named["source"].replace("endpoint.pyxis.test", "missing.pyxis.test")})
         failed = wait_phase(process, "failed")
         require(failed["failure"] == "endpointResolutionFailed" and failed["statistics"] is None,
                 "DNS failure did not retain its sanitized preflight cause.")
@@ -221,11 +221,11 @@ def bootstrap_sessions(process, connect, counts_path):
             record = json.loads(JOURNAL.read_text())
             require(record["guard"]["endpoints"] in (["192.0.2.2:51820"], ["[2001:db8::2]:51820"]),
                     "Endpoint resolution did not pin a numeric fixture address and original port.")
-            tables.append("mvpn_" + uuid.UUID(record["deviceId"]).hex)
+            tables.append("pyxis_" + uuid.UUID(record["deviceId"]).hex)
             check_dns_blocked()
             if retry:
                 links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], timeout=5))
-                expected = "mastervpn:" + (record.get("interfaceId") or record["deviceId"])
+                expected = "pyxis:" + (record.get("interfaceId") or record["deviceId"])
                 owned = [link for link in links if link["ifindex"] == record["interfaceIndex"] and link.get("ifalias") == expected]
                 require(len(owned) == 1, "Cannot identify the exact owned interface for retry testing.")
                 run("ip", "link", "del", owned[0]["ifname"])
@@ -271,7 +271,7 @@ def isolated_test(binary, profile_path, counts_path):
                 and not failed["cleanupRequired"], "Clean preflight failure was reported as incomplete cleanup.")
         require(not JOURNAL.exists(), "Preflight rejection created a resource journal.")
         rules = json.loads(subprocess.check_output(["nft", "-j", "list", "ruleset"]))
-        require(not any(item["table"]["name"].startswith("mvpn_") for item in rules["nftables"] if "table" in item),
+        require(not any(item["table"]["name"].startswith("pyxis_") for item in rules["nftables"] if "table" in item),
                 "Preflight rejection installed a guard.")
         previous_session = failed["session"]["id"]
         accepted({"type": "disconnect", "sessionId": previous_session})
@@ -315,7 +315,7 @@ def isolated_test(binary, profile_path, counts_path):
             require(record["version"] == 6, "Missing session ownership journal.")
             require(record["session"] == {"uid": OWNER, "sessionId": session,
                     "profileId": PROFILE, "profileRevision": 1}, "Incorrect saved session identity.")
-            tables.append("mvpn_" + uuid.UUID(record["deviceId"]).hex)
+            tables.append("pyxis_" + uuid.UUID(record["deviceId"]).hex)
             for uid in (0, OTHER):
                 require(request(uid, {"type": "disconnect", "sessionId": session}).get("closed"),
                         "Unauthorized Disconnect was accepted.")
@@ -364,9 +364,9 @@ def isolated_test(binary, profile_path, counts_path):
             time.sleep(0.55)
         rules = json.loads(subprocess.check_output(["nft", "-j", "list", "ruleset"]))
         names = {item["table"]["name"] for item in rules["nftables"] if "table" in item}
-        require("unrelated_mastervpn_test" in names and not names.intersection(tables), "Incorrect guard cleanup.")
+        require("unrelated_pyxis_test" in names and not names.intersection(tables), "Incorrect guard cleanup.")
         links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"]))
-        require(not any(link.get("ifalias", "").startswith("mastervpn:") for link in links), "Owned link remains.")
+        require(not any(link.get("ifalias", "").startswith("pyxis:") for link in links), "Owned link remains.")
         print("PASS: approved hostname bootstrap, observed DNS blocking, pinned-address retry, fresh approval, clean preflight failure, authenticated ownership, graceful retention, and SIGKILL recovery.")
     finally:
         if process is not None and process.poll() is None:

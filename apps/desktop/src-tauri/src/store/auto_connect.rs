@@ -2,7 +2,7 @@
 //! server-name lookup, and the networks on which it stays off.
 use super::{CredentialStore, ProfileStore, database_error};
 use crate::network_identity::Identity;
-use mastervpn_core::{
+use pyxis_core::{
     model::{
         AutoConnectInput, AutoConnectSettings, AutoConnectTraffic, KnownVpn, ProfileSummary,
         Protocol, TrustedNetwork,

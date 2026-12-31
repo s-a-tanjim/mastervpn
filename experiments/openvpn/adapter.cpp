@@ -18,7 +18,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 #include <openvpn/common/options.hpp>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
-#ifdef MVP_OVPN_TEST_TRANSPORT
+#ifdef PYXIS_OVPN_TEST_TRANSPORT
 #include "test_transport.hpp"
 #endif
 #include <atomic>
@@ -38,7 +38,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 #if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
 #include "wintun_client.hpp"
 #endif
-#ifdef MVP_OVPN_TEST_TRANSPORT
+#ifdef PYXIS_OVPN_TEST_TRANSPORT
 #include "test_tun_fixture.hpp"
 #include "test_transport_socket.hpp"
 #endif
@@ -86,7 +86,7 @@ bool decimal(const std::string &text, unsigned low, unsigned high) {
 // the same meaning at the policy gate and in the engine. Never merge file paths.
 // `legacy` reports a profile-selected AES-CBC or SHA1 data channel.
 struct Tuning {
-    int connect_timeout = 30; // One attempt's budget, in seconds; see mvp_ovpn_create.
+    int connect_timeout = 30; // One attempt's budget, in seconds; see pyxis_ovpn_create.
     bool own_silence = false;
 };
 bool allowed_profile(const std::string &text, bool &password_only, bool &legacy, Tuning &tuning, RemoteSelection &selection) {
@@ -159,7 +159,7 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
             || (option.size() == 3 && option.ref(2) != "subject" && option.ref(2) != "name"
                 && option.ref(2) != "name-prefix"))) return false;
         if (name == "static-challenge" && (option.size() != 3
-            || !AuthExchange::safe_text(option.ref(1), MVP_AUTH_MAX_PROMPT)
+            || !AuthExchange::safe_text(option.ref(1), PYXIS_AUTH_MAX_PROMPT)
             || (option.ref(2) != "0" && option.ref(2) != "1"))) return false;
     }
     password_only = seen.count("auth-user-pass") && !seen.count("cert") && !seen.count("key");
@@ -173,13 +173,13 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
 uint64_t counter(long long value) { return value < 0 ? 0 : static_cast<uint64_t>(value); }
 }
 
-struct mvp_ovpn : NegotiatingClient {
+struct pyxis_ovpn : NegotiatingClient {
     std::atomic<bool> cancelled{false};
     std::atomic<bool> run_ready{false};
     std::atomic<bool> ever_ready{false};
     std::thread worker;
     std::mutex mutex;
-    mvp_snapshot snapshot{};
+    pyxis_snapshot snapshot{};
     AuthExchange auth;
     SignIn sign_in;
     bool web_sign_in = false;
@@ -188,7 +188,7 @@ struct mvp_ovpn : NegotiatingClient {
     bool requires_password = false;
     bool credentials_ready = false;
     uint64_t auth_joined_generation = 0;
-#ifdef MVP_OVPN_TEST_TRANSPORT
+#ifdef PYXIS_OVPN_TEST_TRANSPORT
     uint32_t test_tun = 0;
     uint32_t test_auth = 0;
     bool test_socket = false;
@@ -203,14 +203,14 @@ struct mvp_ovpn : NegotiatingClient {
         snapshot.event = event;
         if (snapshot.event_count != std::numeric_limits<uint64_t>::max()) ++snapshot.event_count;
     }
-    char reason[MVP_FAILURE_REASON_SIZE]{};
+    char reason[PYXIS_FAILURE_REASON_SIZE]{};
     bool waiting_for_proxy = false;
     std::string failed_event; // Its cause can be finer than its name alone gives.
     // Keeps the label of the cause that set the failure: letters, digits and
     // a few separators only, so no engine or server text can pass through.
     void fail_locked(uint32_t cause, const std::string &label) {
         if (cancelled.load() || !cause) return;
-        if (mastervpn::failure_priority(cause) > mastervpn::failure_priority(snapshot.failure)) {
+        if (pyxis::failure_priority(cause) > pyxis::failure_priority(snapshot.failure)) {
             snapshot.failure = cause;
             size_t length = 0;
             for (const unsigned char ch : label) {
@@ -226,20 +226,20 @@ struct mvp_ovpn : NegotiatingClient {
     void finish_status(const api::Status &status) {
         std::lock_guard<std::mutex> lock(mutex);
         if (status.error) {
-            const auto cause = mastervpn::failure_label(status.status);
+            const auto cause = pyxis::failure_label(status.status);
             if (cause && !(snapshot.failure && status.status == failed_event)) fail_locked(cause, status.status);
-            else if (!snapshot.failure && auth.state() != MVP_AUTH_DYNAMIC && auth.state() != MVP_AUTH_WAITING)
-                fail_locked(MVP_FAILURE_ENGINE, status.status.empty() ? "ENGINE_ERROR" : status.status);
+            else if (!snapshot.failure && auth.state() != PYXIS_AUTH_DYNAMIC && auth.state() != PYXIS_AUTH_WAITING)
+                fail_locked(PYXIS_FAILURE_ENGINE, status.status.empty() ? "ENGINE_ERROR" : status.status);
         }
         // An interrupted deferred authentication exchange cannot be treated as
         // an ordinary timeout and replayed by this host's retry policy.
-        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_SIGN_IN_ENDED, "AUTH_PENDING interrupted");
+        if (auth.state() == PYXIS_AUTH_WAITING) fail_locked(PYXIS_FAILURE_SIGN_IN_ENDED, "AUTH_PENDING interrupted");
     }
     void note(uint32_t event) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (event == MVP_EVENT_TRANSPORT_DENIED) fail_locked(MVP_FAILURE_POLICY, "transport denied by host");
-        else if (event == MVP_EVENT_TUN_DENIED) fail_locked(MVP_FAILURE_POLICY, "tunnel settings denied by host");
-        else if (event == MVP_EVENT_ENGINE_ERROR) fail_locked(MVP_FAILURE_ENGINE, "ENGINE_ERROR");
+        if (event == PYXIS_EVENT_TRANSPORT_DENIED) fail_locked(PYXIS_FAILURE_POLICY, "transport denied by host");
+        else if (event == PYXIS_EVENT_TUN_DENIED) fail_locked(PYXIS_FAILURE_POLICY, "tunnel settings denied by host");
+        else if (event == PYXIS_EVENT_ENGINE_ERROR) fail_locked(PYXIS_FAILURE_ENGINE, "ENGINE_ERROR");
         note_locked(event);
     }
     void sample() {
@@ -287,32 +287,32 @@ struct mvp_ovpn : NegotiatingClient {
     }
     void event(const api::Event &event) override {
         std::lock_guard<std::mutex> lock(mutex);
-        uint32_t kind = MVP_EVENT_PROGRESS;
+        uint32_t kind = PYXIS_EVENT_PROGRESS;
         if (event.name == "WAIT_PROXY") waiting_for_proxy = true;
         else if (event.name == "WAIT") waiting_for_proxy = false;
-        const bool signing_in = auth.state() == MVP_AUTH_WAITING;
+        const bool signing_in = auth.state() == PYXIS_AUTH_WAITING;
         std::string refused;
-        if (event.name == "CLIENT_HALT") refused.swap(mastervpn::refused_push);
-        const auto cause = signing_in && event.name == "CONNECTION_TIMEOUT" ? MVP_FAILURE_SIGN_IN_TIMEOUT
-            : mastervpn::failure_event(event.name, event.info, refused, waiting_for_proxy);
+        if (event.name == "CLIENT_HALT") refused.swap(pyxis::refused_push);
+        const auto cause = signing_in && event.name == "CONNECTION_TIMEOUT" ? PYXIS_FAILURE_SIGN_IN_TIMEOUT
+            : pyxis::failure_event(event.name, event.info, refused, waiting_for_proxy);
         if (cause) failed_event = event.name;
         // Core's event names are fixed labels. Its texts can be the server's.
         const auto label = refused.empty() ? event.name : event.name + " (server push refused: " + refused + ")";
         fail_locked(cause, label);
         if (event.name == "AUTH_FAILED") {
-            kind = MVP_EVENT_AUTH_FAILED;
+            kind = PYXIS_EVENT_AUTH_FAILED;
             auth.failed();
             sign_in.clear();
         } else if (event.name == "DYNAMIC_CHALLENGE") {
-            kind = auth.set_dynamic(event.info) ? MVP_EVENT_AUTH_REQUIRED : MVP_EVENT_ENGINE_ERROR;
+            kind = auth.set_dynamic(event.info) ? PYXIS_EVENT_AUTH_REQUIRED : PYXIS_EVENT_ENGINE_ERROR;
         } else if (event.name == "AUTH_PENDING") {
-            kind = MVP_EVENT_AUTH_REQUIRED;
+            kind = PYXIS_EVENT_AUTH_REQUIRED;
             auth.waiting();
             if (web_sign_in) sign_in.begin(event.info);
         } else if (event.name == "INFO" && signing_in) sign_in.request(event.info);
         else if (cause || event.error || event.fatal) {
-            kind = MVP_EVENT_ENGINE_ERROR;
-            if (!cause) fail_locked(MVP_FAILURE_ENGINE, label);
+            kind = PYXIS_EVENT_ENGINE_ERROR;
+            if (!cause) fail_locked(PYXIS_FAILURE_ENGINE, label);
         }
         // Core connects again by itself when a connection ends without a cause.
         // That would repeat a sign-in the server left unanswered, as often as it
@@ -320,17 +320,17 @@ struct mvp_ovpn : NegotiatingClient {
         if (state && state->creds) {
             if (event.name == "CONNECTED") state->creds->password_accepted();
             else if (event.name == "RECONNECTING" && state->creds->password_unanswered()) {
-                fail_locked(signing_in ? MVP_FAILURE_SIGN_IN_ENDED : MVP_FAILURE_TRANSPORT, "RECONNECTING after an unanswered sign-in");
+                fail_locked(signing_in ? PYXIS_FAILURE_SIGN_IN_ENDED : PYXIS_FAILURE_TRANSPORT, "RECONNECTING after an unanswered sign-in");
                 stop();
             }
         }
-        if (kind == MVP_EVENT_ENGINE_ERROR && auth.state() == MVP_AUTH_INVALID)
-            fail_locked(MVP_FAILURE_UNSUPPORTED, "invalid challenge (" + label + ")");
+        if (kind == PYXIS_EVENT_ENGINE_ERROR && auth.state() == PYXIS_AUTH_INVALID)
+            fail_locked(PYXIS_FAILURE_UNSUPPORTED, "invalid challenge (" + label + ")");
         if (event.error || event.fatal || event.name == "DISCONNECTED" || event.name == "RECONNECTING"
             || event.name == "CONNECTING" || event.name == "PAUSE" || event.name == "RESUME"
-            || kind == MVP_EVENT_AUTH_REQUIRED || kind == MVP_EVENT_AUTH_FAILED) snapshot.connected = 0;
-        else if (event.name == "CONNECTED" && !cancelled.load() && !snapshot.failure && snapshot.phase == MVP_RUNNING && !snapshot.connected) {
-            if (snapshot.connection_generation == std::numeric_limits<uint64_t>::max()) { kind = MVP_EVENT_ENGINE_ERROR; fail_locked(MVP_FAILURE_ENGINE, "connection generation overflow"); }
+            || kind == PYXIS_EVENT_AUTH_REQUIRED || kind == PYXIS_EVENT_AUTH_FAILED) snapshot.connected = 0;
+        else if (event.name == "CONNECTED" && !cancelled.load() && !snapshot.failure && snapshot.phase == PYXIS_RUNNING && !snapshot.connected) {
+            if (snapshot.connection_generation == std::numeric_limits<uint64_t>::max()) { kind = PYXIS_EVENT_ENGINE_ERROR; fail_locked(PYXIS_FAILURE_ENGINE, "connection generation overflow"); }
             else { ++snapshot.connection_generation; snapshot.connected = 1; }
         }
         note_locked(kind);
@@ -346,10 +346,10 @@ struct mvp_ovpn : NegotiatingClient {
     bool socket_protect(openvpn_io::detail::socket_type socket, std::string remote, bool ipv6) override {
         if (!cancelled.load() && remotes.pinned() && transport.protect(socket, remotes.target(), remote, ipv6)
             && !cancelled.load()) return true;
-        note(MVP_EVENT_TRANSPORT_DENIED);
+        note(PYXIS_EVENT_TRANSPORT_DENIED);
         return false;
     }
-#ifdef MVP_OVPN_TEST_TRANSPORT
+#ifdef PYXIS_OVPN_TEST_TRANSPORT
     bool test_auth_credentials(uint32_t fixture) {
         if (!state || !state->creds) return false;
         auto password = state->creds->get_password(); Wipe wipe{password};
@@ -390,27 +390,27 @@ struct mvp_ovpn : NegotiatingClient {
 #if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
     // Windows: Core moves packets through the host's approved Wintun session.
     openvpn::TunClientFactory *new_tun_factory(const openvpn::ExternalTun::Config &config, const openvpn::OptionList &) override {
-        return new mastervpn::WintunFactory(*this, config);
+        return new pyxis::WintunFactory(*this, config);
     }
 #endif
     void external_pki_cert_request(api::ExternalPKICertRequest &request) override { request.error = true; }
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 17; }
-extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out) {
+extern "C" uint32_t pyxis_ovpn_abi_version(void) { return 17; }
+extern "C" int pyxis_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, pyxis_profile_info *info, pyxis_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
-    if (!out || !info || !length || (flags & ~MVP_CREATE_WEB_SIGN_IN) || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
+    if (!out || !info || !length || (flags & ~PYXIS_CREATE_WEB_SIGN_IN) || !valid_buffer(profile, length, profile_limit)) return PYXIS_INVALID_ARGUMENT;
     try {
         initialize();
         api::Config config;
         config.content = copy(profile, length);
         Wipe wipe{config.content};
-        auto client = std::make_unique<mvp_ovpn>();
+        auto client = std::make_unique<pyxis_ovpn>();
         bool legacy = false;
         Tuning tuning;
-        if (!allowed_profile(config.content, config.disableClientCert, legacy, tuning, client->remotes)) return MVP_UNSUPPORTED;
+        if (!allowed_profile(config.content, config.disableClientCert, legacy, tuning, client->remotes)) return PYXIS_UNSUPPORTED;
         // The profile's own silence limit holds against the server's.
         if (tuning.own_silence) config.content.insert(0, "pull-filter ignore ping-restart\n");
         // Core otherwise permits only AEAD data channels. This widens Core's
@@ -434,70 +434,70 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t f
         config.enableRouteEmulation = false;
 #endif
         config.compressionMode = "no";
-        if (flags & MVP_CREATE_WEB_SIGN_IN) {
+        if (flags & PYXIS_CREATE_WEB_SIGN_IN) {
             client->web_sign_in = true;
             config.ssoMethods = "webauth,openurl";
             config.info = true; // The page arrives in an INFO message.
         }
         const auto evaluated = client->eval_config(config);
-        if (evaluated.error) return MVP_INVALID_PROFILE;
-        if (evaluated.privateKeyPasswordRequired || (evaluated.externalPki && !config.disableClientCert)) return MVP_UNSUPPORTED;
+        if (evaluated.error) return PYXIS_INVALID_PROFILE;
+        if (evaluated.privateKeyPasswordRequired || (evaluated.externalPki && !config.disableClientCert)) return PYXIS_UNSUPPORTED;
         client->requires_password = !evaluated.autologin;
         if (!evaluated.staticChallenge.empty()
-            && !client->auth.set_static(evaluated.staticChallenge, evaluated.staticChallengeEcho)) return MVP_UNSUPPORTED;
-        if (!SHA256(profile, length, client->profile_digest)) return MVP_ENGINE_ERROR;
+            && !client->auth.set_static(evaluated.staticChallenge, evaluated.staticChallengeEcho)) return PYXIS_UNSUPPORTED;
+        if (!SHA256(profile, length, client->profile_digest)) return PYXIS_ENGINE_ERROR;
         info->requires_password = client->requires_password;
         info->static_challenge = !evaluated.staticChallenge.empty();
         info->challenge_echo = evaluated.staticChallengeEcho;
         *out = client.release();
-        return MVP_OK;
-    } catch (...) { return MVP_INVALID_PROFILE; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_INVALID_PROFILE; }
 }
 
-extern "C" int mvp_ovpn_credentials(mvp_ovpn *client, const uint8_t *user, size_t user_size,
+extern "C" int pyxis_ovpn_credentials(pyxis_ovpn *client, const uint8_t *user, size_t user_size,
     const uint8_t *pass, size_t pass_size, const uint8_t *response, size_t response_size) {
     if (!client || !valid_buffer(user, user_size, 4096) || !valid_buffer(pass, pass_size, 4096)
-        || !valid_buffer(response, response_size, 4096)) return MVP_INVALID_ARGUMENT;
+        || !valid_buffer(response, response_size, 4096)) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->credentials_ready) return MVP_INVALID_STATE;
-        if ((client->auth.state() == MVP_AUTH_STATIC) != (response_size != 0)) return MVP_INVALID_ARGUMENT;
+        if (client->snapshot.phase != PYXIS_READY || client->cancelled.load() || client->credentials_ready) return PYXIS_INVALID_STATE;
+        if ((client->auth.state() == PYXIS_AUTH_STATIC) != (response_size != 0)) return PYXIS_INVALID_ARGUMENT;
         api::ProvideCreds creds;
         Wipe u{creds.username}, p{creds.password}, r{creds.response};
         creds.username = copy(user, user_size); creds.password = copy(pass, pass_size);
         creds.response = copy(response, response_size);
-        if (client->provide_creds(creds).error) return MVP_ENGINE_ERROR;
+        if (client->provide_creds(creds).error) return PYXIS_ENGINE_ERROR;
         client->credentials_ready = true;
         client->auth.consume();
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_transport_pin(mvp_ovpn *client, const mvp_transport_target *target) {
-    if (!client || !target || !RemoteSelection::valid(*target)) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_transport_pin(pyxis_ovpn *client, const pyxis_transport_target *target) {
+    if (!client || !target || !RemoteSelection::valid(*target)) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
-        return client->remotes.pin(*target) ? MVP_OK : MVP_INVALID_PROFILE;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        if (client->snapshot.phase != PYXIS_READY || client->cancelled.load() || client->remotes.pinned()) return PYXIS_INVALID_STATE;
+        return client->remotes.pin(*target) ? PYXIS_OK : PYXIS_INVALID_PROFILE;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_transport_pin_resolved(mvp_ovpn *client, uint32_t remote_index,
-    const mvp_transport_target *target) {
-    if (!client || !target || !RemoteSelection::valid(*target)) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_transport_pin_resolved(pyxis_ovpn *client, uint32_t remote_index,
+    const pyxis_transport_target *target) {
+    if (!client || !target || !RemoteSelection::valid(*target)) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
-        return client->remotes.pin_resolved(remote_index, *target) ? MVP_OK : MVP_INVALID_PROFILE;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        if (client->snapshot.phase != PYXIS_READY || client->cancelled.load() || client->remotes.pinned()) return PYXIS_INVALID_STATE;
+        return client->remotes.pin_resolved(remote_index, *target) ? PYXIS_OK : PYXIS_INVALID_PROFILE;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_transport_pin_proxy(mvp_ovpn *client, const mvp_proxy *proxy) {
-    if (!client || !proxy || !RemoteSelection::valid(proxy->target) || proxy->sign_in > MVP_PROXY_BASIC) return MVP_INVALID_ARGUMENT;
-    const bool signs_in = proxy->sign_in != MVP_PROXY_NONE;
+extern "C" int pyxis_ovpn_transport_pin_proxy(pyxis_ovpn *client, const pyxis_proxy *proxy) {
+    if (!client || !proxy || !RemoteSelection::valid(proxy->target) || proxy->sign_in > PYXIS_PROXY_BASIC) return PYXIS_INVALID_ARGUMENT;
+    const bool signs_in = proxy->sign_in != PYXIS_PROXY_NONE;
     if (signs_in != (proxy->username_length != 0) || signs_in != (proxy->password_length != 0)
         || !valid_buffer(proxy->username, proxy->username_length, 255)
-        || !valid_buffer(proxy->password, proxy->password_length, 255)) return MVP_INVALID_ARGUMENT;
+        || !valid_buffer(proxy->password, proxy->password_length, 255)) return PYXIS_INVALID_ARGUMENT;
     try {
         auto username = copy(proxy->username, proxy->username_length); Wipe u{username};
         auto password = copy(proxy->password, proxy->password_length); Wipe p{password};
@@ -505,33 +505,33 @@ extern "C" int mvp_ovpn_transport_pin_proxy(mvp_ovpn *client, const mvp_proxy *p
         using openvpn::Unicode::is_valid_utf8;
         if (signs_in && (!is_valid_utf8(username, openvpn::Unicode::UTF8_NO_CTRL)
             || !is_valid_utf8(password, openvpn::Unicode::UTF8_NO_CTRL)
-            || username.find_first_of(":\"\\") != std::string::npos)) return MVP_INVALID_ARGUMENT;
+            || username.find_first_of(":\"\\") != std::string::npos)) return PYXIS_INVALID_ARGUMENT;
         namespace http = openvpn::HTTPProxyTransport;
         const auto &ip = proxy->target.remote;
         const auto address = ip.family == 4 ? openvpn::IP::Addr::from_ipv4(openvpn::IPv4::Addr::from_bytes_net(ip.bytes))
             : openvpn::IP::Addr::from_ipv6(openvpn::IPv6::Addr::from_byte_string(ip.bytes));
         http::Options::Ptr options(new http::Options());
         options->set_proxy_server(address.to_string(), std::to_string(proxy->target.port));
-        options->auth_method = !signs_in ? http::None : proxy->sign_in == MVP_PROXY_DIGEST ? http::Digest : http::Any;
-        options->allow_cleartext_auth = proxy->sign_in == MVP_PROXY_BASIC;
+        options->auth_method = !signs_in ? http::None : proxy->sign_in == PYXIS_PROXY_DIGEST ? http::Digest : http::Any;
+        options->allow_cleartext_auth = proxy->sign_in == PYXIS_PROXY_BASIC;
         options->username = username;
         options->password = password;
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
-        if (!client->remotes.pin_proxy(proxy->remote_index, proxy->target)) return MVP_INVALID_PROFILE;
+        if (client->snapshot.phase != PYXIS_READY || client->cancelled.load() || client->remotes.pinned()) return PYXIS_INVALID_STATE;
+        if (!client->remotes.pin_proxy(proxy->remote_index, proxy->target)) return PYXIS_INVALID_PROFILE;
         client->use_proxy(std::move(options));
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_start(mvp_ovpn *client) {
-    if (!client) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_start(pyxis_ovpn *client) {
+    if (!client) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->snapshot.failure
+        if (client->snapshot.phase != PYXIS_READY || client->snapshot.failure
             || (client->remotes.requires_pin() && !client->remotes.pinned())
-            || ((client->requires_password || client->auth.state() == MVP_AUTH_STATIC) && !client->credentials_ready)) return MVP_INVALID_STATE;
-        if (client->cancelled.load()) { client->snapshot.phase = MVP_CANCELLED; return MVP_OK; }
+            || ((client->requires_password || client->auth.state() == PYXIS_AUTH_STATIC) && !client->credentials_ready)) return PYXIS_INVALID_STATE;
+        if (client->cancelled.load()) { client->snapshot.phase = PYXIS_CANCELLED; return PYXIS_OK; }
         client->worker = std::thread([client] {
             bool error = false;
             try {
@@ -553,209 +553,209 @@ extern "C" int mvp_ovpn_start(mvp_ovpn *client) {
             std::lock_guard<std::mutex> done(client->mutex);
             client->auth.finish();
             client->snapshot.connected = 0;
-            client->snapshot.phase = client->cancelled.load() ? MVP_CANCELLED
-                : (error || client->snapshot.failure) ? MVP_FAILED : MVP_FINISHED;
+            client->snapshot.phase = client->cancelled.load() ? PYXIS_CANCELLED
+                : (error || client->snapshot.failure) ? PYXIS_FAILED : PYXIS_FINISHED;
         });
-        client->snapshot.phase = MVP_RUNNING;
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        client->snapshot.phase = PYXIS_RUNNING;
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_cancel(mvp_ovpn *client) {
-    if (!client) return MVP_INVALID_ARGUMENT;
-    try { client->cancel(); return MVP_OK; }
-    catch (...) { return MVP_ENGINE_ERROR; }
+extern "C" int pyxis_ovpn_cancel(pyxis_ovpn *client) {
+    if (!client) return PYXIS_INVALID_ARGUMENT;
+    try { client->cancel(); return PYXIS_OK; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_snapshot(mvp_ovpn *client, mvp_snapshot *out) {
+extern "C" int pyxis_ovpn_snapshot(pyxis_ovpn *client, pyxis_snapshot *out) {
     if (out) *out = {};
-    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    if (!client || !out) return PYXIS_INVALID_ARGUMENT;
     try {
         if (client->run_ready.load()) client->sample();
         std::lock_guard<std::mutex> lock(client->mutex);
         *out = client->snapshot;
         if (client->cancelled.load()) out->connected = 0;
-        return MVP_OK;
+        return PYXIS_OK;
     }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_failure_reason(mvp_ovpn *client, char *out, size_t size) {
+extern "C" int pyxis_ovpn_failure_reason(pyxis_ovpn *client, char *out, size_t size) {
     if (out && size) out[0] = '\0';
-    if (!client || !out || size < MVP_FAILURE_REASON_SIZE) return MVP_INVALID_ARGUMENT;
+    if (!client || !out || size < PYXIS_FAILURE_REASON_SIZE) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
         std::memcpy(out, client->reason, sizeof(client->reason));
-        return MVP_OK;
+        return PYXIS_OK;
     }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_destroy(mvp_ovpn *client) {
-    if (!client) return MVP_OK;
+extern "C" int pyxis_ovpn_destroy(pyxis_ovpn *client) {
+    if (!client) return PYXIS_OK;
     try {
         client->cancel();
         if (client->worker.joinable()) client->worker.join();
         client->wipe_proxy();
         delete client;
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_auth_read(mvp_ovpn *client, mvp_auth_offer *out) {
+extern "C" int pyxis_ovpn_auth_read(pyxis_ovpn *client, pyxis_auth_offer *out) {
     if (out) *out = {};
-    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    if (!client || !out) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
         *out = client->auth.read();
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_sign_in_read(mvp_ovpn *client, mvp_sign_in *out) {
+extern "C" int pyxis_ovpn_sign_in_read(pyxis_ovpn *client, pyxis_sign_in *out) {
     if (out) *out = {};
-    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    if (!client || !out) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->auth.state() == MVP_AUTH_WAITING) *out = client->sign_in.read();
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        if (client->auth.state() == PYXIS_AUTH_WAITING) *out = client->sign_in.read();
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_auth_reply(mvp_ovpn *source, uint64_t generation, mvp_ovpn *target,
+extern "C" int pyxis_ovpn_auth_reply(pyxis_ovpn *source, uint64_t generation, pyxis_ovpn *target,
     const uint8_t *response, size_t length) {
-    if (!source || !target || source == target || !generation || !valid_buffer(response, length, 4096)) return MVP_INVALID_ARGUMENT;
+    if (!source || !target || source == target || !generation || !valid_buffer(response, length, 4096)) return PYXIS_INVALID_ARGUMENT;
     try {
         std::scoped_lock lock(source->mutex, target->mutex);
         if (!source->auth.pending(generation) || source->cancelled.load() || target->cancelled.load()
-            || (source->snapshot.phase != MVP_FINISHED && source->snapshot.phase != MVP_FAILED)
+            || (source->snapshot.phase != PYXIS_FINISHED && source->snapshot.phase != PYXIS_FAILED)
             || source->auth_joined_generation != generation || source->worker.joinable()
             || source->snapshot.failure
-            || target->snapshot.phase != MVP_READY || target->credentials_ready) return MVP_INVALID_STATE;
+            || target->snapshot.phase != PYXIS_READY || target->credentials_ready) return PYXIS_INVALID_STATE;
         if (CRYPTO_memcmp(source->profile_digest, target->profile_digest, SHA256_DIGEST_LENGTH) != 0
-            || !source->remotes.same_selection(target->remotes)) return MVP_INVALID_PROFILE;
-        if (source->auth.response_required() && !length) return MVP_INVALID_ARGUMENT;
+            || !source->remotes.same_selection(target->remotes)) return PYXIS_INVALID_PROFILE;
+        if (source->auth.response_required() && !length) return PYXIS_INVALID_ARGUMENT;
         api::ProvideCreds creds;
         Wipe r{creds.response}, c{creds.dynamicChallengeCookie};
         creds.response = copy(response, length);
         creds.dynamicChallengeCookie = source->auth.private_cookie();
-        if (target->provide_creds(creds).error) return MVP_ENGINE_ERROR;
+        if (target->provide_creds(creds).error) return PYXIS_ENGINE_ERROR;
         target->credentials_ready = true;
         target->auth.consume();
         source->auth.consume();
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_auth_join(mvp_ovpn *source, uint64_t generation) {
-    if (!source || !generation) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_auth_join(pyxis_ovpn *source, uint64_t generation) {
+    if (!source || !generation) return PYXIS_INVALID_ARGUMENT;
     try {
         {
             std::lock_guard<std::mutex> lock(source->mutex);
             if (!source->auth.pending(generation) || source->cancelled.load() || source->snapshot.failure
-                || (source->snapshot.phase != MVP_FINISHED && source->snapshot.phase != MVP_FAILED)) return MVP_INVALID_STATE;
+                || (source->snapshot.phase != PYXIS_FINISHED && source->snapshot.phase != PYXIS_FAILED)) return PYXIS_INVALID_STATE;
         }
         // Never hold the callback mutex while joining. The terminal snapshot is
         // published at the end of the worker; running attempts are refused above.
         if (source->worker.joinable()) source->worker.join();
         std::lock_guard<std::mutex> lock(source->mutex);
-        if (!source->auth.pending(generation) || source->cancelled.load() || source->snapshot.failure) return MVP_INVALID_STATE;
+        if (!source->auth.pending(generation) || source->cancelled.load() || source->snapshot.failure) return PYXIS_INVALID_STATE;
         source->auth_joined_generation = generation;
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 
-extern "C" int mvp_ovpn_tun_read(mvp_ovpn *client, mvp_tun_offer *out) {
+extern "C" int pyxis_ovpn_tun_read(pyxis_ovpn *client, pyxis_tun_offer *out) {
     if (out) *out = {};
-    if (!client || !out) return MVP_INVALID_ARGUMENT;
-    try { *out = client->read_offer(); return MVP_OK; }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    if (!client || !out) return PYXIS_INVALID_ARGUMENT;
+    try { *out = client->read_offer(); return PYXIS_OK; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_transport_read(mvp_ovpn *client, mvp_transport_offer *out) {
+extern "C" int pyxis_ovpn_transport_read(pyxis_ovpn *client, pyxis_transport_offer *out) {
     if (out) *out = {};
-    if (!client || !out) return MVP_INVALID_ARGUMENT;
-    try { *out = client->transport.read(); return MVP_OK; }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    if (!client || !out) return PYXIS_INVALID_ARGUMENT;
+    try { *out = client->transport.read(); return PYXIS_OK; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_transport_reject(mvp_ovpn *client, uint64_t generation) {
-    if (!client || !generation) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_transport_reject(pyxis_ovpn *client, uint64_t generation) {
+    if (!client || !generation) return PYXIS_INVALID_ARGUMENT;
     try { return client->transport.reject(generation); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation, uint32_t mark) {
-    if (!client || !generation || !mark) return MVP_INVALID_ARGUMENT;
-#if defined(_WIN32) || defined(__APPLE__) || defined(MVP_OVPN_PHONE)
-    return MVP_UNSUPPORTED; // Windows and macOS bind an interface instead of a mark; phones protect the socket.
+extern "C" int pyxis_ovpn_transport_approve(pyxis_ovpn *client, uint64_t generation, uint32_t mark) {
+    if (!client || !generation || !mark) return PYXIS_INVALID_ARGUMENT;
+#if defined(_WIN32) || defined(__APPLE__) || defined(PYXIS_OVPN_PHONE)
+    return PYXIS_UNSUPPORTED; // Windows and macOS bind an interface instead of a mark; phones protect the socket.
 #else
     try { return client->transport.approve(generation, mark); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 #endif
 }
-extern "C" int mvp_ovpn_transport_approve_interface(mvp_ovpn *client, uint64_t generation, uint32_t interface_index) {
-    if (!client || !generation || !interface_index) return MVP_INVALID_ARGUMENT;
-#if (defined(_WIN32) || defined(__APPLE__)) && !defined(MVP_OVPN_PHONE)
+extern "C" int pyxis_ovpn_transport_approve_interface(pyxis_ovpn *client, uint64_t generation, uint32_t interface_index) {
+    if (!client || !generation || !interface_index) return PYXIS_INVALID_ARGUMENT;
+#if (defined(_WIN32) || defined(__APPLE__)) && !defined(PYXIS_OVPN_PHONE)
     try { return client->transport.approve(generation, interface_index); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 #else
-    return MVP_UNSUPPORTED;
+    return PYXIS_UNSUPPORTED;
 #endif
 }
-extern "C" int mvp_ovpn_tun_reject(mvp_ovpn *client, uint64_t generation) {
-    if (!client || !generation) return MVP_INVALID_ARGUMENT;
-    try { return client->reject_offer(generation) ? MVP_OK : MVP_INVALID_STATE; }
-    catch (...) { return MVP_ENGINE_ERROR; }
+extern "C" int pyxis_ovpn_tun_reject(pyxis_ovpn *client, uint64_t generation) {
+    if (!client || !generation) return PYXIS_INVALID_ARGUMENT;
+    try { return client->reject_offer(generation) ? PYXIS_OK : PYXIS_INVALID_STATE; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" int mvp_ovpn_tun_approve(mvp_ovpn *client, uint64_t generation, int32_t fd) {
-    if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
-#if defined(MVP_OVPN_PHONE)
-    return MVP_UNSUPPORTED; // Phones lend packets, not the VPN.
+extern "C" int pyxis_ovpn_tun_approve(pyxis_ovpn *client, uint64_t generation, int32_t fd) {
+    if (!client || !generation || fd < 0) return PYXIS_INVALID_ARGUMENT;
+#if defined(PYXIS_OVPN_PHONE)
+    return PYXIS_UNSUPPORTED; // Phones lend packets, not the VPN.
 #else
     try { return client->approve_offer(generation, fd); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 #endif
 }
-extern "C" int mvp_ovpn_tun_approve_wintun(mvp_ovpn *client, uint64_t generation, const mvp_wintun_io *io) {
-    if (!client || !generation || !io) return MVP_INVALID_ARGUMENT;
+extern "C" int pyxis_ovpn_tun_approve_wintun(pyxis_ovpn *client, uint64_t generation, const pyxis_wintun_io *io) {
+    if (!client || !generation || !io) return PYXIS_INVALID_ARGUMENT;
     try { return client->approve_wintun(generation, *io); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 #include "phone_api.hpp"
-#ifdef MVP_OVPN_TEST_TRANSPORT
-extern "C" MVP_OVPN_API int mvp_ovpn_test_approve_pipe(mvp_ovpn *client, uint64_t generation, int32_t fd) {
-    if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
+#ifdef PYXIS_OVPN_TEST_TRANSPORT
+extern "C" PYXIS_OVPN_API int pyxis_ovpn_test_approve_pipe(pyxis_ovpn *client, uint64_t generation, int32_t fd) {
+    if (!client || !generation || fd < 0) return PYXIS_INVALID_ARGUMENT;
     try { return client->approve_offer(generation, fd, true); }
-    catch (...) { return MVP_ENGINE_ERROR; }
+    catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 // Exists only in the test library. Production callers cannot inject negotiation.
-extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_tun(mvp_ovpn *client, uint32_t fixture) {
-    if (!client || fixture < 1 || fixture > 2) return MVP_INVALID_ARGUMENT;
+extern "C" PYXIS_OVPN_API int pyxis_ovpn_test_prepare_tun(pyxis_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 2) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->test_auth || client->test_socket) return MVP_INVALID_STATE;
+        if (client->snapshot.phase != PYXIS_READY || client->test_auth || client->test_socket) return PYXIS_INVALID_STATE;
         client->test_tun = fixture;
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_auth(mvp_ovpn *client, uint32_t fixture) {
-    if (!client || fixture < 1 || fixture > 6) return MVP_INVALID_ARGUMENT;
+extern "C" PYXIS_OVPN_API int pyxis_ovpn_test_prepare_auth(pyxis_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 6) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->test_tun || client->test_socket) return MVP_INVALID_STATE;
+        if (client->snapshot.phase != PYXIS_READY || client->test_tun || client->test_socket) return PYXIS_INVALID_STATE;
         client->test_auth = fixture;
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" MVP_OVPN_API int mvp_ovpn_test_auth_credentials(mvp_ovpn *client, uint32_t fixture) {
-    if (!client || fixture < 1 || fixture > 2) return MVP_INVALID_ARGUMENT;
+extern "C" PYXIS_OVPN_API int pyxis_ovpn_test_auth_credentials(pyxis_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 2) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || !client->credentials_ready) return MVP_INVALID_STATE;
-        return client->test_auth_credentials(fixture) ? MVP_OK : MVP_ENGINE_ERROR;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        if (client->snapshot.phase != PYXIS_READY || !client->credentials_ready) return PYXIS_INVALID_STATE;
+        return client->test_auth_credentials(fixture) ? PYXIS_OK : PYXIS_ENGINE_ERROR;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
-extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_transport(mvp_ovpn *client) {
-    if (!client) return MVP_INVALID_ARGUMENT;
+extern "C" PYXIS_OVPN_API int pyxis_ovpn_test_prepare_transport(pyxis_ovpn *client) {
+    if (!client) return PYXIS_INVALID_ARGUMENT;
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
-        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->test_tun || client->test_auth
-            || client->test_socket || !client->remotes.pinned()) return MVP_INVALID_STATE;
+        if (client->snapshot.phase != PYXIS_READY || client->cancelled.load() || client->test_tun || client->test_auth
+            || client->test_socket || !client->remotes.pinned()) return PYXIS_INVALID_STATE;
         client->test_socket = true;
         client->transport.test_enable_pipe();
-        return MVP_OK;
-    } catch (...) { return MVP_ENGINE_ERROR; }
+        return PYXIS_OK;
+    } catch (...) { return PYXIS_ENGINE_ERROR; }
 }
 #endif

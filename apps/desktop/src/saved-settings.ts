@@ -8,31 +8,31 @@ import { looksLikePhone } from "./platform";
  * copy, which it writes at once. Rust has the same list.
  */
 export const COPIED_KEYS = [
-  "mastervpn-routing-map",
+  "pyxis-routing-map",
   // The old maps: without them here, a map that was removed would return.
-  "mastervpn-routing",
-  "mastervpn-routing-dns",
-  "mastervpn.trafficChoice",
-  "mastervpn.allowLan",
-  "mastervpn.lockdownAllowLan",
-  "mastervpn.blockedVpns",
-  "mastervpn-selected-profile",
-  "mastervpn-theme",
+  "pyxis-routing",
+  "pyxis-routing-dns",
+  "pyxis.trafficChoice",
+  "pyxis.allowLan",
+  "pyxis.lockdownAllowLan",
+  "pyxis.blockedVpns",
+  "pyxis-selected-profile",
+  "pyxis-theme",
 ] as const;
 
 /** Of one session or one page, or used by a desktop only. */
 type LocalKey =
-  | "mastervpn.allowIncoming"
-  | "mastervpn.incomingProfiles"
-  | "mastervpn.autoSession"
-  | "mastervpn.autoSignIns"
-  | "mastervpn-routing-applied"
-  | "mastervpn-log-level"
-  | "mastervpn.routingLens"
-  | "mastervpn.thisComputerOpen";
+  | "pyxis.allowIncoming"
+  | "pyxis.incomingProfiles"
+  | "pyxis.autoSession"
+  | "pyxis.autoSignIns"
+  | "pyxis-routing-applied"
+  | "pyxis-log-level"
+  | "pyxis.routingLens"
+  | "pyxis.thisComputerOpen";
 type SettingKey = (typeof COPIED_KEYS)[number] | LocalKey;
 
-const REVISION_KEY = "mastervpn.savedRevision";
+const REVISION_KEY = "pyxis.savedRevision";
 /** The window opens without the copy when the backend takes longer. */
 const RESTORE_MILLIS = 1000;
 

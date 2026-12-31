@@ -8,7 +8,7 @@ version = "0.3.1"
 edition = "2024"
 publish = false
 license = "MIT"
-repository = "https://github.com/s-a-tanjim/mastervpn"
+repository = "https://github.com/s-a-tanjim/pyxis"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

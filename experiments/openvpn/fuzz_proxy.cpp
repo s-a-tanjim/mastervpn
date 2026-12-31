@@ -79,10 +79,10 @@ void check_request(const std::string &request, uint32_t sign_in, bool first) {
     }
     const bool signs_in = request.find("\r\nProxy-Authorization: ") != std::string::npos;
     require(lines == (signs_in ? 4 : 3));
-    require(!signs_in || (sign_in != MVP_PROXY_NONE && !first));
+    require(!signs_in || (sign_in != PYXIS_PROXY_NONE && !first));
     require(request.find(password) == std::string::npos);
     // Basic only with consent.
-    require(sign_in == MVP_PROXY_BASIC || request.find("\r\nProxy-Authorization: Basic ") == std::string::npos);
+    require(sign_in == PYXIS_PROXY_BASIC || request.find("\r\nProxy-Authorization: Basic ") == std::string::npos);
 }
 }
 
@@ -90,7 +90,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     initialize();
     if (!size) return 0;
     const uint32_t sign_in = data[0] % 3;
-    static_assert(MVP_PROXY_NONE == 0 && MVP_PROXY_DIGEST == 1 && MVP_PROXY_BASIC == 2);
+    static_assert(PYXIS_PROXY_NONE == 0 && PYXIS_PROXY_DIGEST == 1 && PYXIS_PROXY_BASIC == 2);
     std::vector<std::string> replies(1);
     for (size_t i = 1; i < size; ++i) {
         if (data[i] == 0x1e) replies.emplace_back();
@@ -109,9 +109,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     require(!proxy.requests.empty() && proxy.requests.size() <= 2);
     for (size_t i = 0; i < proxy.requests.size(); ++i) check_request(proxy.requests[i], sign_in, i == 0);
     if (!parent.connected) {
-        const auto cause = mastervpn::failure_event(openvpn::Error::name(parent.code), parent.failure, {}, false);
-        require(cause == MVP_FAILURE_PROXY_AUTHENTICATION || cause == MVP_FAILURE_PROXY_REFUSED
-            || cause == MVP_FAILURE_PROXY_UNREACHABLE || cause == MVP_FAILURE_PEER_UNREACHABLE);
+        const auto cause = pyxis::failure_event(openvpn::Error::name(parent.code), parent.failure, {}, false);
+        require(cause == PYXIS_FAILURE_PROXY_AUTHENTICATION || cause == PYXIS_FAILURE_PROXY_REFUSED
+            || cause == PYXIS_FAILURE_PROXY_UNREACHABLE || cause == PYXIS_FAILURE_PEER_UNREACHABLE);
     }
     return 0;
 }

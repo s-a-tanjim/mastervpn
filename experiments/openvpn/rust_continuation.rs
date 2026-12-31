@@ -1,7 +1,7 @@
 //! Real-ABI checks of the same owning Rust adapter used by the guarded lab.
 use super::native::Native;
-use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
-use mastervpn_service::openvpn::{Configuration, ObservedEngine, TransportEngine};
+use pyxis_core::openvpn::auth::{AuthState, AuthStatus};
+use pyxis_service::openvpn::{Configuration, ObservedEngine, TransportEngine};
 use std::{
     ffi::c_void,
     time::{Duration, Instant},
@@ -10,9 +10,9 @@ use std::{
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
-    fn mvp_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;
-    fn mvp_ovpn_cancel(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
+    fn pyxis_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;
+    fn pyxis_ovpn_cancel(handle: *mut c_void) -> i32;
 }
 fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configuration {
     let mut source = format!(
@@ -25,7 +25,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
     if static_challenge {
         source.push_str("static-challenge 'Initial code' 0\n");
     }
-    Configuration::parse(mastervpn_ipc::OpenVpnInput {
+    Configuration::parse(pyxis_ipc::OpenVpnInput {
         dns: None,
         source: source.into(),
         remote: Some(remote),
@@ -59,7 +59,7 @@ fn begin(config: &Configuration, fixture: u32) -> Native {
     let mut source = Native::configured(config).unwrap();
     assert!(source.join_authentication(1).is_err());
     assert_eq!(
-        unsafe { mvp_ovpn_test_prepare_auth(source.ptr().unwrap(), fixture) },
+        unsafe { pyxis_ovpn_test_prepare_auth(source.ptr().unwrap(), fixture) },
         0
     );
     source.start().unwrap();
@@ -72,7 +72,7 @@ fn begin(config: &Configuration, fixture: u32) -> Native {
     source
 }
 pub(super) fn check() {
-    let unresolved = Configuration::parse(mastervpn_ipc::OpenVpnInput {
+    let unresolved = Configuration::parse(pyxis_ipc::OpenVpnInput {
         dns: None,
         source: format!(
             "{}static-challenge 'Code' 0\n",
@@ -102,7 +102,7 @@ pub(super) fn check() {
     assert_eq!(&*unresolved.take_response().unwrap(), "synthetic-code");
     // Through a proxy the server's name needs no lookup, and only the proxy is pinned.
     let proxied = |username: &str| {
-        Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        Configuration::parse(pyxis_ipc::OpenVpnInput {
             dns: None,
             source: format!(
                 "http-proxy 198.51.100.8 3128 auto-nct\n{}",
@@ -159,7 +159,7 @@ pub(super) fn check() {
     direct.stop_join();
     let mut running = Native::configured(&config).unwrap();
     assert_eq!(
-        unsafe { mvp_ovpn_test_prepare_auth(running.ptr().unwrap(), 6) },
+        unsafe { pyxis_ovpn_test_prepare_auth(running.ptr().unwrap(), 6) },
         0
     );
     running.start().unwrap();
@@ -234,7 +234,7 @@ pub(super) fn check() {
                 .unwrap();
             assert_eq!(next.snapshot().unwrap().phase, 0);
             assert_eq!(
-                unsafe { mvp_ovpn_test_auth_credentials(next.ptr().unwrap(), fixture) },
+                unsafe { pyxis_ovpn_test_auth_credentials(next.ptr().unwrap(), fixture) },
                 0
             );
             assert!(
@@ -257,7 +257,7 @@ pub(super) fn check() {
     let mut cancelled = begin(&config, 1);
     let generation = read(&mut cancelled).generation();
     cancelled.join_authentication(generation).unwrap();
-    assert_eq!(unsafe { mvp_ovpn_cancel(cancelled.ptr().unwrap()) }, 0);
+    assert_eq!(unsafe { pyxis_ovpn_cancel(cancelled.ptr().unwrap()) }, 0);
     assert!(
         cancelled
             .continue_authentication(&config, generation, "123456")

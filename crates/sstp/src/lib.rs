@@ -1,5 +1,5 @@
 //! A sans-IO SSTP client ([MS-SSTP] revision 21.0): the HTTPS request, the
-//! control messages, the crypto binding and PPP from `mastervpn-pptp`.
+//! control messages, the crypto binding and PPP from `pyxis-pptp`.
 //!
 //! The caller owns the TLS connection and the clock. It completes a handshake
 //! made with [`tls::config`], gives [`Session::client`] the SHA-256 of the
@@ -23,14 +23,14 @@ pub mod peer;
 mod session;
 pub mod tls;
 
-pub use mastervpn_pptp::link::{Identity, Link};
+pub use pyxis_pptp::link::{Identity, Link};
 pub use session::{Config, Output, Session};
 
 /// Why the session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// PPP failed: sign-in, negotiation or silence.
-    Ppp(mastervpn_pptp::Failure),
+    Ppp(pyxis_pptp::Failure),
     /// The server answered the HTTPS request with another status than 200.
     HttpStatus(u16),
     /// The server refused the call (Call Connect Negative Acknowledgment).
@@ -48,8 +48,8 @@ pub enum Failure {
     PeerClosed,
 }
 
-impl From<mastervpn_pptp::Failure> for Failure {
-    fn from(failure: mastervpn_pptp::Failure) -> Self {
+impl From<pyxis_pptp::Failure> for Failure {
+    fn from(failure: pyxis_pptp::Failure) -> Self {
         Self::Ppp(failure)
     }
 }

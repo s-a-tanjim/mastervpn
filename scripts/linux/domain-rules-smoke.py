@@ -22,13 +22,13 @@ spec.loader.exec_module(smoke)
 require, accepted, wait_phase, start, stop = (smoke.require, smoke.accepted, smoke.wait_phase,
                                               smoke.start, smoke.stop)
 
-RULED = "ruled.mastervpn.test"
-OTHER = "other.mastervpn.test"
-HOSTILE = "hostile.mastervpn.test"
-DEEP = "deep.ruled.mastervpn.test"
+RULED = "ruled.pyxis.test"
+OTHER = "other.pyxis.test"
+HOSTILE = "hostile.pyxis.test"
+DEEP = "deep.ruled.pyxis.test"
 DEEP4, DEEP6 = "203.0.113.10", "2001:db8:200::10"
 RULED4, RULED6, OTHER4 = "203.0.113.9", "2001:db8:200::9", "198.51.100.9"
-PROBE = "probe.mastervpn.test"
+PROBE = "probe.pyxis.test"
 TUNNEL_DNS = ["10.200.0.2/32", "fdc0:200::2/128"]
 # Resolvers of the map: asked on the uplink, through the tunnel, and on the
 # uplink where nobody answers.
@@ -98,7 +98,7 @@ def connect(base, destinations, domains, label, dns=None):
     record = json.loads(smoke.JOURNAL.read_text())
     links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], timeout=5))
     interface = next(link["ifname"] for link in links if link["ifindex"] == record["interfaceIndex"])
-    table = "mvpn_" + record["deviceId"].replace("-", "")
+    table = "pyxis_" + record["deviceId"].replace("-", "")
     return connected, record, interface, table
 
 
@@ -358,7 +358,7 @@ def added_resolvers(base):
     counts = {entry["id"]: entry for entry in activity["added"]}
     require(counts["home"]["answered"] > 0 and counts["office"]["answered"] > 0 and counts["down"]["failed"] > 0
             and activity["blocked"] > 0, f"Lookups were not counted: {activity}")
-    require("mastervpn.test" not in json.dumps(activity), "Status names a lookup.")
+    require("pyxis.test" not in json.dumps(activity), "Status names a lookup.")
     # The passes are the forwarder's alone: neither root nor a program that
     # sets the same mark gets through.
     mark = int(owned_routes(OFFICE)[0]["table"])
@@ -449,7 +449,7 @@ def main(binary, profile_path):
 
 PROCESS = None
 BINARY = None
-LOG = Path("/run/mastervpn-domain-controller.log")
+LOG = Path("/run/pyxis-domain-controller.log")
 
 if __name__ == "__main__":
     require(len(sys.argv) == 3, "Invoke through wireguard-smoke.sh with binary and profile paths.")

@@ -1,6 +1,6 @@
 use crate::input::Input;
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::{AppMode, AppRules},
     domain::{
         AutomaticNames, DomainExit, DomainPattern, DomainRules,
@@ -14,12 +14,12 @@ use mastervpn_core::{
     },
     policy::{RoutePlan, RouteSelection, is_local_address},
 };
-use mastervpn_ipc::DomainSelection;
+use pyxis_ipc::DomainSelection;
 use std::net::IpAddr;
 
 /// A name under `name` that no other pattern is likely to hold.
 fn below(name: &str) -> String {
-    format!("mvpn-fuzz.{name}")
+    format!("pyxis-fuzz.{name}")
 }
 
 fn assert_pattern(pattern: &DomainPattern) {
@@ -308,7 +308,7 @@ fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: boo
     for other in &found {
         let name = &other.vpn.interface;
         assert!((1..=MAX_INTERFACE).contains(&name.len()) && !name.contains(char::is_control));
-        assert!(!name.to_ascii_lowercase().starts_with("mastervpn"));
+        assert!(!name.to_ascii_lowercase().starts_with("pyxis"));
         // One that may be anyone's is never taken for Tailscale's.
         assert!(other.keepable() || other.vpn.program != OtherVpnProgram::Tailscale);
         assert!(other.keepable() || (other.domains.is_empty() && other.servers.is_empty()));

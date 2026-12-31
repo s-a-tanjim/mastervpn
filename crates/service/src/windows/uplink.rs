@@ -1,11 +1,11 @@
 //! This computer's own network: the interfaces its traffic outside the tunnel
 //! may use, whose DNS servers are its own and whose networks are local. Never
-//! MasterVPN's own interfaces, nor a tunnel that may be any user's, whatever
+//! Pyxis's own interfaces, nor a tunnel that may be any user's, whatever
 //! Windows routes into it ([`Origin::may_be_uplink`]).
 //!
-//! [`Origin::may_be_uplink`]: mastervpn_core::other_vpn::windows::Origin::may_be_uplink
+//! [`Origin::may_be_uplink`]: pyxis_core::other_vpn::windows::Origin::may_be_uplink
 use super::{names, net, other_vpns::Seen};
-use mastervpn_core::other_vpn::windows;
+use pyxis_core::other_vpn::windows;
 use std::{io, net::IpAddr};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 

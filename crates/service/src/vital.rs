@@ -79,7 +79,7 @@ mod tests {
     /// returns `false` so that the test does what ends it. Here it returns
     /// `true` once that process has ended as [`end_process`] ends it.
     pub(crate) fn ends_its_process(name: &str) -> bool {
-        const CHILD: &str = "MASTERVPN_TEST_ENDS";
+        const CHILD: &str = "PYXIS_TEST_ENDS";
         if std::env::var_os(CHILD).is_some() {
             return false;
         }

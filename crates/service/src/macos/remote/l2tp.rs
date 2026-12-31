@@ -26,7 +26,7 @@ use core_foundation::{
     number::CFNumber,
     string::{CFString, CFStringRef},
 };
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     ffi::c_void,
     io,
@@ -152,7 +152,7 @@ impl Preferences {
     /// Fails at once while another program holds the lock. New each time, so
     /// that they hold what that program changed.
     fn open() -> io::Result<Self> {
-        let name = CFString::new("mastervpn");
+        let name = CFString::new("pyxis");
         // SAFETY: a null allocator and preferences ID select the defaults.
         let prefs = Owned::new(unsafe {
             SCPreferencesCreate(ptr::null(), name.as_concrete_TypeRef(), ptr::null())

@@ -6,7 +6,7 @@
 //! ID to the desktop's Disconnect. It holds no secrets.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use mastervpn_core::{
+use pyxis_core::{
     connection::{ConnectionManager, ProfileRef},
     model::Protocol,
 };
@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     fn scratch() -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("mastervpn-journal-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-journal-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         directory
     }

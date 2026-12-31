@@ -1,7 +1,7 @@
 //! Named-pipe transport for the controller.
 //!
 //! Same envelope as the Linux socket: one request per connection, a four-byte
-//! big-endian length, then UTF-8 JSON ([`mastervpn_ipc::frame`]). Limits match
+//! big-endian length, then UTF-8 JSON ([`pyxis_ipc::frame`]). Limits match
 //! the Linux controller: requests are limited by what the controller accepts
 //! (16 KiB for Status-only, 2 MiB with networking) and to 16 KiB for a caller
 //! that may only read Status, at most 16 connections served (8 per user, 4
@@ -47,7 +47,7 @@ use crate::{
     pipe_windows::{self, Instance, MAX_INSTANCES},
     slots::{MAX_CLIENTS, Rank, Slot},
 };
-use mastervpn_ipc::{Request, frame};
+use pyxis_ipc::{Request, frame};
 use std::{
     ffi::c_void,
     future::Future,

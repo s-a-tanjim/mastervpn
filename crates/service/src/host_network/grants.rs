@@ -1,7 +1,7 @@
 //! Which processes have unlocked editing, and until when.
 use super::Review;
 use crate::{linux::polkit::Caller, private_file};
-use mastervpn_core::host_edit::UNLOCK_SECONDS;
+use pyxis_core::host_edit::UNLOCK_SECONDS;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -246,7 +246,7 @@ mod tests {
 
     impl Directory {
         fn new() -> Self {
-            let name = format!("mastervpn-grants-{}", uuid::Uuid::new_v4());
+            let name = format!("pyxis-grants-{}", uuid::Uuid::new_v4());
             Self(std::env::temp_dir().join(name))
         }
         fn grants(&self, now: Duration) -> Grants {

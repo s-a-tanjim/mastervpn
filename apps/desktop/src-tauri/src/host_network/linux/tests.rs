@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::model::HostDomain;
+use pyxis_core::model::HostDomain;
 use rtnetlink::packet_route::{
     route::{RouteNextHop, RouteProtocol},
     rule::RuleUidRange,
@@ -83,7 +83,7 @@ fn routes_carry_their_next_hop_table_metric_and_owner() {
     );
     let session = &parsed(&session)[0];
     assert_eq!(session.table, 0x6d12_3456);
-    assert_eq!(session.owner, HostOwner::MasterVpn);
+    assert_eq!(session.owner, HostOwner::Pyxis);
     let ipv6 = message(
         "2001:db8:1::/48",
         RouteType::Unicast,
@@ -411,7 +411,7 @@ fn a_loopback_server_belongs_to_the_link_that_lists_it() {
     let mut name = |index| match index {
         1 => Some("lo".to_owned()),
         2 => Some("eth0".to_owned()),
-        9 => Some("mvpt0123456789a".to_owned()),
+        9 => Some("pyxt0123456789a".to_owned()),
         _ => None,
     };
     let forwarder = vec![127u8, 77, 1, 2];
@@ -429,9 +429,9 @@ fn a_loopback_server_belongs_to_the_link_that_lists_it() {
     let found = links(&servers, None, &domains, asked, &mut name);
     assert_eq!(
         brief(&found),
-        ["eth0 192.0.2.53 []", "mvpt0123456789a 127.77.1.2 [.]"]
+        ["eth0 192.0.2.53 []", "pyxt0123456789a 127.77.1.2 [.]"]
     );
-    assert_eq!(found[1].owner, HostOwner::MasterVpn);
+    assert_eq!(found[1].owner, HostOwner::Pyxis);
     assert!(found[1].domains[0].route_only);
 
     // The same address on a link and for the whole computer, beside another
@@ -450,7 +450,7 @@ fn a_loopback_server_belongs_to_the_link_that_lists_it() {
         [
             "- 127.0.0.1 []",
             "eth0 127.0.0.1,192.0.2.53 []",
-            "mvpt0123456789a  [.]"
+            "pyxt0123456789a  [.]"
         ]
     );
 }
@@ -495,7 +495,7 @@ fn only_dns_of_other_software_that_answers_every_name_is_a_conflict() {
     for listed in [
         ("eth0", "."),
         ("tailscale0", "ts.net"),
-        ("mvpn0123456789a", "."),
+        ("pyxn0123456789a", "."),
     ] {
         assert_eq!(conflict(&[listed]), None, "{listed:?}");
     }

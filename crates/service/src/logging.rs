@@ -11,8 +11,8 @@
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
 #[cfg(any(windows, target_os = "macos"))]
-use mastervpn_core::connection::model::FailureCode;
-use mastervpn_core::logs::{LogBatch, LogBuffer, LogLevel, Pushed};
+use pyxis_core::connection::model::FailureCode;
+use pyxis_core::logs::{LogBatch, LogBuffer, LogLevel, Pushed};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -305,7 +305,7 @@ pub fn read(after: Option<u64>) -> LogBatch {
 macro_rules! log_error {
     ($source:literal, $($message:tt)+) => {
         $crate::logging::record(
-            mastervpn_core::logs::LogLevel::Error, $source, &format!($($message)+))
+            pyxis_core::logs::LogLevel::Error, $source, &format!($($message)+))
     };
 }
 
@@ -313,7 +313,7 @@ macro_rules! log_error {
 macro_rules! log_warn {
     ($source:literal, $($message:tt)+) => {
         $crate::logging::record(
-            mastervpn_core::logs::LogLevel::Warn, $source, &format!($($message)+))
+            pyxis_core::logs::LogLevel::Warn, $source, &format!($($message)+))
     };
 }
 
@@ -321,7 +321,7 @@ macro_rules! log_warn {
 macro_rules! log_info {
     ($source:literal, $($message:tt)+) => {
         $crate::logging::record(
-            mastervpn_core::logs::LogLevel::Info, $source, &format!($($message)+))
+            pyxis_core::logs::LogLevel::Info, $source, &format!($($message)+))
     };
 }
 
@@ -329,14 +329,14 @@ macro_rules! log_info {
 macro_rules! log_debug {
     ($source:literal, $($message:tt)+) => {
         $crate::logging::record(
-            mastervpn_core::logs::LogLevel::Debug, $source, &format!($($message)+))
+            pyxis_core::logs::LogLevel::Debug, $source, &format!($($message)+))
     };
 }
 
 /// Every record kept, which can be more than one `read` returns; for the tests
 /// of the Linux engines.
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn everything() -> Vec<mastervpn_core::logs::LogRecord> {
+pub(crate) fn everything() -> Vec<pyxis_core::logs::LogRecord> {
     let mut records = Vec::new();
     let mut after = None;
     loop {
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn the_file_sink_appends_and_rotates_at_the_limit() {
-        let directory = std::env::temp_dir().join(format!("mvpn-log-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("pyxis-log-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("service.log");
         let mut sink = FileSink::open(&path).unwrap();

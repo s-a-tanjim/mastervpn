@@ -5,13 +5,13 @@
 //! `windows-restore-networking` unless the data directory is still the
 //! service's own (`restore_windows.rs`).
 //!
-//! Not below `SOFTWARE\MasterVPN`: that key may be volatile, made with the
+//! Not below `SOFTWARE\Pyxis`: that key may be volatile, made with the
 //! session flag's (`store::set_session_flag`), and would take the record with
 //! it at a reboot.
 use super::registry::{self, Key, Value};
 use std::io;
 
-const KEY: &str = r"SOFTWARE\MasterVPN Service";
+const KEY: &str = r"SOFTWARE\Pyxis Service";
 
 /// Each is a value that exists or does not.
 #[derive(Clone, Copy)]

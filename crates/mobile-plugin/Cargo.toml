@@ -1,11 +1,11 @@
 [package]
-name = "tauri-plugin-mastervpn"
+name = "tauri-plugin-pyxis"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
-links = "tauri-plugin-mastervpn"
+links = "tauri-plugin-pyxis"
 
 [build-dependencies]
 tauri-plugin = { version = "2.7.2", features = ["build"] }

@@ -50,7 +50,7 @@ class CounterFiles(unittest.TestCase):
 
     def test_nxdomain_is_observable_without_recording_the_name(self):
         counts = dns.Counts(self.path)
-        reply = dns.response(packet("missing.mastervpn.test"), counts)
+        reply = dns.response(packet("missing.pyxis.test"), counts)
         ident, flags, questions, answers, _, _ = struct.unpack("!6H", reply[:12])
         self.assertEqual((ident, flags & 0x800F, questions, answers), (42, 0x8003, 1, 0))
         self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "prefixed": 0, "other": 1})

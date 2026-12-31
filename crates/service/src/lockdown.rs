@@ -28,11 +28,11 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 #[cfg(networked)]
-use {mastervpn_core::model::LockdownStatus, tokio::time::Instant};
+use {pyxis_core::model::LockdownStatus, tokio::time::Instant};
 
 /// Root-only state that must survive reboots (`StateDirectory=` in the unit).
 #[cfg(target_os = "linux")]
-pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";
+pub const STATE_DIRECTORY: &str = "/var/lib/pyxis";
 pub(crate) const FILE: &str = "lockdown.json";
 pub(crate) const MAX_BYTES: u64 = 1024;
 /// How often a pause is compared with the clock.
@@ -332,7 +332,7 @@ mod tests {
     impl Directory {
         fn new() -> Self {
             let path =
-                std::env::temp_dir().join(format!("mastervpn-lockdown-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("pyxis-lockdown-{}", uuid::Uuid::new_v4()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             let owner = fs::metadata(&path).unwrap().uid();
             Self(path, owner)
@@ -393,8 +393,7 @@ mod windows_tests {
 
     #[test]
     fn the_file_exists_only_while_lockdown_is_on_and_rejects_garbage() {
-        let path =
-            std::env::temp_dir().join(format!("mastervpn-lockdown-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("pyxis-lockdown-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         assert_eq!(load(&path).unwrap(), None);
         let settings = Settings { allow_lan: true };

@@ -9,8 +9,8 @@ use crate::{
     remote_access::Request,
     sstp::{Client, Device, Framing, Settings, socket},
 };
-use mastervpn_core::connection::model::FailureCode;
-use mastervpn_sstp::tls::Trust;
+use pyxis_core::connection::model::FailureCode;
+use pyxis_sstp::tls::Trust;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},

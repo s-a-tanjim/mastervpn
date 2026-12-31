@@ -37,7 +37,7 @@ use crate::names::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::{AppMode, PackageRules},
     connection::model::FailureCode,
     domain::{

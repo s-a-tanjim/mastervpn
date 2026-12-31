@@ -1,6 +1,6 @@
 //! One request from the app and its reply, as the system carries them between
 //! two processes: the JSON of a desktop's socket without the length before it.
-use mastervpn_ipc::{Request, Response, frame};
+use pyxis_ipc::{Request, Response, frame};
 use zeroize::Zeroizing;
 
 /// `None` for what is no request, which a desktop's controller hangs up on.
@@ -15,7 +15,7 @@ pub(crate) async fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_ipc::{
+    use pyxis_ipc::{
         Command, ErrorCode, PROTOCOL_VERSION,
         client::{ClientError, decode_reply},
     };

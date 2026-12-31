@@ -45,7 +45,7 @@ use crate::{
     openvpn_session_config::OpenVpnSession,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, SessionRouting},

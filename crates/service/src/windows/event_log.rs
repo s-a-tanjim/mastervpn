@@ -9,7 +9,7 @@
 //! or stopped never delays the controller; records it cannot take are only in
 //! the log file.
 use crate::event_log::{event_id, event_text, is_reported};
-use mastervpn_core::logs::LogLevel;
+use pyxis_core::logs::LogLevel;
 use std::{
     io, ptr,
     sync::{Mutex, PoisonError, mpsc},
@@ -104,7 +104,7 @@ fn registered() -> bool {
     let code = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MasterVPN"),
+            w!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\Pyxis"),
             w!("EventMessageFile"),
             RRF_RT_ANY,
             ptr::null_mut(),
@@ -121,7 +121,7 @@ struct Source(HANDLE);
 impl Source {
     fn open() -> io::Result<Self> {
         // SAFETY: the local computer and a NUL-terminated source name.
-        let handle = unsafe { RegisterEventSourceW(ptr::null(), w!("MasterVPN")) };
+        let handle = unsafe { RegisterEventSourceW(ptr::null(), w!("Pyxis")) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }

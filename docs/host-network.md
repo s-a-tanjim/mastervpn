@@ -4,7 +4,7 @@ On Linux with NetworkManager, **This computer** on the routing page can edit thi
 
 ## What can be edited
 
-Active connections of type Ethernet, Wi-Fi, mobile broadband, bond, bridge and VLAN, with the methods `auto`, `dhcp` and `manual`. Never edited: ports of a bond or bridge, VPN, WireGuard and TUN connections, unsaved and externally created ones, and interfaces of MasterVPN, recognised VPNs, Docker and libvirt.
+Active connections of type Ethernet, Wi-Fi, mobile broadband, bond, bridge and VLAN, with the methods `auto`, `dhcp` and `manual`. Never edited: ports of a bond or bridge, VPN, WireGuard and TUN connections, unsaved and externally created ones, and interfaces of Pyxis, recognised VPNs, Docker and libvirt.
 
 | Setting | Limit |
 |---|---|
@@ -13,7 +13,7 @@ Active connections of type Ethernet, Wi-Fi, mobile broadband, bond, bridge and V
 | Metric | 1 to 65535, or automatic |
 | DNS servers, search domains | 8 and 16 per IP version |
 
-Routes with options MasterVPN does not edit are listed read-only and kept. More than 64 routes in one IP version make it read-only.
+Routes with options Pyxis does not edit are listed read-only and kept. More than 64 routes in one IP version make it read-only.
 
 ## NetworkManager settings
 
@@ -28,9 +28,9 @@ The saved connection is written with `Update`, and the device takes it over with
 
 ## Unlock
 
-- polkit action `app.mastervpn.host-network`: `auth_admin_keep` at the active local session, `no` elsewhere. The desktop shows the password dialog; the controller never prompts.
+- polkit action `app.pyxis.host-network`: `auth_admin_keep` at the active local session, `no` elsewhere. The desktop shows the password dialog; the controller never prompts.
 - The controller asks polkit and logind on every command. It requires the caller's own, active, local session whatever a polkit rule says. Root needs neither.
-- An unlock belongs to one process (PID and start time) and lasts 5 minutes. It ends on Lock, when the window hides, when the process exits, when the session is left and when the controller stops. One password entry unlocks one process, once: used ones are kept for an hour in `/run/mastervpn/host-network`, also across a controller restart.
+- An unlock belongs to one process (PID and start time) and lasts 5 minutes. It ends on Lock, when the window hides, when the process exits, when the session is left and when the controller stops. One password entry unlocks one process, once: used ones are kept for an hour in `/run/pyxis/host-network`, also across a controller restart.
 - Everything but Unlock and Lock is refused without it, reading included.
 
 ## Review, apply, keep
@@ -46,16 +46,16 @@ One change waits at a time. No change is made while a session, its retained guar
 
 Before a connection's first edit the controller saves its addresses and editable settings. The file also holds the computer's routes and rules from when it was made, for reference. An entry is never overwritten. It goes when an unkept change is reverted and the connection has its original settings again.
 
-**Restore original** puts the editable settings back, as a change to keep. `sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` does it at once, with or without a running controller. Where nothing differs from the original, both change nothing and succeed. Both name the edited connections that no longer exist, [cannot be edited](#what-can-be-edited) any more, or have an IP version switched off that the saved originals hold; if there are none, the command also deletes the saved originals, and refuses until there is a new edit. Without a controller it first reverts a change nobody kept; if that was the only edit, it is done.
+**Restore original** puts the editable settings back, as a change to keep. `sudo /usr/lib/pyxis/pyxis-service restore-host-network` does it at once, with or without a running controller. Where nothing differs from the original, both change nothing and succeed. Both name the edited connections that no longer exist, [cannot be edited](#what-can-be-edited) any more, or have an IP version switched off that the saved originals hold; if there are none, the command also deletes the saved originals, and refuses until there is a new edit. Without a controller it first reverts a change nobody kept; if that was the only edit, it is done.
 
-| File in `/var/lib/mastervpn/host-network` (0700) | Holds |
+| File in `/var/lib/pyxis/host-network` (0700) | Holds |
 |---|---|
 | `pending.json` (0600) | The previous values of an unkept change |
 | `original.json` (0600) | The edited connections' settings from before their first edit |
 
 An `original.json` of version 1, which only unreleased builds wrote, may hold every connection of the computer. Which of them were edited cannot be told, so all count as edited.
 
-Removing the package reverts an unkept change and keeps the other edits. Purging it keeps them too, with this directory, and says where it is: install MasterVPN again and run the command above to undo them. They are used only if they are root's alone.
+Removing the package reverts an unkept change and keeps the other edits. Purging it keeps them too, with this directory, and says where it is: install Pyxis again and run the command above to undo them. They are used only if they are root's alone.
 
 ## With the guard and lockdown
 

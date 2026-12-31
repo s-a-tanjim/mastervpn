@@ -6,7 +6,7 @@ use super::{
 };
 use crate::strongswan_vici::{Vici, ViciFailure, initiate};
 use crate::wireguard::{backend::trusted_program, journal::ChildRecord, process::Role};
-use mastervpn_core::remote_access::{
+use pyxis_core::remote_access::{
     Ikev2Auth, RemoteAccessProfile, RemoteProtocol,
     pem::{self, KeyKind},
     vici::Message,
@@ -29,7 +29,7 @@ impl From<ViciFailure> for EngineError {
     }
 }
 
-const CONNECTION: &str = "mvpn";
+const CONNECTION: &str = "pyxis";
 const SYSTEM_CAS: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// Plugins charon loads, instead of its build's list. Missing ones are
 /// skipped; the ones marked `!` are required. `resolve` is never loaded: it

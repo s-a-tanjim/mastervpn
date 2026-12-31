@@ -1,6 +1,6 @@
 //! The apps in Android's launcher.
-use mastervpn_core::app_rules::{AppKind, InstalledApp, is_package_name};
-use mastervpn_mobile::android::{LauncherApp, launcher_apps};
+use pyxis_core::app_rules::{AppKind, InstalledApp, is_package_name};
+use pyxis_mobile::android::{LauncherApp, launcher_apps};
 
 /// As the routing map keeps it (`readApps` in routing-plan.ts).
 const MAX_NAME: usize = 255;

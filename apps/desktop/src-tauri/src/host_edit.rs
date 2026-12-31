@@ -1,8 +1,8 @@
 //! Edits of this computer's own connections, which the controller checks,
 //! applies and reverts (docs/host-network.md). This side asks for an
 //! administrator's password and passes requests on.
-use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
-use mastervpn_ipc::{
+use pyxis_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
+use pyxis_ipc::{
     HostNetworkRequest,
     client::{self, ClientError},
 };
@@ -127,8 +127,8 @@ mod password {
     use gio::{glib::Variant, prelude::*};
     use std::collections::HashMap;
 
-    /// As in packaging/linux/app.mastervpn.network-control.policy.
-    const ACTION: &str = "app.mastervpn.host-network";
+    /// As in packaging/linux/app.pyxis.network-control.policy.
+    const ACTION: &str = "app.pyxis.host-network";
     const SERVICE: &str = "org.freedesktop.PolicyKit1";
     const PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
     const INTERFACE: &str = "org.freedesktop.PolicyKit1.Authority";

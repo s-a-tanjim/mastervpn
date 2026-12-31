@@ -2,7 +2,7 @@
 //! proposes: the user's selection decides, and routes the server names never
 //! widen it.
 use crate::openvpn_session_config::OpenVpnSession;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     openvpn::{TunPlan, TunPolicyError, abi::TunOffer, remote::TransportTarget},
     policy::{PolicyError, RoutePlan},

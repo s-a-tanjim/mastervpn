@@ -26,7 +26,7 @@
  *   control   descriptor 3, socketpair SOCK_STREAM  pipe  <base>-control  (byte mode)
  *   packets   descriptor 4, socketpair SOCK_DGRAM   pipe  <base>-packets  (message mode)
  *
- *   <base> is \\.\pipe\MasterVPN-openconnect-<id>, <id> being 32 lower-case
+ *   <base> is \\.\pipe\Pyxis-openconnect-<id>, <id> being 32 lower-case
  *   hexadecimal digits the service draws for each attempt and passes as the one
  *   start argument of the helper's Windows service. The service makes both
  *   pipes before it starts the helper: duplex, overlapped, one instance, first
@@ -123,7 +123,7 @@
  *
  * 4. REPORT
  * ---------
- *   Exactly the text that mastervpn_core::remote_access::openconnect
+ *   Exactly the text that pyxis_core::remote_access::openconnect
  *   Report::parse reads, every line ended by LF:
  *     "sign-in\n<url>\n"            the page to open; at most one, and only
  *                                   with sign-in 4. The helper then waits for
@@ -163,8 +163,8 @@
  *   The helper has no deadline of its own but the reconnect's: the service sets
  *   the time a sign-in may take.
  */
-#ifndef MASTERVPN_OPENCONNECT_CHANNEL_H
-#define MASTERVPN_OPENCONNECT_CHANNEL_H
+#ifndef PYXIS_OPENCONNECT_CHANNEL_H
+#define PYXIS_OPENCONNECT_CHANNEL_H
 
 #include <stdbool.h>
 #include <stddef.h>

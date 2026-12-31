@@ -67,7 +67,7 @@ pub(super) fn open(url: &str) -> Result<(), ()> {
 
 #[cfg(target_os = "android")]
 pub(super) fn open(url: &str) -> Result<(), ()> {
-    mastervpn_mobile::android::open_in_browser(url).map_err(|_| ())
+    pyxis_mobile::android::open_in_browser(url).map_err(|_| ())
 }
 
 /// Returns before iOS has opened it: iOS does that on the main thread, which
@@ -80,7 +80,7 @@ pub(super) fn open(url: &str) -> Result<(), ()> {
     let url = url.to_owned();
     tauri::async_runtime::spawn(async move {
         // The address can be a sign-in page: not logged.
-        if tauri_plugin_mastervpn::open_url(&url).await.is_err() {
+        if tauri_plugin_pyxis::open_url(&url).await.is_err() {
             eprintln!("The browser could not be opened.");
         }
     });
@@ -106,11 +106,11 @@ mod tests {
     fn pages_stay_on_the_project_repository() {
         assert_eq!(
             url(ProjectPage::Repository),
-            "https://github.com/s-a-tanjim/mastervpn"
+            "https://github.com/s-a-tanjim/pyxis"
         );
         assert_eq!(
             url(ProjectPage::NewIssue),
-            "https://github.com/s-a-tanjim/mastervpn/issues/new"
+            "https://github.com/s-a-tanjim/pyxis/issues/new"
         );
     }
 

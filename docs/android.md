@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a phone. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14; of the rest only the parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.mastervpn.mobile`.
+In development and never run on a phone. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14; of the rest only the parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.pyxis.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -27,10 +27,10 @@ The app, its window and the VPN controller are one process. The window is the de
 
 ## Process
 
-- `crates/mobile` (`mastervpn-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
-- `crates/mobile-plugin` (`tauri-plugin-mastervpn`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
+- `crates/mobile` (`pyxis-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
+- `crates/mobile-plugin` (`tauri-plugin-pyxis`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
-- `MasterVpnService` is a foreground service while a session holds a TUN or Android wants an [always-on VPN](#always-on-vpn). Closing the window leaves it and the process running; opening the app again makes a new window in that process.
+- `PyxisService` is a foreground service while a session holds a TUN or Android wants an [always-on VPN](#always-on-vpn). Closing the window leaves it and the process running; opening the app again makes a new window in that process.
 - When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place, and a hidden one when the user comes back to it. One that loses its renderer within a minute of a rebuild is closed; opening the app makes a new one.
 - Rust sends a hidden window no events of its own; it learns of a change when it is shown again.
 - When the user turns the VPN off in the system's settings or starts another VPN, the session ends.
@@ -40,7 +40,7 @@ The app, its window and the VPN controller are one process. The window is the de
 
 ## Always-on VPN
 
-When MasterVPN is Android's always-on VPN, Android starts `MasterVpnService` by itself: at the first unlock after a restart, after an update of the app, and when the user turns the setting on. The app asks for no start at boot. Settings has the **Always-on profile**, with its traffic, local network access and lookup approval, which connects then.
+When Pyxis is Android's always-on VPN, Android starts `PyxisService` by itself: at the first unlock after a restart, after an update of the app, and when the user turns the setting on. The app asks for no start at boot. Settings has the **Always-on profile**, with its traffic, local network access and lookup approval, which connects then.
 
 - **Which start it is:** the app's own starts carry an action of the app's. Any other is Android's, as no other app can start the service.
 - **Without a window:** `ProcessStart` has the context, the service loads the Rust library, and `phone/system_start.rs` opens the profiles, which a window opened later shares, and starts the controller.
@@ -49,7 +49,7 @@ When MasterVPN is Android's always-on VPN, Android starts `MasterVpnService` by 
 - **When only the user can help** (no profile, no saved password, a one-time code, no lookup approval, a map that no longer fits, a refused sign-in) the service stops and its notification stays: "Not connected". Tapping it opens the app. After failed attempts the service waits for another network, with the same notification.
 - **A session of the user's** is never replaced, and one that Android started is shown like any other when the app opens.
 
-Disconnect in the app ends the session and stops the service. MasterVPN does not connect again by itself; Android starts the service again by its own rules, which its documentation does not give for this case. Until then [Android](https://developer.android.com/develop/connectivity/vpn#always-on) shows a notification of its own that cannot be dismissed, and
+Disconnect in the app ends the session and stops the service. Pyxis does not connect again by itself; Android starts the service again by its own rules, which its documentation does not give for this case. Until then [Android](https://developer.android.com/develop/connectivity/vpn#always-on) shows a notification of its own that cannot be dismissed, and
 
 | "Block connections without VPN" | Traffic after Disconnect |
 | --- | --- |
@@ -94,13 +94,13 @@ Android's own client (`VpnManager`) runs the session, from a profile the app han
 - **The server** is the address found at Connect; Android gets the name only as the identity that the server must prove. It proves it with a certificate or with the pre-shared key. If the profile has a CA, only that one vouches for the certificate. Without one Android's client trusts every authority on the device, those that the user or an administrator added included; the app can take none out, so Connect is refused while there is an added one (`serverAuthorityNeeded`). One added during a session counts from its next sign-in. With a key and no client identity in the profile, the client names itself by the device's address.
 - **The profile**, with the password or key, is stopped and then deleted on Disconnect, after a failure and before the app deletes the connection, which waits until the session is gone and is refused otherwise. One that does not stop stays, as an unfinished cleanup that no other session connects beside: Android turns its always-on VPN off when a running one is deleted. If the app's process ends, the session goes on, and Android keeps the profile. When the user opens the app it shows the session as failed until Disconnect, or removes it at once if it is over or its record cannot be read. If Android tells of a final error before that, the app removes it without being opened.
 - **Android's events** reach `VpnEventService`, which is not exported. Those of another session are dropped.
-- **Not beside another session** of the app, and not while MasterVPN is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs. If it was on when the app last learned of it, Connect is refused once, before Android gets the profile; the next one finds out whether the user has turned it off, and a session that finds it on ends.
+- **Not beside another session** of the app, and not while Pyxis is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs. If it was on when the app last learned of it, Connect is refused once, before Android gets the profile; the next one finds out whether the user has turned it off, and a session that finds it on ends.
 
 Refused with a reason:
 
 | What | Why |
 | --- | --- |
-| Client certificate, more than one CA, DNS servers, legacy algorithms, ECP groups, an MTU below 1280 | Not taken by Android's client, or not used by MasterVPN |
+| Client certificate, more than one CA, DNS servers, legacy algorithms, ECP groups, an MTU below 1280 | Not taken by Android's client, or not used by Pyxis |
 | A server identity that is neither name nor address | Cannot be given exactly |
 | Apps, names, resolvers and Block app DNS of the routing map | They need the app's own TUN |
 | Networks that need more than 16 address ranges | Servers take few |
@@ -127,8 +127,8 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 | Direct | Alone in the VPN, with the profile's own routing, for OpenVPN and SSTP all IPv4; what that does not carry is blocked for them | `addAllowedApplication` |
 
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
-- An app that is not installed is left out, and so is one that Android does not show to MasterVPN, for example since an update took its launcher icon away: the rule does not reach it. Diagnostics says how many were left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
-- MasterVPN is not in the list of apps, a request that names it is refused, and Android is never given it. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
+- An app that is not installed is left out, and so is one that Android does not show to Pyxis, for example since an update took its launcher icon away: the rule does not reach it. Diagnostics says how many were left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
+- Pyxis is not in the list of apps, a request that names it is refused, and Android is never given it. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
 - The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
 - A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
 - An app's DNS goes where the app goes.
@@ -153,7 +153,7 @@ Hostnames on the [routing map](routing-map.md), this network's DNS, added resolv
 
 **Scan QR code** in the import dialog is a file input with `capture`: Android's camera app takes the photo, so the app has no camera permission. **Choose files** takes an image that is there already. The window reduces the image to at most 1600 pixels a side and reads it with [qr](dependencies.md#frontend); the text then goes the way of a pasted profile.
 
-wry has the camera app write to `Android/data/app.mastervpn.mobile/files/Pictures` and leaves the file there. The app deletes everything in that directory as soon as the image is read, when the dialog closes, and when a window opens. The manifest's `<queries>` names the camera intent, as wry looks for a camera app first; without one, Android's file picker opens.
+wry has the camera app write to `Android/data/app.pyxis.mobile/files/Pictures` and leaves the file there. The app deletes everything in that directory as soon as the image is read, when the dialog closes, and when a window opens. The manifest's `<queries>` names the camera intent, as wry looks for a camera app first; without one, Android's file picker opens.
 
 ## Build
 
@@ -161,7 +161,7 @@ Needs the [Android prerequisites](development.md#prerequisites), and CMake for t
 
 ```sh
 scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
-(cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug :app:lintArm64Debug -x :app:rustBuildArm64Debug)
+(cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-pyxis:testDebugUnitTest :tauri-plugin-pyxis:lintDebug :app:lintArm64Debug -x :app:rustBuildArm64Debug)
 ```
 
 The release build has no signature, so Android does not install it:
@@ -190,7 +190,7 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ```sh
 scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone
-cargo build -p mastervpn-service --features mobile --example smoke_peer --locked
+cargo build -p pyxis-service --features mobile --example smoke_peer --locked
 python3 scripts/android/smoke.py --names --private-dns
 ```
 

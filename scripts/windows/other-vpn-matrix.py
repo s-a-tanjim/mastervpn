@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MasterVPN beside another VPN on Windows: every order, route mode, DNS, exit node and choice.
+"""Pyxis beside another VPN on Windows: every order, route mode, DNS, exit node and choice.
 
 Run as LocalSystem in the disposable Windows VM with the installed controller, disconnected:
 
@@ -21,7 +21,7 @@ these differences:
 
 The lab's default route must be this computer's only one: Windows calls a gateway dead that a session
 kept it from, and then sends direct traffic to another. A row that starts without it, or with the
-other VPN still up, fails as "Setup:" and says nothing about MasterVPN.
+other VPN still up, fails as "Setup:" and says nothing about Pyxis.
 
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
@@ -52,7 +52,7 @@ PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
 FORGED = Path(r"C:\py\forged\tailscaled.exe")
 OWN_NAME_RULES = "5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a0"
 NAME_RULES = r"HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig"
-LOOKUP_PERMIT = "MasterVPN permit another VPN's DNS servers to Windows' DNS Client"
+LOOKUP_PERMIT = "Pyxis permit another VPN's DNS servers to Windows' DNS Client"
 PROBE_ZONE = "probe.example.com"
 HELD, KNOWN, FAIL = "HELD", "KNOWN", "FAIL"
 DNS_PORTS = {53, 853, 5353, 5355}
@@ -226,7 +226,7 @@ def leaks(lab, seen, full, reachable):
 # One row.
 
 def check_session(lab, full, pinned, first, claimed):
-    """`pinned`: the other VPN was up and allowed when MasterVPN connected."""
+    """`pinned`: the other VPN was up and allowed when Pyxis connected."""
     tunnel, other = lab["tunnel"], lab["other"]
     expect(fetch(tunnel["page"]) is not None, "The tunnel's page is unreachable")
     for page, direct, tunnelled in zip(lab["internet"]["pages"], lab["internet"]["directExits"],
@@ -399,7 +399,7 @@ def report(results):
 def rows(kind):
     exits = ("off", "on") if kind == "tailscale" else ("-",)
     yield from itertools.product(("other",), ("full", "split"), ("on", "off"), exits, ("on", "off"))
-    yield from itertools.product(("mastervpn",), ("full", "split"), ("on", "off"), exits, ("-",))
+    yield from itertools.product(("pyxis",), ("full", "split"), ("on", "off"), exits, ("-",))
 
 
 def main():

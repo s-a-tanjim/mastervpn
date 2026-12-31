@@ -1,5 +1,5 @@
-#ifndef MASTERVPN_OPENCONNECT_TEST_H
-#define MASTERVPN_OPENCONNECT_TEST_H
+#ifndef PYXIS_OPENCONNECT_TEST_H
+#define PYXIS_OPENCONNECT_TEST_H
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -461,7 +461,7 @@ test("every page fits the screen, and has nothing of the desktop's", async ({
   await page.waitForTimeout(600);
   await page.screenshot({ path: test.info().outputPath("Sheet.png") });
   expect(await tooSmall(page)).toEqual([]);
-  await expect(page.getByText("Quit MasterVPN…")).toHaveCount(0);
+  await expect(page.getByText("Quit Pyxis…")).toHaveCount(0);
   await expect(page.getByText("Desktop client")).toHaveCount(0);
 });
 
@@ -786,7 +786,7 @@ test("an IKEv2 server is added with what Android's client takes", async ({
   await expectInViewport(page, "Review your connection");
   const [sent] = await page.evaluate(() => window.__PHONE__.previews);
   expect(JSON.parse(sent)).toEqual({
-    format: "mastervpn-remote-access",
+    format: "pyxis-remote-access",
     version: 1,
     protocol: "IKEv2",
     server: "vpn.example.com",
@@ -914,7 +914,7 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
   await expect(apps.locator(".routing-via")).toHaveText("Direct");
   // The system applies the rules: nothing has to be opened from here.
   await expect(apps.getByRole("button", { name: /^Open/ })).toHaveCount(0);
-  await expect(apps.getByText("Open from MasterVPN")).toHaveCount(0);
+  await expect(apps.getByText("Open from Pyxis")).toHaveCount(0);
   expect(await overflow(page)).toEqual([]);
   expect(await tooSmall(page)).toEqual([]);
   await map
@@ -1357,8 +1357,8 @@ test("nothing is under the status bar or the gesture bar", async ({ page }) => {
   await within(page.getByRole("button", { name: "Toggle Sidebar" }));
   await openSheet(page);
   await expect(sheet(page)).toBeVisible();
-  await within(sheet(page).getByRole("link", { name: "MasterVPN overview" }));
-  await within(sheet(page).getByRole("link", { name: "MasterVPN on GitHub" }));
+  await within(sheet(page).getByRole("link", { name: "Pyxis overview" }));
+  await within(sheet(page).getByRole("link", { name: "Pyxis on GitHub" }));
   await goBack(page);
   await visit(page, "Routing");
   await page.getByRole("button", { name: "Groups" }).tap();
@@ -1379,7 +1379,7 @@ test("a setting that the webview lost comes back before anything is drawn", asyn
   page,
 }) => {
   await phoneFixture(page, {
-    savedSettings: { revision: 7, values: { "mastervpn-theme": "dark" } },
+    savedSettings: { revision: 7, values: { "pyxis-theme": "dark" } },
   });
   await expect(heading(page)).toHaveText("Overview");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
@@ -1396,5 +1396,5 @@ test("a changed setting is copied, and an app that does not answer delays the wi
     .poll(() =>
       page.evaluate(() => window.__PHONE__.settingsCopies.at(-1)?.values),
     )
-    .toMatchObject({ "mastervpn-theme": "dark" });
+    .toMatchObject({ "pyxis-theme": "dark" });
 });

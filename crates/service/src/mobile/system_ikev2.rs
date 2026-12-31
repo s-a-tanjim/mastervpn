@@ -5,7 +5,7 @@ use super::HostFailure;
 use crate::remote_access::Request;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{ProfileRef, model::FailureCode},
     remote_access::{
         Ikev2Auth,

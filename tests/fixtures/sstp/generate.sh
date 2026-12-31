@@ -9,7 +9,7 @@ dates=(-not_before 20260101000000Z -not_after 21000101000000Z)
 
 authority() { # NAME
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$work/$1.key" -out "$1.crt" \
-    "${dates[@]}" -subj "/CN=MasterVPN test $1" \
+    "${dates[@]}" -subj "/CN=Pyxis test $1" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
 }
 

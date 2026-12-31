@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>MasterVPN</string>
+	<string>Pyxis</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,8 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<!-- The keychain group of the app and its tunnel extension. The code reads its
 	     team from here; an unsigned build has none and shares nothing. -->
-	<key>MasterVPNSharedKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)app.mastervpn.mobile.shared</string>
+	<key>PyxisSharedKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)app.pyxis.mobile.shared</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

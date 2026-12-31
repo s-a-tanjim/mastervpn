@@ -5,7 +5,7 @@
 # SRCROOT being apps/desktop/src-tauri/gen/apple. `info` and `entitlements` of a
 # target would overwrite the files they name, so the extension's are settings.
 targets:
-  MasterVPNTunnel:
+  PyxisTunnel:
     type: app-extension
     platform: iOS
     deploymentTarget: "15.0"
@@ -14,28 +14,28 @@ targets:
       - path: Tunnel
     preBuildScripts:
       - name: Build the controller
-        script: sh "$MASTERVPN_ROOT/native/ios/build-library.sh"
+        script: sh "$PYXIS_ROOT/native/ios/build-library.sh"
         # Cargo knows what changed.
         basedOnDependencyAnalysis: false
         outputFiles:
-          - $(DERIVED_FILE_DIR)/libmastervpn_mobile.a
+          - $(DERIVED_FILE_DIR)/libpyxis_mobile.a
     settings:
       base:
-        MASTERVPN_ROOT: $(SRCROOT)/../../../../..
-        PRODUCT_BUNDLE_IDENTIFIER: app.mastervpn.mobile.tunnel
-        PRODUCT_NAME: MasterVPNTunnel
+        PYXIS_ROOT: $(SRCROOT)/../../../../..
+        PRODUCT_BUNDLE_IDENTIFIER: app.pyxis.mobile.tunnel
+        PRODUCT_NAME: PyxisTunnel
         # Of the app, which must have the same. From add-extension.sh.
-        MARKETING_VERSION: ${MASTERVPN_VERSION}
-        CURRENT_PROJECT_VERSION: ${MASTERVPN_VERSION}
+        MARKETING_VERSION: ${PYXIS_VERSION}
+        CURRENT_PROJECT_VERSION: ${PYXIS_VERSION}
         DEVELOPMENT_TEAM: ${APPLE_DEVELOPMENT_TEAM}
         GENERATE_INFOPLIST_FILE: false
-        INFOPLIST_FILE: $(MASTERVPN_ROOT)/native/ios/Info.plist
-        CODE_SIGN_ENTITLEMENTS: $(MASTERVPN_ROOT)/native/ios/MasterVPNTunnel.entitlements
+        INFOPLIST_FILE: $(PYXIS_ROOT)/native/ios/Info.plist
+        CODE_SIGN_ENTITLEMENTS: $(PYXIS_ROOT)/native/ios/PyxisTunnel.entitlements
         SWIFT_VERSION: "5.0"
-        SWIFT_OBJC_BRIDGING_HEADER: $(MASTERVPN_ROOT)/native/ios/Tunnel/Bridging.h
-        HEADER_SEARCH_PATHS: $(inherited) $(MASTERVPN_ROOT)/crates/mobile/include
+        SWIFT_OBJC_BRIDGING_HEADER: $(PYXIS_ROOT)/native/ios/Tunnel/Bridging.h
+        HEADER_SEARCH_PATHS: $(inherited) $(PYXIS_ROOT)/crates/mobile/include
         LIBRARY_SEARCH_PATHS: $(inherited) $(DERIVED_FILE_DIR)
-        OTHER_LDFLAGS: $(inherited) -lmastervpn_mobile
+        OTHER_LDFLAGS: $(inherited) -lpyxis_mobile
         ARCHS: arm64
         APPLICATION_EXTENSION_API_ONLY: true
         # The script writes to Cargo's target directory.
@@ -52,16 +52,16 @@ targets:
       - sdk: libresolv.tbd
 
   # Tauri's target for the app.
-  mastervpn-desktop_iOS:
+  pyxis-desktop_iOS:
     dependencies:
-      - target: MasterVPNTunnel
+      - target: PyxisTunnel
       # Of the OpenVPN engine, which the app's library has as well.
       - sdk: libc++.tbd
     entitlements:
       properties:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
         # The first is the app's own, where its profiles go. The second is the
-        # extension's too (MasterVPNTunnel.entitlements, and both Info.plists).
+        # extension's too (PyxisTunnel.entitlements, and both Info.plists).
         keychain-access-groups:
-          - $(AppIdentifierPrefix)app.mastervpn.mobile
-          - $(AppIdentifierPrefix)app.mastervpn.mobile.shared
+          - $(AppIdentifierPrefix)app.pyxis.mobile
+          - $(AppIdentifierPrefix)app.pyxis.mobile.shared

@@ -13,7 +13,7 @@ import time
 from ipc_client import PROTOCOL_VERSION
 import lab_machine
 
-SOCKET = Path("/run/mastervpn/control.sock")
+SOCKET = Path("/run/pyxis/control.sock")
 ALLOWED_UID = 65534
 OTHER_UID = 65533
 
@@ -99,8 +99,8 @@ def malformed_messages():
 
 def isolated_test(source):
     subprocess.run(["mount", "--make-rprivate", "/"], check=True)
-    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "mastervpn-ipc-lab", "/run"], check=True)
-    binary = Path("/run/mastervpn-service-test")
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "pyxis-ipc-lab", "/run"], check=True)
+    binary = Path("/run/pyxis-service-test")
     shutil.copyfile(source, binary)
     binary.chmod(0o755)
     maintenance = (Path(__file__).resolve().parents[2] / 'packaging/linux/maintenance.sh').read_text()
@@ -181,7 +181,7 @@ def isolated_test(source):
                 stream.settimeout(3)
                 require(stream.recv(1) == b"", "Client sent data to a non-root controller.")
             _, stderr = result.communicate(timeout=5)
-            require(result.returncode != 0 and b"not the installed MasterVPN service" in stderr, "Controller impersonation was not rejected.")
+            require(result.returncode != 0 and b"not the installed Pyxis service" in stderr, "Controller impersonation was not rejected.")
 
     as_user(ALLOWED_UID, impersonate)
     print("PASS: OS peer authorization, malformed frames, version mismatch, listener ownership, package maintenance, shutdown, and impersonation rejection.")
@@ -189,7 +189,7 @@ def isolated_test(source):
 
 def main():
     if sys.argv[1:] == ["--help"]:
-        print("Usage: sudo python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service\nRun only on a disposable Linux VM; /run is replaced inside a private mount namespace.")
+        print("Usage: sudo python3 scripts/linux/controller-smoke.py target/debug/pyxis-service\nRun only on a disposable Linux VM; /run is replaced inside a private mount namespace.")
         return
     lab_machine.require_vm(__file__)
     require(sys.platform == "linux" and os.geteuid() == 0, "Run as root on a disposable Linux VM.")

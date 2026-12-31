@@ -1,7 +1,7 @@
-//! Keeps `include/mastervpn_mobile.h` in step with `ios.rs`, which only an iOS
+//! Keeps `include/pyxis_mobile.h` in step with `ios.rs`, which only an iOS
 //! build compiles: the same functions and the same callbacks in the same order.
 //! Types are compared by eye.
-const HEADER: &str = include_str!("../include/mastervpn_mobile.h");
+const HEADER: &str = include_str!("../include/pyxis_mobile.h");
 const EXPORTS: &str = include_str!("ios.rs");
 
 fn identifier(text: &str) -> &str {
@@ -18,10 +18,10 @@ fn after<'a>(text: &'a str, mark: &str) -> Vec<&'a str> {
 fn the_header_declares_every_export() {
     let code = |text: &'static str| text.lines().filter(|line| !line.trim().starts_with("//"));
     let mut declared: Vec<_> = code(HEADER)
-        .flat_map(|line| after(line, " mastervpn_"))
+        .flat_map(|line| after(line, " pyxis_"))
         .collect();
     let mut exported: Vec<_> = code(EXPORTS)
-        .flat_map(|line| after(line, "extern \"C\" fn mastervpn_"))
+        .flat_map(|line| after(line, "extern \"C\" fn pyxis_"))
         .collect();
     declared.sort_unstable();
     exported.sort_unstable();

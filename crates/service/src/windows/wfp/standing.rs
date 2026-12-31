@@ -52,7 +52,7 @@ const LOCKDOWN: Owner = Owner {
     sublayer: LOCKDOWN_SUBLAYER_KEY,
     // Below a session's guard; the order does not change what is blocked.
     sublayer_weight: u16::MAX - 1,
-    description: "MasterVPN: block traffic without VPN",
+    description: "Pyxis: block traffic without VPN",
     persistent: true,
 };
 
@@ -78,7 +78,7 @@ fn pass_rules() -> Vec<Rule> {
         .into_iter()
         .chain(FORWARD_LAYERS)
         .map(|layer| Rule {
-            name: "MasterVPN lockdown: a session's guard or a pause decides",
+            name: "Pyxis lockdown: a session's guard or a pause decides",
             layer,
             weight: 15,
             action: FWP_ACTION_PERMIT,
@@ -118,7 +118,7 @@ fn standing_rules(policy: &StandingPolicy, service: Option<&Service>) -> Vec<Rul
                 Condition::User(service.system.clone()),
             ]);
             rules.push(Rule {
-                name: "MasterVPN lockdown: permit the service's server-name lookups",
+                name: "Pyxis lockdown: permit the service's server-name lookups",
                 layer,
                 weight: 13,
                 action: FWP_ACTION_PERMIT,
@@ -129,11 +129,11 @@ fn standing_rules(policy: &StandingPolicy, service: Option<&Service>) -> Vec<Rul
         rules.extend(local_rule(layer, &policy.local, 10));
         rules.push(block_all(
             layer,
-            "MasterVPN lockdown: block traffic without VPN",
+            "Pyxis lockdown: block traffic without VPN",
         ));
     }
     rules.extend(
-        FORWARD_LAYERS.map(|layer| block_all(layer, "MasterVPN lockdown: block forwarded traffic")),
+        FORWARD_LAYERS.map(|layer| block_all(layer, "Pyxis lockdown: block forwarded traffic")),
     );
     rules
 }

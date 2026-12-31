@@ -4,7 +4,7 @@ use crate::{
     Failure, binding, http,
     packet::{self, Control, Malformed, Packet},
 };
-use mastervpn_pptp::link::{Encryption, Event, Identity, Link, Ppp};
+use pyxis_pptp::link::{Encryption, Event, Identity, Link, Ppp};
 use std::{collections::VecDeque, time::Duration};
 
 /// How long the server may take to answer the HTTPS request, and again the

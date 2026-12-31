@@ -27,7 +27,7 @@ FILES = {
 # What a build of each system is made from, besides helpers/openconnect.
 SCRIPTS = {
     "windows": ("packaging/windows/build-openconnect.ps1", "packaging/windows/build-openconnect.sh",
-                "packaging/windows/build-openvpn.ps1", "packaging/windows/triplets/x64-mingw-mastervpn.cmake"),
+                "packaging/windows/build-openvpn.ps1", "packaging/windows/triplets/x64-mingw-pyxis.cmake"),
     "macos": ("packaging/macos/build-openconnect.sh", "packaging/macos/build-openvpn.sh"),
 }
 STATIC = {"windows": "OpenSSL, libxml2 and zlib", "macos": "OpenSSL"}
@@ -144,13 +144,13 @@ def source_record(system, root=ROOT):
     pin = pins(root)
     patches = "".join(f"  helpers/openconnect/patches/{path.name}\n"
                       for path in sorted((root / "helpers/openconnect/patches").glob("*.patch")))
-    return (f"{FILES[system][1]} is openconnect's library (LGPL-2.1), changed by MasterVPN.\n"
+    return (f"{FILES[system][1]} is openconnect's library (LGPL-2.1), changed by Pyxis.\n"
             f"openconnect {pin['OPENCONNECT_VERSION']}\n  {pin['OPENCONNECT_URL']}\n"
             f"  sha256 {pin['OPENCONNECT_SHA256']}\n"
-            f"Changes, in the MasterVPN repository:\n{patches}"
+            f"Changes, in the Pyxis repository:\n{patches}"
             f"Built by helpers/openconnect/build-library.sh, called from {SCRIPTS[system][0]}.\n"
             f"{STATIC[system]} inside it: vcpkg commit {vcpkg_commit(system, root)}.\n"
-            f"{FILES[system][0]} is part of MasterVPN and loads the library from beside itself, so a changed build\n"
+            f"{FILES[system][0]} is part of Pyxis and loads the library from beside itself, so a changed build\n"
             "of the library can take its place.\n")
 
 

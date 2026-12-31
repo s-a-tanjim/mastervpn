@@ -1,6 +1,6 @@
 # iOS app
 
-In development and never run on a device or a simulator. CI compiles the Rust and the Swift, runs the Swift tests that need no iOS, and builds the unsigned app with its extension for the simulator. WireGuard, OpenVPN and SSTP, iOS 15 or later. App ID `app.mastervpn.mobile`, extension `app.mastervpn.mobile.tunnel`.
+In development and never run on a device or a simulator. CI compiles the Rust and the Swift, runs the Swift tests that need no iOS, and builds the unsigned app with its extension for the simulator. WireGuard, OpenVPN and SSTP, iOS 15 or later. App ID `app.pyxis.mobile`, extension `app.pyxis.mobile.tunnel`.
 
 The window is the desktop app's. The controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`), and runs in a packet tunnel extension.
 
@@ -24,18 +24,18 @@ The window is the desktop app's. The controller is the desktops' too, with a pho
 | Process | Runs |
 | --- | --- |
 | App | Window, profile store, keychain, the Tauri plugin (`crates/mobile-plugin/ios`) |
-| Extension | The controller (`libmastervpn_mobile.a`) and its host in Swift (`native/ios/Tunnel`) |
+| Extension | The controller (`libpyxis_mobile.a`) and its host in Swift (`native/ios/Tunnel`) |
 
 - The app sends the `Request` JSON of a desktop's socket with `sendProviderMessage` and gets the `Response` back. Only the containing app can.
 - Connect starts the extension with the request as a start option. The app then asks for the status until the controller answers with a session. A start without a request is iOS's; see [Connect On Demand](#connect-on-demand).
-- The saved VPN configuration holds the extension's identifier and the name MasterVPN. No app group exists.
+- The saved VPN configuration holds the extension's identifier and the name Pyxis. No app group exists.
 - While no extension runs, the app answers Status, Logs and Disconnect as an idle controller does.
 - The start is reported to iOS as complete only once the settings are in force, so iOS shows "connecting" until then. An attempt that fails before that fails the start.
 - The extension ends itself as soon as its session is over or failed with nothing in force. A failed start waits up to 10 seconds for the app to read why; after that, and once the extension is gone, the app takes the reason from iOS, which tells it from iOS 16 on.
 - While a failed session waits so, Connect is refused as on a desktop. The window offers "Clear failed attempt", a Disconnect, which ends the extension at once. A Connect that comes before it ended goes to the same extension, a later one starts another.
 - A failed session whose settings iOS did not take back stays, and stays shown, until Disconnect.
 - Disconnect that the extension does not answer, and a start that takes too long, end with `stopVPNTunnel`.
-- `crates/mobile/include/mastervpn_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
+- `crates/mobile/include/pyxis_mobile.h` is the interface between Swift and Rust (`crates/mobile/src/ios.rs`).
 
 iOS ends an extension that uses more than about 50 MB. Rust's largest share is gotatun's packet buffers, 4 KiB each and at most 4000 kept (16 MB), made as traffic needs them. The runtime has two worker threads, and one more thread for each call that waits for iOS. OpenVPN adds its engine: a thread, OpenSSL and its own buffers. Whether all of it stays under the limit is not measured.
 
@@ -43,13 +43,13 @@ iOS ends an extension that uses more than about 50 MB. Rust's largest share is g
 
 With a profile chosen under **Connect On Demand** in Settings, the VPN configuration has `isOnDemandEnabled` and one rule, to connect on any network. iOS then starts the extension by itself when something needs the network, also from the VPN switch in its own settings, and passes no request. So the app leaves one in the keychain:
 
-| Item (`app.mastervpn.on-demand`) | Written | Deleted |
+| Item (`app.pyxis.on-demand`) | Written | Deleted |
 | --- | --- | --- |
 | `request`: the framed Connect the app would send, with the profile, its keys and its sign-in | By the app, when the choice, the profile, its sign-in, the lookup approval, the map or the DNS settings change, and at each start of the app | When it is turned off, when the profile would need the user, and before the profile is deleted |
 | `sign-ins`: which sign-in was refused, and the attempts of the last hour | By both | When it is turned off, another profile is chosen, and before the profile is deleted |
 | `paused`: the user wants no connection by iOS for now | By the app | As `sign-ins`, and with the next Connect |
 
-- All are in the access group `app.mastervpn.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
+- All are in the access group `app.pyxis.mobile.shared`, which the app and the extension alone have. They can be read once the phone was unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), are not synced, and open on no other device.
 - The group's name with its team is in both `Info.plist`s. In an unsigned build it has no team; then nothing is stored, choosing a profile fails, and a start by iOS fails with that reason.
 - The extension reads the request, counts an attempt and connects (`crates/mobile/src/on_demand.rs`). Without a request, or with a keychain it cannot read, the start fails and nothing is contacted.
 - **A refused sign-in** is noted by the extension, whoever connected. iOS goes on starting it, and each such start fails at once with the same code until the user connects, edits the profile, saves another sign-in, or chooses the profile after another or none. So is a question that only the user can answer, in a session that iOS started. Refusals and attempts follow the desktop's rules (`crates/core/src/auto_connect.rs`).
@@ -120,7 +120,7 @@ Cargo commands build for iOS 15 too: `.cargo/config.toml` sets `IPHONEOS_DEPLOYM
 What the code assumes and only a Mac or a device can show, likeliest failure first:
 
 1. The Swift compiles, also with Tauri's plugin API and with the C header.
-2. XcodeGen merges `extension.yml`: the app target is called `mastervpn-desktop_iOS`, keeps its own settings, embeds the extension and gets the entitlements.
+2. XcodeGen merges `extension.yml`: the app target is called `pyxis-desktop_iOS`, keeps its own settings, embeds the extension and gets the entitlements.
 3. `tauri ios build` leaves the extension's signing alone, and both have the same version.
 4. The static library links into the extension with the listed system libraries.
 5. The descriptor scan finds the `utun` after the settings are applied, its packets begin with the 4-byte family, and settings can be applied while the start is pending.

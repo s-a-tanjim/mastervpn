@@ -14,7 +14,7 @@ use crate::{
     },
     session_age::{RENEWAL, SessionAge},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::{
@@ -44,7 +44,7 @@ use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
 /// The user, and its group, that the package creates for the helper alone.
-pub(crate) const USER: &str = "_mastervpnoc";
+pub(crate) const USER: &str = "_pyxisoc";
 
 /// Where the package numbers its user.
 const NUMBERS: std::ops::RangeInclusive<u32> = 401..=499;

@@ -1,7 +1,7 @@
 //! Loading a library that ships beside the controller. UNVERIFIED on a real
 //! Mac: see the module root.
 //!
-//! Only the absolute path next to `mastervpn-service` is opened, never a
+//! Only the absolute path next to `pyxis-service` is opened, never a
 //! search path. The file and its directory must belong to root and be
 //! writable by no one else: whoever could replace the library could then run
 //! code as root. A library is never unloaded; its threads may outlive any

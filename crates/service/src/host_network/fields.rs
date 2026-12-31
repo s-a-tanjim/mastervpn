@@ -1,7 +1,7 @@
 //! The settings an edit may touch, and how they are read from and written
 //! into NetworkManager's own representation of a connection. Every other
 //! setting passes through unread.
-use mastervpn_core::host_edit::{HostIpEdit, HostIpSettings, HostStaticRoute};
+use pyxis_core::host_edit::{HostIpEdit, HostIpSettings, HostStaticRoute};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -445,7 +445,7 @@ impl Settings {
 
     /// Named by whoever made the connection, a Wi-Fi network included.
     pub(super) fn name(&self) -> String {
-        mastervpn_core::text::printable(self.connection("id").unwrap_or_default(), NAME_CHARACTERS)
+        pyxis_core::text::printable(self.connection("id").unwrap_or_default(), NAME_CHARACTERS)
     }
 
     /// The only interface it may be used on, when it names one.

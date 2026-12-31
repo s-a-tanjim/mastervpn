@@ -4,7 +4,7 @@
 Run from the repository root as an ordinary user with passwordless sudo (a
 hosted CI runner), after:
 
-    cargo build -p mastervpn-service --bins --locked
+    cargo build -p pyxis-service --bins --locked
     ./packaging/macos/build-openvpn.sh            # prints the dylib's path
     brew install openvpn
 
@@ -24,16 +24,16 @@ The sign-in's page is https://example.com, a real one: the guard passes all of
 lo0, so a page of this machine's would load with or without the sign-in window.
 Where the runner cannot load it before a session, only the rules, tables and
 DNS entries are checked. A build without the feature is a SKIP, unless
-MASTERVPN_EXPECT_FEATURES names webSignIn.
+PYXIS_EXPECT_FEATURES names webSignIn.
 """
 import base64, contextlib, getpass, ipaddress, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-BUILT_SERVICE = TARGET / "mastervpn-service"
-DYLIB = pathlib.Path(os.environ.get("MASTERVPN_OPENVPN_DYLIB", ROOT / "target/openvpn-macos/libmastervpn_openvpn.dylib"))
-ANCHOR = "com.apple/250.mastervpn"
-DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
+BUILT_SERVICE = TARGET / "pyxis-service"
+DYLIB = pathlib.Path(os.environ.get("PYXIS_OPENVPN_DYLIB", ROOT / "target/openvpn-macos/libpyxis_openvpn.dylib"))
+ANCHOR = "com.apple/250.pyxis"
+DNS_KEY = "State:/Network/Service/com.pyxis.tunnel/DNS"
 POOL, SERVER_ADDRESS = "198.18.200.0", "198.18.200.1"
 CHALLENGE_PROMPT, CHALLENGE_CODE = "Enter the CI code", "246810"
 # The server listens here: an lo0 alias, since profiles refuse loopback.
@@ -46,14 +46,14 @@ try:
     INTERNET_PROBE = socket.gethostbyname("example.com")
 except OSError:
     INTERNET_PROBE = "192.0.2.1"
-USERNAME, PASSWORD = "mastervpn-ci-user", "ephemeral-ci-password"
+USERNAME, PASSWORD = "pyxis-ci-user", "ephemeral-ci-password"
 # The web sign-in. OTHER_SITES also serve pages, and no profile lists them.
 PAGE_HOST = "example.com"
 PAGE_URL = f"https://{PAGE_HOST}/?code=synthetic"
 OTHER_SITES = ("example.org", "example.net")
-SIGN_IN_TABLE, FORWARDER = "mvpn_sign_in", "127.77.77.53"
+SIGN_IN_TABLE, FORWARDER = "pyxis_sign_in", "127.77.77.53"
 # The controller's note of an open window.
-SIGN_IN_RULES = "/Library/Application Support/MasterVPN/sign-in.rules"
+SIGN_IN_RULES = "/Library/Application Support/Pyxis/sign-in.rules"
 # Seconds: how long the server waits for the user, and in the cases that outlast it.
 SERVER_WAITS, SHORT_WINDOW = 120, 60
 # Only the user who started a session gets its page. The CLI connects as root and has no command
@@ -62,14 +62,14 @@ OPEN_PAGE = """import json, socket, struct, sys
 body = json.dumps({"protocolVersion": 43, "requestId": 19, "command": json.loads(sys.argv[1])}).encode()
 with socket.socket(socket.AF_UNIX) as control:
     control.settimeout(20)
-    control.connect("/var/run/mastervpn/control.sock")
+    control.connect("/var/run/pyxis/control.sock")
     control.sendall(struct.pack(">I", len(body)) + body)
     with control.makefile("rb") as answer:
         print(answer.read(struct.unpack(">I", answer.read(4))[0]).decode())
 """
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-openvpn-smoke-"))
-INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-openvpn-smoke-{uuid.uuid4().hex[:8]}"
-SERVICE = INSTALL / "mastervpn-service"
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="pyxis-openvpn-smoke-"))
+INSTALL = pathlib.Path("/private/var/tmp") / f"pyxis-openvpn-smoke-{uuid.uuid4().hex[:8]}"
+SERVICE = INSTALL / "pyxis-service"
 report = []
 daemon = daemon_pid = server = None
 aliased = False
@@ -180,11 +180,11 @@ def certificates():
     def openssl(*args):
         sh("openssl", *args, timeout=60)
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-sha256",
-            "-days", "2", "-subj", "/CN=MasterVPN ephemeral CI CA", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-days", "2", "-subj", "/CN=Pyxis ephemeral CI CA", "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(WORK / "ca.key"), "-out", str(WORK / "ca.crt"))
     for serial, (stem, purpose) in enumerate((("server", "serverAuth"), ("client", "clientAuth")), 10):
         openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-sha256",
-                "-subj", f"/CN=mastervpn-ci-{stem}", "-keyout", str(WORK / f"{stem}.key"), "-out", str(WORK / f"{stem}.csr"))
+                "-subj", f"/CN=pyxis-ci-{stem}", "-keyout", str(WORK / f"{stem}.key"), "-out", str(WORK / f"{stem}.csr"))
         extension = WORK / f"{stem}.ext"
         extension.write_text(f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={purpose}\n")
         openssl("x509", "-req", "-in", str(WORK / f"{stem}.csr"), "-CA", str(WORK / "ca.crt"), "-CAkey", str(WORK / "ca.key"),
@@ -464,7 +464,7 @@ class SignIn:
         rules = [" ".join(line.split()) for line in anchor_rules().splitlines()]
         require(any(f"to <{SIGN_IN_TABLE}> port" in rule and rule.startswith("pass out quick proto tcp ") and "no state" in rule for rule in rules),
                 "sign-in: no rule lets the page through:\n" + "\n".join(rules))
-        require(any("to <mvpn_dns> port" in rule and re.search(r"user (= )?(0|root)\b", rule) for rule in rules),
+        require(any("to <pyxis_dns> port" in rule and re.search(r"user (= )?(0|root)\b", rule) for rule in rules),
                 "sign-in: no rule lets the controller's lookups through:\n" + "\n".join(rules))
         entry = dns_entry()
         domains = match_domains(entry)
@@ -546,7 +546,7 @@ class SignIn:
 def web_sign_in(pid, baseline_state):
     """Every case of the sign-in; returns the daemon's process, which one of them replaces."""
     if "webSignIn" not in cli("status").get("supportedFeatures", []):
-        require("webSignIn" not in os.environ.get("MASTERVPN_EXPECT_FEATURES", "").split(), "The controller does not offer webSignIn.")
+        require("webSignIn" not in os.environ.get("PYXIS_EXPECT_FEATURES", "").split(), "The controller does not offer webSignIn.")
         note("sign-in", "SKIPPED: this build does not offer webSignIn")
         return pid
     with contextlib.closing(SignIn(baseline_state)) as this:
@@ -581,7 +581,7 @@ def web_sign_in(pid, baseline_state):
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(BUILT_SERVICE.exists(), "Build with: cargo build -p mastervpn-service --bins")
+    require(BUILT_SERVICE.exists(), "Build with: cargo build -p pyxis-service --bins")
     require(DYLIB.exists(), "Build the engine with: ./packaging/macos/build-openvpn.sh")
     baseline_state = pf_state()
     interface, local = physical_address()
@@ -621,7 +621,7 @@ def main():
         before = packets_out(tunnel)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             for _ in range(5):
-                probe.sendto(b"mastervpn-ci", (TUNNELED, 9))
+                probe.sendto(b"pyxis-ci", (TUNNELED, 9))
         # Allow a moment for the engine to take the probes.
         deadline = time.time() + 10
         while (sent := packets_out(tunnel) - before) < 5 and time.time() < deadline:
@@ -702,7 +702,7 @@ if __name__ == "__main__":
     except Exception as error:  # noqa: BLE001
         print(f"[FAILED] {error}", file=sys.stderr, flush=True)
         for what, command in (("pf", ("pfctl", "-a", ANCHOR, "-vsr")), ("sign-in sites", ("pfctl", "-a", ANCHOR, "-t", SIGN_IN_TABLE, "-T", "show")),
-                              ("DNS servers let through", ("pfctl", "-a", ANCHOR, "-t", "mvpn_dns", "-T", "show")), ("DNS", ("scutil", "--dns"))):
+                              ("DNS servers let through", ("pfctl", "-a", ANCHOR, "-t", "pyxis_dns", "-T", "show")), ("DNS", ("scutil", "--dns"))):
             print(f"--- {what} ---\n{sudo(*command, check=False)}", flush=True)
         code = 1
     finally:
@@ -720,7 +720,7 @@ if __name__ == "__main__":
             log = WORK / name
             if log.exists():
                 print(f"--- {name} ---\n" + log.read_text(errors="replace")[-4000:], flush=True)
-        print("--- service.log ---\n" + sudo("tail", "-n", "80", "/Library/Logs/MasterVPN/service.log", check=False), flush=True)
+        print("--- service.log ---\n" + sudo("tail", "-n", "80", "/Library/Logs/Pyxis/service.log", check=False), flush=True)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as out:

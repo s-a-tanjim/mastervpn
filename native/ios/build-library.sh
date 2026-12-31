@@ -34,7 +34,7 @@ env -i HOME="$HOME" PATH="$PATH" \
 
 # With SDKROOT, build scripts would be linked for iOS instead of this Mac.
 # shellcheck disable=SC2086 # Empty or an option.
-env -u SDKROOT cargo build -p mastervpn-mobile --lib --features openvpn-native --locked --target "$target" $release
+env -u SDKROOT cargo build -p pyxis-mobile --lib --features openvpn-native --locked --target "$target" $release
 
 mkdir -p "$DERIVED_FILE_DIR"
-cp "${CARGO_TARGET_DIR:-target}/$target/$profile/libmastervpn_mobile.a" "$DERIVED_FILE_DIR/"
+cp "${CARGO_TARGET_DIR:-target}/$target/$profile/libpyxis_mobile.a" "$DERIVED_FILE_DIR/"

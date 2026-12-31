@@ -1,5 +1,5 @@
 //! Android's side, over JNI. Every call goes to one Kotlin class,
-//! `app.mastervpn.vpn.NativeBridge`, and every call from Java arrives in
+//! `app.pyxis.vpn.NativeBridge`, and every call from Java arrives in
 //! [`exports`]. The tunnel's settings, which cross as JSON, hold no key.
 mod bridge;
 mod exports;

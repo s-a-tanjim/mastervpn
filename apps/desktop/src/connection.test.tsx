@@ -191,7 +191,7 @@ describe("protocols the controller cannot run", () => {
     // The state is a tag beside the protocol; the command follows the status.
     expect(text).toContain(" L2TP Not installed ");
     expect(text).toContain(
-      "sudo apt install charon-systemd xl2tpd &amp;&amp; sudo systemctl disable --now strongswan xl2tpd &amp;&amp; sudo systemctl reset-failed xl2tpd Leaves the system strongswan and xl2tpd services off; MasterVPN runs its own. Copy install command",
+      "sudo apt install charon-systemd xl2tpd &amp;&amp; sudo systemctl disable --now strongswan xl2tpd &amp;&amp; sudo systemctl reset-failed xl2tpd Leaves the system strongswan and xl2tpd services off; Pyxis runs its own. Copy install command",
     );
     // What is shown is what is copied.
     const shown = [...html.matchAll(/<code[^>]*>(.*?)<\/code>/g)]

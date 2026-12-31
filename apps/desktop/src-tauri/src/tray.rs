@@ -2,10 +2,8 @@
 mod model;
 mod notice;
 
-use mastervpn_core::model::{
-    AutoConnectNotice, CheckState, ReadinessCheck, RuntimeStatus, TrayAction,
-};
 use model::{Layout, Model};
+use pyxis_core::model::{AutoConnectNotice, CheckState, ReadinessCheck, RuntimeStatus, TrayAction};
 use std::{
     sync::{
         Mutex,
@@ -64,14 +62,14 @@ fn render(app: &tauri::AppHandle, menu: &Menu<tauri::Wry>, layout: &Layout) -> t
     while menu.remove_at(0)?.is_some() {}
     menu.append(&MenuItem::with_id(
         app,
-        "mastervpn-open",
-        "Open MasterVPN",
+        "pyxis-open",
+        "Open Pyxis",
         true,
         None::<&str>,
     )?)?;
     menu.append(&MenuItem::with_id(
         app,
-        "mastervpn-state",
+        "pyxis-state",
         layout.connection,
         false,
         None::<&str>,
@@ -79,7 +77,7 @@ fn render(app: &tauri::AppHandle, menu: &Menu<tauri::Wry>, layout: &Layout) -> t
     if let Some(protection) = layout.protection {
         menu.append(&MenuItem::with_id(
             app,
-            "mastervpn-protection",
+            "pyxis-protection",
             protection,
             false,
             None::<&str>,
@@ -97,16 +95,16 @@ fn render(app: &tauri::AppHandle, menu: &Menu<tauri::Wry>, layout: &Layout) -> t
     }
     menu.append(&MenuItem::with_id(
         app,
-        "mastervpn-open-profiles",
-        "Open MasterVPN for more profiles…",
+        "pyxis-open-profiles",
+        "Open Pyxis for more profiles…",
         true,
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,
-        "mastervpn-quit",
-        "Quit MasterVPN…",
+        "pyxis-quit",
+        "Quit Pyxis…",
         true,
         None::<&str>,
     )?)?;
@@ -128,10 +126,10 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
     let menu = Menu::new(app)?;
     let initial = Model::default().layout(None, None);
     render(app, &menu, &initial)?;
-    let builder = TrayIconBuilder::with_id("mastervpn-tray")
+    let builder = TrayIconBuilder::with_id("pyxis-tray")
         .icon(icon)
         .icon_as_template(cfg!(target_os = "macos"))
-        .tooltip("MasterVPN")
+        .tooltip("Pyxis")
         .menu(&menu);
     // Windows: a left click opens the window and a right click the menu. Linux
     // reports no icon clicks, and the macOS menu bar opens menus on any click.
@@ -150,11 +148,11 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
         });
     builder
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "mastervpn-open" | "mastervpn-open-profiles" => show(app),
-            "mastervpn-quit" => {
+            "pyxis-open" | "pyxis-open-profiles" => show(app),
+            "pyxis-quit" => {
                 let _ = super::quit::request(app);
             }
-            id if id.starts_with("mastervpn-") => {
+            id if id.starts_with("pyxis-") => {
                 show(app);
                 if app
                     .state::<TrayState>()
@@ -247,7 +245,7 @@ pub(super) async fn notify_auto_connect(app: tauri::AppHandle, notice: AutoConne
 
 pub(super) fn readiness(app: &tauri::AppHandle) -> Option<ReadinessCheck> {
     let ready = app.state::<TrayState>().ready.load(Ordering::Relaxed);
-    Some(mastervpn_core::readiness::check(
+    Some(pyxis_core::readiness::check(
         "desktop-tray",
         "Desktop tray",
         if ready {

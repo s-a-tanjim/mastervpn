@@ -12,7 +12,7 @@ pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 /// hold the largest one against this.
 pub const MAX_REPLY_BYTES: usize = 128 * 1024;
 /// A reply to `Command::Logs`; the controller keeps each batch under
-/// `mastervpn_core::logs::BATCH_BYTES`.
+/// `pyxis_core::logs::BATCH_BYTES`.
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
@@ -96,7 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_frames_are_private_bounded_and_strict() {
-        let prompt = mastervpn_core::model::AuthenticationPrompt {
+        let prompt = pyxis_core::model::AuthenticationPrompt {
             session_id: "5be67ac8-94ea-4adf-ade0-86165d7a0c2e".into(),
             challenge_id: "b770e411-ef81-4768-9108-c76a1a16232c".into(),
             prompt: "\"".repeat(1024).into(),
@@ -146,7 +146,7 @@ mod tests {
 
     #[tokio::test]
     async fn statistics_preserve_u64_precision_within_the_status_frame_limit() {
-        use mastervpn_core::connection::model::{
+        use pyxis_core::connection::model::{
             ConnectionHistory, ConnectionPhase, ConnectionSnapshot, ConnectionTransition,
             DirectTrafficStatistics, FailureCode, HandshakeStatistics, LatencyStatistics,
             ProtectionState, TrafficStatistics,
@@ -179,7 +179,7 @@ mod tests {
         };
         let history = ConnectionHistory {
             truncated: true,
-            events: (0..mastervpn_core::connection::MAX_TRANSITIONS)
+            events: (0..pyxis_core::connection::MAX_TRANSITIONS)
                 .map(|_| ConnectionTransition {
                     sequence: u64::MAX.to_string(),
                     elapsed_millis: u64::MAX.to_string(),
@@ -192,12 +192,12 @@ mod tests {
                 })
                 .collect(),
         };
-        let mut checks = mastervpn_core::readiness::host_checks();
+        let mut checks = pyxis_core::readiness::host_checks();
         checks.retain(|check| check.id != "controller-startup");
-        checks.push(mastervpn_core::readiness::check(
+        checks.push(pyxis_core::readiness::check(
             "controller-startup",
             "Controller startup",
-            mastervpn_core::model::CheckState::Blocked,
+            pyxis_core::model::CheckState::Blocked,
             "Controller startup is paused for maintenance. Wait for the package manager to finish. If installation was interrupted, ask an administrator to repair or reinstall the controller package.",
         ));
         let response = crate::Response {
@@ -208,15 +208,15 @@ mod tests {
                 version: "test".into(),
                 app_rules: None,
                 tunnel_available: true,
-                supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+                supported_protocols: vec![pyxis_core::model::Protocol::WireGuard],
                 unavailable_protocols: Vec::new(),
                 supported_features: Vec::new(),
                 checks,
                 connection: ConnectionSnapshot {
-                    routing: Some(mastervpn_core::connection::model::SessionRouting {
+                    routing: Some(pyxis_core::connection::model::SessionRouting {
                         domains: None,
                         dns: None,
-                        mode: mastervpn_core::model::RoutingMode::Split,
+                        mode: pyxis_core::model::RoutingMode::Split,
                         destination_count: 256,
                         local_networks_excluded: false,
                         incoming_allowed: false,
@@ -246,7 +246,7 @@ mod tests {
                 .checks
                 .iter()
                 .any(|check| check.id == "controller-startup"
-                    && check.state == mastervpn_core::model::CheckState::Blocked)
+                    && check.state == pyxis_core::model::CheckState::Blocked)
         );
         let connection = status.connection;
         assert_eq!(connection.statistics, Some(statistics));
@@ -256,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_secret_profiles_round_trip_but_readonly_rejects_large_headers() {
-        let source = "\0".repeat(mastervpn_core::config::MAX_PROFILE_BYTES);
+        let source = "\0".repeat(pyxis_core::config::MAX_PROFILE_BYTES);
         let request = Request {
             protocol_version: PROTOCOL_VERSION,
             request_id: 9,
@@ -276,7 +276,7 @@ mod tests {
             },
         };
         let encoded = encode(&request).unwrap();
-        assert!(encoded.len() > 6 * mastervpn_core::config::MAX_PROFILE_BYTES);
+        assert!(encoded.len() > 6 * pyxis_core::config::MAX_PROFILE_BYTES);
         let decoded: Request = read(&mut encoded.as_slice()).await.unwrap();
         match decoded.command {
             crate::Command::Connect {

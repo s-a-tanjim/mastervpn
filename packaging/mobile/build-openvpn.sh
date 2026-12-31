@@ -25,10 +25,10 @@ ios_version=15.0
 
 target=${1:-}
 case "$target" in
-android-arm64) triplet=arm64-android-mastervpn abi=arm64-v8a clang=aarch64-linux-android ;;
-android-x64) triplet=x64-android-mastervpn abi=x86_64 clang=x86_64-linux-android ;;
-ios) triplet=arm64-ios-mastervpn sdk=iphoneos clang=arm64-apple-ios$ios_version ;;
-ios-sim) triplet=arm64-ios-simulator-mastervpn sdk=iphonesimulator clang=arm64-apple-ios$ios_version-simulator ;;
+android-arm64) triplet=arm64-android-pyxis abi=arm64-v8a clang=aarch64-linux-android ;;
+android-x64) triplet=x64-android-pyxis abi=x86_64 clang=x86_64-linux-android ;;
+ios) triplet=arm64-ios-pyxis sdk=iphoneos clang=arm64-apple-ios$ios_version ;;
+ios-sim) triplet=arm64-ios-simulator-pyxis sdk=iphonesimulator clang=arm64-apple-ios$ios_version-simulator ;;
 *)
   echo "usage: $0 <android-arm64|android-x64|ios|ios-sim>" >&2
   exit 2
@@ -99,15 +99,15 @@ cmake -S "$root/experiments/openvpn" -B "$build" -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_TOOLCHAIN_FILE=$vcpkg/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$triplet" \
   "-DFETCHCONTENT_BASE_DIR=$work/source" \
   "${platform_options[@]}" -DBUILD_TESTING=OFF
-cmake --build "$build" --target mastervpn_openvpn --parallel
+cmake --build "$build" --target pyxis_openvpn --parallel
 
 rm -rf "$lib"
 mkdir -p "$lib"
-cp "$build/libmastervpn_openvpn.a" "$vcpkg/installed/$triplet/lib/"lib{ssl,crypto,lz4}.a "$lib/"
+cp "$build/libpyxis_openvpn.a" "$vcpkg/installed/$triplet/lib/"lib{ssl,crypto,lz4}.a "$lib/"
 
 # A program from these libraries and the system's alone: nothing is missing, and
 # all of it is for this target.
-libraries=("$lib/libmastervpn_openvpn.a" "$lib/libssl.a" "$lib/libcrypto.a" "$lib/liblz4.a")
+libraries=("$lib/libpyxis_openvpn.a" "$lib/libssl.a" "$lib/libcrypto.a" "$lib/liblz4.a")
 check=$work/$target/link-check
 case "$target" in
 android-*)

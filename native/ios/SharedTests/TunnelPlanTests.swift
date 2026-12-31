@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import MasterVPNShared
+@testable import PyxisShared
 
 func prefixes(_ texts: String...) throws -> [Prefix] {
   try texts.map { try Prefix($0) }

@@ -29,7 +29,7 @@ use crate::names::{
     host_routes::Step,
     state::{DirectServer, DomainState},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     domain::{DomainExit, Learned, Placement},
 };

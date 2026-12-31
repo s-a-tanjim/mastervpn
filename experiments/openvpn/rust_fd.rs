@@ -9,9 +9,9 @@ use std::{
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
-    fn mvp_ovpn_test_approve_pipe(handle: *mut c_void, generation: u64, fd: i32) -> i32;
-    fn mvp_ovpn_cancel(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
+    fn pyxis_ovpn_test_approve_pipe(handle: *mut c_void, generation: u64, fd: i32) -> i32;
+    fn pyxis_ovpn_cancel(handle: *mut c_void) -> i32;
 }
 
 // The review keeps its exact owning session alive; matching numeric generations
@@ -30,7 +30,7 @@ impl<'session> ReviewedTun<'session> {
     fn approve(&self, descriptor: BorrowedFd<'_>) -> i32 {
         // The owning session and borrowed descriptor remain alive for the entire call.
         unsafe {
-            mvp_ovpn_tun_approve(
+            pyxis_ovpn_tun_approve(
                 self.session.handle.as_ptr(),
                 self.plan.generation(),
                 descriptor.as_raw_fd(),
@@ -40,7 +40,7 @@ impl<'session> ReviewedTun<'session> {
     fn approve_test_pipe(self, descriptor: BorrowedFd<'_>) -> i32 {
         // Test library only: the native duplicate follows the same ownership path.
         unsafe {
-            mvp_ovpn_test_approve_pipe(
+            pyxis_ovpn_test_approve_pipe(
                 self.session.handle.as_ptr(),
                 self.plan.generation(),
                 descriptor.as_raw_fd(),
@@ -59,7 +59,7 @@ pub(super) fn check() {
         assert_eq!(reviewed.approve(reader.as_fd()), 3); // Ordinary API refuses a pipe.
         let cancelled = mode % 2 == 1;
         if cancelled {
-            assert_eq!(unsafe { mvp_ovpn_cancel(session.handle.as_ptr()) }, 0);
+            assert_eq!(unsafe { pyxis_ovpn_cancel(session.handle.as_ptr()) }, 0);
         }
         assert_eq!(
             reviewed.approve_test_pipe(reader.as_fd()),

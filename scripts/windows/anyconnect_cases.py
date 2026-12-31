@@ -1,7 +1,7 @@
 """AnyConnect on Windows, for remote-access-smoke.py; `lab` holds that runner's names.
 
 What only this protocol has: the bundled helper, a service under an account of its own
-(MasterVPNOpenConnect), and what a server can ask, push or force. The servers are those of
+(PyxisOpenConnect), and what a server can ask, push or force. The servers are those of
 remote-access-peer.sh: ocserv, and anyconnect-sso-peer.py for a password without a network device, for
 refusals, for the browser sign-in and for compression nobody asked for. Traffic, routing, DNS and
 recovery are the runner's cases for every protocol. GlobalProtect and Fortinet have no free server.
@@ -34,14 +34,14 @@ SSO, REFUSING, PASSWORDS = 4447, 4450, 4452
 PASSWORDS_INSIDE, PASSWORDS_NETWORK = "10.207.10.1", "10.207.10.0/24"
 LOGIN, LOGIN_ADDRESS = "login.lab.test", "203.0.113.10"
 SHARED = "/var/tmp/ra-peer/sso"
-HELPER, PROGRAM, ADAPTER = "MasterVPNOpenConnect", "openconnect-helper.exe", "MasterVPN OpenConnect"
-HELPER_SID = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865"
+HELPER, PROGRAM, ADAPTER = "PyxisOpenConnect", "openconnect-helper.exe", "Pyxis OpenConnect"
+HELPER_SID = "S-1-5-80-4088233024-3433861400-3619649716-219383473-2473859619"
 # WRITE RESTRICTED, among the accounts one of which must be allowed for a write.
 WRITE_RESTRICTED = "S-1-5-33"
 PRIVILEGE, UNWANTED = "SeChangeNotifyPrivilege", "SeImpersonatePrivilege"
-BLOCK, PERMIT = "MasterVPN block all else of a VPN helper's account", "MasterVPN permit VPN server"
+BLOCK, PERMIT = "Pyxis block all else of a VPN helper's account", "Pyxis permit VPN server"
 LAYERS = {f"FWPM_LAYER_ALE_AUTH_{kind}_{family}" for kind in ("CONNECT", "RECV_ACCEPT") for family in ("V4", "V6")}
-LOG = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "service.log")
+LOG = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Pyxis", "service.log")
 MOST_MTU, LEAST_MTU, IP_AND_ICMP = 1400, 1280, 28
 # The helper finds a server dead 60 to 75 s after its last packet; or Windows gives the silent connection up first, some
 # 20 s after a probe, and a new one 21 s later. With some room.

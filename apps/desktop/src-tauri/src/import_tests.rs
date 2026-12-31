@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::model::MaterialKind;
+use pyxis_core::model::MaterialKind;
 
 const FIXTURE: &str = include_str!("../../../../experiments/openvpn/fixture.ovpn");
 const CERT: &str = include_str!("../../../../tests/fixtures/openvpn/ed25519.crt");

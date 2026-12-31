@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::linux::polkit::CALLER_START;
-use mastervpn_core::host_edit::{HostEditField, HostIpEdit, HostStaticRoute, UNLOCK_SECONDS};
+use pyxis_core::host_edit::{HostEditField, HostIpEdit, HostStaticRoute, UNLOCK_SECONDS};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -306,7 +306,7 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("mastervpn-host-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("pyxis-host-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
@@ -1254,7 +1254,7 @@ async fn a_connection_a_program_took_over_is_not_restored_and_its_backup_stays()
         ("docker0", true),
         ("virbr0", false),
         ("tailscale0", false),
-        ("mvpn0123456789a", true),
+        ("pyxn0123456789a", true),
     ] {
         let lab = Lab::new();
         lab.unlock().await;
@@ -1432,10 +1432,10 @@ async fn refused_unlocks_take_only_a_callers_share_of_the_log() {
         pid: Some(10),
     };
     for _ in 0..50 {
-        let request = mastervpn_ipc::Request {
-            protocol_version: mastervpn_ipc::PROTOCOL_VERSION,
+        let request = pyxis_ipc::Request {
+            protocol_version: pyxis_ipc::PROTOCOL_VERSION,
             request_id: 1,
-            command: mastervpn_ipc::Command::HostNetwork {
+            command: pyxis_ipc::Command::HostNetwork {
                 request: HostNetworkRequest::Unlock {},
             },
         };
@@ -1538,5 +1538,5 @@ async fn the_largest_state_fits_the_clients_reply_limit() {
     let state = lab.state(HostNetworkRequest::State {}).await.unwrap();
     assert!(state.incomplete && !state.connections.is_empty());
     let reply = Reply::HostNetwork(Box::new(state));
-    assert!(encoded_size(&reply) + 1024 < mastervpn_ipc::frame::MAX_REPLY_BYTES);
+    assert!(encoded_size(&reply) + 1024 < pyxis_ipc::frame::MAX_REPLY_BYTES);
 }

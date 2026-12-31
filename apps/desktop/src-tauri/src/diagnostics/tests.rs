@@ -1,12 +1,12 @@
 use super::*;
-use mastervpn_core::connection::model::{SessionIdentity, TrafficStatistics};
+use pyxis_core::connection::model::{SessionIdentity, TrafficStatistics};
 
 fn status() -> ControllerStatus {
     ControllerStatus {
         network_changes: 0,
         version: "0.1.0".into(),
         tunnel_available: true,
-        supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+        supported_protocols: vec![pyxis_core::model::Protocol::WireGuard],
         unavailable_protocols: Vec::new(),
         supported_features: Vec::new(),
         checks: vec![],
@@ -47,10 +47,10 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
         profile_revision: 172937,
     });
     status.connection.sequence = secret.into();
-    status.connection.routing = Some(mastervpn_core::connection::model::SessionRouting {
+    status.connection.routing = Some(pyxis_core::connection::model::SessionRouting {
         other_vpns: Vec::new(),
         dns: None,
-        mode: mastervpn_core::model::RoutingMode::Split,
+        mode: pyxis_core::model::RoutingMode::Split,
         destination_count: 172939,
         local_networks_excluded: false,
         incoming_allowed: false,
@@ -68,7 +68,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
         totals_complete: true,
         handshake: None,
         latency: None,
-        direct: Some(mastervpn_core::connection::model::DirectTrafficStatistics {
+        direct: Some(pyxis_core::connection::model::DirectTrafficStatistics {
             received_bytes: secret.into(),
             sent_bytes: secret.into(),
             download_bytes_per_second: Some(secret.into()),

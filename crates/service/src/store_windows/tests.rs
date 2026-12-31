@@ -261,7 +261,7 @@ struct Disk {
 }
 
 fn store() -> PathBuf {
-    PathBuf::from("/data/MasterVPN")
+    PathBuf::from("/data/Pyxis")
 }
 
 fn plain(description: Description, text: &'static str) -> Node {
@@ -752,7 +752,7 @@ fn our_setting_is_never_moved() {
         let disk = used();
         disk.put(&store().join("planted"), plain(foreign, "planted"));
         disk.put(
-            Path::new("/data/MasterVPN.untrusted-x"),
+            Path::new("/data/Pyxis.untrusted-x"),
             plain(directory(locked()), ""),
         );
         taken_over(&disk).unwrap();

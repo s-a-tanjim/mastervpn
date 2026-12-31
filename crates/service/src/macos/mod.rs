@@ -15,7 +15,7 @@
 //!
 //! | Linux | macOS (this module) |
 //! | --- | --- |
-//! | `/run/mastervpn/control.sock`, peer credentials | `/var/run/mastervpn/control.sock`, peer credentials |
+//! | `/run/pyxis/control.sock`, peer credentials | `/var/run/pyxis/control.sock`, peer credentials |
 //! | polkit `allow_active` | [`authorization`]: root, or a caller in the audit session on console |
 //! | kernel WireGuard + `wg` | `gotatun` userspace WireGuard on a `utun` device |
 //! | netlink routes / addresses | `route` and `ifconfig` ([`net`]) |
@@ -25,7 +25,7 @@
 //! | private `charon-systemd` on an xfrm link | the bundled charon with kernel-libipsec on a utun ([`remote`]) |
 //! | charon + `xl2tpd` + `pppd` | a System Configuration L2TP service on a ppp link ([`remote`]) |
 //! | OpenVPN 3 Core on a TUN fd, socket marked | the same Core as a dylib on our utun, socket bound with `IP_BOUND_IF` ([`openvpn`]) |
-//! | `pppd` + `pptp` | our own client (`mastervpn-pptp`) on our utun ([`remote`]) |
+//! | `pppd` + `pptp` | our own client (`pyxis-pptp`) on our utun ([`remote`]) |
 //! | DNS forwarder on a 127.77.x.y address; nftables sets; marked direct DNS | the same forwarder ([`crate::names`]) on the lo0 alias 127.77.77.53; pf tables; direct DNS bound to the physical interface and passed for root ([`names`]) |
 //!
 //! CI also runs OpenVPN (UDP and TCP, against an OpenVPN 2 server), PPTP
@@ -60,7 +60,7 @@ mod utun;
 pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
 
-/// Addresses on this computer's interfaces other than MasterVPN's own, for
+/// Addresses on this computer's interfaces other than Pyxis's own, for
 /// "allow local network access".
 pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
     net::local_addresses()

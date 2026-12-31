@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Pyxis</vendor>
+  <!-- Checked by pyxis.service for every connect, disconnect and sign-in
+       answer; status needs no authorization. The controller never prompts, so
+       auth_admin results refuse. Administrators can grant other users with a
+       rule in /etc/polkit-1/rules.d (see the package README). -->
+  <action id="app.pyxis.network-control">
+    <description>Control VPN connections</description>
+    <message>Authentication is required to connect or disconnect Pyxis</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <!-- Checked by pyxis.service for every request that reads or changes
+       this computer's own connections. The desktop asks for the password; the
+       controller also ends the unlock after five minutes, binds it to one
+       process and refuses remote sessions whatever a rule says. -->
+  <action id="app.pyxis.host-network">
+    <description>Edit this computer's routes and DNS</description>
+    <message>Authentication is required to edit this computer's network connections</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

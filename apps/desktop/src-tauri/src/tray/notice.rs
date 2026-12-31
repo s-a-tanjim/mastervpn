@@ -3,7 +3,7 @@
 //! could not do.
 //! Fixed texts: they can stay in a notification centre or a log, so they
 //! name no profile, server or address.
-use mastervpn_core::model::{AutoConnectNotice, RuntimeStatus};
+use pyxis_core::model::{AutoConnectNotice, RuntimeStatus};
 
 /// Title and body.
 pub(super) type Text = (&'static str, &'static str);
@@ -12,14 +12,13 @@ pub(super) const SESSION_ENDED: Text = ("Traffic blocked", "No VPN connection.")
 
 pub(super) fn auto_connect(notice: AutoConnectNotice) -> Text {
     match notice {
-        AutoConnectNotice::FailedBlocking => (
-            "Traffic blocked",
-            "The VPN connection failed. Open MasterVPN.",
-        ),
-        AutoConnectNotice::Failed => ("VPN connection failed", "Open MasterVPN to connect."),
+        AutoConnectNotice::FailedBlocking => {
+            ("Traffic blocked", "The VPN connection failed. Open Pyxis.")
+        }
+        AutoConnectNotice::Failed => ("VPN connection failed", "Open Pyxis to connect."),
         AutoConnectNotice::Stuck => (
             "VPN not connected",
-            "Auto-connect could not start. Open MasterVPN.",
+            "Auto-connect could not start. Open Pyxis.",
         ),
         AutoConnectNotice::Trusted => ("VPN off", "Trusted network."),
     }
@@ -55,7 +54,7 @@ impl BlockingNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::{
+    use pyxis_core::{
         connection::model::{ConnectionSnapshot, SessionIdentity},
         model::LockdownStatus,
     };

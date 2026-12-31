@@ -1,5 +1,5 @@
 //! The kernel's routing and ARP tables, through `sysctl`. The Wi-Fi name
-//! needs the Location permission, which MasterVPN does not ask for, so only
+//! needs the Location permission, which Pyxis does not ask for, so only
 //! wired networks have an identity: their gateway's hardware address.
 //! UNVERIFIED on a real Mac.
 use super::{HardwareAddress, Route, internet_links};
@@ -11,7 +11,7 @@ use crate::{
     host_network::unscoped_route,
     routing_socket::{self, AF_INET, AF_LINK},
 };
-use mastervpn_core::model::HostRouteKind;
+use pyxis_core::model::HostRouteKind;
 use std::net::Ipv4Addr;
 
 const RTF_LLINFO: i32 = 0x400;

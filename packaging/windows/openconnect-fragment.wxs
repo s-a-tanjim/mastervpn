@@ -4,14 +4,14 @@
   build-installer.ps1 adds it to the MSI (openconnect.conf.json) only when
   build-openconnect.ps1 staged the helper; the MSI is otherwise unchanged.
 
-  The service MasterVPNOpenConnect parses what VPN servers send, so it gets as
+  The service PyxisOpenConnect parses what VPN servers send, so it gets as
   little as a service can have:
-    account            NT SERVICE\MasterVPNOpenConnect, a virtual account of its
+    account            NT SERVICE\PyxisOpenConnect, a virtual account of its
                        own without a password. The account's SID is the service's
                        SID, S-1-5-80- and the SHA-1 of its name.
-    start              on demand, by LocalSystem only (DACL below): MasterVPN
+    start              on demand, by LocalSystem only (DACL below): Pyxis
                        for each attempt, and the installer once. No failure
-                       actions: only MasterVPN starts it again.
+                       actions: only Pyxis starts it again.
     privileges         SeChangeNotifyPrivilege. Without a list the account would
                        have SeImpersonatePrivilege among others.
     service SID type   restricted: a write must be allowed to the account's own
@@ -25,12 +25,12 @@
   and until then the service would run with every privilege. sc.exe calls
   ChangeServiceConfig2, which the next start of the service obeys.
 -->
-<?define Service = "MasterVPNOpenConnect" ?>
-<?define ServiceSid = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865" ?>
+<?define Service = "PyxisOpenConnect" ?>
+<?define ServiceSid = "S-1-5-80-4088233024-3433861400-3619649716-219383473-2473859619" ?>
 <!--
   The service's DACL. Nobody else is listed: users see no such service, and the
   account itself needs no right to report its state.
-    SY  LocalSystem, as which MasterVPN and Windows Installer run: every right
+    SY  LocalSystem, as which Pyxis and Windows Installer run: every right
         CC query configuration   DC change configuration   LC query status
         SW list dependents       RP start                  WP stop
         DT pause and continue    LO interrogate            CR own control codes
@@ -44,18 +44,18 @@
   <Fragment>
     <!-- Below the controller's directory in Program Files, whose access list it
          inherits: only administrators and the system write there. -->
-    <DirectoryRef Id="MasterVPNServiceDir">
+    <DirectoryRef Id="PyxisServiceDir">
       <Directory Id="OpenConnectDir" Name="openconnect" />
     </DirectoryRef>
 
     <ComponentGroup Id="OpenConnectComponents" Directory="OpenConnectDir">
       <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
-      <Component Id="OpenConnectServiceExe" Guid="55FACFA4-DDEA-47E0-8C9F-7076CCAD9101" Win64="yes">
+      <Component Id="OpenConnectServiceExe" Guid="E60F5E9D-7796-444F-9268-BB951998685B" Win64="yes">
         <File Id="OpenConnectServiceExeFile" Source="$(var.Stage)\openconnect-helper.exe" KeyPath="yes" />
         <ServiceInstall Id="OpenConnectServiceInstall"
                         Name="$(var.Service)"
-                        DisplayName="MasterVPN OpenConnect helper"
-                        Description="Runs one AnyConnect, GlobalProtect or Fortinet connection for MasterVPN, without privileges."
+                        DisplayName="Pyxis OpenConnect helper"
+                        Description="Runs one AnyConnect, GlobalProtect or Fortinet connection for Pyxis, without privileges."
                         Type="ownProcess"
                         Start="demand"
                         ErrorControl="normal"
@@ -64,10 +64,10 @@
         <ServiceControl Id="OpenConnectServiceControl" Name="$(var.Service)"
                         Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
-      <Component Id="OpenConnectLibrary" Guid="7FF86FAF-6FBD-45AB-8FE6-2364AA6297F6" Win64="yes">
+      <Component Id="OpenConnectLibrary" Guid="BB6E16E9-CA4E-4089-9287-39F722A2A615" Win64="yes">
         <File Id="OpenConnectLibraryFile" Source="$(var.Stage)\libopenconnect-5.dll" KeyPath="yes" />
       </Component>
-      <Component Id="OpenConnectNotices" Guid="4421463C-D4A4-4FAF-8559-35EA9AE60C11" Win64="yes">
+      <Component Id="OpenConnectNotices" Guid="219AF52D-1799-46D8-A9EC-A6D8ECE12263" Win64="yes">
         <File Id="OpenConnectSourceFile" Source="$(var.Stage)\SOURCE.txt" KeyPath="yes" />
         <File Id="OpenConnectLicenseFile" Source="$(var.Stage)\LICENSE-openconnect.txt" />
         <File Id="OpenConnectOpensslLicenseFile" Source="$(var.Stage)\LICENSE-openssl.txt" />

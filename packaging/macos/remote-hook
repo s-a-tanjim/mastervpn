@@ -1,6 +1,6 @@
 #!/bin/sh
 # Reports an IKEv2 CHILD_SA's virtual addresses and DNS servers to the
-# MasterVPN controller. Run by CI (the protocols job of macos-smoke.yml); never on
+# Pyxis controller. Run by CI (the protocols job of macos-smoke.yml); never on
 # a real Mac: see docs/remote-access.md.
 #
 # The bundled charon runs it as its updown script, with the session directory
@@ -20,7 +20,7 @@ esac
 
 # Only a session directory the controller made, by its plain name.
 case "$dir" in
-/var/run/mastervpn/remote-access/s*) ;;
+/var/run/pyxis/remote-access/s*) ;;
 *) exit 1 ;;
 esac
 case "$dir" in

@@ -32,7 +32,7 @@ export function QuitManager({
         },
         () =>
           onError(
-            "Window quit controls are unavailable. Use Quit MasterVPN in the sidebar.",
+            "Window quit controls are unavailable. Use Quit Pyxis in the sidebar.",
           ),
       ),
     [onRequest, onError],
@@ -115,7 +115,7 @@ function QuitDialog({
   }
   return (
     <Modal
-      title="Quit MasterVPN?"
+      title="Quit Pyxis?"
       busy={submitting}
       onClose={() => void respond(false)}
     >
@@ -152,8 +152,8 @@ export function QuitContents({
         {quitMessage(status)}
       </p>
       <ModalDescription>
-        Session-only profiles and unsaved changes will be removed. Reopen
-        MasterVPN to manage a session left with the controller.
+        Session-only profiles and unsaved changes will be removed. Reopen Pyxis
+        to manage a session left with the controller.
       </ModalDescription>
       {blocked && (
         <FormWarning role="status">

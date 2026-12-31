@@ -1,11 +1,11 @@
 #pragma once
-#ifndef MVP_OVPN_CONTROL_TEST
+#ifndef PYXIS_OVPN_CONTROL_TEST
 #error "Control injection is only for the native test executable."
 #endif
 #include <fstream>
 #include <iterator>
 
-namespace mastervpn {
+namespace pyxis {
 // Friend access is generated only in the test executable. No exported ABI or
 // production entry point can inject a decrypted server message.
 struct ControlPolicyTest {
@@ -37,7 +37,7 @@ struct ControlPolicyTest {
 }
 
 static void check_push_parser() {
-    using Policy = mastervpn::PushPolicy;
+    using Policy = pyxis::PushPolicy;
     for (const char *options : {
         "topology subnet,ifconfig 10.8.0.2 255.255.255.0,route-gateway 10.8.0.1",
         "ifconfig-ipv6 fd00::2/64 fd00::1,route-ipv6 fd00:20::/64 vpn_gateway 5",
@@ -284,7 +284,7 @@ static void check_control_policy(const char *fixture) {
     openvpn::OptionList options;
     const auto parsed = openvpn::ParseClientConfig::parse(source, nullptr, options);
     CHECK(!parsed.error());
-    mvp_ovpn builder;
+    pyxis_ovpn builder;
     openvpn::ClientOptions::Config config;
     config.builder = &builder;
     config.extern_transport_factory = &builder;
@@ -306,7 +306,7 @@ static void check_control_policy(const char *fixture) {
             PushTestNotify auth_notify;
             openvpn::ClientProto::Session::Ptr auth_session = new openvpn::ClientProto::Session(auth_context, *session_config, &auth_notify);
             bool refused = false;
-            try { mastervpn::ControlPolicyTest::authenticate(*auth_session, creds); }
+            try { pyxis::ControlPolicyTest::authenticate(*auth_session, creds); }
             catch (const openvpn::ErrorCode &error) { refused = error.code() == openvpn::Error::NEED_CREDS; }
             CHECK(refused == (attempt != 0));
         }
@@ -326,27 +326,27 @@ static void check_control_policy(const char *fixture) {
         openvpn_io::io_context context;
         PushTestNotify notify;
         openvpn::ClientProto::Session::Ptr session = new openvpn::ClientProto::Session(context, *session_config, &notify);
-        const auto before = mastervpn::ControlPolicyTest::accumulated(*session);
+        const auto before = pyxis::ControlPolicyTest::accumulated(*session);
         // Valid partial data reaches real Core; the second message must be rejected
         // before Core merges it, strips update prefixes, or ignores bad UTF-8/control bytes.
-        mastervpn::ControlPolicyTest::deliver(*session, "PUSH_REPLY,topology subnet,push-continuation 2");
+        pyxis::ControlPolicyTest::deliver(*session, "PUSH_REPLY,topology subnet,push-continuation 2");
         CHECK(session->fatal() == openvpn::Error::UNDEF && notify.terminated == 0);
-        const auto partial = mastervpn::ControlPolicyTest::accumulated(*session);
+        const auto partial = pyxis::ControlPolicyTest::accumulated(*session);
         CHECK(partial == before + 2);
-        mastervpn::ControlPolicyTest::deliver(*session, message);
+        pyxis::ControlPolicyTest::deliver(*session, message);
         CHECK(session->fatal() == openvpn::Error::CLIENT_HALT && notify.terminated == 1);
-        CHECK(std::exchange(mastervpn::refused_push, {}) == reason);
-        CHECK(mastervpn::ControlPolicyTest::accumulated(*session) == partial);
-        CHECK(builder.read_offer().state == MVP_TUN_EMPTY);
+        CHECK(std::exchange(pyxis::refused_push, {}) == reason);
+        CHECK(pyxis::ControlPolicyTest::accumulated(*session) == partial);
+        CHECK(builder.read_offer().state == PYXIS_TUN_EMPTY);
     }
     // A server's own halt is never taken for a refusal of this host's.
     {
         openvpn_io::io_context halt_context;
         PushTestNotify halt_notify;
         openvpn::ClientProto::Session::Ptr halted = new openvpn::ClientProto::Session(halt_context, *session_config, &halt_notify);
-        mastervpn::ControlPolicyTest::deliver(*halted, "HALT,MasterVPN rejected server push: unsupported PUSH_UPDATE");
+        pyxis::ControlPolicyTest::deliver(*halted, "HALT,Pyxis rejected server push: unsupported PUSH_UPDATE");
         CHECK(halted->fatal() == openvpn::Error::CLIENT_HALT && halt_notify.terminated == 1);
-        CHECK(mastervpn::refused_push.empty());
+        CHECK(pyxis::refused_push.empty());
     }
     // As the adapter writes it for a profile with its own silence limit: the
     // server's is dropped and the profile's stands.
@@ -359,10 +359,10 @@ static void check_control_policy(const char *fixture) {
         openvpn_io::io_context own_context;
         PushTestNotify own_notify;
         openvpn::ClientProto::Session::Ptr own_session = new openvpn::ClientProto::Session(own_context, *own_config, &own_notify);
-        const auto before = mastervpn::ControlPolicyTest::accumulated(*own_session);
-        mastervpn::ControlPolicyTest::deliver(*own_session, "PUSH_REPLY,ping 10,ping-restart 3600,push-continuation 2");
+        const auto before = pyxis::ControlPolicyTest::accumulated(*own_session);
+        pyxis::ControlPolicyTest::deliver(*own_session, "PUSH_REPLY,ping 10,ping-restart 3600,push-continuation 2");
         CHECK(own_session->fatal() == openvpn::Error::UNDEF);
-        CHECK(mastervpn::ControlPolicyTest::accumulated(*own_session) == before + 2);
+        CHECK(pyxis::ControlPolicyTest::accumulated(*own_session) == before + 2);
     }
     // Unrelated authentication controls still use Core's own handling.
     // One the server calls temporary is final too: without a fatal error Core
@@ -373,7 +373,7 @@ static void check_control_policy(const char *fixture) {
         openvpn_io::io_context context;
         PushTestNotify notify;
         openvpn::ClientProto::Session::Ptr session = new openvpn::ClientProto::Session(context, *session_config, &notify);
-        mastervpn::ControlPolicyTest::deliver(*session, refusal);
+        pyxis::ControlPolicyTest::deliver(*session, refusal);
         CHECK(session->fatal() == openvpn::Error::AUTH_FAILED && notify.terminated == 1);
     }
     std::puts("OpenVPN raw push policy: exact directives, limits, continuations, token refresh, and Core fatal rejection passed.");

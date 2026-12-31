@@ -2,10 +2,10 @@
 //! running while the app has no window. On iOS that process is the tunnel
 //! extension's.
 #[cfg(target_os = "ios")]
-use mastervpn_ipc::Command;
+use pyxis_ipc::Command;
 #[cfg(target_os = "android")]
-use mastervpn_ipc::{client::ClientError, in_process::Handler};
-use mastervpn_service::{Controller, mobile::TunnelHost};
+use pyxis_ipc::{client::ClientError, in_process::Handler};
+use pyxis_service::{Controller, mobile::TunnelHost};
 #[cfg(target_os = "ios")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -83,7 +83,7 @@ impl PhoneController {
     }
 
     #[cfg(target_os = "ios")]
-    pub(crate) async fn answer(&self, request: mastervpn_ipc::Request) -> mastervpn_ipc::Response {
+    pub(crate) async fn answer(&self, request: pyxis_ipc::Request) -> pyxis_ipc::Response {
         self.controller.answer_in_app(request).await
     }
 
@@ -97,7 +97,7 @@ impl PhoneController {
         }
     }
 
-    /// For `mastervpn_ipc::in_process::install`. A command goes on when its
+    /// For `pyxis_ipc::in_process::install`. A command goes on when its
     /// caller stops waiting, as one sent over a desktop's socket does.
     #[cfg(target_os = "android")]
     pub fn handler(&'static self) -> Handler {

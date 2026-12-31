@@ -1,5 +1,5 @@
-use mastervpn_core::authentication::displayable;
-use mastervpn_ipc::{
+use pyxis_core::authentication::displayable;
+use pyxis_ipc::{
     PROTOCOL_VERSION, Reply, Request, Response,
     client::read_reply,
     frame::{self, MAX_LOG_BYTES, MAX_MESSAGE_BYTES, MAX_REPLY_BYTES, MAX_STATUS_BYTES},

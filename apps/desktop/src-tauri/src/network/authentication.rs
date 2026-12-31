@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::model::{AuthenticationPrompt, AuthenticationResponse};
+use pyxis_core::model::{AuthenticationPrompt, AuthenticationResponse};
 
 pub(super) fn session(status: &ControllerStatus, id: &str) -> Result<(), String> {
     if !Uuid::parse_str(id).is_ok_and(|id| !id.is_nil())

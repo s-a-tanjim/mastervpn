@@ -1,7 +1,7 @@
 //! Explicit pre-protection endpoint lookup. No guard or resolver settings change.
 use super::{EngineError, dns::Resolved, domains::DirectServer};
-use mastervpn_core::openvpn::remote::{Remote, TransportTarget};
-use mastervpn_core::wireguard::WireGuardConfig;
+use pyxis_core::openvpn::remote::{Remote, TransportTarget};
+use pyxis_core::wireguard::WireGuardConfig;
 use std::{
     net::{IpAddr, SocketAddr},
     os::fd::AsRawFd,

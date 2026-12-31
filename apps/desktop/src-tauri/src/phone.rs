@@ -42,7 +42,7 @@ pub(super) async fn system_start_changed(state: &SharedState) {
     #[cfg(target_os = "android")]
     {
         let _ = state;
-        mastervpn_mobile::android::system_start::wake();
+        pyxis_mobile::android::system_start::wake();
     }
 }
 
@@ -55,7 +55,7 @@ pub(super) fn start(app: &tauri::AppHandle) {
             eprintln!("{error}");
         }
         let app = app.clone();
-        mastervpn_mobile::android::on_activity_start(move || {
+        pyxis_mobile::android::on_activity_start(move || {
             let main_thread = app.clone();
             let _ = app.run_on_main_thread(move || open_window(&main_thread));
         });
@@ -64,9 +64,9 @@ pub(super) fn start(app: &tauri::AppHandle) {
     {
         use tauri::Manager;
         // A desktop does this in `main`.
-        mastervpn_ipc::crash::disable_dumps();
+        pyxis_ipc::crash::disable_dumps();
         // An error means that this process has a handler already.
-        let _ = mastervpn_ipc::in_process::install(extension::handler());
+        let _ = pyxis_ipc::in_process::install(extension::handler());
         // The keychain outlives an app that was removed.
         let state = app.state::<SharedState>().inner().clone();
         tauri::async_runtime::spawn(async move { on_demand::refresh(&state).await });
@@ -75,13 +75,13 @@ pub(super) fn start(app: &tauri::AppHandle) {
 
 /// The controller of this process, with or without a window.
 #[cfg(target_os = "android")]
-fn start_controller() -> Result<(), mastervpn_mobile::controller::StartError> {
-    use mastervpn_mobile::{android::AndroidHost, controller};
+fn start_controller() -> Result<(), pyxis_mobile::controller::StartError> {
+    use pyxis_mobile::{android::AndroidHost, controller};
     // A desktop does this in `main`.
-    mastervpn_ipc::crash::disable_dumps();
+    pyxis_ipc::crash::disable_dumps();
     let controller = controller::start(AndroidHost)?;
     // An error means that this process has one already.
-    let _ = mastervpn_ipc::in_process::install(controller.handler());
+    let _ = pyxis_ipc::in_process::install(controller.handler());
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     domain::normalize_query_name,
     host_edit::{
         HostIpEdit, HostIpSettings, MAX_DNS_SERVERS, MAX_METRIC, MAX_ROUTES, MAX_SEARCH_DOMAINS,

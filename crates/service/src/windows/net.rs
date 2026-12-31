@@ -1,6 +1,6 @@
 //! IP Helper routes, addresses, interface metrics and per-interface DNS.
 //!
-//! Every object written here is scoped to the MasterVPN adapter's LUID, so
+//! Every object written here is scoped to the Pyxis adapter's LUID, so
 //! closing the adapter removes addresses and routes with it, and DNS settings
 //! belong to an interface that no longer exists. That is the Windows analogue
 //! of the Linux private routing table: we never edit routes on other

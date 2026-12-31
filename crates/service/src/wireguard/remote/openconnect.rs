@@ -14,7 +14,7 @@ use crate::{
         backend::trusted_program, journal::ChildRecord, lockdown::system_user, process::Role,
     },
 };
-use mastervpn_core::{
+use pyxis_core::{
     openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::{
         RemoteAccessProfile, RemoteProtocol,
@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 
 pub(super) const OPENCONNECT: &[&str] = &["/usr/sbin/openconnect", "/usr/bin/openconnect"];
 /// The user the package creates for openconnect alone.
-const USER: &str = "mastervpn-openconnect";
+const USER: &str = "pyxis-openconnect";
 /// The first release with the browser sign-in that ties the answer to the
 /// session that asked for it.
 const MIN_VERSION: (u32, u32) = (9, 1);
@@ -894,7 +894,7 @@ fn describe(tunnel: &TunnelReport) {
     if tunnel.proxy_script {
         crate::log_warn!(
             "engine",
-            "The server's proxy script was ignored: MasterVPN does not change this computer's proxy."
+            "The server's proxy script was ignored: Pyxis does not change this computer's proxy."
         );
     }
     if tunnel.banner > 0 {

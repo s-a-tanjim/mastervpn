@@ -4,11 +4,11 @@ use crate::{
     Controller,
     executor::{Executor, Platform},
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Event,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
 };
-use mastervpn_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request};
+use pyxis_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request};
 
 fn input(address: &str) -> OpenVpnInput {
     OpenVpnInput {
@@ -70,7 +70,7 @@ fn service_input_validates_numeric_selection_credentials_and_challenge_support()
     assert!(!valid.profile().has_static_challenge());
     assert_eq!(
         valid.retry_policy(),
-        mastervpn_core::connection::RetryPolicy::Automatic
+        pyxis_core::connection::RetryPolicy::Automatic
     );
     assert!(valid.take_response().unwrap().is_empty());
     assert!(valid.take_response().unwrap().is_empty());
@@ -120,9 +120,7 @@ fn service_input_validates_numeric_selection_credentials_and_challenge_support()
             }
             "script" => value.source.push_str("\nup /tmp/untrusted\n"),
             "profile" => {
-                value.source = "x"
-                    .repeat(mastervpn_core::config::MAX_PROFILE_BYTES + 1)
-                    .into()
+                value.source = "x".repeat(pyxis_core::config::MAX_PROFILE_BYTES + 1).into()
             }
             _ => unreachable!(),
         }
@@ -138,7 +136,7 @@ fn static_response_is_transferred_once_even_with_concurrent_factory_callers() {
     let config = Configuration::parse(value).unwrap();
     assert_eq!(
         config.retry_policy(),
-        mastervpn_core::connection::RetryPolicy::SingleAttempt
+        pyxis_core::connection::RetryPolicy::SingleAttempt
     );
     let prompt = config.profile().static_challenge().unwrap();
     assert_eq!(prompt.prompt(), "Enter code");
@@ -246,7 +244,7 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
             .unwrap();
         assert_eq!(
             accepted.supported_protocols,
-            [mastervpn_core::model::Protocol::OpenVPN]
+            [pyxis_core::model::Protocol::OpenVPN]
         );
         assert!(matches!(
             controller

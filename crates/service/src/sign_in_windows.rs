@@ -9,7 +9,7 @@ use crate::{
     names::forwarder::{Apply, Host, RawSock, Upstream, Work},
     sign_in::Sites,
 };
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     io,
     net::IpAddr,
@@ -437,7 +437,7 @@ impl<M: Machine> Drop for Window<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::{domain::Placement, openvpn::web_sign_in::providers};
+    use pyxis_core::{domain::Placement, openvpn::web_sign_in::providers};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},

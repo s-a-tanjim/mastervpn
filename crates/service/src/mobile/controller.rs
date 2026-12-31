@@ -23,7 +23,7 @@ use crate::{
     session_config::{Session, refuse_unsupported},
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::PackageRules,
     connection::{
         ConnectionManager, ProfileRef,
@@ -33,7 +33,7 @@ use mastervpn_core::{
     model::{Protocol, UnavailableProtocol, UnavailableReason},
     remote_access::RemoteProtocol,
 };
-use mastervpn_ipc::{
+use pyxis_ipc::{
     AppMode, AppRulesStatus, Command, ControllerFeature, ControllerStatus, ErrorCode, OpenVpnInput,
     PROTOCOL_VERSION, RemoteAccessInput, Reply, Request, Response, SignInUrl,
 };
@@ -197,7 +197,7 @@ impl Phone {
             .iter()
             .map(|network| (network.addr(), network.prefix_len()))
             .collect();
-        Ok(mastervpn_core::policy::local_networks(&addresses))
+        Ok(pyxis_core::policy::local_networks(&addresses))
     }
 
     /// The apps a request sets apart. Android either gives the whole VPN to the

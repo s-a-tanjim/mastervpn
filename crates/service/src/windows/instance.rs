@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE},
 };
 
-const NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-instance";
+const NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\pyxis-instance";
 const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 /// Held for as long as the handle is. `AddrInUse` while another process has it,
@@ -48,7 +48,7 @@ pub(super) fn claim() -> io::Result<OwnedHandle> {
         return Err(if held {
             io::Error::new(
                 io::ErrorKind::AddrInUse,
-                "Another MasterVPN controller is running, or this is not an elevated prompt.",
+                "Another Pyxis controller is running, or this is not an elevated prompt.",
             )
         } else {
             error

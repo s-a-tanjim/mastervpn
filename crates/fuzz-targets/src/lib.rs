@@ -50,11 +50,11 @@ macro_rules! targets {
     };
 }
 
-const PROFILE: usize = mastervpn_core::config::MAX_PROFILE_BYTES + 1;
+const PROFILE: usize = pyxis_core::config::MAX_PROFILE_BYTES + 1;
 const MATERIAL: usize = 16 * 1024 + 1;
 /// A conversation of the OpenConnect helper with both reports at their limit.
-const CHANNEL: usize = 2 * mastervpn_core::remote_access::openconnect::MAX_REPORT + 64;
-const DNS: usize = mastervpn_core::domain::message::MAX_MESSAGE + 1;
+const CHANNEL: usize = 2 * pyxis_core::remote_access::openconnect::MAX_REPORT + 64;
+const DNS: usize = pyxis_core::domain::message::MAX_MESSAGE + 1;
 
 targets! {
     app_rules: 16 * 1024,
@@ -65,10 +65,10 @@ targets! {
     dns_answer: DNS,
     dns_query: DNS,
     host_edit: 64 * 1024,
-    ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
-    ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
+    ipc_reply: 4 + pyxis_ipc::frame::MAX_LOG_BYTES + 1,
+    ipc_request: 4 + pyxis_ipc::frame::MAX_MESSAGE_BYTES + 1,
     openconnect_channel: CHANNEL,
-    openconnect_report: mastervpn_core::remote_access::openconnect::MAX_REPORT + 1,
+    openconnect_report: pyxis_core::remote_access::openconnect::MAX_REPORT + 1,
     openvpn_profile: PROFILE,
     openvpn_records: 1100,
     openvpn_sign_in: 4096,
@@ -79,9 +79,9 @@ targets! {
     pptp_packet: 2100,
     pptp_session: 8192,
     remote_access_profile: PROFILE,
-    sstp_packet: 2 * (mastervpn_sstp::packet::MAX_PACKET + 1),
-    sstp_reply: mastervpn_sstp::http::MAX_REPLY + 1,
+    sstp_packet: 2 * (pyxis_sstp::packet::MAX_PACKET + 1),
+    sstp_reply: pyxis_sstp::http::MAX_REPLY + 1,
     sstp_session: 16 * 1024,
-    vici_packet: mastervpn_core::remote_access::vici::MAX_PACKET + 1,
+    vici_packet: pyxis_core::remote_access::vici::MAX_PACKET + 1,
     wireguard_profile: PROFILE,
 }

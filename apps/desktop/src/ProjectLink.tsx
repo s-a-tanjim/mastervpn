@@ -4,7 +4,7 @@ import { errorMessage, isDesktop } from "./bridge";
 import { Button } from "@/components/ui/button";
 
 /** Keep in step with `repository` in the root Cargo.toml (project-link.test). */
-export const repositoryUrl = "https://github.com/s-a-tanjim/mastervpn";
+export const repositoryUrl = "https://github.com/s-a-tanjim/pyxis";
 
 export type ProjectPage = "repository" | "newIssue";
 export const projectPages: Record<ProjectPage, string> = {

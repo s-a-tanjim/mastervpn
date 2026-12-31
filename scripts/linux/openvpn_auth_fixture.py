@@ -8,11 +8,11 @@ from pathlib import Path
 import secrets
 import sys
 
-USERNAME = 'mastervpn-lab-user'
+USERNAME = 'pyxis-lab-user'
 PASSWORD = 'ephemeral-lab-password'
 RESPONSE = '123456'
-PROMPT = 'MasterVPN lab: enter the test response'
-ACK_PROMPT = 'MasterVPN lab: continue this connection'
+PROMPT = 'Pyxis lab: enter the test response'
+ACK_PROMPT = 'Pyxis lab: continue this connection'
 MODES = ('static', 'dynamic', 'ack', 'rounds')
 
 

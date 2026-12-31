@@ -1,4 +1,4 @@
-# MasterVPN development commands. `make` lists them.
+# Pyxis development commands. `make` lists them.
 .DEFAULT_GOAL := help
 .PHONY: help build run web check package package-linux package-windows package-macos
 
@@ -33,10 +33,10 @@ help:
 node_modules:
 	npm ci
 
-# target/debug/mastervpn-desktop (frontend embedded) and target/debug/mastervpn-service.
+# target/debug/pyxis-desktop (frontend embedded) and target/debug/pyxis-service.
 build: | node_modules
 	npm run desktop:build -- --debug --no-bundle
-	cargo build -p mastervpn-service --locked
+	cargo build -p pyxis-service --locked
 
 run: | node_modules
 	npm run desktop
@@ -58,15 +58,15 @@ require_host = $(if $(filter $(1),$(HOST)),,$(error $@ must run on $(1); this is
 
 package: package-$(HOST)
 
-# target/package/linux/<codename>/mastervpn_<version>_<arch>.deb: the desktop
+# target/package/linux/<codename>/pyxis_<version>_<arch>.deb: the desktop
 # app, the controller service, its polkit policy and the bundled OpenVPN
 # library, plus an APT repository. The repository is signed when
-# MASTERVPN_SIGNING_KEY is set, else built unsigned for local testing.
+# PYXIS_SIGNING_KEY is set, else built unsigned for local testing.
 package-linux:
 	$(call require_host,linux)
 	rm -rf target/package/linux
-	python3 scripts/linux/build_release.py target/package/linux $(if $(MASTERVPN_SIGNING_KEY),,--unsigned)
-	@printf '\nPackage: %s\n' $(CURDIR)/target/package/linux/*/mastervpn_*.deb
+	python3 scripts/linux/build_release.py target/package/linux $(if $(PYXIS_SIGNING_KEY),,--unsigned)
+	@printf '\nPackage: %s\n' $(CURDIR)/target/package/linux/*/pyxis_*.deb
 
 # target/release/bundle/msi/*.msi. Needs the signing and WireGuardNT variables
 # that the script's header lists.
@@ -74,7 +74,7 @@ package-windows:
 	$(call require_host,windows)
 	powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1
 
-# target/macos-release/MasterVPN.dmg. Needs the Apple signing and notarization
+# target/macos-release/Pyxis.dmg. Needs the Apple signing and notarization
 # variables that the script's header lists.
 package-macos:
 	$(call require_host,macos)

@@ -11,13 +11,13 @@ use crate::{
     openvpn_engine::{Handle, Info},
 };
 use fake::{Attempt, Late, Office, Step};
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::PackageRules,
     connection::model::ConnectionPhase,
     model::{DnsChoice, OpenVpnWebSignIn, Protocol, UnavailableProtocol, UnavailableReason},
     openvpn::abi,
 };
-use mastervpn_ipc::{AppMode, Command, DomainSelection, ErrorCode, OpenVpnInput, Reply};
+use pyxis_ipc::{AppMode, Command, DomainSelection, ErrorCode, OpenVpnInput, Reply};
 use std::net::IpAddr;
 
 mod fake;
@@ -471,7 +471,7 @@ async fn a_cause_published_during_a_look_is_not_taken_for_a_lost_connection() {
 async fn prompt(
     controller: &Controller,
     session_id: &str,
-) -> mastervpn_core::model::AuthenticationPrompt {
+) -> pyxis_core::model::AuthenticationPrompt {
     let command = Command::Authentication {
         session_id: session_id.into(),
     };

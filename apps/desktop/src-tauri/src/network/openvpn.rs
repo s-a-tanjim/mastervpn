@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::SavedLogin;
-use mastervpn_core::{
+use pyxis_core::{
     import::ImportedProfile,
     model::{
         OpenVpnConnectInput, OpenVpnConnectionOptions, OpenVpnProxyOptions, OpenVpnRemoteChoice,
@@ -9,7 +9,7 @@ use mastervpn_core::{
     openvpn::{profile::OpenVpnProfile, proxy::HttpProxy},
     policy::MAX_DESTINATIONS,
 };
-use mastervpn_ipc::OpenVpnInput;
+use pyxis_ipc::OpenVpnInput;
 use zeroize::Zeroizing;
 
 /// Every platform's controller can have an OpenVPN engine; each reports
@@ -29,7 +29,7 @@ async fn load(
     state: SharedState,
     id: String,
     revision: u32,
-) -> Result<(mastervpn_core::model::ProfileRecord, OpenVpnProfile), String> {
+) -> Result<(pyxis_core::model::ProfileRecord, OpenVpnProfile), String> {
     access(state, move |state| {
         let record = state.profiles.record(&id)?;
         if record.revision != revision {
@@ -103,7 +103,7 @@ async fn options_using(
 /// The sign-in remembered for a keychain profile that asks for one.
 async fn saved(
     state: SharedState,
-    record: &mastervpn_core::model::ProfileRecord,
+    record: &pyxis_core::model::ProfileRecord,
     profile: &OpenVpnProfile,
 ) -> Result<Option<SavedLogin>, String> {
     if !profile.requires_password() || record.storage != StorageMode::Keychain {
@@ -116,7 +116,7 @@ async fn saved(
 /// As [`saved`], for the profile's HTTP proxy.
 async fn saved_proxy(
     state: SharedState,
-    record: &mastervpn_core::model::ProfileRecord,
+    record: &pyxis_core::model::ProfileRecord,
     profile: &OpenVpnProfile,
 ) -> Result<Option<SavedLogin>, String> {
     let Some(proxy) = profile.proxy().filter(|proxy| proxy.requires_password()) else {

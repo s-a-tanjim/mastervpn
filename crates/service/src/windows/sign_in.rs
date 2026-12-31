@@ -27,7 +27,7 @@ use crate::{
     sign_in::Sites,
     sign_in_windows::{Door, Health, Keeper, Machine},
 };
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 

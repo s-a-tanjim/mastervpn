@@ -11,7 +11,7 @@ pub(crate) fn handle(app: &tauri::AppHandle, event: tauri::RunEvent) {
         api.prevent_exit();
         // Another activity may have started before this one was destroyed.
         #[cfg(target_os = "android")]
-        if mastervpn_mobile::android::has_activity() {
+        if pyxis_mobile::android::has_activity() {
             crate::phone::open_window(app);
         }
         #[cfg(not(target_os = "android"))]

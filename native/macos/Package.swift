@@ -1,23 +1,23 @@
 // swift-tools-version:5.9
 //
-// MasterVPN macOS integration. UNVERIFIED: written on Linux; never compiled,
+// Pyxis macOS integration. UNVERIFIED: written on Linux; never compiled,
 // signed or run. See docs/macos.md.
 //
 // SwiftPM holds the sources and the unit tests for the pure parts. It cannot
 // produce the shipping artifacts: a `.systemextension` bundle inside
-// `MasterVPN.app/Contents/Library/SystemExtensions`, signed with the Network
+// `Pyxis.app/Contents/Library/SystemExtensions`, signed with the Network
 // Extension entitlements, needs Xcode targets. `project.yml` (XcodeGen)
 // describes those targets so that no `.xcodeproj` is checked in.
 import PackageDescription
 
 let package = Package(
-    name: "MasterVPNMac",
+    name: "PyxisMac",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "MasterVPNShared", targets: ["MasterVPNShared"]),
+        .library(name: "PyxisShared", targets: ["PyxisShared"]),
         // Linked into the Tauri app through a C ABI (DesktopBridge.swift).
-        .library(name: "MasterVPNApp", type: .static, targets: ["MasterVPNApp"]),
-        .executable(name: "MasterVPNTunnel", targets: ["MasterVPNTunnel"]),
+        .library(name: "PyxisApp", type: .static, targets: ["PyxisApp"]),
+        .executable(name: "PyxisTunnel", targets: ["PyxisTunnel"]),
     ],
     dependencies: [
         // PLACEHOLDER pin: choose and review an exact wireguard-apple commit.
@@ -27,18 +27,18 @@ let package = Package(
     ],
     targets: [
         // Message shapes and routing/protection policy. No NetworkExtension.
-        .target(name: "MasterVPNShared"),
+        .target(name: "PyxisShared"),
         // Activation (OSSystemExtensionRequest) and configuration
         // (NETunnelProviderManager) inside the desktop app.
-        .target(name: "MasterVPNApp", dependencies: ["MasterVPNShared"]),
+        .target(name: "PyxisApp", dependencies: ["PyxisShared"]),
         // The NEPacketTunnelProvider system extension.
         .executableTarget(
-            name: "MasterVPNTunnel",
+            name: "PyxisTunnel",
             dependencies: [
-                "MasterVPNShared",
+                "PyxisShared",
                 .product(name: "WireGuardKit", package: "wireguard-apple"),
             ]
         ),
-        .testTarget(name: "MasterVPNSharedTests", dependencies: ["MasterVPNShared"]),
+        .testTarget(name: "PyxisSharedTests", dependencies: ["PyxisShared"]),
     ]
 )

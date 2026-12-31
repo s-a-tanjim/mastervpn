@@ -1,12 +1,12 @@
-//! With `openvpn-native`, MASTERVPN_OPENVPN_LIB_DIR names the directory holding
-//! libmastervpn_openvpn.so (the CMake build of experiments/openvpn). The ABI
+//! With `openvpn-native`, PYXIS_OPENVPN_LIB_DIR names the directory holding
+//! libpyxis_openvpn.so (the CMake build of experiments/openvpn). The ABI
 //! experiments leave it unset and pass their own test transport library instead.
-//! MASTERVPN_OPENVPN_RPATH overrides the runtime search path, for example
+//! PYXIS_OPENVPN_RPATH overrides the runtime search path, for example
 //! `$ORIGIN` when the library is installed beside the controller.
 //!
 //! With the same feature a phone app is linked with the static engine, from
 //! where packaging/mobile/build-openvpn.sh leaves it or a variable per target,
-//! such as MASTERVPN_OPENVPN_LIB_DIR_aarch64_linux_android, says: one build of an
+//! such as PYXIS_OPENVPN_LIB_DIR_aarch64_linux_android, says: one build of an
 //! app can be for several. `phone_openvpn` is then set. On Linux that variable,
 //! with the feature `mobile`, links a build of the adapter for phones for its
 //! tests.
@@ -35,24 +35,24 @@ fn main() {
     if mobile {
         link_phone_engine(&os);
     }
-    println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_LIB_DIR");
-    println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_RPATH");
+    println!("cargo:rerun-if-env-changed=PYXIS_OPENVPN_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=PYXIS_OPENVPN_RPATH");
     if !desktop || env::var_os("CARGO_FEATURE_OPENVPN_NATIVE").is_none() {
         return;
     }
-    let Ok(directory) = env::var("MASTERVPN_OPENVPN_LIB_DIR") else {
+    let Ok(directory) = env::var("PYXIS_OPENVPN_LIB_DIR") else {
         return;
     };
-    println!("cargo:rerun-if-changed={directory}/libmastervpn_openvpn.so");
+    println!("cargo:rerun-if-changed={directory}/libpyxis_openvpn.so");
     println!("cargo:rustc-link-search=native={directory}");
-    println!("cargo:rustc-link-lib=dylib=mastervpn_openvpn");
-    let rpath = env::var("MASTERVPN_OPENVPN_RPATH").unwrap_or(directory);
+    println!("cargo:rustc-link-lib=dylib=pyxis_openvpn");
+    let rpath = env::var("PYXIS_OPENVPN_RPATH").unwrap_or(directory);
     println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{rpath}");
 }
 
 fn link_phone_engine(os: &str) {
     let target = env::var("TARGET").unwrap_or_default();
-    let variable = format!("MASTERVPN_OPENVPN_LIB_DIR_{}", target.replace('-', "_"));
+    let variable = format!("PYXIS_OPENVPN_LIB_DIR_{}", target.replace('-', "_"));
     println!("cargo:rerun-if-env-changed={variable}");
     let phone = matches!(os, "android" | "ios");
     let named = env::var(&variable).ok();
@@ -70,7 +70,7 @@ fn link_phone_engine(os: &str) {
     println!("cargo:rustc-cfg=phone_openvpn");
     println!("cargo:rerun-if-changed={directory}");
     println!("cargo:rustc-link-search=native={directory}");
-    println!("cargo:rustc-link-lib=static=mastervpn_openvpn");
+    println!("cargo:rustc-link-lib=static=pyxis_openvpn");
     // Linux has these from its distribution.
     let kind = if phone { "static" } else { "dylib" };
     for library in ["ssl", "crypto", "lz4"] {

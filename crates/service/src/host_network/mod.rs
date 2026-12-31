@@ -14,11 +14,11 @@ use fields::Fields;
 use gate::{Administrators, Gate};
 use grants::Grants;
 use manager::{Active, HostError, Manager, NetworkManager, Origin};
-use mastervpn_core::host_edit::{
+use pyxis_core::host_edit::{
     HostConnection, HostConnectionChange, HostEditPreview, HostEditProblem, HostEditReason,
     HostEditState, KEEP_SECONDS, MAX_CONNECTIONS, PendingHostEdit, rows, validate,
 };
-use mastervpn_ipc::{ErrorCode, HostNetworkRequest, Reply};
+use pyxis_ipc::{ErrorCode, HostNetworkRequest, Reply};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -45,7 +45,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(10);
 const MAX_REPLY: usize = 96 * 1024;
 /// Kept while the service restarts, and gone after a reboot, as are polkit's
 /// password entries.
-const RUNTIME: &str = "/run/mastervpn/host-network";
+const RUNTIME: &str = "/run/pyxis/host-network";
 /// How long Status repeats whether NetworkManager runs.
 const PRESENCE: Duration = Duration::from_secs(10);
 const MAX_REPORTED: usize = 16;
@@ -158,7 +158,7 @@ impl HostNetwork {
             // `start` refuses changes until it is replaced by a restore.
             Err(error) => crate::log_warn!(
                 "host-network",
-                "The saved change cannot be read: {error}. Run mastervpn-service restore-host-network as root."
+                "The saved change cannot be read: {error}. Run pyxis-service restore-host-network as root."
             ),
         }
         let shared = Arc::new(shared);
@@ -1092,7 +1092,7 @@ async fn revert_unattended(manager: &dyn Manager, store: &Store) -> Result<(), S
         .map_err(failed)
 }
 
-/// `mastervpn-service restore-host-network` while no controller runs. The
+/// `pyxis-service restore-host-network` while no controller runs. The
 /// caller holds the controller's locks and made sure that no session is saved.
 pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String> {
     restore_unattended(&NetworkManager, &Store::new(state, 0)).await
@@ -1111,7 +1111,7 @@ async fn restore_unattended(manager: &dyn Manager, store: &Store) -> Result<Vec<
         return if unkept {
             Ok(not_restored)
         } else {
-            Err("MasterVPN has not edited this computer's connections.".into())
+            Err("Pyxis has not edited this computer's connections.".into())
         };
     };
     let id = Uuid::new_v4().to_string();

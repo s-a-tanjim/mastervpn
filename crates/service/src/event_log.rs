@@ -4,7 +4,7 @@
 //!
 //! Any signed-in user can read the Application log, unlike the service's own
 //! log file, so IP addresses are left out here.
-use mastervpn_core::logs::LogLevel;
+use pyxis_core::logs::LogLevel;
 use std::net::{IpAddr, SocketAddr};
 
 /// Stable event IDs by the part of the service that wrote the record, listed

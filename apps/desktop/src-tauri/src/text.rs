@@ -1,1 +1,1 @@
-pub(crate) use mastervpn_core::text::printable;
+pub(crate) use pyxis_core::text::printable;

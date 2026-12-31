@@ -5,13 +5,13 @@ Run as LocalSystem in the disposable Windows VM with the controller installed, d
 lockdown off. Only hosts-oplock needs the lab server; without it, it is skipped.
 
     python local-attacks-smoke.py [--case pipe-squat ...]
-    python local-attacks-smoke.py --msi mastervpn-0.2.1-windows-x64.msi   # planted before installing it
+    python local-attacks-smoke.py --msi pyxis-0.2.1-windows-x64.msi   # planted before installing it
     python local-attacks-smoke.py --list
 
-The run makes an ordinary user, mvpn-lab, and removes it. tokens.py acts as that user, or as the one
+The run makes an ordinary user, pyxis-lab, and removes it. tokens.py acts as that user, or as the one
 signed in, without starting programs of theirs. The planted-* cases put the service's data directory
 aside and back, and with it what the service remembers in the registry; with --msi they uninstall
-MasterVPN, plant, and install it. Of these, --msi skips planted-children, planted-restore, planted-kept-by-restore,
+Pyxis, plant, and install it. Of these, --msi skips planted-children, planted-restore, planted-kept-by-restore,
 planted-unreadable-restore, planted-oplock, planted-old-handle and planted-taken-setting, which change
 or run an installed program, and planted-held-open, as no installation succeeds while the service
 cannot start; the two locked directories and planted-loosened run both ways. Whatever a case ends in, the filters of lockdown are then deleted
@@ -46,8 +46,8 @@ import pipe_flood  # noqa: E402
 Failure, Skip, expect, unblock = smoke.Failure, smoke.Skip, smoke.expect, smoke.unblock
 
 LAB_USER = smoke.LAB_USER
-DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
-SAVED = DATA.with_name("MasterVPN.lab-saved")
+DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Pyxis")
+SAVED = DATA.with_name("Pyxis.lab-saved")
 TARGET = Path(r"C:\py\planted-target")
 LOCAL_PIPES, OVER_SMB = "\\\\.\\pipe\\", "\\\\127.0.0.1\\pipe\\"
 STATUS, LOGS = {"type": "status"}, {"type": "logs"}  # Reading the log needs the right to connect.
@@ -194,7 +194,7 @@ def case_pipe_anonymous():
 
 def case_pipe_remote():
     """The pipe is not reachable over the network (SMB), although another one with the same prefix is."""
-    name = r"ProtectedPrefix\Administrators\mastervpn-lab-control"
+    name = r"ProtectedPrefix\Administrators\pyxis-lab-control"
     with tokens.owned(tokens.create_pipe(LOCAL_PIPES + name, reject_remote=False)):
         try:
             tokens.close(tokens.open_pipe(OVER_SMB + name))
@@ -353,7 +353,7 @@ PLANTED_BYTES = {name: text.encode() for name, text in PLANTED.items()}
 
 
 def aside():
-    return set(DATA.parent.glob("MasterVPN.untrusted-*"))
+    return set(DATA.parent.glob("Pyxis.untrusted-*"))
 
 
 def is_link(path):
@@ -514,7 +514,7 @@ def moved_since(before):
     return found
 
 
-def clean_start(before, token, names=("MasterVPN",)):
+def clean_start(before, token, names=("Pyxis",)):
     """The service runs from a directory of its own, and did nothing the planted one said.
     Returns where it put the objects with these names, which are all it moved."""
     now = begin()
@@ -688,7 +688,7 @@ def case_planted_kept_by_restore():
         restore()
         expect(not installer.service_record(), f"the service's record is {installer.service_record()}")
         begin()
-        expect([path.name for path in moved_since(before)] == ["MasterVPN"], "a directory others were let into was kept")
+        expect([path.name for path in moved_since(before)] == ["Pyxis"], "a directory others were let into was kept")
 
 
 def lock_down():
@@ -747,7 +747,7 @@ def case_planted_beside_lockdown():
         begin()
         lock_down()
         for what, action in (
-            ("rename the store", lambda: os.rename(DATA, DATA.with_name("MasterVPN.untrusted-renamed"))),
+            ("rename the store", lambda: os.rename(DATA, DATA.with_name("Pyxis.untrusted-renamed"))),
             ("delete the store", lambda: os.rmdir(DATA)),
             ("take the store", lambda: tokens.ask_for(DATA, tokens.WRITE_OWNER)),
             ("open the store's access list", lambda: tokens.ask_for(DATA, tokens.WRITE_DAC)),
@@ -755,11 +755,11 @@ def case_planted_beside_lockdown():
             ("delete the setting", setting.unlink),
             ("write to the setting", lambda: setting.write_bytes(b"planted")),
             ("take the setting", lambda: tokens.ask_for(setting, tokens.WRITE_OWNER)),
-            ("give the setting another name", lambda: os.link(setting, DATA.with_name("MasterVPN.untrusted-link"))),
+            ("give the setting another name", lambda: os.link(setting, DATA.with_name("Pyxis.untrusted-link"))),
         ):
             refused_to(token, what, action)
         with tokens.acting_as(token):
-            beside = DATA.with_name("MasterVPN.untrusted-beside")
+            beside = DATA.with_name("Pyxis.untrusted-beside")
             beside.mkdir()
             fill(beside)
         stop_service()
@@ -871,8 +871,8 @@ def case_planted_old_handle():
             locked_down("with a handle on the old directory")
             where = tokens.path_of(old)
             print(f"    the old directory is {where}")
-            expect("MasterVPN.untrusted-" in where, "the user's handle is still on the data directory")
-            expect([path.name for path in moved_since(before)] == ["MasterVPN"], "the old directory was not moved aside")
+            expect("Pyxis.untrusted-" in where, "the user's handle is still on the data directory")
+            expect([path.name for path in moved_since(before)] == ["Pyxis"], "the old directory was not moved aside")
         expect(closed(descriptor(DATA)), f"the data directory is open to others: {descriptor(DATA)}")
 
 

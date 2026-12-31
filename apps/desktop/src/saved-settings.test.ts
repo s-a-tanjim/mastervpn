@@ -10,7 +10,7 @@ import {
 } from "vitest";
 import type { backend, SavedSettings } from "./bridge";
 
-const REVISION = "mastervpn.savedRevision";
+const REVISION = "pyxis.savedRevision";
 let stored: Map<string, string>;
 let copy: MockInstance<typeof backend.saveSettings>;
 
@@ -48,29 +48,29 @@ afterEach(() => {
 
 test("a desktop keeps no copy", async () => {
   const { read, saveSettings, restoreSavedSettings } = await start("Linux");
-  saveSettings({ "mastervpn-theme": "dark" });
+  saveSettings({ "pyxis-theme": "dark" });
   await restoreSavedSettings();
-  expect(Object.fromEntries(stored)).toEqual({ "mastervpn-theme": "dark" });
+  expect(Object.fromEntries(stored)).toEqual({ "pyxis-theme": "dark" });
   expect(copy).not.toHaveBeenCalled();
   expect(read).not.toHaveBeenCalled();
 });
 
 test("each change sends every copied setting, without the local ones", async () => {
   const { saveSettings } = await start();
-  saveSettings({ "mastervpn-log-level": "debug" });
+  saveSettings({ "pyxis-log-level": "debug" });
   expect(copy).not.toHaveBeenCalled();
-  saveSettings({ "mastervpn-theme": "dark", "mastervpn.allowLan": "{}" });
+  saveSettings({ "pyxis-theme": "dark", "pyxis.allowLan": "{}" });
   await settled();
   expect(copy).toHaveBeenLastCalledWith(1, {
-    "mastervpn-theme": "dark",
-    "mastervpn.allowLan": "{}",
+    "pyxis-theme": "dark",
+    "pyxis.allowLan": "{}",
   });
-  saveSettings({ "mastervpn-theme": "dark" });
+  saveSettings({ "pyxis-theme": "dark" });
   await settled();
   expect(copy).toHaveBeenCalledTimes(1);
-  saveSettings({ "mastervpn-theme": null });
+  saveSettings({ "pyxis-theme": null });
   await settled();
-  expect(copy).toHaveBeenLastCalledWith(2, { "mastervpn.allowLan": "{}" });
+  expect(copy).toHaveBeenLastCalledWith(2, { "pyxis.allowLan": "{}" });
 });
 
 test("changes during a transfer are sent after it, once", async () => {
@@ -78,27 +78,25 @@ test("changes during a transfer are sent after it, once", async () => {
   let finish = () => {};
   copy.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
   for (const theme of ["dark", "light", "system"])
-    saveSettings({ "mastervpn-theme": theme });
+    saveSettings({ "pyxis-theme": theme });
   await settled();
   expect(copy).toHaveBeenCalledTimes(1);
   finish();
   await settled();
-  expect(copy.mock.calls.slice(1)).toEqual([
-    [3, { "mastervpn-theme": "system" }],
-  ]);
+  expect(copy.mock.calls.slice(1)).toEqual([[3, { "pyxis-theme": "system" }]]);
 });
 
 test("a copy that fails leaves the setting, and the next start sends it", async () => {
   const before = await start();
   copy.mockRejectedValue("The disk is full.");
-  before.saveSettings({ "mastervpn-theme": "dark" });
+  before.saveSettings({ "pyxis-theme": "dark" });
   await settled();
-  expect(stored.get("mastervpn-theme")).toBe("dark");
+  expect(stored.get("pyxis-theme")).toBe("dark");
 
   const after = await start();
   await after.restoreSavedSettings();
   await settled();
-  expect(copy).toHaveBeenCalledWith(1, { "mastervpn-theme": "dark" });
+  expect(copy).toHaveBeenCalledWith(1, { "pyxis-theme": "dark" });
 });
 
 test("only a newer copy replaces the settings, removed ones included", async () => {
@@ -108,17 +106,17 @@ test("only a newer copy replaces the settings, removed ones included", async () 
     [2, "dark"],
   ] as const) {
     stored = new Map([
-      ["mastervpn-theme", "dark"],
-      ["mastervpn-routing", "old maps"],
-      ["mastervpn-log-level", "debug"],
+      ["pyxis-theme", "dark"],
+      ["pyxis-routing", "old maps"],
+      ["pyxis-log-level", "debug"],
       [REVISION, "3"],
     ]);
     const { read, restoreSavedSettings } = await start();
-    read.mockResolvedValue(saved(revision, { "mastervpn-theme": "light" }));
+    read.mockResolvedValue(saved(revision, { "pyxis-theme": "light" }));
     await restoreSavedSettings();
-    expect(stored.get("mastervpn-theme")).toBe(theme);
-    expect(stored.has("mastervpn-routing")).toBe(theme === "dark");
-    expect(stored.get("mastervpn-log-level")).toBe("debug");
+    expect(stored.get("pyxis-theme")).toBe(theme);
+    expect(stored.has("pyxis-routing")).toBe(theme === "dark");
+    expect(stored.get("pyxis-log-level")).toBe("debug");
     expect(stored.get(REVISION)).toBe(String(Math.max(revision, 3)));
   }
 });
@@ -134,7 +132,7 @@ test("the window opens without a copy that fails or comes late", async () => {
   const restored = restoreSavedSettings();
   await vi.advanceTimersByTimeAsync(1000);
   await restored;
-  answer(saved(9, { "mastervpn-theme": "light" }));
+  answer(saved(9, { "pyxis-theme": "light" }));
   await vi.runAllTimersAsync();
   expect(stored.size).toBe(0);
 });

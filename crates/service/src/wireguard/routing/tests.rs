@@ -1314,7 +1314,7 @@ fn a_helpers_route_is_recognised_only_as_it_was_made() {
 
 #[test]
 fn an_interface_filters_by_the_larger_of_its_own_value_and_that_of_all() {
-    let root = std::env::temp_dir().join(format!("mastervpn-rp-filter-{}", Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("pyxis-rp-filter-{}", Uuid::new_v4()));
     let set = |name: &str, value: u8| {
         fs::create_dir_all(root.join(name)).unwrap();
         fs::write(root.join(name).join("rp_filter"), format!("{value}\n")).unwrap();

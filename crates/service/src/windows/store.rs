@@ -1,6 +1,6 @@
 //! The service's private data directory and its session journal.
 //!
-//! `%ProgramData%\MasterVPN` holds the session journal, the lockdown setting
+//! `%ProgramData%\Pyxis` holds the session journal, the lockdown setting
 //! and the service log. It is created with a protected DACL that grants only
 //! LocalSystem and Administrators. Any user may create folders, junctions and
 //! files under `%ProgramData%`, so on every start the service takes over
@@ -93,9 +93,9 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
-/// Where the service keeps its files: `%ProgramData%\MasterVPN`.
+/// Where the service keeps its files: `%ProgramData%\Pyxis`.
 pub(super) fn directory() -> io::Result<PathBuf> {
-    Ok(system_folders::program_data()?.join("MasterVPN"))
+    Ok(system_folders::program_data()?.join("Pyxis"))
 }
 
 /// Runs `action` with the backup and restore privileges on this thread. Only
@@ -431,7 +431,7 @@ pub(super) fn inspect() -> io::Result<Remains> {
 /// installer can refuse to upgrade over it. The key is volatile: it vanishes
 /// at a reboot, exactly when the WFP filters do.
 pub fn set_session_flag(active: bool) -> io::Result<()> {
-    let key_name: Vec<u16> = r"SOFTWARE\MasterVPN\Runtime"
+    let key_name: Vec<u16> = r"SOFTWARE\Pyxis\Runtime"
         .encode_utf16()
         .chain(Some(0))
         .collect();
@@ -494,7 +494,7 @@ mod tests {
     /// Runs as whoever runs the tests: only calls on objects of its own.
     #[test]
     fn the_calls_on_handles_agree_with_the_decisions() {
-        let place = std::env::temp_dir().join(format!("mastervpn-store-{}", uuid::Uuid::new_v4()));
+        let place = std::env::temp_dir().join(format!("pyxis-store-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&place).unwrap();
         let disk = Disk::new().unwrap();
         let (from, to) = (place.join("from"), place.join("to"));
@@ -548,7 +548,7 @@ mod tests {
     /// The holder is this process itself, which never answers.
     #[test]
     fn an_open_does_not_wait_for_an_oplock() {
-        let place = std::env::temp_dir().join(format!("mastervpn-oplock-{}", uuid::Uuid::new_v4()));
+        let place = std::env::temp_dir().join(format!("pyxis-oplock-{}", uuid::Uuid::new_v4()));
         std::fs::write(&place, "planted").unwrap();
         let holder = File::options()
             .read(true)

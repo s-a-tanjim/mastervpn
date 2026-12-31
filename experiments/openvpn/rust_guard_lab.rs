@@ -1,6 +1,6 @@
 //! Opt-in host-policy integration, linked to the ordinary native adapter.
-use mastervpn_core::{connection::ProfileRef, openvpn::profile::OpenVpnProfile, policy::RoutePlan};
-use mastervpn_service::{
+use pyxis_core::{connection::ProfileRef, openvpn::profile::OpenVpnProfile, policy::RoutePlan};
+use pyxis_service::{
     openvpn::{self, GuardedTransport},
     wireguard::EngineError,
 };
@@ -27,7 +27,7 @@ struct Input {
     response: Zeroizing<String>,
     /// Domain rules; honoured only by `--session`.
     #[serde(default)]
-    domains: Option<mastervpn_ipc::DomainSelection>,
+    domains: Option<pyxis_ipc::DomainSelection>,
     /// The next fields are honoured only by `--session`. Overrides `remote`:
     /// the profile's `remote-random` chooses.
     #[serde(default)]
@@ -39,8 +39,8 @@ struct Input {
     #[serde(default)]
     proxy_password: Zeroizing<String>,
 }
-use mastervpn_service::openvpn::native;
 use native::Native;
+use pyxis_service::openvpn::native;
 
 async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     if args == ["--help"] {
@@ -81,7 +81,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut input: Input = serde_json::from_str(&source).map_err(|_| "Invalid lab JSON input.")?;
     drop(source);
     if session {
-        let config = openvpn::Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        let config = openvpn::Configuration::parse(pyxis_ipc::OpenVpnInput {
             dns: None,
             source: input.profile,
             remote: if input.random_remote {
@@ -116,7 +116,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         .and_then(|remote| remote.numeric_target())
         .ok_or("Select a numeric remote from the profile.")?;
     if input.destinations.is_empty()
-        || input.destinations.len() > mastervpn_core::policy::MAX_DESTINATIONS
+        || input.destinations.len() > pyxis_core::policy::MAX_DESTINATIONS
     {
         return Err("Choose one to 256 destination networks.".into());
     }

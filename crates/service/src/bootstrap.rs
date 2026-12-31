@@ -13,7 +13,7 @@
 //! ([`ask_servers`]), from sockets only its own guard lets out.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use mastervpn_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
+use pyxis_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -73,10 +73,10 @@ pub async fn resolve(
 /// answer the remote's transport family allows, pinned for the session.
 #[cfg(any(windows, target_os = "macos", mobile, test))]
 pub async fn resolve_remote(
-    remote: &mastervpn_core::openvpn::remote::Remote,
+    remote: &pyxis_core::openvpn::remote::Remote,
     name: &str,
     cancel: &watch::Receiver<bool>,
-) -> Result<mastervpn_core::openvpn::remote::TransportTarget, FailureCode> {
+) -> Result<pyxis_core::openvpn::remote::TransportTarget, FailureCode> {
     if let Some(target) = remote.numeric_target() {
         return Ok(target);
     }
@@ -153,7 +153,7 @@ async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 #[cfg(desktop)]
 mod direct {
     use crate::names::state::DirectServer;
-    use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
+    use pyxis_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
     use std::{
         io,
         net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -268,7 +268,7 @@ mod hosts {
     const MAX_ADDRESSES: usize = 64;
 
     /// The addresses `contents` gives `hostname`, IPv4 first; empty when no
-    /// line names it. Lines ending with `ignored_suffix` (MasterVPN's own
+    /// line names it. Lines ending with `ignored_suffix` (Pyxis's own
     /// session pin) are skipped, as are lines whose first word is not an
     /// address.
     pub(crate) fn addresses_for(
@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn addresses(contents: &str, hostname: &str) -> Vec<String> {
-        hosts::addresses_for(contents.as_bytes(), hostname, Some("# MasterVPN session"))
+        hosts::addresses_for(contents.as_bytes(), hostname, Some("# Pyxis session"))
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -419,7 +419,7 @@ mod tests {
             192.0.2.10 vpn.example.test\n\
             fe80::1%lo0 vpn.example.test\n\
             not-an-address vpn.example.test\n\
-            198.51.100.9 vpn.example.test # MasterVPN session\n\
+            198.51.100.9 vpn.example.test # Pyxis session\n\
             203.0.113.5 vpn.example.test.extra\n";
         assert_eq!(
             addresses(contents, "vpn.example.test."),
@@ -429,7 +429,7 @@ mod tests {
         // The session pin alone is never an answer.
         assert!(
             addresses(
-                "198.51.100.9 a.example.test # MasterVPN session",
+                "198.51.100.9 a.example.test # Pyxis session",
                 "a.example.test"
             )
             .is_empty()

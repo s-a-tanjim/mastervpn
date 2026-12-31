@@ -6,7 +6,7 @@ use crate::{
     },
     remote_access::Request,
 };
-use mastervpn_core::remote_access::openconnect::TunnelReport;
+use pyxis_core::remote_access::openconnect::TunnelReport;
 use serde_json::json;
 use std::io::{Read, Write};
 

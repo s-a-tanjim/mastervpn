@@ -61,7 +61,7 @@ use crate::{
     sign_in::SignIn,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
@@ -70,7 +70,7 @@ use mastervpn_core::{
     model::Protocol,
     remote_access::RemoteProtocol,
 };
-use mastervpn_ipc::ControllerFeature;
+use pyxis_ipc::ControllerFeature;
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -96,7 +96,7 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// its hook are installed, the OpenConnect protocols only with their helper;
 /// L2TP (System Configuration), PPTP and SSTP (built in) always.
 pub(super) fn availability() -> crate::Availability {
-    use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
+    use pyxis_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
     if charon::available() {
         result.available.push(Protocol::IKEv2);

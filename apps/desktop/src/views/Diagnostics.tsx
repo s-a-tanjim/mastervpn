@@ -175,7 +175,7 @@ function protocolDetail(reason: UnavailableReason) {
     case "missingCapabilities":
       return unavailableRemedy(reason);
     case "engineNotLoaded":
-      return "Engine did not load. Reinstall MasterVPN.";
+      return "Engine did not load. Reinstall Pyxis.";
     case "needsSystemVersion":
     case "notOnThisDevice":
       return `${unavailableTag(reason)}.`;

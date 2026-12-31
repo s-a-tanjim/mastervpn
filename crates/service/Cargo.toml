@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-service"
+name = "pyxis-service"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 build = "build.rs"
 
 [features]
-# Links the native OpenVPN 3 Core adapter (libmastervpn_openvpn) into the system
+# Links the native OpenVPN 3 Core adapter (libpyxis_openvpn) into the system
 # controller. See build.rs and docs/linux-controller.md.
 openvpn-native = []
 # Builds the phones' controller (src/mobile) on Linux and macOS, for its
@@ -15,8 +15,8 @@ openvpn-native = []
 mobile = ["dep:gotatun", "dep:ipnetwork"]
 
 [dependencies]
-mastervpn-core = { path = "../core" }
-mastervpn-ipc = { path = "../ipc" }
+pyxis-core = { path = "../core" }
+pyxis-ipc = { path = "../ipc" }
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
@@ -32,8 +32,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "aw
 socket2 = { version = "0.6", features = ["all"] }
 # SSTP, and the PPP client it shares with the macOS PPTP engine; our own
 # sans-IO crates.
-mastervpn-pptp = { path = "../pptp" }
-mastervpn-sstp = { path = "../sstp" }
+pyxis-pptp = { path = "../pptp" }
+pyxis-sstp = { path = "../sstp" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -98,7 +98,7 @@ futures-util = "0.3"
 libc = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
-mastervpn-sstp = { path = "../sstp", features = ["test-peer"] }
+pyxis-sstp = { path = "../sstp", features = ["test-peer"] }
 
 # A program that holds an oplock, for the tests of `windows/store.rs`.
 [target.'cfg(windows)'.dev-dependencies]

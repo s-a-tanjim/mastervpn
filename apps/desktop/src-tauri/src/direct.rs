@@ -3,7 +3,7 @@
 //! from local kernel state only; nothing is sent anywhere.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::LatencyStatistics,
     model::{DirectNetwork, DirectStatistics},
 };
@@ -240,7 +240,7 @@ fn echo_request(sequence: u16) -> [u8; 16] {
     let mut packet = [0u8; 16];
     packet[0] = 8; // echo request
     packet[6..8].copy_from_slice(&sequence.to_be_bytes());
-    packet[8..].copy_from_slice(b"mastervp");
+    packet[8..].copy_from_slice(b"pyxisvpn");
     packet
 }
 

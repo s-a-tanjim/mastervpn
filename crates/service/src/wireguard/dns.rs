@@ -2,7 +2,7 @@
 pub(crate) mod changes;
 pub(super) mod current;
 use super::{EngineError, domains::LinkDomains};
-use mastervpn_core::{
+use pyxis_core::{
     other_vpn::{self, Conflict, named_program},
     policy::DnsPlan,
 };

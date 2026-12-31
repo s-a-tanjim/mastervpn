@@ -1,4 +1,4 @@
-//! Owning adapter for the native OpenVPN 3 Core library (`libmastervpn_openvpn`).
+//! Owning adapter for the native OpenVPN 3 Core library (`libpyxis_openvpn`).
 //! The extern block names no library: the final link chooses the production
 //! adapter or a test transport build. See build.rs.
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     openvpn_server::Pin,
     wireguard::EngineError,
 };
-use mastervpn_core::openvpn::{
+use pyxis_core::openvpn::{
     abi::{
         AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, Proxy, SignInOffer, Snapshot,
         TransportOffer, TransportTarget, TunOffer,
@@ -32,15 +32,15 @@ struct Info {
 // Every call copies what it borrows before it returns, and accepts any value of a
 // plain argument. The handle must be live and used by one thread at a time.
 unsafe extern "C" {
-    fn mvp_ovpn_abi_version() -> u32;
-    fn mvp_ovpn_create(
+    fn pyxis_ovpn_abi_version() -> u32;
+    fn pyxis_ovpn_create(
         profile: *const u8,
         length: usize,
         flags: u32,
         info: *mut Info,
         out: *mut *mut c_void,
     ) -> i32;
-    fn mvp_ovpn_credentials(
+    fn pyxis_ovpn_credentials(
         handle: *mut c_void,
         user: *const u8,
         ulen: usize,
@@ -49,31 +49,31 @@ unsafe extern "C" {
         response: *const u8,
         rlen: usize,
     ) -> i32;
-    fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
-    fn mvp_ovpn_transport_pin_resolved(
+    fn pyxis_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
+    fn pyxis_ovpn_transport_pin_resolved(
         handle: *mut c_void,
         remote: u32,
         target: *const TransportTarget,
     ) -> i32;
-    fn mvp_ovpn_transport_pin_proxy(handle: *mut c_void, proxy: *const Proxy<'_>) -> i32;
-    fn mvp_ovpn_start(handle: *mut c_void) -> i32;
-    fn mvp_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
-    fn mvp_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
-    fn mvp_ovpn_tun_read(handle: *mut c_void, out: *mut TunOffer) -> i32;
-    fn mvp_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
-    fn mvp_ovpn_snapshot(handle: *mut c_void, out: *mut Snapshot) -> i32;
-    fn mvp_ovpn_failure_reason(handle: *mut c_void, out: *mut u8, size: usize) -> i32;
-    fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
-    fn mvp_ovpn_sign_in_read(handle: *mut c_void, out: *mut SignInOffer) -> i32;
-    fn mvp_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
-    fn mvp_ovpn_auth_reply(
+    fn pyxis_ovpn_transport_pin_proxy(handle: *mut c_void, proxy: *const Proxy<'_>) -> i32;
+    fn pyxis_ovpn_start(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
+    fn pyxis_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
+    fn pyxis_ovpn_tun_read(handle: *mut c_void, out: *mut TunOffer) -> i32;
+    fn pyxis_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
+    fn pyxis_ovpn_snapshot(handle: *mut c_void, out: *mut Snapshot) -> i32;
+    fn pyxis_ovpn_failure_reason(handle: *mut c_void, out: *mut u8, size: usize) -> i32;
+    fn pyxis_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
+    fn pyxis_ovpn_sign_in_read(handle: *mut c_void, out: *mut SignInOffer) -> i32;
+    fn pyxis_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
+    fn pyxis_ovpn_auth_reply(
         source: *mut c_void,
         generation: u64,
         target: *mut c_void,
         response: *const u8,
         length: usize,
     ) -> i32;
-    fn mvp_ovpn_destroy(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_destroy(handle: *mut c_void) -> i32;
 }
 pub struct Native {
     /// Live until `stop_join` takes it. `_serialized` keeps it on one thread.
@@ -86,7 +86,7 @@ pub struct Native {
 /// The ABI version of the linked library.
 pub(crate) fn abi_version() -> u32 {
     // SAFETY: no arguments and no state.
-    unsafe { mvp_ovpn_abi_version() }
+    unsafe { pyxis_ovpn_abi_version() }
 }
 fn checked(result: i32) -> Result<(), EngineError> {
     if result == 0 {
@@ -122,7 +122,7 @@ impl Native {
         if info.requires_password != 0 || info.static_challenge != 0 {
             // SAFETY: live handle; each pointer has its length from the same string.
             checked(unsafe {
-                mvp_ovpn_credentials(
+                pyxis_ovpn_credentials(
                     self.ptr()?,
                     username.as_ptr(),
                     username.len(),
@@ -150,7 +150,7 @@ impl Native {
         };
         // SAFETY: `source` outlives the call; both outputs are ours.
         checked(unsafe {
-            mvp_ovpn_create(source.as_ptr(), source.len(), flags, &mut info, &mut handle)
+            pyxis_ovpn_create(source.as_ptr(), source.len(), flags, &mut info, &mut handle)
         })?;
         let session = Self {
             handle: Some(NonNull::new(handle).ok_or(EngineError::OpenVpn)?),
@@ -164,11 +164,11 @@ impl Native {
         // SAFETY: live handle; `pin` outlives the call, with the credentials a proxy names.
         checked(unsafe {
             match pin {
-                Pin::Numeric(target) => mvp_ovpn_transport_pin(session.ptr()?, target),
+                Pin::Numeric(target) => pyxis_ovpn_transport_pin(session.ptr()?, target),
                 Pin::Resolved(remote, target) => {
-                    mvp_ovpn_transport_pin_resolved(session.ptr()?, *remote, target)
+                    pyxis_ovpn_transport_pin_resolved(session.ptr()?, *remote, target)
                 }
-                Pin::Proxy(proxy) => mvp_ovpn_transport_pin_proxy(session.ptr()?, proxy),
+                Pin::Proxy(proxy) => pyxis_ovpn_transport_pin_proxy(session.ptr()?, proxy),
             }
         })?;
         Ok((session, info))
@@ -200,7 +200,7 @@ impl Native {
     pub fn failure_reason(&self) -> Result<String, EngineError> {
         let mut text = [0u8; FAILURE_REASON_SIZE];
         // SAFETY: live handle; `text` has the length passed.
-        checked(unsafe { mvp_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
+        checked(unsafe { pyxis_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
         let length = text
             .iter()
             .position(|byte| *byte == 0)
@@ -225,41 +225,41 @@ impl Native {
 impl TransportEngine for Native {
     fn start(&mut self) -> Result<(), EngineError> {
         // SAFETY: live handle.
-        checked(unsafe { mvp_ovpn_start(self.ptr()?) })
+        checked(unsafe { pyxis_ovpn_start(self.ptr()?) })
     }
     fn auth_offer(&mut self) -> Result<AuthOffer, EngineError> {
         let mut auth = AuthOffer::default();
         // SAFETY: live handle; the record has the ABI's layout.
-        checked(unsafe { mvp_ovpn_auth_read(self.ptr()?, &mut auth) })?;
+        checked(unsafe { pyxis_ovpn_auth_read(self.ptr()?, &mut auth) })?;
         Ok(auth)
     }
     fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
         let mut offer = SignInOffer::default();
         // SAFETY: live handle; the record has the ABI's layout.
-        checked(unsafe { mvp_ovpn_sign_in_read(self.ptr()?, &mut offer) })?;
+        checked(unsafe { pyxis_ovpn_sign_in_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         let mut offer = TransportOffer::default();
         // SAFETY: live handle; the record has the ABI's layout.
-        checked(unsafe { mvp_ovpn_transport_read(self.ptr()?, &mut offer) })?;
+        checked(unsafe { pyxis_ovpn_transport_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError> {
         // SAFETY: live handle.
-        checked(unsafe { mvp_ovpn_transport_approve(self.ptr()?, generation, mark) })
+        checked(unsafe { pyxis_ovpn_transport_approve(self.ptr()?, generation, mark) })
     }
     fn failure(
         &mut self,
-    ) -> Result<Option<mastervpn_core::connection::model::FailureCode>, EngineError> {
-        mastervpn_core::openvpn::observation::EngineObservation::compile(&self.snapshot()?)
+    ) -> Result<Option<pyxis_core::connection::model::FailureCode>, EngineError> {
+        pyxis_core::openvpn::observation::EngineObservation::compile(&self.snapshot()?)
             .map(|value| value.failure())
             .map_err(|_| EngineError::OpenVpn)
     }
     fn stop_join(&mut self) {
         // SAFETY: taken from `handle`, so nothing uses or destroys it again.
         if let Some(handle) = self.handle.take()
-            && unsafe { mvp_ovpn_destroy(handle.as_ptr()) } != 0
+            && unsafe { pyxis_ovpn_destroy(handle.as_ptr()) } != 0
         {
             // A failed join cannot release the journal lock to another owner.
             crate::log_error!(
@@ -274,18 +274,18 @@ impl TunnelEngine for Native {
     fn tun_offer(&mut self) -> Result<TunOffer, EngineError> {
         let mut offer = TunOffer::default();
         // SAFETY: live handle; the record has the ABI's layout.
-        checked(unsafe { mvp_ovpn_tun_read(self.ptr()?, &mut offer) })?;
+        checked(unsafe { pyxis_ovpn_tun_read(self.ptr()?, &mut offer) })?;
         Ok(offer)
     }
     fn approve_tun(&mut self, generation: u64, fd: BorrowedFd<'_>) -> Result<(), EngineError> {
         // SAFETY: live handle; the engine duplicates `fd`, which is open for the call.
-        checked(unsafe { mvp_ovpn_tun_approve(self.ptr()?, generation, fd.as_raw_fd()) })
+        checked(unsafe { pyxis_ovpn_tun_approve(self.ptr()?, generation, fd.as_raw_fd()) })
     }
 }
 impl ObservedEngine for Native {
     fn join_authentication(&mut self, generation: u64) -> Result<(), EngineError> {
         // SAFETY: live handle.
-        checked(unsafe { mvp_ovpn_auth_join(self.ptr()?, generation) })
+        checked(unsafe { pyxis_ovpn_auth_join(self.ptr()?, generation) })
     }
     fn continue_authentication(
         &mut self,
@@ -310,7 +310,7 @@ impl ObservedEngine for Native {
         let (next, _) = Self::create_configured(config)?;
         // SAFETY: both handles are live and distinct; `response` outlives the call.
         checked(unsafe {
-            mvp_ovpn_auth_reply(
+            pyxis_ovpn_auth_reply(
                 self.ptr()?,
                 generation,
                 next.ptr()?,
@@ -323,7 +323,7 @@ impl ObservedEngine for Native {
     fn snapshot(&mut self) -> Result<Snapshot, EngineError> {
         let mut snapshot = Snapshot::default();
         // SAFETY: live handle; the record has the ABI's layout.
-        checked(unsafe { mvp_ovpn_snapshot(self.ptr()?, &mut snapshot) })?;
+        checked(unsafe { pyxis_ovpn_snapshot(self.ptr()?, &mut snapshot) })?;
         if snapshot.failure != 0 && !self.reason_logged {
             self.reason_logged = true;
             let reason = self.failure_reason()?;

@@ -29,7 +29,7 @@ pub(crate) use session::{Configuration, controller};
 use crate::other_vpns::{OtherVpn, OtherVpns};
 use firewall::GuardPolicy;
 use journal::Journal;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::AppRules,
     policy::{DnsPlan, RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
@@ -52,11 +52,11 @@ pub enum EngineError {
     #[error("The OpenVPN engine is waiting for authentication continuation.")]
     OpenVpnAuthenticationPending,
     #[error("The OpenVPN engine reported a connection failure.")]
-    OpenVpnFailure(mastervpn_core::connection::model::FailureCode),
+    OpenVpnFailure(pyxis_core::connection::model::FailureCode),
     #[error("The OpenVPN engine closed its established tunnel; the connection ended.")]
     OpenVpnTunnelClosed,
     #[error("The remote-access engine reported a connection failure.")]
-    RemoteFailure(mastervpn_core::connection::model::FailureCode),
+    RemoteFailure(pyxis_core::connection::model::FailureCode),
     #[error("The WireGuard helper is missing or fails ownership/permissions checks.")]
     HelperUnavailable,
     #[error("The Linux networking operation failed. Check kernel support and CAP_NET_ADMIN.")]
@@ -245,10 +245,7 @@ trait Backend {
     /// This computer's traffic outside the tunnel as the guard counts it;
     /// `None` when it has no counters or they could not be read. A failed
     /// read never fails the session: that sample just has no such figures.
-    async fn direct_counters(
-        &mut self,
-        _id: Uuid,
-    ) -> Option<mastervpn_core::connection::DirectSample> {
+    async fn direct_counters(&mut self, _id: Uuid) -> Option<pyxis_core::connection::DirectSample> {
         None
     }
     async fn dns_available(&mut self) -> Result<(), EngineError>;
@@ -307,7 +304,7 @@ trait Backend {
     fn start_latency(&mut self, _policy: &GuardPolicy, _index: u32) {}
     fn stop_latency(&mut self) {}
     /// The latest probe result, once there is one.
-    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+    fn latency(&self) -> Option<pyxis_core::connection::LatencySample> {
         None
     }
     /// OpenVPN: the negotiated tunnel addresses decide what can be carried.
@@ -351,7 +348,7 @@ impl<B: Backend> Device<B> {
         let index = record.and_then(|record| record.interface_index.map(NonZeroU32::get));
         let creation_attempted = record.is_some();
         let routing = record.is_some_and(|record| record.routing.unwrap_or(false));
-        let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
+        let name = format!("pyxn{}", &interface_id.simple().to_string()[..11]);
         let guard = record
             .and_then(|record| record.guard.clone())
             .map(|guard| guard.on_wireguard_link(&name));
@@ -361,7 +358,7 @@ impl<B: Backend> Device<B> {
             journal,
             id,
             name,
-            alias: format!("mastervpn:{interface_id}"),
+            alias: format!("pyxis:{interface_id}"),
             index,
             creation_attempted,
             routing,
@@ -463,7 +460,7 @@ impl<B: Backend> Device<B> {
             .device_config(endpoints, routes.map(|_| table))
             .map_err(|_| EngineError::InvalidConfiguration)?;
         let interface_id = if retry { Uuid::new_v4() } else { self.id };
-        let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
+        let name = format!("pyxn{}", &interface_id.simple().to_string()[..11]);
         if self.backend.find(&name, None).await?.is_some() {
             return Err(EngineError::AlreadyExists);
         }
@@ -500,7 +497,7 @@ impl<B: Backend> Device<B> {
         self.guard_armed = retry;
         self.index = None;
         self.name = name;
-        self.alias = format!("mastervpn:{interface_id}");
+        self.alias = format!("pyxis:{interface_id}");
         self.routing = routes.is_some();
         self.guard = guard.map(|guard| guard.on_wireguard_link(&self.name));
         if retry {
@@ -696,8 +693,8 @@ impl<B: Backend> Device<B> {
         // Never reuse a recovered device's name: a helper orphaned by a hard
         // process crash must not be able to address the next connection.
         self.id = routing::session_id();
-        self.name = format!("mvpn{}", &self.id.simple().to_string()[..11]);
-        self.alias = format!("mastervpn:{}", self.id);
+        self.name = format!("pyxn{}", &self.id.simple().to_string()[..11]);
+        self.alias = format!("pyxis:{}", self.id);
         Ok(())
     }
 

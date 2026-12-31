@@ -1,7 +1,7 @@
 //! Who may change networking on Windows.
 //!
 //! This is the Windows reading of the Linux polkit rule
-//! `app.mastervpn.network-control` with `allow_active=yes`
+//! `app.pyxis.network-control` with `allow_active=yes`
 //! (`docs/linux-controller.md`, "Shared access through polkit"):
 //!
 //! - any local interactive user who can open the pipe may read Status;

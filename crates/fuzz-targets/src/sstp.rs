@@ -2,8 +2,8 @@ use crate::{
     input::Input,
     ppp::{bring_up, check_link, identity},
 };
-use mastervpn_pptp::link::Encryption;
-use mastervpn_sstp::{
+use pyxis_pptp::link::Encryption;
+use pyxis_sstp::{
     Config, Failure, Output, Session,
     http::{self, MAX_REPLY},
     packet::{self, Control, MAX_PACKET, Packet},

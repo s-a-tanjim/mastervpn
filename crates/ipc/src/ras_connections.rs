@@ -1,7 +1,7 @@
 //! The connections RAS lists as up, whoever dialled them, for the service and
 //! the desktop alike. Which of them is a line to the Internet is decided in
-//! [`mastervpn_core::other_vpn::windows`].
-use mastervpn_core::other_vpn::windows::RasConnection;
+//! [`pyxis_core::other_vpn::windows`].
+use pyxis_core::other_vpn::windows::RasConnection;
 use std::io;
 use windows_sys::{
     Win32::{

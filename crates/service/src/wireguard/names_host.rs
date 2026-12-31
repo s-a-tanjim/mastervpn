@@ -12,7 +12,7 @@ use crate::names::{
     bind_to_index,
     forwarder::{Apply, Host, Upstream, Work, primed_names},
 };
-use mastervpn_core::domain::Placement;
+use pyxis_core::domain::Placement;
 use std::{io, mem::size_of, net::IpAddr, os::fd::RawFd, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;

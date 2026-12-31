@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end smoke test of the macOS LaunchDaemon on a disposable Mac.
 
-Run from the repository root after `cargo build -p mastervpn-service --bins --examples`,
+Run from the repository root after `cargo build -p pyxis-service --bins --examples`,
 as an ordinary user with passwordless sudo (a hosted CI runner). It changes the
 machine's real routes, DNS and pf rules, and puts them back; do not run it on a
 Mac you use. A local WireGuard peer on 127.0.0.1 stands in for a server, so no
@@ -16,10 +16,10 @@ import json, os, pathlib, signal, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-SERVICE, PEER = TARGET / "mastervpn-service", TARGET / "examples" / "macos_peer"
-SOCKET = pathlib.Path("/var/run/mastervpn/control.sock")
-ANCHOR = "com.apple/250.mastervpn"
-LOCKDOWN_ANCHOR = "com.apple/251.mastervpn.lockdown"
+SERVICE, PEER = TARGET / "pyxis-service", TARGET / "examples" / "macos_peer"
+SOCKET = pathlib.Path("/var/run/pyxis/control.sock")
+ANCHOR = "com.apple/250.pyxis"
+LOCKDOWN_ANCHOR = "com.apple/251.pyxis.lockdown"
 # A reserved documentation domain that really serves pages, looked up at start,
 # before any guard exists. Unresolvable: an unroutable address skips the leak checks.
 try:
@@ -30,15 +30,15 @@ except OSError:
 ROUTE_PROBE = "203.0.113.7"
 # The client addresses in the test peer's profile (crates/service/examples).
 CLIENT_V4, CLIENT_V6 = "198.51.100.2", "2001:db8::2"
-DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
+DNS_KEY = "State:/Network/Service/com.pyxis.tunnel/DNS"
 # The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
 FORWARDER = "127.77.77.53"
 PEER_ANSWER = "198.18.77.1"
 # Routed by the test itself, as another program would.
 FOREIGN_HOST = "198.18.77.9"
-STATE = "/Library/Application Support/MasterVPN"
+STATE = "/Library/Application Support/Pyxis"
 DNS_LOG = None
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="pyxis-smoke-"))
 report = []
 
 
@@ -165,7 +165,7 @@ def datagrams_into(tunnel, family, address, count):
     with socket.socket(family, socket.SOCK_DGRAM) as probe:
         for _ in range(count):
             try:
-                probe.sendto(b"mastervpn-ci", (address, 9))
+                probe.sendto(b"pyxis-ci", (address, 9))
             except OSError as refused:
                 error = error or refused
     deadline = time.time() + 3
@@ -321,7 +321,7 @@ def retry_keeps_learned_routes(session):
             while snapshot()["phase"] != "reconnecting":
                 require(time.time() < deadline, f"No retry after the peer went silent: {snapshot()}")
                 # Traffic waiting for a handshake is what marks the peer lost.
-                probe.sendto(b"mastervpn-ci", ("198.51.100.7", 9))
+                probe.sendto(b"pyxis-ci", ("198.51.100.7", 9))
                 time.sleep(2)
     finally:
         os.kill(peer.pid, signal.SIGCONT)
@@ -329,7 +329,7 @@ def retry_keeps_learned_routes(session):
     state = wait_for(lambda: settled(("connected", "failed", "disconnected")), "the retry to connect", 120)
     require(state["phase"] == "connected" and state["session"]["id"] == session,
             f"After the retry: {state['phase']} failure={state.get('failure')}")
-    require(PEER_ANSWER in table("mvpn_tunnel"), f"mvpn_tunnel after the retry: {table('mvpn_tunnel')}")
+    require(PEER_ANSWER in table("pyxis_tunnel"), f"pyxis_tunnel after the retry: {table('pyxis_tunnel')}")
     via = host_route(PEER_ANSWER)
     require(via and via.startswith("utun"), f"After the retry {PEER_ANSWER} leaves by {via}")
     note("names: retry", f"reconnected; the learned {PEER_ANSWER} is routed via {via} again")
@@ -353,10 +353,10 @@ def names_cycle(profile_id, profile, local, leak_before):
     require(FORWARDER in entry and "198.51.100.1" not in entry, f"Published DNS:\n{entry}")
     require(f"inet {FORWARDER} " in sh("ifconfig", "lo0"), "The forwarder's lo0 alias is missing.")
     rules = anchor_rules()
-    require("<mvpn_dns>" in rules and "<mvpn_tunnel>" in rules and "<mvpn_direct>" in rules, f"Guard rules:\n{rules}")
+    require("<pyxis_dns>" in rules and "<pyxis_tunnel>" in rules and "<pyxis_direct>" in rules, f"Guard rules:\n{rules}")
     print(f"--- names: guard rules ---\n{rules}", flush=True)
-    dns_table = sudo("pfctl", "-a", ANCHOR, "-t", "mvpn_dns", "-T", "show", check=False)
-    note("names: connected", f"forwarder published; own resolver {resolver}; table mvpn_dns: {dns_table.split()}")
+    dns_table = sudo("pfctl", "-a", ANCHOR, "-t", "pyxis_dns", "-T", "show", check=False)
+    note("names: connected", f"forwarder published; own resolver {resolver}; table pyxis_dns: {dns_table.split()}")
 
     # The VPN's own names go to the peer through the tunnel.
     answers = lookup("host.corp.example")
@@ -366,10 +366,10 @@ def names_cycle(profile_id, profile, local, leak_before):
     # A tunnel-ruled name: its address is protected, then routed into the tunnel.
     answers = lookup("ruled.example")
     require(PEER_ANSWER in answers and peer_asked("ruled.example"), f"ruled.example: {answers}")
-    require(PEER_ANSWER in table("mvpn_tunnel"), f"mvpn_tunnel: {table('mvpn_tunnel')}")
+    require(PEER_ANSWER in table("pyxis_tunnel"), f"pyxis_tunnel: {table('pyxis_tunnel')}")
     via = host_route(PEER_ANSWER)
     require(via and via.startswith("utun"), f"{PEER_ANSWER} leaves by {via}")
-    note("names: tunnel rule", f"ruled.example -> {PEER_ANSWER}, in mvpn_tunnel, routed via {via}")
+    note("names: tunnel rule", f"ruled.example -> {PEER_ANSWER}, in pyxis_tunnel, routed via {via}")
     # Everything else goes to this Mac's own server, never to the peer.
     answers = lookup("example.com")
     require(not peer_asked("example.com"), "example.com was asked through the tunnel.")
@@ -423,10 +423,10 @@ def direct_cycle(profile_id, profile):
     session = state["session"]["id"]
     answers = lookup("direct.example")
     require(PEER_ANSWER in answers, f"direct.example: {answers}")
-    require(PEER_ANSWER in table("mvpn_direct"), f"mvpn_direct: {table('mvpn_direct')}")
+    require(PEER_ANSWER in table("pyxis_direct"), f"pyxis_direct: {table('pyxis_direct')}")
     via = host_route(PEER_ANSWER)
     require(via and not via.startswith("utun"), f"{PEER_ANSWER} leaves by {via}")
-    note("direct: rule", f"direct.example -> {PEER_ANSWER}, in mvpn_direct, routed via {via}")
+    note("direct: rule", f"direct.example -> {PEER_ANSWER}, in pyxis_direct, routed via {via}")
     stop_daemon(daemon_pid, "KILL")
     require(host_route(PEER_ANSWER) == via, "The direct route went with the killed controller.")
     lay_foreign_route()
@@ -565,7 +565,7 @@ def start_beside_a_bad_record():
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
+    require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p pyxis-service --bins --examples")
     baseline_pf = pf_status()
     baseline_state = pf_state()
     baseline_dns = sh("scutil", "--dns")
@@ -712,7 +712,7 @@ finally:
     log = WORK / "daemon.log"
     if log.exists():
         print("--- daemon output ---\n" + log.read_text()[-4000:], flush=True)
-    service_log = "/Library/Logs/MasterVPN/service.log"
+    service_log = "/Library/Logs/Pyxis/service.log"
     print("--- service.log ---\n" + sudo("tail", "-n", "80" if code else "30", service_log, check=False), flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

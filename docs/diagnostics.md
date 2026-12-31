@@ -22,11 +22,11 @@ The WebView can only request the report text (`diagnostics_report`) and cannot c
 
 ## Controller log
 
-The controller keeps the last 2000 log records in memory; the desktop reads them from a cursor. Records never hold keys, passwords, challenge responses or profile text, but may hold addresses, so reading the log needs the same authorization as connecting. The log is not part of the report. On disk: `journalctl -u mastervpn` (Linux), `/Library/Logs/MasterVPN/service.log` (macOS), `%ProgramData%\MasterVPN\service.log` and, without IP addresses, the [Event Log](windows.md#event-log) (Windows).
+The controller keeps the last 2000 log records in memory; the desktop reads them from a cursor. Records never hold keys, passwords, challenge responses or profile text, but may hold addresses, so reading the log needs the same authorization as connecting. The log is not part of the report. On disk: `journalctl -u pyxis` (Linux), `/Library/Logs/Pyxis/service.log` (macOS), `%ProgramData%\Pyxis\service.log` and, without IP addresses, the [Event Log](windows.md#event-log) (Windows).
 
 ## Controller maintenance on Linux
 
-The **Controller startup** check appears in Diagnostics, the first-run guide and `mastervpn-service doctor`, also when the controller is unreachable. It reads metadata only at `/run`, `/run/mastervpn`, `/run/mastervpn/startup.lock` and `/run/mastervpn/package-maintenance`; it never locks, reads or removes them.
+The **Controller startup** check appears in Diagnostics, the first-run guide and `pyxis-service doctor`, also when the controller is unreachable. It reads metadata only at `/run`, `/run/pyxis`, `/run/pyxis/startup.lock` and `/run/pyxis/package-maintenance`; it never locks, reads or removes them.
 
 | Result | Meaning | Action |
 | --- | --- | --- |

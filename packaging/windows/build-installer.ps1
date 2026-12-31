@@ -1,22 +1,22 @@
 # Builds the Windows x64 MSI: the desktop app (Tauri), the networking service,
 # the pinned WireGuardNT and Wintun driver libraries and the OpenVPN engine, into
-#   target\release-artifacts\mastervpn-<version>-windows-x64.msi
+#   target\release-artifacts\pyxis-<version>-windows-x64.msi
 # (the name scripts\install.ps1 looks for).
 #
 # Signing is optional so CI can build a test installer. Set both to sign our
 # binaries and the MSI (never the upstream wireguard.dll or wintun.dll):
-#   MASTERVPN_SIGN_CERT_SHA1   Thumbprint of the code-signing certificate in the
+#   PYXIS_SIGN_CERT_SHA1   Thumbprint of the code-signing certificate in the
 #                              build machine's store or HSM.
-#   MASTERVPN_TIMESTAMP_URL    RFC 3161 timestamp server of the certificate vendor.
+#   PYXIS_TIMESTAMP_URL    RFC 3161 timestamp server of the certificate vendor.
 # Without them the MSI is built UNSIGNED and the script writes UNSIGNED.txt beside it.
 #
-# WireGuardNT is pinned below. Set MASTERVPN_WIREGUARD_NT_ZIP to use a local copy
+# WireGuardNT is pinned below. Set PYXIS_WIREGUARD_NT_ZIP to use a local copy
 # of the same archive instead of downloading it; the hash and the upstream
-# Authenticode signature are checked either way. MASTERVPN_WINTUN_ZIP does the
+# Authenticode signature are checked either way. PYXIS_WINTUN_ZIP does the
 # same for Wintun.
 #
-# The OpenVPN engine (mastervpn_openvpn.dll) is built by build-openvpn.ps1, or
-# taken from MASTERVPN_OPENVPN_DLL when CI built it in an earlier step. Either way
+# The OpenVPN engine (pyxis_openvpn.dll) is built by build-openvpn.ps1, or
+# taken from PYXIS_OPENVPN_DLL when CI built it in an earlier step. Either way
 # it must report the ABI version of crates\core\src\openvpn\abi.rs, or the service
 # would refuse to load it. The script loads it to ask, so run it in a 64-bit PowerShell.
 #
@@ -41,9 +41,9 @@ $out = Join-Path $root 'target\release-artifacts'
 Remove-Item -Recurse -Force $stage, $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, $out | Out-Null
 
-$sign = [bool]$env:MASTERVPN_SIGN_CERT_SHA1
-if ($sign -and -not $env:MASTERVPN_TIMESTAMP_URL) {
-    throw 'Set MASTERVPN_TIMESTAMP_URL together with MASTERVPN_SIGN_CERT_SHA1.'
+$sign = [bool]$env:PYXIS_SIGN_CERT_SHA1
+if ($sign -and -not $env:PYXIS_TIMESTAMP_URL) {
+    throw 'Set PYXIS_TIMESTAMP_URL together with PYXIS_SIGN_CERT_SHA1.'
 }
 if (-not $sign) {
     Write-Warning 'No signing certificate configured: building an UNSIGNED installer for testing only.'
@@ -51,8 +51,8 @@ if (-not $sign) {
 
 function Sign-File([string] $path) {
     if (-not $sign) { return }
-    & signtool sign /fd sha256 /td sha256 /tr $env:MASTERVPN_TIMESTAMP_URL `
-        /sha1 $env:MASTERVPN_SIGN_CERT_SHA1 $path
+    & signtool sign /fd sha256 /td sha256 /tr $env:PYXIS_TIMESTAMP_URL `
+        /sha1 $env:PYXIS_SIGN_CERT_SHA1 $path
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $path" }
 }
 
@@ -79,7 +79,7 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-public static class MasterVpnEngineLibrary
+public static class PyxisEngineLibrary
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string path);
@@ -96,7 +96,7 @@ public static class MasterVpnEngineLibrary
         if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         try
         {
-            IntPtr function = GetProcAddress(module, "mvp_ovpn_abi_version");
+            IntPtr function = GetProcAddress(module, "pyxis_ovpn_abi_version");
             if (function == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
             return ((AbiVersion)Marshal.GetDelegateForFunctionPointer(function, typeof(AbiVersion)))();
         }
@@ -112,7 +112,7 @@ function Assert-EngineAbi([string] $path) {
     }
     $expected = [uint32] $Matches[1]
     try {
-        $found = [MasterVpnEngineLibrary]::ReadAbiVersion((Resolve-Path -LiteralPath $path).ProviderPath)
+        $found = [PyxisEngineLibrary]::ReadAbiVersion((Resolve-Path -LiteralPath $path).ProviderPath)
     } catch {
         throw "The ABI version of the OpenVPN engine $path cannot be read: $($_.Exception.Message)"
     }
@@ -144,31 +144,31 @@ function Stage-UpstreamDll([string] $name, [string] $local, [string] $url, [stri
 }
 
 # 1. WireGuardNT and Wintun.
-Stage-UpstreamDll 'wireguard-nt' $env:MASTERVPN_WIREGUARD_NT_ZIP $WireGuardNtUrl $WireGuardNtSha256 `
+Stage-UpstreamDll 'wireguard-nt' $env:PYXIS_WIREGUARD_NT_ZIP $WireGuardNtUrl $WireGuardNtSha256 `
     'wireguard-nt\bin\amd64\wireguard.dll'
-Stage-UpstreamDll 'wintun' $env:MASTERVPN_WINTUN_ZIP $WintunUrl $WintunSha256 'wintun\bin\amd64\wintun.dll'
+Stage-UpstreamDll 'wintun' $env:PYXIS_WINTUN_ZIP $WintunUrl $WintunSha256 'wintun\bin\amd64\wintun.dll'
 
 # 1b. OpenVPN engine.
-$openvpn = $env:MASTERVPN_OPENVPN_DLL
+$openvpn = $env:PYXIS_OPENVPN_DLL
 if (-not $openvpn) {
     $openvpn = (& (Join-Path $PSScriptRoot 'build-openvpn.ps1') | Select-Object -Last 1)
 }
 Assert-StaticCrt $openvpn
 Assert-Hardened $openvpn
 Assert-EngineAbi $openvpn
-Copy-Item $openvpn (Join-Path $stage 'mastervpn_openvpn.dll')
-Sign-File (Join-Path $stage 'mastervpn_openvpn.dll')
+Copy-Item $openvpn (Join-Path $stage 'pyxis_openvpn.dll')
+Sign-File (Join-Path $stage 'pyxis_openvpn.dll')
 
 # 2. Controller service.
 Push-Location $root
 try {
-    cargo build --release --locked -p mastervpn-service
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for mastervpn-service.' }
+    cargo build --release --locked -p pyxis-service
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for pyxis-service.' }
 } finally { Pop-Location }
-Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
-Assert-Hardened (Join-Path $root 'target\release\mastervpn-service.exe')
-Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
-Sign-File (Join-Path $stage 'mastervpn-service.exe')
+Assert-StaticCrt (Join-Path $root 'target\release\pyxis-service.exe')
+Assert-Hardened (Join-Path $root 'target\release\pyxis-service.exe')
+Copy-Item (Join-Path $root 'target\release\pyxis-service.exe') $stage
+Sign-File (Join-Path $stage 'pyxis-service.exe')
 
 # 2b. Optional: the OpenConnect helper, checked against what its build recorded.
 #     The configuration adds its fragment to the MSI.
@@ -190,11 +190,11 @@ Push-Location $root
 try {
     npm ci
     if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
-    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi @tauriOptions
+    npm run tauri --workspace '@pyxis/desktop' -- build --bundles msi @tauriOptions
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
-Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
-Assert-Hardened (Join-Path $root 'target\release\mastervpn-desktop.exe')
+Assert-StaticCrt (Join-Path $root 'target\release\pyxis-desktop.exe')
+Assert-Hardened (Join-Path $root 'target\release\pyxis-desktop.exe')
 # Tauri downloads this program, which the MSI runs where Windows has no WebView2, without a check.
 $webview = Join-Path $root 'target\release\wix\x64\MicrosoftEdgeWebview2Setup.exe'
 $signature = Get-AuthenticodeSignature $webview
@@ -206,7 +206,7 @@ if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notm
 $version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
 $built = @(Get-ChildItem (Join-Path $root 'target\release\bundle\msi\*.msi'))
 if ($built.Count -ne 1) { throw "Expected one MSI, found $($built.Count)." }
-$msi = Join-Path $out "mastervpn-$version-windows-x64.msi"
+$msi = Join-Path $out "pyxis-$version-windows-x64.msi"
 Copy-Item $built[0].FullName $msi
 Sign-File $msi
 if (-not $sign) {

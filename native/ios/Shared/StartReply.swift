@@ -53,12 +53,12 @@ enum StartReply: Equatable {
 /// The error a refused start or a failed session ends with. The app reads the
 /// code from it (`TunnelSession.swift`).
 enum StartError {
-  static let domain = "app.mastervpn.mobile.tunnel"
+  static let domain = "app.pyxis.mobile.tunnel"
   static let codeKey = "errorCode"
 
   /// `code` is an `ErrorCode`.
   static func refused(_ code: String) -> NSError {
-    coded(code, "MasterVPN refused to connect (\(code)).")
+    coded(code, "Pyxis refused to connect (\(code)).")
   }
 
   /// `code` is a `FailureCode`.

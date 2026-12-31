@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn the_boot_session_stays_and_a_record_is_kept_in_a_file() {
         assert_eq!(boot_session().unwrap(), boot_session().unwrap());
-        let directory = std::env::temp_dir().join(format!("mvpn-laid-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-laid-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let mut routes = LaidRoutes::default();
         assert_eq!(LaidRoutes::read(&directory, "routes").unwrap(), routes);

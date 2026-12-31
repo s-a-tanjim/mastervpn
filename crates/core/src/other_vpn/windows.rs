@@ -162,7 +162,7 @@ impl Origin {
     }
 }
 
-/// Whether an adapter is MasterVPN's: the `session`'s, by its LUID, or one of
+/// Whether an adapter is Pyxis's: the `session`'s, by its LUID, or one of
 /// the LUIDs `own` that our adapters' GUIDs lead to. Those count only with a
 /// device, as a dialled connection can name any GUID.
 pub fn ours(luid: u64, origin: &Origin, session: Option<u64>, own: &[u64]) -> bool {
@@ -179,7 +179,7 @@ pub fn uplink(routes: &[(u64, IpAddr)], uplinks: &[u64]) -> Option<(u64, IpAddr)
         .copied()
 }
 
-/// An adapter that is up and not MasterVPN's.
+/// An adapter that is up and not Pyxis's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Adapter {
     pub index: u32,
@@ -235,7 +235,7 @@ pub(super) fn valid_alias(name: &str) -> bool {
         && !name
             .chars()
             .any(|letter| letter.is_control() || r#"\/:*?"<>|"#.contains(letter))
-        && !name.to_ascii_lowercase().starts_with("mastervpn")
+        && !name.to_ascii_lowercase().starts_with("pyxis")
 }
 
 /// Between the entries of a rule's `GenericDNSServers`.
@@ -408,7 +408,7 @@ impl Found {
         self.origin.installed()
     }
 
-    /// Whether it may be any user's tunnel: MasterVPN's own packets never
+    /// Whether it may be any user's tunnel: Pyxis's own packets never
     /// leave through it either.
     pub fn untrusted(&self) -> bool {
         matches!(self.origin, Origin::Dialled | Origin::Unidentified)
@@ -911,7 +911,7 @@ mod tests {
         // Its full-tunnel routes refuse nothing, those of a user's do.
         let routes = [(1, net("0.0.0.0/1")), (1, net("128.0.0.0/1"))];
         let refused = |luid, session| {
-            let adapters: Vec<Adapter> = [adapter(1, "MasterVPN", PPP, None)]
+            let adapters: Vec<Adapter> = [adapter(1, "Pyxis", PPP, None)]
                 .into_iter()
                 .filter(|adapter| !ours(luid, &adapter.origin, session, &own))
                 .collect();
@@ -947,7 +947,7 @@ mod tests {
         ] {
             assert_eq!(judge(&[lacking]), Origin::Unidentified);
         }
-        // MasterVPN's own tunnel is a WireGuard device too: which of the two an
+        // Pyxis's own tunnel is a WireGuard device too: which of the two an
         // adapter is, only its GUID and LUID say.
         let ours = Device {
             instance: r"SWD\WireGuard\{0D1C2B3A-0000-4000-8000-000000000008}".into(),
@@ -1312,20 +1312,11 @@ mod tests {
             assert!(valid_alias(good), "{good}");
         }
         let long = "a".repeat(MAX_INTERFACE + 1);
-        for bad in [
-            "",
-            " x",
-            "x ",
-            "a\nb",
-            "a\"b",
-            "MasterVPN",
-            "mastervpn 2",
-            &long,
-        ] {
+        for bad in ["", " x", "x ", "a\nb", "a\"b", "Pyxis", "pyxis 2", &long] {
             assert!(!valid_alias(bad), "{bad:?}");
         }
         // Such an adapter is still found, under a name of ours.
-        let odd = adapter(9, "MasterVPN copy", VIRTUAL, Some("wintun"));
+        let odd = adapter(9, "Pyxis copy", VIRTUAL, Some("wintun"));
         let found = find(
             &[odd],
             &[(9, net("198.51.100.0/24"))],

@@ -3,7 +3,7 @@
 use super::{interface_text, network_text, owner, resolver, vpns::listed, without_repeats};
 use crate::system_bus::{self, network_manager};
 use gio::{glib::Variant, prelude::*};
-use mastervpn_core::{
+use pyxis_core::{
     model::{
         HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
         HostRule, HostRuleAction, HostVpn,
@@ -191,7 +191,7 @@ fn answers_all(resolvers: &[HostResolver], lan: &[String]) -> Option<Conflict> {
     resolvers
         .iter()
         .filter(|resolver| {
-            resolver.owner != HostOwner::MasterVpn
+            resolver.owner != HostOwner::Pyxis
                 && resolver.domains.iter().any(|domain| domain.name == ".")
         })
         .filter_map(|resolver| resolver.interface.as_ref())

@@ -7,9 +7,9 @@ use crate::{
     any(target_os = "linux", target_os = "macos", windows, mobile),
     feature = "network"
 ))]
-use mastervpn_core::app_rules::AppMode;
-use mastervpn_core::import::ProfileSource;
-use mastervpn_core::{
+use pyxis_core::app_rules::AppMode;
+use pyxis_core::import::ProfileSource;
+use pyxis_core::{
     config::parse_profile,
     connection::model::{ConnectionSnapshot, FailureCode, SessionIdentity},
 };
@@ -21,12 +21,12 @@ struct Fake {
     /// Its replies to Status cannot be read.
     unreadable: bool,
     available: bool,
-    protocols: Vec<mastervpn_core::model::Protocol>,
+    protocols: Vec<pyxis_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
     other_vpns: Mutex<Vec<String>>,
     app_rules: Mutex<Option<AppMode>>,
     apps: Mutex<Vec<String>>,
-    domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
+    domains: Mutex<Option<pyxis_ipc::DomainSelection>>,
 }
 
 impl Fake {
@@ -42,7 +42,7 @@ impl Fake {
             apps: Mutex::default(),
             domains: Mutex::new(None),
             protocols: if available {
-                vec![mastervpn_core::model::Protocol::WireGuard]
+                vec![pyxis_core::model::Protocol::WireGuard]
             } else {
                 vec![]
             },
@@ -331,7 +331,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             .unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
-        let limit = mastervpn_core::domain::MAX_PATTERNS;
+        let limit = pyxis_core::domain::MAX_PATTERNS;
         let many: Vec<String> = (0..=limit)
             .map(|index| format!("host{index}.example.com"))
             .collect();
@@ -376,7 +376,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
         .unwrap();
         assert_eq!(
             *client.domains.lock().unwrap(),
-            Some(mastervpn_ipc::DomainSelection {
+            Some(pyxis_ipc::DomainSelection {
                 tunnel: strings(&["a.test", "*.stream.test", "xn--bcher-kva.example"]),
                 direct: strings(&["cdn.a.test"]),
                 fixed: strings(&["10.8.0.0/24", "192.0.2.0/24"]),
@@ -393,7 +393,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
 fn openvpn_never_reaches_the_wireguard_controller() {
     tauri::async_runtime::block_on(async {
         let (state, _) = profile();
-        let parsed = mastervpn_core::import::parse_import(
+        let parsed = pyxis_core::import::parse_import(
             include_str!("../../../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()
                 .into(),
@@ -631,7 +631,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
 ))]
 #[test]
 fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session() {
-    use mastervpn_core::connection::model::{FailureCode, ProtectionState};
+    use pyxis_core::connection::model::{FailureCode, ProtectionState};
     tauri::async_runtime::block_on(async {
         let (state, id) = profile();
         let client = Fake::new(true);
@@ -741,7 +741,7 @@ fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
     tauri::async_runtime::block_on(async {
         let (state, _) = profile();
         let mut client = Fake::new(true);
-        client.protocols = vec![mastervpn_core::model::Protocol::OpenVPN];
+        client.protocols = vec![pyxis_core::model::Protocol::OpenVPN];
         // A missing ID would fail profile loading if the capability gate were late.
         let error = connect_using(state, Uuid::new_v4().to_string(), &client)
             .await

@@ -7,10 +7,10 @@ use tauri::{
     plugin::{PluginApi, PluginHandle, mobile::PluginInvokeError},
 };
 
-tauri::ios_plugin_binding!(init_plugin_mastervpn);
+tauri::ios_plugin_binding!(init_plugin_pyxis);
 
 pub(super) fn register(api: &PluginApi<Wry, ()>) -> Result<PluginHandle<Wry>, PluginInvokeError> {
-    api.register_ios_plugin(init_plugin_mastervpn)
+    api.register_ios_plugin(init_plugin_pyxis)
 }
 
 /// How a request goes to the extension.

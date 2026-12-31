@@ -1,13 +1,13 @@
 # Linux controller
 
-Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.md) first: it covers the pieces, Connect, the order of host changes, states, retries and the DNS forwarder. This file adds the details.
+Reference for `pyxis-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.md) first: it covers the pieces, Connect, the order of host changes, states, retries and the DNS forwarder. This file adds the details.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `serve-network [--lab] [--allow-uid <uid>]` | The networking controller the [package](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone) runs. `--lab` restricts it to isolated namespaces. |
-| `serve --allow-uid <uid>` | Read-only controller (Status only) for the `mastervpn-controller-dev` package. |
+| `serve-network [--lab] [--allow-uid <uid>]` | The networking controller the [package](../packaging/linux/README.md#networking-controller-in-pyxis-or-pyxis-controller-alone) runs. `--lab` restricts it to isolated namespaces. |
+| `serve --allow-uid <uid>` | Read-only controller (Status only) for the `pyxis-controller-dev` package. |
 | `serve-lab --allow-uid <uid>` | WireGuard controller for isolated namespaces. |
 | `doctor` | Unprivileged host checks (tools, WireGuard module, resolved, maintenance state). |
 | `status`, `logs [--follow]`, `disconnect --session <uuid>` | Client commands. |
@@ -24,9 +24,9 @@ Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.
 
 ## Authorization and protocol
 
-- Socket `/run/mastervpn/control.sock`, mode `0666`, in a root-owned directory; an unsafe directory stops startup. The kernel peer UID decides access.
-- The listener holds `/run/mastervpn/control.lock`. The kernel releases it on any exit, so a second controller fails early and the next one replaces a stale socket.
-- Never delete `/run/mastervpn/startup.lock`: package maintenance uses it.
+- Socket `/run/pyxis/control.sock`, mode `0666`, in a root-owned directory; an unsafe directory stops startup. The kernel peer UID decides access.
+- The listener holds `/run/pyxis/control.lock`. The kernel releases it on any exit, so a second controller fails early and the next one replaces a stale socket.
+- Never delete `/run/pyxis/startup.lock`: package maintenance uses it.
 - `--allow-uid <uid>` admits one non-root UID; others, root included, are dropped before any byte is read.
 - The client refuses a server whose peer UID is not root.
 
@@ -36,7 +36,7 @@ Without `--allow-uid` (the packaged unit), access works like NetworkManager:
 
 - Any local user may read Status ([what it shows](security.md#accepted-risks)).
 - `hostNetwork` has [its own action and unlock](host-network.md#unlock).
-- Every other command is checked against polkit action `app.mastervpn.network-control` for the calling process (peer PID, UID and start time). The start time is read before any request byte, only if `/proc/<pid>/status` shows the peer UID as effective UID, and again after polkit answers. A reused PID cannot inherit a decision.
+- Every other command is checked against polkit action `app.pyxis.network-control` for the calling process (peer PID, UID and start time). The start time is read before any request byte, only if `/proc/<pid>/status` shows the peer UID as effective UID, and again after polkit answers. A reused PID cannot inherit a decision.
 - Default policy: active local session yes, others need an administrator. The controller never prompts, so SSH and inactive users are refused. Root is always allowed.
 - No polkit, no PID, or more than 1 s means refusal. The log records the UID only.
 - Sessions belong to `SHARED_OWNER` (`(uid_t)-2`): any authorized user can disconnect or answer a prompt, and a restarted controller recovers any journaled session.
@@ -44,9 +44,9 @@ Without `--allow-uid` (the packaged unit), access works like NetworkManager:
 To allow a group:
 
 ```js
-// /etc/polkit-1/rules.d/50-mastervpn.rules
+// /etc/polkit-1/rules.d/50-pyxis.rules
 polkit.addRule(function (action, subject) {
-  if (action.id == "app.mastervpn.network-control" && subject.isInGroup("mastervpn")) {
+  if (action.id == "app.pyxis.network-control" && subject.isInGroup("pyxis")) {
     return polkit.Result.YES;
   }
 });
@@ -74,7 +74,7 @@ Request `{"protocolVersion":43,"requestId":42,"command":{"type":"status"}}`; the
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
 - `authentication` returns the prompt (≤1024 bytes) and the time left of a fixed 2-minute deadline; `answerAuthentication` takes ≤4096 bytes, no NUL, and acknowledges repeats without resending. Prompts and answers never reach Status, logs or journals.
 - `openSignIn {sessionId, host, approve}` opens the [sign-in window](#web-sign-in) and, once it is open and Status says so, returns the page's address, which is never in Status, logs or journals. It names the host that Status showed; one the profile does not list needs `approve`.
-- `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u mastervpn -p warning`). No secrets.
+- `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u pyxis -p warning`). No secrets.
 
 Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `signInNotApproved`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`, `appRulesUnavailable`, `appSliceMissing`, `appRulesOtherUser`.
 
@@ -137,10 +137,10 @@ Apps with an exit of their own (`crates/core/src/app_rules.rs`, `wireguard/app_r
 
 | `appRules` | Meaning | Slice | Mark |
 |---|---|---|---|
-| `direct` | Chosen apps go direct | `mastervpn-direct.slice` | `0x6e000001` |
-| `tunnelOnly` | Chosen apps use the tunnel and nothing else | `mastervpn-tunnel.slice` | `0x6e000002`, also its routing table |
+| `direct` | Chosen apps go direct | `pyxis-direct.slice` | `0x6e000001` |
+| `tunnelOnly` | Chosen apps use the tunnel and nothing else | `pyxis-tunnel.slice` | `0x6e000002`, also its routing table |
 
-An app counts by the systemd slice it runs in, in the user's own manager: `user.slice/user-<uid>.slice/user@<uid>.service/mastervpn.slice/<slice>`. The desktop starts apps there. The request names a mode only; the UID is the caller's, from the socket.
+An app counts by the systemd slice it runs in, in the user's own manager: `user.slice/user-<uid>.slice/user@<uid>.service/pyxis.slice/<slice>`. The desktop starts apps there. The request names a mode only; the UID is the caller's, from the socket.
 
 - **Marking.** A constant four-instruction `cgroup/sock_create` program, loaded with `bpf(2)`, sets the mark on every socket made in the slice or below. A socket keeps the mark it was made with, so a running app keeps its exit until it is restarted. The slice is opened one directory at a time without following links, and must be on cgroup v2 and owned by that user.
 - **Rules, both families.** `direct`: 9990 looks up the main table, 9991 is unreachable, so an app without a route gets an error and not the tunnel. `tunnelOnly`: 9992 looks up a table of its own with a default route to the tunnel and an unreachable default behind it, which stays when the link goes.
@@ -154,13 +154,13 @@ An app counts by the systemd slice it runs in, in the user's own manager: `user.
 
 ## Lockdown
 
-"Block traffic without VPN": the table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, `wireguard/lockdown.rs`), described in [ARCHITECTURE](ARCHITECTURE.md#lockdown).
+"Block traffic without VPN": the table `pyxis_lockdown` (`wireguard/firewall/standing.rs`, `wireguard/lockdown.rs`), described in [ARCHITECTURE](ARCHITECTURE.md#lockdown).
 
 - Postrouting chain, priority 310, rules in order: one `accept` per session whose guard is armed, `accept` while paused, loopback, the controller's lookups (mark `0x6d000000` and `meta skuid 0`, UDP 53), DHCP 68→67 and DHCPv6 546→547 from root's sockets and, where it exists, the `systemd-network` user's, ICMPv6 133/135/136 with hop limit 255, with local networks the sets `local4`/`local6` (attached private subnets, at most 64, and link-scope discovery), then `drop`.
 - The attached private subnets are those of real Ethernet and Wi-Fi adapters and of bridges, bonds, VLANs and the like (`lan_link` in `crates/core/src/other_vpn.rs`), never of a tunnel or a PPP link.
 - Checked every 5 s and replaced whole in one transaction when it differs; `enforced` is false while it is missing or wrong; with lockdown off, true once the table is gone. Flowtables count as not enforced.
 - Server names are looked up at this computer's DNS servers (from systemd-resolved) by the controller itself: A and AAAA over UDP from sockets marked `0x6d000000` and bound to the server's link, 2 s per server, at most 64 addresses.
-- Setting: `/var/lib/mastervpn/lockdown.json`, root-owned, mode 0600, at most 1 KiB, opened without following links. A file that cannot be read counts as on without local networks, and the log says how to end that. Off removes the guard first and then the file; a file that cannot be removed is an error and blocks again at the next start. The pause is kept in memory only.
+- Setting: `/var/lib/pyxis/lockdown.json`, root-owned, mode 0600, at most 1 KiB, opened without following links. A file that cannot be read counts as on without local networks, and the log says how to end that. Off removes the guard first and then the file; a file that cannot be removed is an error and blocks again at the next start. The pause is kept in memory only.
 
 ## DNS
 
@@ -224,8 +224,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 | | WireGuard | OpenVPN | Remote access |
 |---|---|---|---|
-| System | `/run/mastervpn/wireguard` | `/run/mastervpn/openvpn` | `/run/mastervpn/remote-access` |
-| Lab | `/run/mastervpn-wireguard-lab` | `/run/mastervpn-openvpn-transport-lab` | `/run/mastervpn-remote-access-lab` |
+| System | `/run/pyxis/wireguard` | `/run/pyxis/openvpn` | `/run/pyxis/remote-access` |
+| Lab | `/run/pyxis-wireguard-lab` | `/run/pyxis-openvpn-transport-lab` | `/run/pyxis-remote-access-lab` |
 
 - On `/run`, because the kernel objects they describe die at reboot.
 - Intent is committed before each mutation, the kernel index before addresses. Atomic write: synced temp file, rename, directory sync. Locked, owner-only, 4 MiB, no keys or profile text.
@@ -235,7 +235,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ## systemd unit
 
-`packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
+`packaging/linux/pyxis-network.service`, installed as `pyxis.service` ([package rules](../packaging/linux/README.md)).
 
 - Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (reads namespace links), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program), `CAP_SETUID` and `CAP_SETGID` (start `openconnect` as its own user, which has none of these), `CAP_KILL` (signal that process: root needs it for another user's, for the parent-death signal too), `CAP_SETPCAP` (only to take capabilities from helpers).
 - No `User=`: a system service is root without it. With it, `NoNewPrivileges=` and any setting that systemd enforces with seccomp, systemd 255 and newer take `CAP_SETUID` from the service although the unit lists it.
@@ -255,13 +255,13 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure` without a start limit, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`. Records are written by a thread with a queue of 1024; a full or slow journal loses them.
-- `StateDirectory=mastervpn` (0700) holds the lockdown setting and the [edits' files](host-network.md#original-settings).
+- `StateDirectory=pyxis` (0700) holds the lockdown setting and the [edits' files](host-network.md#original-settings).
 - Stopping while connected keeps the guard until start and Disconnect, or reboot.
-- `mastervpn-lockdown.service`: oneshot `lockdown restore`, `DefaultDependencies=no`, before `network-pre.target`, wanted by `sysinit.target`; `CAP_NET_ADMIN` only, `AF_UNIX AF_NETLINK`, same system call deny-list. Does nothing while lockdown is off. The network waits for it, at most 90 s: it tries four times, the later ones without local networks. If it still fails, the unit is failed, the journal says that traffic is not blocked, and the network is open until the controller starts and tries again.
+- `pyxis-lockdown.service`: oneshot `lockdown restore`, `DefaultDependencies=no`, before `network-pre.target`, wanted by `sysinit.target`; `CAP_NET_ADMIN` only, `AF_UNIX AF_NETLINK`, same system call deny-list. Does nothing while lockdown is off. The network waits for it, at most 90 s: it tries four times, the later ones without local networks. If it still fails, the unit is failed, the journal says that traffic is not blocked, and the network is open until the controller starts and tries again.
 
 ## OpenVPN engine
 
-`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 17 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`). At start it compares the library's ABI version with its own; if they differ it logs both, does not offer OpenVPN and reports it as `engineNotLoaded`. The phone apps have a static build with other ways to approve a socket and hand over packets ([Android](android.md#openvpn)).
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libpyxis_openvpn`, ABI 17 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`). At start it compares the library's ABI version with its own; if they differ it logs both, does not offer OpenVPN and reports it as `engineNotLoaded`. The phone apps have a static build with other ways to approve a socket and hand over packets ([Android](android.md#openvpn)).
 
 - **Pin**: [3.11.9](https://github.com/OpenVPN/openvpn3/tree/268396ca6762d0fbc29f3a5fa619765c3a664fa1), commit `268396ca6762d0fbc29f3a5fa619765c3a664fa1`, archive SHA-256 `ecf34812eca6f5b87a955e0b545c5d195d77a9808dfc985f0856ee32b1b4ecf6`.
 - **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) patches seven headers. A changed upstream hash stops the build. The patched copies are build outputs, written again when that file or an upstream header changes, and each carries that file's hash as a marker: [`core_overlays.hpp`](../experiments/openvpn/core_overlays.hpp) stops the compiler on a copy that is stale, unpatched or missing. A new overlay goes into `overlay_headers` and `core_overlays.hpp`.
@@ -290,7 +290,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 The window on [Windows](windows.md#names) and [macOS](macos.md#openvpn) follows the same rules. A profile that allows it announces `IV_SSO=webauth,openurl`. On `AUTH_PENDING` the session waits up to 10 s for the page, which `crates/core/src/openvpn/web_sign_in.rs` checks, then shows its host in Status until `openSignIn` (`openvpn/session/web_sign_in.rs`).
 
 - **Window** (`wireguard/sign_in.rs`): one transaction replaces the session's table with the same rules plus passes for TCP 443 to the sites' addresses and for port 53 to the network's DNS servers, the latter only for root's sockets with the session mark. The passes come after the drops for other VPNs. Under lockdown the session's own guard decides, as in any session.
-- **Names**: a temporary TUN link `mvpw…` (192.0.0.8, no routes) holds systemd-resolved's routing domains for the sites. Its resolver (`names/sign_in.rs`) asks this network's DNS servers for the listed names only and adds an address to the guard before it answers; other names get SERVFAIL. Domains the local network advertises below a listed site go on this link too, since resolved asks only the longest match. Private and local addresses are dropped, and a name another VPN claims stays with that VPN.
+- **Names**: a temporary TUN link `pyxw…` (192.0.0.8, no routes) holds systemd-resolved's routing domains for the sites. Its resolver (`names/sign_in.rs`) asks this network's DNS servers for the listed names only and adds an address to the guard before it answers; other names get SERVFAIL. Domains the local network advertises below a listed site go on this link too, since resolved asks only the longest match. Private and local addresses are dropped, and a name another VPN claims stays with that VPN.
 - **End**: the ordinary guard is installed and verified before the tunnel is negotiated, and after a failure, timeout or Disconnect. The window is never journaled: its elements also carry a kernel timeout, and a controller that starts after a crash replaces a leftover table before it answers on its socket. Once the time is up, suspend included, the attempt ends as `signInTimedOut`, whatever the server said since.
 - **Limits**: 512 addresses. It needs a DNS server on a network link, and fails with systemd-resolved's `DNSSEC=yes`.
 - After the sign-in Core renews keys with the server's `auth-token`; without one the server asks again on the next connection.
@@ -315,7 +315,7 @@ cmake --build target/openvpn --parallel 2
 ctest --test-dir target/openvpn --output-on-failure
 ```
 
-Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang builds `openvpn_profile_fuzz` (Core's profile parser), `openvpn_push_fuzz` (`push_policy.hpp`, seeds in `fuzz-push-corpus`), `openvpn_proxy_fuzz` (Core's reader of HTTP proxy replies, `fuzz-proxy-corpus`) and `openvpn_packet_fuzz` (control packets up to TLS and data packets, `fuzz-packet-corpus`); CTest runs mutations of their seeds with any compiler. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
+Sanitizers: a separate build with `-DPYXIS_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DPYXIS_OVPN_FUZZ=ON` with Clang builds `openvpn_profile_fuzz` (Core's profile parser), `openvpn_push_fuzz` (`push_policy.hpp`, seeds in `fuzz-push-corpus`), `openvpn_proxy_fuzz` (Core's reader of HTTP proxy replies, `fuzz-proxy-corpus`) and `openvpn_packet_fuzz` (control packets up to TLS and data packets, `fuzz-packet-corpus`); CTest runs mutations of their seeds with any compiler. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-pyxis-or-pyxis-controller-alone).
 
 License: Core is MPL-2.0 or AGPL-3.0 with an OpenSSL exception ([LICENSE.md](https://github.com/OpenVPN/openvpn3/blob/268396ca6762d0fbc29f3a5fa619765c3a664fa1/LICENSE.md)); keep its notices.
 
@@ -325,14 +325,14 @@ Root on a disposable Ubuntu VM only. Each harness checks for private mount/netwo
 
 ```sh
 sudo apt-get install wireguard-tools nftables systemd-resolved dbus iproute2 iputils-ping util-linux procps python3
-cargo build -p mastervpn-service --locked
+cargo build -p pyxis-service --locked
 ```
 
 | Script (`scripts/linux/`) | Covers |
 |---|---|
 | `controller-smoke.py <service>` | IPC and authorization only |
-| `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
-| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`), web sign-in (`MASTERVPN_SMOKE_ONLY=sign-in`; its lockdown case needs a service built with `openvpn-native`) |
+| `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`PYXIS_SMOKE_ONLY=domains`), desktop (`PYXIS_DESKTOP`) |
+| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`PYXIS_SMOKE_ONLY=advanced`), web sign-in (`PYXIS_SMOKE_ONLY=sign-in`; its lockdown case needs a service built with `openvpn-native`) |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
 | `host-network-smoke.py run`, then `arm-reboot`, `after-reboot`, then `purge DEB` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `remote-access-smoke.py` with `remote-access-peer.sh up` | Every protocol against servers in namespaces: leaks, split DNS, a NAT router, changing uplinks, a frozen controller ([cases](remote-access.md#qualification)) |

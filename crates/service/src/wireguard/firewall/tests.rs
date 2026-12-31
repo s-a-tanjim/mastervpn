@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::policy::RoutePlan;
+use pyxis_core::policy::RoutePlan;
 use std::cell::{Cell, RefCell};
 
 fn policy() -> GuardPolicy {
@@ -27,7 +27,7 @@ fn policy() -> GuardPolicy {
 
 #[tokio::test]
 async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
-    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    use pyxis_core::openvpn::profile::OpenVpnProfile;
     for (host, protocol) in [("198.51.100.1", "udp"), ("2001:db8::1", "tcp6-client")] {
         let profile = OpenVpnProfile::parse(
             include_str!("../../../../../experiments/openvpn/fixture.ovpn")
@@ -167,7 +167,7 @@ pub(in crate::wireguard) struct FakeNft {
 }
 
 /// No interface of this name exists.
-const GONE: &str = "mvpp-gone";
+const GONE: &str = "pyxp-gone";
 
 /// `objects` as nft lists them while the link `index` is called `name`.
 fn named(mut objects: Vec<Value>, index: u32, name: &str) -> Vec<Value> {
@@ -700,7 +700,7 @@ fn journal_policy_and_firewall_output_are_bounded_and_validated() {
 #[test]
 fn resolves_nft_interface_names_to_kernel_indices_without_confusing_numeric_names() {
     for (name, resolved, expected) in [
-        ("mvpn-test", Some(42), 42),
+        ("pyxn-test", Some(42), 42),
         ("42", Some(77), 77),
         ("42", None, 42),
     ] {
@@ -714,7 +714,7 @@ fn resolves_nft_interface_names_to_kernel_indices_without_confusing_numeric_name
         Err(EngineError::FirewallVerification)
     );
     // The counting chains' input interfaces, as nft 1.0.9 lists them.
-    let mut tunnel = equal(meta("iif"), json!("mvpn-test"));
+    let mut tunnel = equal(meta("iif"), json!("pyxn-test"));
     normalize_interface_index(&mut tunnel, |_| Some(42)).unwrap();
     assert_eq!(tunnel, equal(meta("iif"), json!(42)));
     let unset = |right: Value| json!({"match": {"op": "!=", "left": meta("iif"), "right": right}});
@@ -796,7 +796,7 @@ async fn counting_chains_verify_as_nft_lists_them() {
 
 #[test]
 fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
-    use mastervpn_core::{
+    use pyxis_core::{
         config::parse_profile,
         policy::{DnsPlan, RoutePlan, RouteSelection},
     };
@@ -920,7 +920,7 @@ fn domain_policy(destinations: &[&str]) -> GuardPolicy {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let rules = mastervpn_core::domain::DomainRules::compile(
+    let rules = pyxis_core::domain::DomainRules::compile(
         &["example.com".into()],
         &["video.test".into()],
         &[],
@@ -1223,7 +1223,7 @@ fn local_dns_is_refused_at_once_but_never_more_than_postrouting_drops() {
     let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
     let wireguard = policy().with_dns(dns).unwrap();
     let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
-    let target = mastervpn_core::openvpn::profile::OpenVpnProfile::parse(
+    let target = pyxis_core::openvpn::profile::OpenVpnProfile::parse(
         include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("1194", "53")
             .into(),
@@ -1814,7 +1814,7 @@ fn counting_splits_transport_from_direct_and_never_counts_the_tunnel_loopback_or
         .endpoints
         .push("[2001:db8::2]:51820".parse().unwrap());
     let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
-    let target = mastervpn_core::openvpn::profile::OpenVpnProfile::parse(
+    let target = pyxis_core::openvpn::profile::OpenVpnProfile::parse(
         include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),
@@ -2166,7 +2166,7 @@ mod remote_access {
         let policy = GuardPolicy::remote_access(
             &plan(),
             &ike(),
-            remote("mvpi0123456789a", Some(77), vec![]),
+            remote("pyxi0123456789a", Some(77), vec![]),
         )
         .unwrap();
         let objects = policy.objects(id, Some(9));
@@ -2201,7 +2201,7 @@ mod remote_access {
             tunnel[0]["expr"],
             json!([
                 equal(meta("oif"), json!(9)),
-                equal(meta("oifname"), json!("mvpi0123456789a")),
+                equal(meta("oifname"), json!("pyxi0123456789a")),
                 {"accept": null}
             ])
         );
@@ -2223,7 +2223,7 @@ mod remote_access {
             &plan(),
             &ike(),
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 Some(78),
                 vec![HelperTransport::L2tp(l2tp)],
             ),
@@ -2284,7 +2284,7 @@ mod remote_access {
             &plan(),
             &[],
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 None,
                 vec![
                     HelperTransport::PptpControl(SocketAddrV4::new(server, 1723)),
@@ -2329,7 +2329,7 @@ mod remote_access {
                 &plan(),
                 &[],
                 remote(
-                    "mvpp0123456789a",
+                    "pyxp0123456789a",
                     None,
                     vec![HelperTransport::Sstp(endpoint)],
                 ),
@@ -2381,7 +2381,7 @@ mod remote_access {
             address: SocketAddrV4::new(SERVER.parse().unwrap(), port),
         };
         let policy = |helpers| {
-            GuardPolicy::remote_access(&plan(), &[], remote("mvpp0123456789a", None, helpers))
+            GuardPolicy::remote_access(&plan(), &[], remote("pyxp0123456789a", None, helpers))
         };
         let both = policy(vec![
             HelperTransport::OpenConnectTls(to(990, 8443)),
@@ -2459,7 +2459,7 @@ mod remote_access {
         ];
         for (endpoints, reqid, helpers) in [(ike(), Some(78), vec![l2tp]), (Vec::new(), None, pptp)]
         {
-            let session = remote("mvpp0123456789a", reqid, helpers);
+            let session = remote("pyxp0123456789a", reqid, helpers);
             let mut policy = GuardPolicy::remote_access(&split, &endpoints, session).unwrap();
             // The evaluator's name for interface 7.
             let link = "wg0";
@@ -2508,7 +2508,7 @@ mod remote_access {
             uid: 990,
             address: SocketAddrV4::new(SERVER.parse().unwrap(), 443),
         });
-        let session = remote("mvpp0123456789a", None, vec![helper]);
+        let session = remote("pyxp0123456789a", None, vec![helper]);
         let policy = GuardPolicy::remote_access(&split, &[], session).unwrap();
         for index in [None, Some(42)] {
             let passes = |uid, destination, interface, port| {
@@ -2539,9 +2539,9 @@ mod remote_access {
     #[test]
     fn refuses_bad_links_missing_transports_and_mixing_with_openvpn() {
         for link in [
-            "mvpn0123456789a",
-            "mvpi0123456789",
-            "mvpi0123456789A",
+            "pyxn0123456789a",
+            "pyxi0123456789",
+            "pyxi0123456789A",
             "eth0",
         ] {
             assert!(
@@ -2550,7 +2550,7 @@ mod remote_access {
             );
         }
         assert!(
-            GuardPolicy::remote_access(&plan(), &[], remote("mvpi0123456789a", None, vec![]))
+            GuardPolicy::remote_access(&plan(), &[], remote("pyxi0123456789a", None, vec![]))
                 .is_err()
         );
         let unspecified = HelperTransport::Gre(Ipv4Addr::UNSPECIFIED);
@@ -2558,12 +2558,12 @@ mod remote_access {
             GuardPolicy::remote_access(
                 &plan(),
                 &[],
-                remote("mvpp0123456789a", None, vec![unspecified])
+                remote("pyxp0123456789a", None, vec![unspecified])
             )
             .is_err()
         );
         let mut mixed =
-            GuardPolicy::remote_access(&plan(), &ike(), remote("mvpi0123456789a", None, vec![]))
+            GuardPolicy::remote_access(&plan(), &ike(), remote("pyxi0123456789a", None, vec![]))
                 .unwrap();
         mixed.transport = Some(TransportProtocol::Udp);
         assert!(mixed.validate().is_err());
@@ -2575,7 +2575,7 @@ mod remote_access {
             &plan(),
             &ike(),
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 Some(5),
                 vec![HelperTransport::L2tp(
                     format!("{SERVER}:1701").parse().unwrap(),
@@ -2605,7 +2605,7 @@ mod remote_access {
             &plan(),
             &[],
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 None,
                 vec![
                     HelperTransport::PptpControl(SocketAddrV4::new(server, 1723)),
@@ -2854,7 +2854,7 @@ async fn other_vpns_verify_by_coverage_and_survive_the_journal() {
     let twice = |vpn: OtherVpn| policy.clone().with_other_vpns(vec![vpn.clone(), vpn]);
     assert!(twice(other_vpn(5, "wg1", OtherVpnProgram::Unknown, None)).is_err());
     for bad in [
-        other_vpn(5, "mvpn0", OtherVpnProgram::Unknown, None),
+        other_vpn(5, "pyxn0", OtherVpnProgram::Unknown, None),
         other_vpn(5, "wg*", OtherVpnProgram::Unknown, None),
         other_vpn(
             5,
@@ -2922,7 +2922,7 @@ fn listed_bytes(objects: &[Value]) -> usize {
 #[test]
 fn the_largest_guard_can_be_listed_and_released() {
     use crate::other_vpns::{MAX_DOMAINS, MAX_RESOLVERS, Reachable};
-    use mastervpn_core::{
+    use pyxis_core::{
         domain::{MAX_LEARNED, MAX_RETIRED},
         other_vpn::{MAX_ALLOWED, MAX_PREFIXES},
     };
@@ -2954,7 +2954,7 @@ fn the_largest_guard_can_be_listed_and_released() {
         .collect();
     // Assigned after the guard is armed, so they may lie anywhere.
     policy.remote = Some(GuardRemote {
-        link: "mvpi0123456789a".into(),
+        link: "pyxi0123456789a".into(),
         reqid: Some(u32::MAX),
         helpers: Vec::new(),
     });
@@ -3182,14 +3182,14 @@ fn set_apart(mode: AppMode, local: &[&str], destinations: &[&str]) -> GuardPolic
 
 #[test]
 fn local_links_are_the_kinds_that_pass_a_local_network_on() {
-    use mastervpn_core::other_vpn::lan_link;
+    use pyxis_core::other_vpn::lan_link;
     // What leaves encrypted by another program's IPsec goes to its server.
     let id = Uuid::new_v4();
     let dropped = |local: &[&str]| -> Vec<Value> {
         set_apart(AppMode::TunnelOnly, local, &["10.0.0.0/8"])
             .objects(id, Some(42))
             .iter()
-            .filter(|object| object["rule"]["comment"] == format!("mastervpn:{id}:app-other-link"))
+            .filter(|object| object["rule"]["comment"] == format!("pyxis:{id}:app-other-link"))
             .map(|object| object["rule"]["expr"].clone())
             .collect()
     };
@@ -3524,7 +3524,7 @@ fn has_address_chain(objects: &[Value]) -> bool {
 
 #[test]
 fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
-    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    use pyxis_core::openvpn::profile::OpenVpnProfile;
     let id = Uuid::new_v4();
     let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
     let profile = OpenVpnProfile::parse(
@@ -3548,11 +3548,11 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
     let engines = [
         ("WireGuard", policy()),
         ("OpenVPN", GuardPolicy::openvpn(&routes, &target).unwrap()),
-        ("IKEv2", remote("mvpi0123456789a", true, None)),
+        ("IKEv2", remote("pyxi0123456789a", true, None)),
         (
             "PPP",
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 false,
                 Some(HelperTransport::PptpControl(server)),
             ),
@@ -3560,7 +3560,7 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
         (
             "OpenConnect",
             remote(
-                "mvpp0123456789a",
+                "pyxp0123456789a",
                 false,
                 Some(HelperTransport::OpenConnectTls(UserAddress {
                     uid: 990,
@@ -3698,7 +3698,7 @@ fn incoming_connections_reach_only_this_computers_tunnel_addresses() {
         open
     );
     // The link's name is not recorded.
-    let [closed, open] = [closed, open].map(|policy| policy.on_wireguard_link("mvpn0123456789a"));
+    let [closed, open] = [closed, open].map(|policy| policy.on_wireguard_link("pyxn0123456789a"));
     // Nothing more comes in until the tunnel is admitted.
     assert_eq!(open.objects(id, None), closed.objects(id, None));
 
@@ -3708,7 +3708,7 @@ fn incoming_connections_reach_only_this_computers_tunnel_addresses() {
         with.retain(|object| !without.contains(object));
         with
     };
-    let from_tunnel = equal(meta("iifname"), json!("mvpn0123456789a"));
+    let from_tunnel = equal(meta("iifname"), json!("pyxn0123456789a"));
     let mut wanted = Vec::new();
     // A ping, and the errors about what this computer answers.
     for (family, address, icmp, types) in [
@@ -3779,7 +3779,7 @@ fn only_answers_come_out_of_the_tunnel() {
     let id = Uuid::new_v4();
     let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
     let link = GuardRemote {
-        link: "mvpp0123456789a".into(),
+        link: "pyxp0123456789a".into(),
         reqid: Some(7),
         helpers: Vec::new(),
     };
@@ -3787,10 +3787,10 @@ fn only_answers_come_out_of_the_tunnel() {
     let remote = GuardPolicy::remote_access(&routes, &server, link).unwrap();
     for (policy, link) in [
         (
-            policy().on_wireguard_link("mvpn0123456789a"),
-            "mvpn0123456789a",
+            policy().on_wireguard_link("pyxn0123456789a"),
+            "pyxn0123456789a",
         ),
-        (remote, "mvpp0123456789a"),
+        (remote, "pyxp0123456789a"),
         // A guard journalled before WireGuard's link had its name in it.
         (policy(), "the tunnel"),
     ] {
@@ -4327,7 +4327,7 @@ fn leaves(policy: &GuardPolicy, id: Uuid, packet: &Sent, chosen: u32, leaves: u3
 /// its server.
 fn engines(id: Uuid, selected: &RoutePlan) -> Vec<(&'static str, GuardPolicy, Vec<Sent>)> {
     use crate::wireguard::remote::{TlsTransport, guard_policy};
-    use mastervpn_core::{openvpn::profile::OpenVpnProfile, remote_access::RemoteProtocol};
+    use pyxis_core::{openvpn::profile::OpenVpnProfile, remote_access::RemoteProtocol};
     const UDP: u8 = 17;
     const HELPER: u32 = 990;
     let mark = routing::table_id(id).get();
@@ -4676,7 +4676,7 @@ fn ipv6_only() -> RoutePlan {
 /// The guards of a tunnel that carries only IPv6: WireGuard's knows that from
 /// the profile, the others' learn it from the server.
 fn uncarrying() -> [(&'static str, GuardPolicy); 3] {
-    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    use pyxis_core::openvpn::profile::OpenVpnProfile;
     let selected =
         RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
             .unwrap();
@@ -4689,7 +4689,7 @@ fn uncarrying() -> [(&'static str, GuardPolicy); 3] {
     .unwrap();
     let target = profile.remotes()[0].numeric_target().unwrap();
     let link = GuardRemote {
-        link: "mvpi0123456789a".into(),
+        link: "pyxi0123456789a".into(),
         reqid: Some(7),
         helpers: Vec::new(),
     };
@@ -4928,7 +4928,7 @@ async fn a_link_that_goes_during_a_check_is_no_change_to_the_guard() {
 #[tokio::test]
 async fn the_tunnels_index_on_another_link_is_a_change() {
     let id = Uuid::new_v4();
-    for (link, accepted) in [("lo", true), ("mvpn0123456789a", false)] {
+    for (link, accepted) in [("lo", true), ("pyxn0123456789a", false)] {
         let policy = policy().on_wireguard_link(link);
         let firewall = Firewall {
             nft: FakeNft::default(),

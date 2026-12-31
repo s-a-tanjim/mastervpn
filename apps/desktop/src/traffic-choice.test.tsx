@@ -5,7 +5,7 @@ import { WireGuardConnect } from "./WireGuardConnect";
 import type { WireGuardConnectionOptions } from "./bindings/models";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 
-const KEY = "mastervpn.trafficChoice";
+const KEY = "pyxis.trafficChoice";
 
 describe("remembered traffic choice", () => {
   beforeEach(() => {

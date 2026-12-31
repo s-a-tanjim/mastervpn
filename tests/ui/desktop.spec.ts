@@ -636,7 +636,7 @@ test("choosing a page closes the narrow window's sidebar", async ({ page }) => {
   const sheet = page.getByRole("dialog", { name: "Sidebar" });
   for (const choose of [
     sheet.getByRole("button", { name: "Settings", exact: true }),
-    sheet.getByRole("link", { name: "MasterVPN overview" }),
+    sheet.getByRole("link", { name: "Pyxis overview" }),
     // The page already shown closes it too.
     sheet.getByRole("button", { name: "Overview", exact: true }),
   ]) {
@@ -1085,7 +1085,7 @@ test("an SSTP server is added with its port and pinned certificate where nothing
   );
   expect(documents).toEqual([
     {
-      format: "mastervpn-remote-access",
+      format: "pyxis-remote-access",
       version: 1,
       protocol: "SSTP",
       server: "vpn.example.com",

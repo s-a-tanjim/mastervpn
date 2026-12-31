@@ -64,8 +64,8 @@ const APP_DNS = new Map(APP_DNS_HOSTS.map((host) => [host, true]));
 export const isAppDns = (name: string): boolean =>
   matchName(APP_DNS, name) !== null;
 
-/** Stored beside the routing map (`mastervpn-routing-map`). */
-const KEY = "mastervpn-routing-dns";
+/** Stored beside the routing map (`pyxis-routing-map`). */
+const KEY = "pyxis-routing-dns";
 
 /** On a phone nothing is on that the user did not turn on. */
 export function loadDns(phone = false): DnsSettings {

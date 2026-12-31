@@ -1,6 +1,6 @@
 //! Reparse normalized Rust imports with the pinned native policy and Core API.
-use super::{ProfileInfo, mvp_ovpn_create, mvp_ovpn_destroy};
-use mastervpn_core::{
+use super::{ProfileInfo, pyxis_ovpn_create, pyxis_ovpn_destroy};
+use pyxis_core::{
     import::ImportMaterial,
     model::MaterialKind,
     openvpn::{
@@ -13,9 +13,9 @@ use std::ffi::c_void;
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
-    fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
-    fn mvp_ovpn_transport_pin_resolved(
+    fn pyxis_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
+    fn pyxis_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
+    fn pyxis_ovpn_transport_pin_resolved(
         handle: *mut c_void,
         remote_index: u32,
         target: *const TransportTarget,
@@ -169,19 +169,19 @@ pub(super) fn check() {
         let mut handle = std::ptr::null_mut();
         let mut info = ProfileInfo::default();
         assert_eq!(
-            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
+            unsafe { pyxis_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
             0
         );
         assert!(!handle.is_null() && info.requires_password == 1);
         let target = profile.remotes()[0].numeric_target().unwrap().to_abi();
         let mut wrong = target;
         wrong.remote.bytes[3] ^= 1;
-        assert_eq!(unsafe { mvp_ovpn_transport_pin(handle, &wrong) }, 2);
-        assert_eq!(unsafe { mvp_ovpn_transport_pin(handle, &target) }, 0);
-        assert_eq!(unsafe { mvp_ovpn_transport_pin(handle, &target) }, 4);
+        assert_eq!(unsafe { pyxis_ovpn_transport_pin(handle, &wrong) }, 2);
+        assert_eq!(unsafe { pyxis_ovpn_transport_pin(handle, &target) }, 0);
+        assert_eq!(unsafe { pyxis_ovpn_transport_pin(handle, &target) }, 4);
         if info.static_challenge == 1 {
             let mut auth = AuthOffer::default();
-            assert_eq!(unsafe { mvp_ovpn_auth_read(handle, &mut auth) }, 0);
+            assert_eq!(unsafe { pyxis_ovpn_auth_read(handle, &mut auth) }, 0);
             assert_eq!(
                 &auth.prompt[..auth.prompt_length as usize],
                 b"Code \"A\" #1"
@@ -195,7 +195,7 @@ pub(super) fn check() {
             assert_eq!(u32::from(challenge.echo()), auth.echo);
             assert!(challenge.response_required());
         }
-        assert_eq!(unsafe { mvp_ovpn_destroy(handle) }, 0);
+        assert_eq!(unsafe { pyxis_ovpn_destroy(handle) }, 0);
     }
     // The native gate independently refuses non-server EKU checks and options
     // the Rust importer would have dropped.
@@ -219,7 +219,7 @@ pub(super) fn check() {
         let mut handle = std::ptr::null_mut();
         let mut info = ProfileInfo::default();
         assert_ne!(
-            unsafe { mvp_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
+            unsafe { pyxis_ovpn_create(input.as_ptr(), input.len(), 0, &mut info, &mut handle) },
             0
         );
         assert!(handle.is_null());
@@ -247,7 +247,7 @@ pub(super) fn check() {
             let mut info = ProfileInfo::default();
             assert_eq!(
                 unsafe {
-                    mvp_ovpn_create(
+                    pyxis_ovpn_create(
                         profile.source().as_ptr(),
                         profile.source().len(),
                         0,
@@ -258,38 +258,38 @@ pub(super) fn check() {
                 0
             );
             let target = target.to_abi();
-            assert_eq!(unsafe { mvp_ovpn_transport_pin(handle, &target) }, 2);
+            assert_eq!(unsafe { pyxis_ovpn_transport_pin(handle, &target) }, 2);
             // An index cannot replace the existing numeric remote, and wrong
             // port/protocol attempts leave the hostname selection available.
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 0, &target) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 0, &target) },
                 2
             );
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 2, &target) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 2, &target) },
                 2
             );
             let mut wrong = target;
             wrong.port += 1;
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 1, &wrong) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 1, &wrong) },
                 2
             );
             wrong = target;
             wrong.protocol = if target.protocol == 6 { 17 } else { 6 };
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 1, &wrong) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 1, &wrong) },
                 2
             );
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 1, &target) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 1, &target) },
                 0
             );
             assert_eq!(
-                unsafe { mvp_ovpn_transport_pin_resolved(handle, 1, &target) },
+                unsafe { pyxis_ovpn_transport_pin_resolved(handle, 1, &target) },
                 4
             );
-            assert_eq!(unsafe { mvp_ovpn_destroy(handle) }, 0);
+            assert_eq!(unsafe { pyxis_ovpn_destroy(handle) }, 0);
         }
     }
     println!(

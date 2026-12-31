@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MasterVPN beside another VPN: every order, route mode, DNS, exit node and choice.
+"""Pyxis beside another VPN: every order, route mode, DNS, exit node and choice.
 
 Run as root in a disposable VM with the installed controller, disconnected:
 
@@ -10,11 +10,11 @@ Run as root in a disposable VM with the installed controller, disconnected:
     other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --probes --output DIR
     other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --local-network --output DIR
 
-The JSON file describes an enrolled VPN and a MasterVPN WireGuard profile; see
+The JSON file describes an enrolled VPN and a Pyxis WireGuard profile; see
 describe() in lab-headscale.py. DIR, a directory of root's, gets matrix-<kind>.json
 and .md.
 
-Each row checks that MasterVPN connects or refuses with the expected failure, what
+Each row checks that Pyxis connects or refuses with the expected failure, what
 is reachable, which resolver sees which name, what leaves the uplinks (captured on
 the wire, and by socket owner and mark after the guard), and that the other VPN is
 as it was after Disconnect. A VPN started second cannot be named in the request, so
@@ -126,7 +126,7 @@ def disconnect():
         ipc({"type": "disconnect", "sessionId": current["session"]["id"]})
         wait(lambda now: now["phase"] == "disconnected", 60, "Disconnect")
     tables = run("nft", "list", "tables")
-    expect("mvpn_" not in tables.replace("mvpn_lockdown", ""), "Disconnect left a guard")
+    expect("pyxis_" not in tables.replace("pyxis_lockdown", ""), "Disconnect left a guard")
     expect(not any(rule.get("priority") == 10000 for rule in policy_rules()), "Disconnect left a policy rule")
 
 
@@ -330,7 +330,7 @@ def check_names(lab, reachable, claimed):
 
 
 def check_traffic(lab, full, pinned, first):
-    """`pinned`: the other VPN was up and allowed when MasterVPN connected."""
+    """`pinned`: the other VPN was up and allowed when Pyxis connected."""
     expect(fetch(lab["tunnel"]["page"]) is not None, "The tunnel's page is unreachable")
     for page, direct, tunnelled in zip(lab["internet"]["pages"], lab["internet"]["directExits"],
                                        lab["internet"]["tunnelExits"], strict=True):
@@ -549,7 +549,7 @@ def check_advertised(lab, network):
     """{name: [seconds, how the lookup ended]}, each right and fast."""
     found = {}
     with nothing_leaves(lab, network):
-        for name in (lab["tunnel"]["name"], "absent.mastervpn.test", ABSENT):
+        for name in (lab["tunnel"]["name"], "absent.pyxis.test", ABSENT):
             address, seconds, outcome = look_up(name)
             wanted = lab["tunnel"]["address"] if name == lab["tunnel"]["name"] else None
             expect(address == wanted, f"{name} resolved to {address}: {outcome}")
@@ -647,7 +647,7 @@ def local_network(lab):
 def rows(kind):
     exits = ("off", "on") if kind == "tailscale" else ("-",)
     yield from itertools.product(("other",), ("full", "split"), ("on", "off"), exits, ("on", "off"))
-    yield from itertools.product(("mastervpn",), ("full", "split"), ("on", "off"), exits, ("-",))
+    yield from itertools.product(("pyxis",), ("full", "split"), ("on", "off"), exits, ("-",))
 
 
 def main():
@@ -686,8 +686,8 @@ def main():
     finally:
         run_all(lab["other"]["down"], check=False)
     (output / f"matrix-{lab['kind']}.json").write_text(json.dumps(results, indent=1) + "\n")
-    lines = ["| First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |", "| --- | --- | --- | --- | --- | --- |"]
-    lines += [f"| {'MasterVPN' if r['first'] == 'mastervpn' else 'Other'} | {r['routing']} | {r['dns']} | {r['exitNode']} | "
+    lines = ["| First | Pyxis routing | Other DNS | Exit node | Reachable | Result |", "| --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {'Pyxis' if r['first'] == 'pyxis' else 'Other'} | {r['routing']} | {r['dns']} | {r['exitNode']} | "
               f"{r['reachable']} | {'' if r['passed'] else 'FAIL: '}{r['result'].replace('|', '/')} |" for r in results]
     (output / f"matrix-{lab['kind']}.md").write_text("\n".join(lines) + "\n")
     return 0 if results and all(result["passed"] for result in results) else 1

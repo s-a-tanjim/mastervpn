@@ -1,5 +1,5 @@
 //! Reports are built from an allowlist, never by scrubbing a serialized profile or log.
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         MAX_TRANSITIONS,
         model::{
@@ -10,7 +10,7 @@ use mastervpn_core::{
     model::{CheckState, ReadinessCheck},
     readiness::host_checks,
 };
-use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, client::ClientError};
+use pyxis_ipc::{ControllerStatus, PROTOCOL_VERSION, client::ClientError};
 use serde::Serialize;
 
 const MAX_REPORT_BYTES: usize = 32 * 1024;
@@ -200,7 +200,7 @@ fn report(result: Result<ControllerStatus, ClientError>) -> Result<String, Strin
 /// The report as text, for the user to copy into a bug report.
 #[tauri::command]
 pub(super) async fn diagnostics_report() -> Result<String, String> {
-    report(mastervpn_ipc::client::status().await)
+    report(pyxis_ipc::client::status().await)
 }
 
 #[cfg(test)]

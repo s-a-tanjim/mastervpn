@@ -9,7 +9,7 @@
 
 // Access is serialized by the owning handle's mutex. Cookies never cross the ABI.
 class AuthExchange {
-    mvp_auth_offer offer{};
+    pyxis_auth_offer offer{};
     std::string cookie;
     bool cancelled = false;
 
@@ -24,7 +24,7 @@ class AuthExchange {
         if (cancelled) return false;
         erase();
         if (offer.generation == std::numeric_limits<uint64_t>::max()) {
-            offer.state = MVP_AUTH_INVALID;
+            offer.state = PYXIS_AUTH_INVALID;
             return false;
         }
         ++offer.generation;
@@ -76,42 +76,42 @@ public:
             const auto &id = parsed.get_state_id();
             if (id.empty() || id.size() > 256) return false;
             for (const unsigned char c : id) if (c <= 32 || c >= 127 || c == ':') return false;
-            return safe_text(parsed.get_username(), 255) && safe_text(parsed.get_challenge_text(), MVP_AUTH_MAX_PROMPT);
+            return safe_text(parsed.get_username(), 255) && safe_text(parsed.get_challenge_text(), PYXIS_AUTH_MAX_PROMPT);
         } catch (...) { return false; }
     }
     bool set_static(const std::string &text, bool echo) {
-        if (!next(MVP_AUTH_INVALID) || !safe_text(text, MVP_AUTH_MAX_PROMPT)) return false;
-        offer.state = MVP_AUTH_STATIC;
+        if (!next(PYXIS_AUTH_INVALID) || !safe_text(text, PYXIS_AUTH_MAX_PROMPT)) return false;
+        offer.state = PYXIS_AUTH_STATIC;
         prompt(text, echo, true);
         return true;
     }
     bool set_dynamic(const std::string &value) noexcept {
-        if (!next(MVP_AUTH_INVALID)) return false;
+        if (!next(PYXIS_AUTH_INVALID)) return false;
         try {
             if (!valid_cookie(value)) return false;
             const openvpn::ChallengeResponse parsed(value);
             cookie = value;
-            offer.state = MVP_AUTH_DYNAMIC;
+            offer.state = PYXIS_AUTH_DYNAMIC;
             prompt(parsed.get_challenge_text(), parsed.get_echo(), parsed.get_response_required());
             return true;
         } catch (...) {
             erase();
-            offer.state = MVP_AUTH_INVALID;
+            offer.state = PYXIS_AUTH_INVALID;
             return false;
         }
     }
-    void waiting() { (void)next(MVP_AUTH_WAITING); }
-    void failed() { if (!cancelled) { erase(); offer.state = MVP_AUTH_NONE; } }
+    void waiting() { (void)next(PYXIS_AUTH_WAITING); }
+    void failed() { if (!cancelled) { erase(); offer.state = PYXIS_AUTH_NONE; } }
     void finish() {
-        if (offer.state == MVP_AUTH_WAITING || offer.state == MVP_AUTH_STATIC) failed();
+        if (offer.state == PYXIS_AUTH_WAITING || offer.state == PYXIS_AUTH_STATIC) failed();
     }
-    void consume() { erase(); offer.state = MVP_AUTH_CONSUMED; }
-    void cancel() { cancelled = true; erase(); offer.state = MVP_AUTH_CANCELLED; }
-    mvp_auth_offer read() const { return offer; }
+    void consume() { erase(); offer.state = PYXIS_AUTH_CONSUMED; }
+    void cancel() { cancelled = true; erase(); offer.state = PYXIS_AUTH_CANCELLED; }
+    pyxis_auth_offer read() const { return offer; }
     uint32_t state() const { return offer.state; }
     bool response_required() const { return offer.response_required != 0; }
     bool pending(uint64_t generation) const {
-        return !cancelled && offer.state == MVP_AUTH_DYNAMIC && offer.generation == generation;
+        return !cancelled && offer.state == PYXIS_AUTH_DYNAMIC && offer.generation == generation;
     }
     const std::string &private_cookie() const { return cookie; }
 };

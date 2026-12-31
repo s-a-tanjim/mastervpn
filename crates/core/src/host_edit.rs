@@ -52,7 +52,7 @@ pub struct HostIpEdit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostIpSettings {
     pub values: HostIpEdit,
-    /// Routes with options MasterVPN does not edit; always kept.
+    /// Routes with options Pyxis does not edit; always kept.
     pub fixed_routes: Vec<HostStaticRoute>,
     /// A gateway is configured by hand, which NetworkManager drops when the
     /// connection is never used for the default route.

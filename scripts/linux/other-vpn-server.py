@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The servers of the other VPNs for scripts/windows/other-vpn-matrix.py, on the lab server VM.
 
-Run as root on the VM where `RA_MODE=vm remote-access-peer.sh up` runs, which carries MasterVPN's own
+Run as root on the VM where `RA_MODE=vm remote-access-peer.sh up` runs, which carries Pyxis's own
 server and the "internet" page. Needs lab-headscale.py, lab_machine.py and root_directory.py beside it:
 
     other-vpn-server.py up [DIRECTORY]       start everything, state in /var/tmp/other-vpn-lab
@@ -19,7 +19,7 @@ Topology (documentation ranges, so nothing counts as a local network):
   this VM: the client's default gateway; headscale and STUN on 198.51.100.2 (lo)
     --ovs0/ovs1-- ovpeer 198.51.100.6: the second tailnet node, with the subnet 192.0.2.0/25 (page and
                          DNS on 192.0.2.53) and an exit node; also the plain WireGuard server (192.0.2.129)
-What ovpeer sends beyond this VM, the client's network and the tunnels of MasterVPN's own server is dropped,
+What ovpeer sends beyond this VM, the client's network and the tunnels of Pyxis's own server is dropped,
 and so is anything sent to it from elsewhere: in a full tunnel the client's packets to ovpeer come out of
 those. RA_NIC (default enp0s8) is the client's network, as for remote-access-peer.sh.
 """

@@ -20,7 +20,7 @@
 //! from the TUN and asks [`Forwarder::answer`].
 use super::state::{Change, Chosen, DomainState, Lookup, Ruling};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use mastervpn_core::{
+use pyxis_core::{
     domain::{
         Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED,
         MAX_NEW_PER_ANSWER, Placement, expiry_deadline, is_app_dns,
@@ -1688,8 +1688,8 @@ pub(crate) fn primed_names<'a>(rules: &'a DomainRules, lookups: &LookupRoutes) -
 mod tests {
     use super::super::state::{DirectServer, LookupPolicy, guard_sets};
     use super::*;
-    use mastervpn_core::domain::{Carriable, DomainRules, MAX_ALIASES};
-    use mastervpn_core::policy::RoutePlan;
+    use pyxis_core::domain::{Carriable, DomainRules, MAX_ALIASES};
+    use pyxis_core::policy::RoutePlan;
     use std::sync::atomic::AtomicBool;
     use tokio::{sync::Semaphore, task::JoinHandle};
 
@@ -1748,7 +1748,7 @@ mod tests {
             untrusted: false,
             generation: None,
             interface: "wg0".into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            program: pyxis_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
                 networks: vec!["198.51.100.0/24".parse().unwrap()],
                 resolvers: vec![server],
@@ -2832,7 +2832,7 @@ mod tests {
 
         // A direct name below it is asked elsewhere when it is wired so.
         for (resolver, completes) in [("blocked", false), ("home", false), ("network", true)] {
-            use mastervpn_core::model::{DnsAssignment, DnsChoice, DnsResolver};
+            use pyxis_core::model::{DnsAssignment, DnsChoice, DnsResolver};
             let lookup = LookupPolicy::from_choice(&DnsChoice {
                 split: true,
                 resolvers: vec![DnsResolver {
@@ -2871,7 +2871,7 @@ mod tests {
             untrusted: false,
             generation: None,
             interface: "wg0".into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            program: pyxis_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: None,
             domains: vec!["DB.office.test".into()],
         }]);
@@ -3223,8 +3223,8 @@ mod tests {
         split: bool,
         wires: &[(&str, &str)],
         fallback: Option<&str>,
-    ) -> mastervpn_core::model::DnsChoice {
-        use mastervpn_core::model::{DnsAssignment, DnsChoice, DnsResolver};
+    ) -> pyxis_core::model::DnsChoice {
+        use pyxis_core::model::{DnsAssignment, DnsChoice, DnsResolver};
         let resolver = |id: &str, address: &str, exit| DnsResolver {
             id: id.into(),
             addresses: vec![address.into()],
@@ -3702,7 +3702,7 @@ mod tests {
             untrusted: false,
             generation: None,
             interface: "wg0".into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            program: pyxis_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
                 networks: vec!["198.51.100.0/24".parse().unwrap()],
                 resolvers: vec![ip(server)],
@@ -3835,7 +3835,7 @@ mod tests {
         }
         let summary = || shared.context.state.dns_summary();
         let counts =
-            |servers: &[mastervpn_core::connection::model::ResolverActivity]| -> Vec<(u32, u32)> {
+            |servers: &[pyxis_core::connection::model::ResolverActivity]| -> Vec<(u32, u32)> {
                 servers
                     .iter()
                     .map(|server| (server.answered, server.failed))

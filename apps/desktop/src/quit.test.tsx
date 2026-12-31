@@ -125,7 +125,7 @@ describe("explicit desktop quit", () => {
         <Modal title="Existing form" onClose={() => {}}>
           Form
         </Modal>
-        <Modal title="Quit MasterVPN?" onClose={() => {}}>
+        <Modal title="Quit Pyxis?" onClose={() => {}}>
           Quit
         </Modal>
       </>,

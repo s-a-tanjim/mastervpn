@@ -10,7 +10,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     remote_access::{RemoteAccessProfile, RemoteProtocol, Server},
 };
@@ -19,7 +19,7 @@ use std::{net::IpAddr, time::Duration};
 pub mod openconnect;
 
 /// The one entry of the service's private phonebook.
-pub const ENTRY: &str = "MasterVPN";
+pub const ENTRY: &str = "Pyxis";
 /// `RAS_MaxPhoneNumber`: the longest name or address an entry can dial.
 pub const MAX_PHONE: usize = 128;
 /// EAP method type of EAP-MSCHAPv2.
@@ -30,8 +30,8 @@ pub const METRIC: u32 = 1;
 /// The SID of Windows' own resolver (`NT SERVICE\Dnscache`), which a guard
 /// keeps in the tunnel: `S-1-5-80` and the SHA-1 of the service's name.
 pub const DNS_CLIENT_SID: &str = "S-1-5-80-859482183-879914841-863379149-1145462774-2388618682";
-/// Ends every line MasterVPN adds to the hosts file.
-pub const HOSTS_MARKER: &str = "# MasterVPN session";
+/// Ends every line Pyxis adds to the hosts file.
+pub const HOSTS_MARKER: &str = "# Pyxis session";
 
 /// `ras.h` values used by [`entry_plan`].
 pub mod flags {
@@ -340,7 +340,7 @@ pub fn dns_servers(
 
 /// `routes` with the server's own address carved out. RAS traffic to the
 /// server then always takes the physical network, whatever the selection,
-/// without MasterVPN editing routes outside the tunnel.
+/// without Pyxis editing routes outside the tunnel.
 pub fn without_host(routes: &[IpNet], host: IpAddr) -> Vec<IpNet> {
     let full = IpNet::from(host).prefix_len();
     let mut kept = Vec::new();
@@ -561,7 +561,7 @@ fn is_pin(line: &[u8]) -> bool {
     line.ends_with(HOSTS_MARKER.as_bytes())
 }
 
-/// The hosts file without MasterVPN's lines; `None` when it has none. Every
+/// The hosts file without Pyxis's lines; `None` when it has none. Every
 /// other byte is kept.
 pub fn hosts_without_pin(text: &[u8]) -> Option<Vec<u8>> {
     if !text.split_inclusive(|byte| *byte == b'\n').any(is_pin) {
@@ -576,7 +576,7 @@ pub fn hosts_without_pin(text: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// The hosts file with one MasterVPN line, `<address> <name> # MasterVPN
+/// The hosts file with one Pyxis line, `<address> <name> # Pyxis
 /// session`, replacing any earlier one. The file's own line ending is kept.
 pub fn hosts_with_pin(text: &[u8], address: IpAddr, name: &str) -> Vec<u8> {
     let mut lines = hosts_without_pin(text).unwrap_or_else(|| text.to_vec());
@@ -597,14 +597,14 @@ pub fn hosts_with_pin(text: &[u8], address: IpAddr, name: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::remote_access::Request;
-    use mastervpn_core::{model::DnsChoice, remote_access::Platform};
-    use mastervpn_ipc::RemoteAccessInput;
+    use pyxis_core::{model::DnsChoice, remote_access::Platform};
+    use pyxis_ipc::RemoteAccessInput;
     use serde_json::json;
     use zeroize::Zeroizing;
 
     fn profile(protocol: &str, server: &str, remote_id: Option<&str>) -> RemoteAccessProfile {
         let mut document = json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": protocol,
             "server": server,
@@ -725,7 +725,7 @@ mod tests {
             ("203.0.113.7", "gateway.example.net"),
         ] {
             let document = json!({
-                "format": "mastervpn-remote-access",
+                "format": "pyxis-remote-access",
                 "version": 1,
                 "protocol": "IKEv2",
                 "server": host,
@@ -761,7 +761,7 @@ mod tests {
 
     fn sstp(server: &str, port: u16) -> RemoteAccessProfile {
         let document = json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": "SSTP",
             "server": server,
@@ -827,7 +827,7 @@ mod tests {
         // No UDP, so no DTLS or ESP either.
         for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
             let document = json!({
-                "format": "mastervpn-remote-access",
+                "format": "pyxis-remote-access",
                 "version": 1,
                 "protocol": protocol,
                 "server": "192.0.2.1",
@@ -841,7 +841,7 @@ mod tests {
     #[test]
     fn requested_dns_replaces_the_assigned_servers() {
         let source = json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": "PPTP",
             "server": "192.0.2.1",
@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(pick(&[(THEIRS, &ours)]), ABSENT);
         // Windows may name ours otherwise.
         let renamed = AdapterView {
-            name: "MasterVPN 2".to_owned(),
+            name: "Pyxis 2".to_owned(),
             ..ours.clone()
         };
         assert_eq!(pick(&[(&OURS.to_lowercase(), &renamed)]), Ok(0));
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn our_connection_is_told_by_its_handle_and_phonebook() {
-        let phonebook = r"C:\ProgramData\MasterVPN\ras\session.pbk";
+        let phonebook = r"C:\ProgramData\Pyxis\ras\session.pbk";
         let ours = Dialled {
             handle: 7,
             phonebook,
@@ -1146,12 +1146,12 @@ mod tests {
         let pinned = hosts_with_pin(original, address("203.0.113.7"), "vpn.example.com");
         assert_eq!(
             pinned,
-            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n203.0.113.7 vpn.example.com # MasterVPN session\r\n"
+            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n203.0.113.7 vpn.example.com # Pyxis session\r\n"
         );
         let again = hosts_with_pin(&pinned, address("2001:db8::7"), "vpn.example.com");
         assert_eq!(
             again,
-            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n2001:db8::7 vpn.example.com # MasterVPN session\r\n"
+            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n2001:db8::7 vpn.example.com # Pyxis session\r\n"
         );
         assert_eq!(
             hosts_without_pin(&again).unwrap(),
@@ -1161,14 +1161,14 @@ mod tests {
         let unix = hosts_with_pin(b"127.0.0.1 localhost\n", address("192.0.2.1"), "a.example");
         assert_eq!(
             unix,
-            b"127.0.0.1 localhost\n192.0.2.1 a.example # MasterVPN session\n"
+            b"127.0.0.1 localhost\n192.0.2.1 a.example # Pyxis session\n"
         );
         assert_eq!(
             hosts_with_pin(b"", address("192.0.2.1"), "a.example"),
-            b"192.0.2.1 a.example # MasterVPN session\r\n"
+            b"192.0.2.1 a.example # Pyxis session\r\n"
         );
-        // A user's line that merely mentions MasterVPN is not ours.
-        let user = b"192.0.2.2 b.example # MasterVPN session notes\r\n";
+        // A user's line that merely mentions Pyxis is not ours.
+        let user = b"192.0.2.2 b.example # Pyxis session notes\r\n";
         assert_eq!(hosts_without_pin(user), None);
     }
 }

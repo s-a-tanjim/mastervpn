@@ -83,13 +83,13 @@ fn summaries_and_settings_never_carry_secrets() {
 fn refuses_unknown_fields_other_formats_and_newer_versions() {
     let mut extra = document("PPTP");
     extra["username"] = json!("alice");
-    assert!(message(&extra).contains("not a MasterVPN"));
+    assert!(message(&extra).contains("not a Pyxis"));
     let mut format = document("PPTP");
     format["format"] = json!("other");
-    assert!(message(&format).contains("not a MasterVPN"));
+    assert!(message(&format).contains("not a Pyxis"));
     let mut version = document("PPTP");
     version["version"] = json!(2);
-    assert!(message(&version).contains("newer MasterVPN"));
+    assert!(message(&version).contains("newer Pyxis"));
 }
 
 #[test]

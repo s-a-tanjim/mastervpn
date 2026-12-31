@@ -904,7 +904,7 @@ test("a rejected sign-in keeps auto-connect stopped after a restart and on anoth
   await page.addInitScript(
     (office) =>
       localStorage.setItem(
-        "mastervpn.autoSignIns",
+        "pyxis.autoSignIns",
         JSON.stringify({
           rejected: {
             [office]: { revision: 1, failure: "authenticationRejected" },
@@ -1084,7 +1084,7 @@ test("auto-connect settings: login, the marked profile, its approval, trusted ne
 
   // It may also wait until the user opens the app.
   await login.click();
-  await expect(rail).toContainText("When you open MasterVPN");
+  await expect(rail).toContainText("When you open Pyxis");
   await page.emulateMedia({ colorScheme: "dark" });
   await page.evaluate(() =>
     Promise.allSettled(
@@ -1123,17 +1123,17 @@ test("quitting explains retained protection and requires explicit confirmation w
 }) => {
   await networkFixture(page, true);
   await page.goto("/");
-  await page.getByRole("button", { name: "Quit MasterVPN…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Quit MasterVPN?" });
+  await page.getByRole("button", { name: "Quit Pyxis…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Quit Pyxis?" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("Traffic may remain blocked");
   await expect(
     dialog.getByRole("button", { name: "Stay", exact: true }),
   ).toBeFocused();
   await page.evaluate(() => window.__QUIT__.request());
-  await expect(
-    page.getByRole("dialog", { name: "Quit MasterVPN?" }),
-  ).toHaveCount(1);
+  await expect(page.getByRole("dialog", { name: "Quit Pyxis?" })).toHaveCount(
+    1,
+  );
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   await expect
@@ -1178,7 +1178,7 @@ test("Stay after a native close preserves the unsubmitted credential form", asyn
     .getByLabel("Password", { exact: true })
     .fill("unsubmitted-test-password");
   await page.evaluate(() => window.__QUIT__.request());
-  const quit = page.getByRole("dialog", { name: "Quit MasterVPN?" });
+  const quit = page.getByRole("dialog", { name: "Quit Pyxis?" });
   await expect(
     quit.getByRole("button", { name: "Quit desktop", exact: true }),
   ).toBeEnabled();

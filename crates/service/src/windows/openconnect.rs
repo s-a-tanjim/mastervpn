@@ -25,7 +25,7 @@ use crate::{
     },
     session_age::{RENEWAL, SessionAge},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::openconnect::{
@@ -97,7 +97,7 @@ use windows_sys::{
 
 /// `winnt.h`; `windows-sys` lacks it.
 const SERVICE_SID_TYPE_RESTRICTED: u32 = 3;
-const ADAPTER_NAME: &str = "MasterVPN OpenConnect";
+const ADAPTER_NAME: &str = "Pyxis OpenConnect";
 /// The service, and both of its pipes, must be there by then.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// How long the installer's own start of the helper, which may still be under
@@ -1046,7 +1046,7 @@ impl Connection {
             FailureCode::PolicyVerificationFailed
         };
         // OpenVPN's identity: only one of them has a session at a time, and
-        // whoever leaves out MasterVPN's own adapters knows it.
+        // whoever leaves out Pyxis's own adapters knows it.
         let adapter = wintun::Adapter::create(library, ADAPTER_NAME, &super::openvpn::ADAPTER_GUID)
             .map_err(|error| {
                 crate::log_error!("engine", "The tunnel adapter could not be created: {error}");

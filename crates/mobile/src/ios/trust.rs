@@ -1,6 +1,6 @@
 //! iOS's own check of a server's certificate. It has no list of its
 //! authorities to ask for, so it judges each chain itself.
-use mastervpn_service::mobile::SystemTrust;
+use pyxis_service::mobile::SystemTrust;
 use security_framework::{
     certificate::SecCertificate, policy::SecPolicy, secure_transport::SslProtocolSide, trust,
 };

@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::config::parse_profile;
+use pyxis_core::config::parse_profile;
 use std::sync::Mutex;
 
 struct Fake {
@@ -127,7 +127,7 @@ async fn an_unresponsive_lookup_is_bounded() {
 
 #[tokio::test]
 async fn openvpn_uses_only_the_selected_name_and_first_compatible_family() {
-    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    use pyxis_core::openvpn::profile::OpenVpnProfile;
     let source = format!(
         "{}remote vpn.example.com 443 tcp6-client\n",
         include_str!("../../../../../experiments/openvpn/fixture.ovpn")
@@ -153,7 +153,7 @@ async fn openvpn_uses_only_the_selected_name_and_first_compatible_family() {
     assert_eq!(target.address().to_string(), "[2001:db8::42]:443");
     assert_eq!(
         target.protocol(),
-        mastervpn_core::openvpn::remote::TransportProtocol::Tcp
+        pyxis_core::openvpn::remote::TransportProtocol::Tcp
     );
     assert_eq!(*lookup.calls.lock().unwrap(), ["vpn.example.com"]);
     lookup.calls.lock().unwrap().clear();

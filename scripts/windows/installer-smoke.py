@@ -4,9 +4,9 @@
 Run as LocalSystem in the disposable Windows VM of remote-access-smoke.py, with its lab server
 up and its lab files in place, and two MSIs of different versions:
 
-    python installer-smoke.py --old mastervpn-0.2.0-windows-x64.msi --new mastervpn-0.2.1-windows-x64.msi
+    python installer-smoke.py --old pyxis-0.2.0-windows-x64.msi --new pyxis-0.2.1-windows-x64.msi
 
-Every installed MasterVPN is uninstalled first. The steps run in order and stop at the first
+Every installed Pyxis is uninstalled first. The steps run in order and stop at the first
 failure; the run ends with --new installed. A third package, --new with a higher version and its
 own product and package codes, stands in for the next release. Prints one PASS or FAIL per step.
 Whether an uninstall removes the OpenConnect helper's user profile shows only in clean-start of a run
@@ -27,19 +27,19 @@ import winreg
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SERVICE = "MasterVPN"
-PRODUCT = "MasterVPN"
-REFUSAL = "Disconnect MasterVPN before installing or updating it."
-FOR_ALL_USERS = "MasterVPN can only be installed for all users of this computer."
+SERVICE = "Pyxis"
+PRODUCT = "Pyxis"
+REFUSAL = "Disconnect Pyxis before installing or updating it."
+FOR_ALL_USERS = "Pyxis can only be installed for all users of this computer."
 NEXT_VERSION = "0.2.99"
 LOGS = Path(r"C:\py\msi-logs")
-RECORD = r"SOFTWARE\MasterVPN Service"
+RECORD = r"SOFTWARE\Pyxis Service"
 # Where every package has to install, whatever the user says.
 PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT)
 # Where the lab tries to send it: every user may write there.
 STEERED = LOGS.parent / "steered"
 # An upgrade leaves this one of a release that a user's directory held; the file format's first 20 bytes.
-OLD_SHORTCUT = "Uninstall MasterVPN.lnk"
+OLD_SHORTCUT = "Uninstall Pyxis.lnk"
 SHELL_LINK = bytes.fromhex("4c0000000114020000000000c000000000000046")
 EVERY_USER = "*S-1-5-32-545"
 UNSAFE = "No connection is possible"
@@ -61,7 +61,7 @@ expect, Failure = smoke.expect, smoke.Failure
 
 
 def products():
-    """(product code, version) of every installed MasterVPN."""
+    """(product code, version) of every installed Pyxis."""
     found = []
     for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
         try:
@@ -85,7 +85,7 @@ def products():
 
 def session_flag():
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\MasterVPN\Runtime", 0,
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Pyxis\Runtime", 0,
                             winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             winreg.QueryValueEx(key, "SessionActive")
             return True
@@ -106,7 +106,7 @@ def event_source():
     """The message file of the service's Event Log source; None when it is not registered."""
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                            r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MasterVPN") as key:
+                            r"SYSTEM\CurrentControlSet\Services\EventLog\Application\Pyxis") as key:
             return winreg.QueryValueEx(key, "EventMessageFile")[0]
     except OSError:
         return None
@@ -114,7 +114,7 @@ def event_source():
 
 def started_event():
     """The text of the newest event in which the service says it started."""
-    return smoke.powershell("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MasterVPN'; Id=100} "
+    return smoke.powershell("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Pyxis'; Id=100} "
                             "-ErrorAction SilentlyContinue | Where-Object Message -like '*Starting version*' | "
                             "Select-Object -First 1 -ExpandProperty Message").strip()
 
@@ -166,9 +166,9 @@ def msiexec_as(password, action, msi, label, properties=""):
 
 
 def registered():
-    """The product codes of MasterVPN in Windows Installer's own records, of an install for one user too."""
+    """The product codes of Pyxis in Windows Installer's own records, of an install for one user too."""
     text = smoke.powershell(r"""Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\*\Products\*\InstallProperties' """
-                            r"""-ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DisplayName -eq 'MasterVPN' | """
+                            r"""-ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DisplayName -eq 'Pyxis' | """
                             r"""ForEach-Object { "$($_.PSParentPath)" }""")
     return text.split()
 
@@ -290,7 +290,7 @@ def answering(timeout=60):
 
 
 def installed_as(version):
-    """Exactly one MasterVPN of `version`, its service running as installed."""
+    """Exactly one Pyxis of `version`, its service running as installed."""
     found = products()
     expect([v for _, v in found] == [version], f"installed: {found}, expected {version} alone")
     state = service()
@@ -301,19 +301,19 @@ def installed_as(version):
 
 
 def removed():
-    """Nothing of MasterVPN is left, and the network is as before. Returns a note on what Windows itself keeps, or None."""
+    """Nothing of Pyxis is left, and the network is as before. Returns a note on what Windows itself keeps, or None."""
     expect(not products(), f"still installed: {products()}")
     expect(service() is None, f"the service remains: {service()}")
     expect(not session_flag(), "SessionActive remains")
     expect(event_source() is None, "the Event Log source remains")
     expect(not service_record(), f"the service's record remains: {service_record()}")
     left = smoke.leftovers() + openconnect_left()
-    adapter = smoke.powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
+    adapter = smoke.powershell("Get-NetAdapter -IncludeHidden -Name 'Pyxis' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
     if adapter:
         left.append(f"adapter: {adapter}")
     expect(not left, f"left behind: {left}")
     expect(smoke.fetch(smoke.INTERNET) == smoke.DIRECT_EXIT, "the direct path did not return")
-    data = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
+    data = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Pyxis")
     if data.exists():
         print(f"    kept: {sorted(path.name for path in data.iterdir())}")
     return "helper's profile left: loaded until restart" if helper_profile() else None
@@ -329,7 +329,7 @@ HELPER, HELPER_SID = smoke.anyconnect_cases.HELPER, smoke.anyconnect_cases.HELPE
 # How long a start of the helper may take: a connection attempt's limit (windows/remote.rs). Windows checks files that are new to it.
 HELPER_START = 45
 NEVER_STARTED = 1077
-LAB_ADMINISTRATOR = "mvpn-lab-admin"
+LAB_ADMINISTRATOR = "pyxis-lab-admin"
 # LocalSystem has every right to the service; administrators read, and nobody else is listed.
 HELPER_ACCESS = {"SY": set("CC DC LC SW RP WP DT LO CR SD RC WD WO".split()), "BA": set("CC LC SW RC".split())}
 QUERY_CONFIG, CHANGE_CONFIG, QUERY_STATUS, START, STOP, WRITE_DAC = 0x1, 0x2, 0x4, 0x10, 0x20, 0x40000
@@ -573,7 +573,7 @@ def main():
     args = parser.parse_args()
     smoke.require_vm(__file__)
     old, new = args.old.resolve(), args.new.resolve()
-    later = LOGS.parent / "mastervpn-next-windows-x64.msi"
+    later = LOGS.parent / "pyxis-next-windows-x64.msi"
     old_version, new_version = msi_property(old, "ProductVersion"), msi_property(new, "ProductVersion")
     expect(old_version != new_version, f"both packages are {old_version}")
     print(f"old {old_version}, new {new_version}, next {NEXT_VERSION}")

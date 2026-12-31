@@ -2,7 +2,7 @@ use crate::{
     input::Input,
     ppp::{CLIENT_CHALLENGE, PASSWORD, SERVER_CHALLENGE, USERNAME, encryption},
 };
-use mastervpn_pptp::{
+use pyxis_pptp::{
     Config, Output, Session,
     control::{Message, Reader},
     gre,
@@ -156,7 +156,7 @@ impl Server {
         }
         if phase >= 4 {
             let requests: Vec<_> = std::iter::from_fn(|| server.session.poll()).collect();
-            let mppe = Opt::new(18, &mastervpn_pptp::mppe::SUPPORTED.to_be_bytes());
+            let mppe = Opt::new(18, &pyxis_pptp::mppe::SUPPORTED.to_be_bytes());
             server.send(ppp::CCP, 1, 1, encode_options(&[mppe]));
             server.send(
                 ppp::IPCP,

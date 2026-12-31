@@ -5,7 +5,7 @@
 //! from the start. An app is told an address of it, and the packets it sends
 //! there go into the tunnel with the real one.
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use mastervpn_core::domain::message::Readdressed;
+use pyxis_core::domain::message::Readdressed;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -85,7 +85,7 @@ struct Table {
 }
 
 /// The addresses of one session. As many as it may learn
-/// ([`Learned`](mastervpn_core::domain::Learned)), which is fewer than a range
+/// ([`Learned`](pyxis_core::domain::Learned)), which is fewer than a range
 /// has.
 #[derive(Default)]
 pub(crate) struct Translation(RwLock<Table>);

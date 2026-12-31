@@ -329,7 +329,7 @@ class MacUser(unittest.TestCase):
         for name, text in (("dscl", DSCL), ("chown", "#!/bin/sh\n"), ("id", "#!/bin/sh\nexit 1\n")):
             (tools / name).write_text(text)
             (tools / name).chmod(0o755)
-        self.files = self.volume / "Library/PrivilegedHelperTools/mastervpn-openconnect"
+        self.files = self.volume / "Library/PrivilegedHelperTools/pyxis-openconnect"
         self.files.mkdir(parents=True)
         for name in (*payload.FILES["macos"], payload.RECORD):
             (self.files / name).write_text("")
@@ -345,7 +345,7 @@ class MacUser(unittest.TestCase):
             (path / key).write_text(str(value))
 
     def record(self, kind):
-        return {path.name: path.read_text() for path in (self.store / kind / "_mastervpnoc").iterdir()}
+        return {path.name: path.read_text() for path in (self.store / kind / "_pyxisoc").iterdir()}
 
     def install(self):
         return subprocess.run(["sh", str(MACOS / "openconnect-scripts/postinstall"), "package", "/", str(self.volume), "/"],
@@ -378,22 +378,22 @@ class MacUser(unittest.TestCase):
         self.assertEqual(self.installed(), (497, 497))
 
     def test_an_interrupted_install_is_completed(self):
-        self.set("Groups/_mastervpnoc", PrimaryGroupID=480)
+        self.set("Groups/_pyxisoc", PrimaryGroupID=480)
         self.assertEqual(self.installed(), (480, 480))
-        shutil.rmtree(self.store / "Groups/_mastervpnoc")
+        shutil.rmtree(self.store / "Groups/_pyxisoc")
         self.assertEqual(self.installed(), (480, 480))
         self.set("Users/_other", UniqueID=480)
-        shutil.rmtree(self.store / "Users/_mastervpnoc")
+        shutil.rmtree(self.store / "Users/_pyxisoc")
         self.assertEqual(self.installed(), (499, 480))
 
     def test_a_user_of_that_name_with_rights_is_refused(self):
         for number in (0, 80, 501):
             with self.subTest(number=number):
-                self.set("Users/_mastervpnoc", UniqueID=number)
-                self.set("Groups/_mastervpnoc", PrimaryGroupID=499)
+                self.set("Users/_pyxisoc", UniqueID=number)
+                self.set("Groups/_pyxisoc", PrimaryGroupID=499)
                 self.assertNotEqual(self.install().returncode, 0)
-                self.set("Users/_mastervpnoc", UniqueID=499)
-                self.set("Groups/_mastervpnoc", PrimaryGroupID=number)
+                self.set("Users/_pyxisoc", UniqueID=499)
+                self.set("Groups/_pyxisoc", PrimaryGroupID=number)
                 self.assertNotEqual(self.install().returncode, 0)
 
     def test_no_free_number_fails(self):

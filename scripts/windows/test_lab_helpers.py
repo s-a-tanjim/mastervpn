@@ -86,7 +86,7 @@ class AttachedServer(unittest.TestCase):
 
     def test_what_fails(self):
         for options, said in (
-                ({"cards": f"MasterVPN\n{smoke.LAB_CARD}"}, "is routed on"),
+                ({"cards": f"Pyxis\n{smoke.LAB_CARD}"}, "is routed on"),
                 ({"page": "ERR timed out"}, "inside page"),
                 ({"answer": "ERR timed out"}, "names do not resolve"),
                 ({"seen": []}, "proves nothing"),
@@ -101,7 +101,7 @@ class AttachedServer(unittest.TestCase):
 
 class Neighbour(unittest.TestCase):
     def test_an_interface_that_takes_others_packets_is_named(self):
-        listing = "Ethernet 2|IPv4|Disabled|Enabled\r\nmvpn|IPv4|Disabled|Disabled\r\n"
+        listing = "Ethernet 2|IPv4|Disabled|Enabled\r\npyxis|IPv4|Disabled|Disabled\r\n"
         self.assertEqual(smoke.weak_receivers(listing), [])
         self.assertEqual(smoke.weak_receivers(listing + "Ethernet 2|IPv6|Enabled|Disabled\r\n"), ["Ethernet 2 IPv6"])
         with self.assertRaises(smoke.Failure):
@@ -116,7 +116,7 @@ RECORDED = """
 <item>
 	<filterKey>{aa3a620d-2b59-4547-ad4f-c72c0626e914}</filterKey>
 	<displayData>
-		<name>MasterVPN block the tunnel's address on other interfaces</name>
+		<name>Pyxis block the tunnel's address on other interfaces</name>
 		<description/>
 	</displayData>
 	<flags/>
@@ -156,7 +156,7 @@ RECORDED = """
 """
 
 
-def wfp_filter(name="MasterVPN test", provider=wfp.GUARD, layer="FWPM_LAYER_ALE_AUTH_CONNECT_V4", action="FWP_ACTION_BLOCK",
+def wfp_filter(name="Pyxis test", provider=wfp.GUARD, layer="FWPM_LAYER_ALE_AUTH_CONNECT_V4", action="FWP_ACTION_BLOCK",
                flags=(), number=7, matches=""):
     return (f"<item><filterKey>{{0}}</filterKey><displayData><name>{name}</name><description/></displayData>"
             f"<flags>{''.join(f'<item>{flag}</item>' for flag in flags)}</flags><providerKey>{{{provider}}}</providerKey>"
@@ -181,7 +181,7 @@ class Filters(unittest.TestCase):
 
     def test_a_recorded_filter(self):
         one, = wfp.parse(wfp_state(RECORDED))
-        self.assertEqual(one[:6], ("MasterVPN block the tunnel's address on other interfaces", wfp.GUARD, "FWPM_LAYER_INBOUND_IPPACKET_V4",
+        self.assertEqual(one[:6], ("Pyxis block the tunnel's address on other interfaces", wfp.GUARD, "FWPM_LAYER_INBOUND_IPPACKET_V4",
                                    "FWP_ACTION_BLOCK", False, 736532))
         self.assertIn("10.204.0.2", one.conditions)
 
@@ -222,7 +222,7 @@ class Filters(unittest.TestCase):
         inbound = "FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4"
         listed = [wfp_filter(wfp.LOCKDOWN_PASS, wfp.LOCKDOWN, action="FWP_ACTION_PERMIT"),
                   wfp_filter(wfp.LOCKDOWN_PASS, layer=inbound, action="FWP_ACTION_PERMIT"),
-                  wfp_filter("MasterVPN permit loopback", wfp.LOCKDOWN, inbound, "FWP_ACTION_PERMIT")]
+                  wfp_filter("Pyxis permit loopback", wfp.LOCKDOWN, inbound, "FWP_ACTION_PERMIT")]
         self.assertEqual(wfp.lockdown_passes(wfp.parse(wfp_state(*listed))), {"FWPM_LAYER_ALE_AUTH_CONNECT_V4"})
         self.assertEqual(wfp.lockdown_passes(wfp.parse(wfp_state(*listed[1:]))), set())
         source = (HERE.parents[1] / "crates/service/src/windows/wfp/standing.rs").read_text()
@@ -430,20 +430,20 @@ class Installer(unittest.TestCase):
             components |= {group.get("Directory") for group in tree.iter(wix + "ComponentGroup")}
             fixed += [action for action in tree.iter(wix + "CustomAction") if action.get("Property") == "INSTALLDIR"]
             sequences |= {sequence.tag.removeprefix(wix) for sequence in tree.iter() for action in sequence.findall(wix + "Custom")
-                          if action.get("Action") == "MasterVPNFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
-        self.assertEqual(components, {"MasterVPNServiceDir", "OpenConnectDir"})
+                          if action.get("Action") == "PyxisFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
+        self.assertEqual(components, {"PyxisServiceDir", "OpenConnectDir"})
         for directory in components:
             while directory != "ProgramFiles64Folder":
                 self.assertRegex(directory, "[a-z]")
                 directory = parents[directory]
-        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]MasterVPN\\"])
+        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]Pyxis\\"])
         self.assertEqual(sequences, {"InstallUISequence", "InstallExecuteSequence"})
         conditions = [condition.text.strip() for condition in ElementTree.parse(root / "packaging/windows/service-fragment.wxs").iter(wix + "Condition")
                       if condition.get("Message") == installer.FOR_ALL_USERS]
-        self.assertEqual(conditions, ['Installed OR ALLUSERS="1"', '(Installed AND REMOVE="ALL") OR (MASTERVPN_PROGRAM_FILES AND '
-                                      'ProgramFiles64Folder ~<< MASTERVPN_PROGRAM_FILES)'])
+        self.assertEqual(conditions, ['Installed OR ALLUSERS="1"', '(Installed AND REMOVE="ALL") OR (PYXIS_PROGRAM_FILES AND '
+                                      'ProgramFiles64Folder ~<< PYXIS_PROGRAM_FILES)'])
         checked = (root / "crates/service/src/windows/installation.rs").read_text()
-        self.assertIn(r'const DIRECTORY: &str = r"MasterVPN\service";', checked)
+        self.assertIn(r'const DIRECTORY: &str = r"Pyxis\service";', checked)
         self.assertIn(f'"{installer.UNSAFE}', (root / "crates/service/src/windows/service.rs").read_text())
 
     def test_the_service_agrees(self):
@@ -725,16 +725,16 @@ class PipeFlood(unittest.TestCase):
             components |= {group.get("Directory") for group in tree.iter(wix + "ComponentGroup")}
             fixed += [action for action in tree.iter(wix + "CustomAction") if action.get("Property") == "INSTALLDIR"]
             sequences |= {sequence.tag.removeprefix(wix) for sequence in tree.iter() for action in sequence.findall(wix + "Custom")
-                          if action.get("Action") == "MasterVPNFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
-        self.assertEqual(components, {"MasterVPNServiceDir", "OpenConnectDir"})
+                          if action.get("Action") == "PyxisFixedInstallDir" and action.get("Before") == "CostFinalize" and not action.text}
+        self.assertEqual(components, {"PyxisServiceDir", "OpenConnectDir"})
         for directory in components:
             while directory != "ProgramFiles64Folder":
                 self.assertRegex(directory, "[a-z]")
                 directory = parents[directory]
-        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]MasterVPN\\"])
+        self.assertEqual([action.get("Value") for action in fixed], ["[ProgramFiles64Folder]Pyxis\\"])
         self.assertEqual(sequences, {"InstallUISequence", "InstallExecuteSequence"})
         checked = (root / "crates/service/src/windows/installation.rs").read_text()
-        self.assertIn(r'const DIRECTORY: &str = r"MasterVPN\service";', checked)
+        self.assertIn(r'const DIRECTORY: &str = r"Pyxis\service";', checked)
         self.assertIn(f'"{installer.UNSAFE}', (root / "crates/service/src/windows/service.rs").read_text())
 
     def test_the_service_agrees(self):
@@ -984,7 +984,7 @@ class OtherVpnLab(unittest.TestCase):
         self.assertEqual([name for name, lab in files.items() if lab["probes"]["dialled"]], ["tailscale-ras.json"])
         self.assertEqual({lab["kind"] for lab in files.values()}, {"unknown", "tailscale"})
         dialled = files["tailscale-ras.json"]
-        self.assertFalse(dialled["probes"]["dialled"].startswith("mastervpn"), "MasterVPN refuses such a name before it looks.")
+        self.assertFalse(dialled["probes"]["dialled"].startswith("pyxis"), "Pyxis refuses such a name before it looks.")
         hang_up = dialled["other"]["down"][0][-1]
         for name in (dialled["probes"]["dialled"], other_lab.OLD_RAS):
             self.assertIn(f"Remove-VpnConnection -Name {name} ", hang_up)
@@ -1135,7 +1135,7 @@ class Machine(unittest.TestCase):
     def refused(self, manufacturer, product, override=""):
         names = {"SystemManufacturer": manufacturer, "SystemProductName": product}
         registry = mock.MagicMock(QueryValueEx=lambda _, value: (names[value], 1))
-        with mock.patch.dict(sys.modules, winreg=registry), mock.patch.dict("os.environ", MASTERVPN_LAB_ON_THIS_MACHINE=override):
+        with mock.patch.dict(sys.modules, winreg=registry), mock.patch.dict("os.environ", PYXIS_LAB_ON_THIS_MACHINE=override):
             try:
                 smoke.require_vm("C:/py/boot-smoke.py")
             except SystemExit as refusal:
@@ -1147,7 +1147,7 @@ class Machine(unittest.TestCase):
                       ("Microsoft Corporation", "Virtual Machine")):
             self.assertEqual(self.refused(*names), "", names)
         for names in (("LENOVO", "20XW0026GE"), ("Microsoft Corporation", "Surface Laptop 5")):
-            self.assertRegex(self.refused(*names), f"^boot-smoke.py .*{names[1]}.*MASTERVPN_LAB_ON_THIS_MACHINE=yes")
+            self.assertRegex(self.refused(*names), f"^boot-smoke.py .*{names[1]}.*PYXIS_LAB_ON_THIS_MACHINE=yes")
             self.assertEqual(self.refused(*names, override="yes"), "")
 
 
@@ -1181,7 +1181,7 @@ class LocalAttacks(unittest.TestCase):
         """The data directory in a directory of this test's, and a service that only notes what is asked of it."""
         off = {"connection": {"phase": "disconnected"}, "lockdown": {"enabled": False}}
         with tempfile.TemporaryDirectory() as directory:
-            data = Path(directory, "MasterVPN")
+            data = Path(directory, "Pyxis")
             data.mkdir()
             (data / "lockdown.json").write_text("ours")
             asked = []
@@ -1203,11 +1203,11 @@ class LocalAttacks(unittest.TestCase):
                 self.assertFalse(data.exists())
                 data.mkdir()
                 attacks.fill(data)
-                aside = data.with_name("MasterVPN.untrusted-1")
+                aside = data.with_name("Pyxis.untrusted-1")
                 aside.mkdir()
-                (aside / "MasterVPN").write_text("planted")
+                (aside / "Pyxis").write_text("planted")
                 raise attacks.Failure("the case")
-            self.assertEqual([path.name for path in data.parent.iterdir()], ["MasterVPN"])
+            self.assertEqual([path.name for path in data.parent.iterdir()], ["Pyxis"])
             self.assertEqual((data / "lockdown.json").read_text(), "ours")
             self.assertEqual(asked, ["stop", "remember 0", "stop", "remember 1", "unblock", "start"])
 
@@ -1263,7 +1263,7 @@ class LocalAttacks(unittest.TestCase):
         root = HERE.parents[1]
         wix = "{http://schemas.microsoft.com/wix/2006/wi}"
         commands = [action.get("ExeCommand") for action in ElementTree.parse(root / "packaging/windows/service-fragment.wxs").iter(wix + "CustomAction")
-                    if action.get("Id") == "MasterVPNRestoreNetworking"]
+                    if action.get("Id") == "PyxisRestoreNetworking"]
         self.assertEqual(commands, ["windows-restore-networking --uninstall"])
         self.assertIn('["windows-restore-networking", options @ ..] if matches!(options, [] | ["--uninstall"])',
                       (root / "crates/service/src/main.rs").read_text())
@@ -1460,7 +1460,7 @@ class SignIn(unittest.TestCase):
 
 # Written by hand after Microsoft's documentation and other filters' listings, not recorded on a computer.
 SC_RUNNING = """
-SERVICE_NAME: MasterVPNOpenConnect
+SERVICE_NAME: PyxisOpenConnect
         TYPE               : 10  WIN32_OWN_PROCESS
         STATE              : 4  RUNNING
                                 (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)
@@ -1471,7 +1471,7 @@ SERVICE_NAME: MasterVPNOpenConnect
 SC_MISSING = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n"
 SC_PRIVILEGES = """[SC] QueryServiceConfig2 SUCCESS
 
-SERVICE_NAME: MasterVPNOpenConnect
+SERVICE_NAME: PyxisOpenConnect
         PRIVILEGES       : SeChangeNotifyPrivilege
                          : SeImpersonatePrivilege
 """
@@ -1702,7 +1702,7 @@ class Reach(unittest.TestCase):
             source.write_text("one")
             gcc.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho built >> "$2"\n')
             gcc.chmod(0o755)
-            with mock.patch.object(reach, "SOURCE", source), mock.patch.dict(os.environ, MASTERVPN_LAB_GCC=str(gcc)):
+            with mock.patch.object(reach, "SOURCE", source), mock.patch.dict(os.environ, PYXIS_LAB_GCC=str(gcc)):
                 built = reach.program()
                 self.assertEqual((reach.program(), built.read_text()), (built, "built\n"))
                 os.utime(source, (built.stat().st_mtime + 5,) * 2)
@@ -1712,7 +1712,7 @@ class Reach(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "does not compile: reach.c:1: error"):
                     reach.program()
             with mock.patch.object(reach, "TOOLS", Path(directory)), mock.patch.dict(os.environ):
-                os.environ.pop("MASTERVPN_LAB_GCC", None)
+                os.environ.pop("PYXIS_LAB_GCC", None)
                 with self.assertRaisesRegex(RuntimeError, "needs a compiler"):
                     reach.compiler()
 

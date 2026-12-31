@@ -1,6 +1,6 @@
 use super::super::{journal::tests::Directory, tests::FakeBackend};
 use super::*;
-use mastervpn_core::{logs::LogRecord, openvpn::profile::OpenVpnProfile};
+use pyxis_core::{logs::LogRecord, openvpn::profile::OpenVpnProfile};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 mod authentication;
@@ -105,7 +105,7 @@ impl TransportEngine for Engine {
     }
     fn failure(
         &mut self,
-    ) -> Result<Option<mastervpn_core::connection::model::FailureCode>, EngineError> {
+    ) -> Result<Option<pyxis_core::connection::model::FailureCode>, EngineError> {
         EngineObservation::compile(&self.observed.borrow().snapshot)
             .map(|value| value.failure())
             .map_err(|_| EngineError::OpenVpn)
@@ -171,7 +171,7 @@ impl ObservedEngine for Engine {
             .continuation
             .take()
             .ok_or(EngineError::OpenVpnFailure(
-                mastervpn_core::connection::model::FailureCode::Transport,
+                pyxis_core::connection::model::FailureCode::Transport,
             ))?;
         state.answers += 1;
         state.auth_state = 6;
@@ -240,7 +240,7 @@ fn profile_ref() -> ProfileRef {
 }
 
 fn configuration() -> Configuration {
-    Configuration::parse(mastervpn_ipc::OpenVpnInput {
+    Configuration::parse(pyxis_ipc::OpenVpnInput {
         dns: None,
         domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
@@ -411,7 +411,7 @@ impl TunnelEngine for Engine {
 }
 
 fn tun_offer(target: &TransportTarget) -> TunOffer {
-    use mastervpn_core::openvpn::abi::{Address, Dns, Ip};
+    use pyxis_core::openvpn::abi::{Address, Dns, Ip};
     fn ip(value: &str) -> Ip {
         let address: std::net::IpAddr = value.parse().unwrap();
         let mut ip = Ip::default();
@@ -536,8 +536,8 @@ async fn a_server_that_routes_only_ipv6_has_the_selected_ipv4_refused_on_the_tun
     offer.redirect_ipv6 = 0;
     offer.redirect_flags = 0;
     offer.route_count = 1;
-    offer.routes[0] = mastervpn_core::openvpn::abi::Route {
-        network: mastervpn_core::openvpn::abi::Ip {
+    offer.routes[0] = pyxis_core::openvpn::abi::Route {
+        network: pyxis_core::openvpn::abi::Ip {
             family: 6,
             ..Default::default()
         },
@@ -581,7 +581,7 @@ async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
     offer.redirect_ipv6 = 0;
     offer.redirect_flags = 0;
     offer.route_count = 1;
-    offer.routes[0] = mastervpn_core::openvpn::abi::Route {
+    offer.routes[0] = pyxis_core::openvpn::abi::Route {
         network: offer.dns[0].address,
         prefix: 32,
         metric: -1,
@@ -953,7 +953,7 @@ fn ipv4_only_openvpn_guards_carry_the_ipv6_block() {
 
 #[test]
 fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
-    let input = |allow_lan| mastervpn_ipc::OpenVpnInput {
+    let input = |allow_lan| pyxis_ipc::OpenVpnInput {
         dns: None,
         domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")

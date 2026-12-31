@@ -15,9 +15,9 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 COMPONENTS = {
-    'controller': ('Cargo.toml', 'Cargo.lock', 'mastervpn-service'),
-    'desktop': ('Cargo.toml', 'Cargo.lock', 'mastervpn-desktop'),
-    'openvpn': ('experiments/openvpn/Cargo.toml', 'experiments/openvpn/Cargo.lock', 'mastervpn-openvpn-abi-test'),
+    'controller': ('Cargo.toml', 'Cargo.lock', 'pyxis-service'),
+    'desktop': ('Cargo.toml', 'Cargo.lock', 'pyxis-desktop'),
+    'openvpn': ('experiments/openvpn/Cargo.toml', 'experiments/openvpn/Cargo.lock', 'pyxis-openvpn-abi-test'),
 }
 LIMITS = ('Pre-build dependency inventory. Cargo uses the filtered workspace resolution and may include '
           'features unified with other workspace packages. Normal/build dependencies are included; dev-only '
@@ -38,7 +38,7 @@ def sha256(path):
 
 
 def prop(name, value):
-    return {'name': 'mastervpn:' + name, 'value': str(value)}
+    return {'name': 'pyxis:' + name, 'value': str(value)}
 
 
 def command(*args):
@@ -87,7 +87,7 @@ def cargo_bom(metadata, lock, package, target, root=ROOT):
         if source is None:
             relative = Path(p['manifest_path']).resolve().relative_to(root.resolve()).as_posix()
             manifests.append(relative)
-            component['bom-ref'] = 'mastervpn:local:' + relative
+            component['bom-ref'] = 'pyxis:local:' + relative
             properties.append(prop('manifest', relative))
         else:
             purl = 'pkg:cargo/' + quote(p['name'], safe='') + '@' + quote(p['version'], safe='')
@@ -141,7 +141,7 @@ def add_openvpn(bom, root=ROOT):
             and re.findall(r'^\s*URL_HASH SHA256=(\S+)\s*$', cmake, re.M) == [pin['archiveSha256']],
             'OpenVPN source pin changed; review the license evidence before regenerating the inventory.')
     component = {
-        'type': 'library', 'bom-ref': 'mastervpn:openvpn3:' + pin['revision'],
+        'type': 'library', 'bom-ref': 'pyxis:openvpn3:' + pin['revision'],
         'name': pin['name'], 'version': pin['version'],
         'licenses': [{'expression': pin['declaredLicense']}],
         'hashes': [{'alg': 'SHA-256', 'content': pin['archiveSha256']}],
@@ -170,10 +170,10 @@ def add_phone_engine(bom, root=ROOT):
     require(len(commits) == 1 and len(versions) == 1, 'The phone engine build no longer names its vcpkg pin and versions.')
     core = next(c for c in bom['components'] if c['name'] == 'openvpn3')
     edge = next(edge for edge in bom['dependencies'] if edge['ref'] == core['bom-ref'])
-    core['properties'] = [p for p in core['properties'] if p['name'] != 'mastervpn:nativeDependencies']
+    core['properties'] = [p for p in core['properties'] if p['name'] != 'pyxis:nativeDependencies']
     licenses = {'openssl': 'Apache-2.0', 'lz4': 'BSD-2-Clause', 'asio': 'BSL-1.0'}
     for (name, license), version in zip(licenses.items(), versions[0], strict=True):
-        reference = f'mastervpn:vcpkg:{name}@{version}'
+        reference = f'pyxis:vcpkg:{name}@{version}'
         bom['components'].append({'type': 'library', 'bom-ref': reference, 'name': name, 'version': version,
                                   'licenses': [{'expression': license}],
                                   'properties': [prop('vcpkgCommit', commits[0]), prop('linkage', 'static, in the app')]})
@@ -226,7 +226,7 @@ def generate(component, target):
 def write_new(output, bom):
     require(not output.exists() and not output.is_symlink(), 'Refusing to replace an existing inventory.')
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.mastervpn-inventory-', dir=output.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.pyxis-inventory-', dir=output.parent) as temporary:
         staged = Path(temporary) / 'inventory.json'
         staged.write_text(json.dumps(bom, indent=2, sort_keys=True) + '\n')
         os.link(staged, output)

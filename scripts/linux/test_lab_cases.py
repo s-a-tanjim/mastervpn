@@ -69,9 +69,9 @@ class Lookups(unittest.TestCase):
 
 
     def test_the_networks_resolver_is_asked_on_no_link(self):
-        fine = {Packet("mvpn0123456789a", "10.200.0.2", "udp", 53, split_dns.HOME), Packet("rd0", NETWORK, "tcp", 80, "")}
+        fine = {Packet("pyxn0123456789a", "10.200.0.2", "udp", 53, split_dns.HOME), Packet("rd0", NETWORK, "tcp", 80, "")}
         self.assertEqual(split_dns.asks_of(fine, [NETWORK, split_dns.NETWORK6]), [])
-        for leak in (Packet("mvpn0123456789a", NETWORK, "tcp", 53, ""), Packet("rd0", split_dns.NETWORK6, "udp", 853, "?")):
+        for leak in (Packet("pyxn0123456789a", NETWORK, "tcp", 53, ""), Packet("rd0", split_dns.NETWORK6, "udp", 853, "?")):
             with self.subTest(leak=leak):
                 self.assertEqual(split_dns.asks_of(fine | {leak}, [NETWORK, split_dns.NETWORK6]), [leak])
 
@@ -106,7 +106,7 @@ class Lookups(unittest.TestCase):
             self.assertEqual(hosts.read_text(), "192.0.2.1 a.example\n")
 
     def test_a_resolver_the_tunnel_carries_is_asked_on_the_uplink(self):
-        for device, outside in (("rd0", False), ("mvpp0123456789a", True)):
+        for device, outside in (("rd0", False), ("pyxp0123456789a", True)):
             asked = []
 
             def sh(*command, **_):
@@ -283,9 +283,9 @@ class OwnNetwork(unittest.TestCase):
 class Neighbour(unittest.TestCase):
     def test_the_tunnels_addresses(self):
         info = [{"local": "10.204.0.2", "scope": "global"}, {"local": "fdc0:204::2", "scope": "global"}, {"local": "fe80::2", "scope": "link"}]
-        links = [{"ifname": "lo", "addr_info": []}, {"ifname": "mvp0123456789a", "addr_info": info}]
+        links = [{"ifname": "lo", "addr_info": []}, {"ifname": "pyx0123456789a", "addr_info": info}]
         with mock.patch.object(smoke, "sh", lambda *_, **__: json.dumps(links)):
-            self.assertEqual(smoke.tunnel_link(), ("mvp0123456789a", {4: "10.204.0.2", 6: "fdc0:204::2"}))
+            self.assertEqual(smoke.tunnel_link(), ("pyx0123456789a", {4: "10.204.0.2", 6: "fdc0:204::2"}))
         with mock.patch.object(smoke, "sh", lambda *_, **__: json.dumps(links[:1])), self.assertRaises(smoke.Failure):
             smoke.tunnel_link()
 
@@ -558,7 +558,7 @@ class MacOs(unittest.TestCase):
         permit = "pass out quick inet proto tcp from any to 198.18.204.1 port = 4452 user = 450 flags S/SA keep state"
         blocks = ["block drop out quick proto udp all user = 450", "block drop out quick proto tcp all user = 450"]
         last = ["pass out quick proto udp from any port = 68 to any port = 67 no state", "block drop out quick all"]
-        for rules in ([first, permit, *blocks, *last], [line.replace("450", "_mastervpnoc") for line in (first, permit, *blocks, *last)]):
+        for rules in ([first, permit, *blocks, *last], [line.replace("450", "_pyxisoc") for line in (first, permit, *blocks, *last)]):
             self.assertIsNone(self.openconnect.user_rules_fault("\n".join(rules), 450))
         for wrong in ([permit, *last], [permit, blocks[0], *last], [permit, last[0], *blocks, last[1]], [last[0], permit, *blocks, last[1]],
                       [permit.replace("4452 ", "443 "), *blocks, *last], [permit, blocks[0], blocks[0], *last], [permit.replace(" user = 450", ""), *blocks]):
@@ -590,7 +590,7 @@ class MacOs(unittest.TestCase):
         self.assertEqual((self.openconnect.USERNAME, self.openconnect.PASSWORD), (sso_peer.USER, sso_peer.PASSWORD))
 
     def test_a_build_without_the_feature_is_a_skip_unless_it_is_expected(self):
-        with mock.patch.dict("os.environ", MASTERVPN_EXPECT_PROTOCOLS="", MASTERVPN_EXPECT_FEATURES=""):
+        with mock.patch.dict("os.environ", PYXIS_EXPECT_PROTOCOLS="", PYXIS_EXPECT_FEATURES=""):
             self.openconnect.offered({"supportedProtocols": ["AnyConnect"]})
             with self.assertRaises(self.openconnect.Skip):
                 self.openconnect.offered({"supportedProtocols": ["PPTP"]})
@@ -599,7 +599,7 @@ class MacOs(unittest.TestCase):
                 self.openconnect.offered({"supportedProtocols": [], "unavailableProtocols": [{"protocol": "AnyConnect", "reason": {"kind": "untrustedHelper"}}]})
             with mock.patch.object(self.openvpn, "cli", lambda _: {"supportedFeatures": []}), mock.patch("builtins.print"):
                 self.assertEqual(self.openvpn.web_sign_in(7, "Disabled"), 7)
-        with mock.patch.dict("os.environ", MASTERVPN_EXPECT_PROTOCOLS="OpenVPN AnyConnect", MASTERVPN_EXPECT_FEATURES="webSignIn"):
+        with mock.patch.dict("os.environ", PYXIS_EXPECT_PROTOCOLS="OpenVPN AnyConnect", PYXIS_EXPECT_FEATURES="webSignIn"):
             with self.assertRaises(RuntimeError):
                 self.openconnect.offered({"supportedProtocols": ["PPTP"]})
             with mock.patch.object(self.openvpn, "cli", lambda _: {"supportedFeatures": []}), self.assertRaises(RuntimeError):
@@ -695,7 +695,7 @@ class LargePackets(unittest.TestCase):
 
         def sh(command, *arguments, check=False):
             if command == "ip":
-                return json.dumps([{"dev": "mvpt0"}] if "route" in arguments else [{"mtu": 1500}])
+                return json.dumps([{"dev": "pyxt0"}] if "route" in arguments else [{"mtu": 1500}])
             size, whole = int(arguments[arguments.index("-s") + 1]) + header, "do" in arguments
             if not whole or size <= limit:
                 return "2 received, 0% packet loss"
@@ -958,12 +958,12 @@ class Controller(unittest.TestCase):
 
 
 class IkeEndpoint(unittest.TestCase):
-    LISTING = """mvpn: #1, {state}, IKEv2, 1a2b_i* 3c4d_r
+    LISTING = """pyxis: #1, {state}, IKEv2, 1a2b_i* 3c4d_r
   local  'psk@lab.test' @ {local}[39923] [10.201.0.136 2001:db8:201::308]
   remote 'vpn.lab.test' @ 2001:db8:98::2[4500]
 """
     LINKS = json.dumps([{"ifname": "ru0", "addr_info": [{"local": "2001:db8:5::2"}]},
-                        {"ifname": "mvpi0123456789a", "addr_info": [{"local": "2001:db8:201::308"}]}])
+                        {"ifname": "pyxi0123456789a", "addr_info": [{"local": "2001:db8:201::308"}]}])
 
     def check(self, listing):
         with tempfile.TemporaryDirectory() as root:
@@ -976,7 +976,7 @@ class IkeEndpoint(unittest.TestCase):
 
     def test_only_an_established_sa_from_the_uplink_passes(self):
         self.check(self.LISTING.format(state="ESTABLISHED", local="2001:db8:5::2"))
-        for state, local, why in (("ESTABLISHED", "2001:db8:201::308", "an address of .'mvpi"), ("ESTABLISHED", "2001:db8:5::9", "no link"),
+        for state, local, why in (("ESTABLISHED", "2001:db8:201::308", "an address of .'pyxi"), ("ESTABLISHED", "2001:db8:5::9", "no link"),
                                   ("DELETING", "2001:db8:5::2", "charon's IKE_SAs")):
             with self.subTest(state=state, local=local), self.assertRaisesRegex(smoke.Failure, why):
                 self.check(self.LISTING.format(state=state, local=local))

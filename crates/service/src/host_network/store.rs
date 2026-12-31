@@ -1,4 +1,4 @@
-//! What an edit leaves on disk, under `/var/lib/mastervpn/host-network`: the
+//! What an edit leaves on disk, under `/var/lib/pyxis/host-network`: the
 //! change that waits to be kept, and each edited connection's settings from
 //! before its first edit.
 use super::{

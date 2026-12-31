@@ -6,7 +6,7 @@ use gio::{
     glib::{self, Variant},
     prelude::*,
 };
-use mastervpn_core::app_rules::{AppKind, AppMode, AppRefusal, InstalledApp};
+use pyxis_core::app_rules::{AppKind, AppMode, AppRefusal, InstalledApp};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,7 +21,7 @@ const TIMEOUT_MILLIS: i32 = 5000;
 /// Where snapd puts the entries of installed snaps.
 const SNAP_ENTRIES: &str = "/var/lib/snapd/desktop/applications";
 /// Our file in each drop-in directory.
-const DROP_IN: &str = "mastervpn.conf";
+const DROP_IN: &str = "pyxis.conf";
 const MAX_ICON: u64 = 512 * 1024;
 /// Where an entry may name its icon by path: what packages install.
 const ICON_TREES: &[&str] = &["/usr", "/opt", "/snap", "/var/lib/snapd"];
@@ -295,7 +295,7 @@ pub(super) fn open(id: &str, mode: AppMode) -> Result<(), String> {
         properties.push(("WorkingDirectory".into(), directory.as_str().to_variant()));
     }
     let unit = format!(
-        "app-mastervpn-{}-{}.service",
+        "app-pyxis-{}-{}.service",
         escaped(&app.id),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
@@ -375,7 +375,7 @@ fn unit_directory() -> PathBuf {
 
 fn drop_in(mode: AppMode) -> String {
     format!(
-        "# Written by MasterVPN for an app on its routing map.\n[Scope]\nSlice={}\n",
+        "# Written by Pyxis for an app on its routing map.\n[Scope]\nSlice={}\n",
         mode.slice()
     )
 }
@@ -446,8 +446,7 @@ mod tests {
 
     impl Scratch {
         fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("mastervpn-apps-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("pyxis-apps-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -476,7 +475,7 @@ mod tests {
         assert!(write_drop_ins(&root, &both).unwrap());
         assert!(!write_drop_ins(&root, &both).unwrap());
         let content = fs::read_to_string(root.join(&flatpak).join(DROP_IN)).unwrap();
-        assert!(content.ends_with("[Scope]\nSlice=mastervpn-direct.slice\n"));
+        assert!(content.ends_with("[Scope]\nSlice=pyxis-direct.slice\n"));
 
         // The user's own settings, for the same units and for others.
         fs::write(root.join(&snap).join("own.conf"), "[Scope]\n").unwrap();
@@ -484,7 +483,7 @@ mod tests {
         fs::write(root.join("other.service.d").join(DROP_IN), "").unwrap();
         assert!(write_drop_ins(&root, &wanted(&[&flatpak], AppMode::TunnelOnly)).unwrap());
         let content = fs::read_to_string(root.join(&flatpak).join(DROP_IN)).unwrap();
-        assert!(content.contains("mastervpn-tunnel.slice"));
+        assert!(content.contains("pyxis-tunnel.slice"));
         assert!(!root.join(&snap).join(DROP_IN).exists());
         assert!(root.join(&snap).join("own.conf").exists());
         assert!(root.join("other.service.d").join(DROP_IN).exists());
@@ -554,9 +553,9 @@ mod tests {
     #[ignore = "starts a program through this user's systemd"]
     fn opens_an_app_in_its_slice() {
         let entries = glib::user_data_dir().join("applications");
-        let found = std::env::temp_dir().join(format!("mastervpn-app-{}", uuid::Uuid::new_v4()));
+        let found = std::env::temp_dir().join(format!("pyxis-app-{}", uuid::Uuid::new_v4()));
         let script = found.with_extension("sh");
-        let id = "org.example.MasterVpnSmoke";
+        let id = "org.example.PyxisSmoke";
         fs::create_dir_all(&entries).unwrap();
         fs::write(
             &script,
@@ -586,7 +585,7 @@ mod tests {
             cgroup
         };
         for mode in [AppMode::Direct, AppMode::TunnelOnly] {
-            assert!(cgroup(mode).contains(&format!("/mastervpn.slice/{}/", mode.slice())));
+            assert!(cgroup(mode).contains(&format!("/pyxis.slice/{}/", mode.slice())));
             assert!(outside(&[id.into()], mode).unwrap().is_empty());
         }
         fs::remove_file(entry).unwrap();

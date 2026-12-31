@@ -9,9 +9,9 @@ Run on the host as the user who owns those VMs; nothing here needs root:
     router-vms.py status
     router-vms.py clean                           # deletes both, and the downloaded images
 
-It creates and changes only the VMs mastervpn-lab-chr and mastervpn-lab-openwrt. Their only network
+It creates and changes only the VMs pyxis-lab-chr and pyxis-lab-openwrt. Their only network
 is the lab's internal one (`ranet`): no bridge, no NAT, nothing of the host's. Images are downloaded
-from their vendors into DIRECTORY (default ~/.local/share/mastervpn-lab) and used only when their
+from their vendors into DIRECTORY (default ~/.local/share/pyxis-lab) and used only when their
 SHA-256 is the published one. 60 MB of downloads, about 400 MB of disk, 640 MB of memory with both.
 
 A CHR takes its configuration once, from `independent-peer.py up` on the server VM: delete and
@@ -29,8 +29,8 @@ sys.path.insert(0, str(HERE.parent / "linux"))
 import independent_servers as servers  # noqa: E402
 
 NETWORK = "ranet"
-DIRECTORY = Path.home() / ".local/share/mastervpn-lab"
-VMS = {"chr": "mastervpn-lab-chr", "openwrt": "mastervpn-lab-openwrt"}
+DIRECTORY = Path.home() / ".local/share/pyxis-lab"
+VMS = {"chr": "pyxis-lab-chr", "openwrt": "pyxis-lab-openwrt"}
 CARDS = {"chr": [servers.MACS["lab"]], "openwrt": [servers.OPENWRT_MACS[name] for name in servers.OPENWRT_VM]}
 MEMORY = {"chr": 384, "openwrt": 256}
 

@@ -17,7 +17,7 @@ use crate::{
     },
     strongswan_vici::{Vici, initiate},
 };
-use mastervpn_core::{connection::model::FailureCode, remote_access::vici::Message};
+use pyxis_core::{connection::model::FailureCode, remote_access::vici::Message};
 use std::{
     fs,
     net::IpAddr,
@@ -162,7 +162,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 /// The trusted authorities when a profile names none.
 pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, FailureCode> {
     let text = fs::read_to_string(plan::SYSTEM_CAS).map_err(|_| FailureCode::EngineFailed)?;
-    let found = mastervpn_core::remote_access::pem::bundle(&text);
+    let found = pyxis_core::remote_access::pem::bundle(&text);
     if found.is_empty() {
         return Err(FailureCode::EngineFailed);
     }

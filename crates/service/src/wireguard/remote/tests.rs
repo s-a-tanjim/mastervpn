@@ -107,7 +107,7 @@ async fn l2tp_permits_the_ppp_link_only_after_its_dns_and_routes_and_removes_all
     let directory = Directory::new();
     let mut host = host(RemoteProtocol::L2tp, &directory);
     let link = host.link_name();
-    assert!(link.starts_with("mvpp"));
+    assert!(link.starts_with("pyxp"));
     host.prepare(1000, Uuid::new_v4(), &profile())
         .await
         .unwrap();
@@ -326,7 +326,7 @@ async fn a_link_without_reachable_dns_fails_blocked_and_keeps_the_guard_for_a_re
 async fn a_report_for_another_link_or_a_helper_failure_never_permits_anything() {
     for polls in [
         vec![Ok(Some(report(
-            Some("mvpp00000000000"),
+            Some("pyxp00000000000"),
             &["10.77.0.2"],
             &["198.51.100.53"],
         )))],
@@ -574,11 +574,11 @@ fn guards_name_each_protocols_transports() {
 #[test]
 fn reports_are_strict() {
     let up = helpers::Report::parse(
-        "verb=up\nlink=mvpp0123456789a\naddress=10.77.0.2\ndns=198.51.100.53\ndns=\n",
+        "verb=up\nlink=pyxp0123456789a\naddress=10.77.0.2\ndns=198.51.100.53\ndns=\n",
         "up",
     )
     .unwrap();
-    assert_eq!(up.link.as_deref(), Some("mvpp0123456789a"));
+    assert_eq!(up.link.as_deref(), Some("pyxp0123456789a"));
     assert_eq!(
         up.addresses().unwrap(),
         vec!["10.77.0.2/32".parse().unwrap()]
@@ -605,9 +605,9 @@ fn start_times_are_read_after_the_command_name() {
 
 #[test]
 fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
-    let dir = Path::new("/run/mastervpn/remote-access/s1");
+    let dir = Path::new("/run/pyxis/remote-access/s1");
     let conf = strongswan::configuration(dir, 0x1234);
-    assert!(conf.contains("socket = unix:///run/mastervpn/remote-access/s1/charon.vici"));
+    assert!(conf.contains("socket = unix:///run/pyxis/remote-access/s1/charon.vici"));
     assert!(conf.contains("fwmark = 4660\n"));
     // Its own reaction to network events would pick the tunnel's address as
     // the source of its packets to the server.
@@ -624,7 +624,7 @@ fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
 
 fn request(document: serde_json::Value) -> Configuration {
     Configuration::parse(
-        mastervpn_ipc::RemoteAccessInput {
+        pyxis_ipc::RemoteAccessInput {
             source: zeroize::Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
@@ -641,7 +641,7 @@ fn request(document: serde_json::Value) -> Configuration {
             code: Default::default(),
         },
         &[],
-        mastervpn_core::remote_access::Platform::Linux,
+        pyxis_core::remote_access::Platform::Linux,
     )
     .unwrap()
 }
@@ -659,7 +659,7 @@ async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
     let mut backend = FakeBackend::default();
     backend.fail_at = Some("pin_other_vpns");
     let journal = Journal::open_remote(&directory.path).unwrap();
-    use mastervpn_core::connection::model::ProtectionMode;
+    use pyxis_core::connection::model::ProtectionMode;
     let (mut platform, mut manager) =
         RemotePlatform::new(1000, backend, journal, directory.path.clone(), Never)
             .await
@@ -667,7 +667,7 @@ async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
     // A lookup would fail with another code.
     platform.resolve = false;
     let config = request(serde_json::json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
         "server": "vpn.example.com",
         "ikev2": {"auth": "eapMschapv2"},
     }));
@@ -685,20 +685,20 @@ async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
 #[test]
 fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_authority() {
     let config = request(serde_json::json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
         "server": "vpn.example.com",
         "ikev2": {"auth": "eapMschapv2"},
     }));
-    let dir = Path::new("/run/mastervpn/remote-access/s1");
+    let dir = Path::new("/run/pyxis/remote-access/s1");
     let session = Session {
         dir,
-        link: "mvpi0123456789a",
+        link: "pyxi0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
         device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
-    let conn = message.section_of("mvpn").unwrap();
+    let conn = message.section_of("pyxis").unwrap();
     assert_eq!(conn.str("version"), Some("2"));
     assert_eq!(conn.list_of("remote_addrs"), [SERVER]);
     assert_eq!(conn.str("mobike"), Some("no"));
@@ -710,37 +710,37 @@ fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_autho
     let child = conn
         .section_of("children")
         .unwrap()
-        .section_of("mvpn")
+        .section_of("pyxis")
         .unwrap();
     for key in ["if_id_in", "if_id_out", "reqid", "set_mark_out"] {
         assert_eq!(child.str(key), Some("77"), "{key}");
     }
     assert_eq!(
         child.str("updown"),
-        Some("/usr/lib/mastervpn/remote-hook /run/mastervpn/remote-access/s1")
+        Some("/usr/lib/pyxis/remote-hook /run/pyxis/remote-access/s1")
     );
 }
 
 #[test]
 fn l2tp_protects_only_its_own_udp_1701_in_transport_mode() {
     let config = request(serde_json::json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "L2TP",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "L2TP",
         "server": SERVER, "l2tp": {"psk": "shared"},
     }));
     let session = Session {
         dir: Path::new("/tmp/x"),
-        link: "mvpp0123456789a",
+        link: "pyxp0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
         device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
-    let conn = message.section_of("mvpn").unwrap();
+    let conn = message.section_of("pyxis").unwrap();
     assert_eq!(conn.str("version"), Some("1"));
     let child = conn
         .section_of("children")
         .unwrap()
-        .section_of("mvpn")
+        .section_of("pyxis")
         .unwrap();
     assert_eq!(child.str("mode"), Some("transport"));
     assert_eq!(child.list_of("local_ts"), ["dynamic[udp/1701]"]);
@@ -750,16 +750,16 @@ fn l2tp_protects_only_its_own_udp_1701_in_transport_mode() {
 #[test]
 fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
     let options = ppp::options(
-        Path::new("/run/mastervpn/remote-access/s1"),
-        "mvpp0123456789a",
+        Path::new("/run/pyxis/remote-access/s1"),
+        "pyxp0123456789a",
         "alice",
         "secret",
         1400,
         Some("/usr/sbin/pptp 203.0.113.10 --nolaunchpppd"),
     );
     for line in [
-        "ifname mvpp0123456789a",
-        "ipparam /run/mastervpn/remote-access/s1",
+        "ifname pyxp0123456789a",
+        "ipparam /run/pyxis/remote-access/s1",
         "nodefaultroute",
         "refuse-pap",
         "refuse-chap",
@@ -772,7 +772,7 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
         assert!(options.lines().any(|l| l == line), "{line}");
     }
     assert!(!options.contains("defaultroute\n") || options.contains("nodefaultroute"));
-    let l2tp = ppp::options(Path::new("/x"), "mvpp0123456789a", "a", "b", 1400, None);
+    let l2tp = ppp::options(Path::new("/x"), "pyxp0123456789a", "a", "b", 1400, None);
     assert!(l2tp.contains("noccp") && !l2tp.contains("mppe") && !l2tp.contains("pty"));
     let conf = ppp::xl2tpd_configuration(
         SERVER.parse().unwrap(),
@@ -785,7 +785,7 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
     assert!(conf.lines().any(|l| l == "access control = yes"));
     assert!(!conf.contains("[lns"));
     // Otherwise xl2tpd tells the server this computer's name.
-    let (_, lac) = conf.split_once("[lac mastervpn]\n").unwrap();
+    let (_, lac) = conf.split_once("[lac pyxis]\n").unwrap();
     assert!(lac.lines().any(|l| l == "hostname = localhost"));
 }
 
@@ -851,7 +851,7 @@ fn ppp_failures_are_classified_from_the_log_and_exit_codes() {
 
 mod availability {
     use super::super::{Installed, NEEDS, Need, assess};
-    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+    use pyxis_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
 
     fn missing(protocol: Protocol, packages: &[&str]) -> UnavailableProtocol {
         UnavailableProtocol {
@@ -1147,7 +1147,7 @@ mod sign_in {
         dns::current::{CurrentResolver, tests::Machine},
         tests::no_window_outlives_its_attempt,
     };
-    use mastervpn_core::connection::model::{ConnectionPhase, ProtectionMode};
+    use pyxis_core::connection::model::{ConnectionPhase, ProtectionMode};
     use std::sync::Arc;
 
     /// A server that waits at a page, then lets the tunnel up when told.
@@ -1395,7 +1395,7 @@ mod sign_in {
         ] {
             let directory = Directory::new();
             let mut config = request(serde_json::json!({
-                "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+                "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
                 "server": SERVER, "ikev2": {"auth": "eapMschapv2"},
             }));
             let sign_in = sites();

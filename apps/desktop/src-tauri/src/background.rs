@@ -186,17 +186,14 @@ mod tests {
     #[test]
     fn only_the_login_argument_starts_hidden() {
         let arguments = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(starts_hidden(arguments(&["mastervpn-desktop", HIDDEN])));
-        assert!(!starts_hidden(arguments(&["mastervpn-desktop"])));
-        assert!(!starts_hidden(arguments(&[
-            "mastervpn-desktop",
-            "--hidden=1"
-        ])));
+        assert!(starts_hidden(arguments(&["pyxis-desktop", HIDDEN])));
+        assert!(!starts_hidden(arguments(&["pyxis-desktop"])));
+        assert!(!starts_hidden(arguments(&["pyxis-desktop", "--hidden=1"])));
     }
 
     #[test]
     fn only_an_explicit_opt_out_disables_hiding() {
-        let directory = std::env::temp_dir().join(format!("mastervpn-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let state = BackgroundState::default();
         load(&state, &directory);

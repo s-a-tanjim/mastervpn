@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import MasterVPNShared
+@testable import PyxisShared
 
 final class PutInForceTests: XCTestCase {
   private struct Refusal: Error {}

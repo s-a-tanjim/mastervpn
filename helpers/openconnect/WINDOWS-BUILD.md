@@ -17,7 +17,7 @@ CI job runs it when its inputs change.
 **Policies.** `platform_confine()` sets them after START, so look while a session is up. In an elevated PowerShell:
 
 ```powershell
-$id = (Get-CimInstance Win32_Service -Filter "Name='MasterVPNOpenConnect'").ProcessId
+$id = (Get-CimInstance Win32_Service -Filter "Name='PyxisOpenConnect'").ProcessId
 $m = Get-ProcessMitigation -Id $id
 $m.DynamicCode; $m.ImageLoad; $m.ExtensionPoint; $m.ChildProcess
 ```
@@ -35,7 +35,7 @@ The `helper` case of [`anyconnect_cases.py`](../../scripts/windows/anyconnect_ca
 
 **Process Explorer**, run as administrator:
 
-- Columns "User Name" (`NT SERVICE\MasterVPNOpenConnect`), "Integrity Level", "DEP Status" and "ASLR Enabled" (both on).
+- Columns "User Name" (`NT SERVICE\PyxisOpenConnect`), "Integrity Level", "DEP Status" and "ASLR Enabled" (both on).
 - Properties, "Job": one active process at most, kill on job close.
 - Properties, "Security": only `SeChangeNotifyPrivilege`.
 

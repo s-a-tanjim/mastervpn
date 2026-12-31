@@ -47,7 +47,7 @@ impl Window {
 }
 
 fn link_name(id: Uuid) -> String {
-    format!("mvpw{}", &id.simple().to_string()[..11])
+    format!("pyxw{}", &id.simple().to_string()[..11])
 }
 
 fn remaining(ends: Duration) -> Duration {

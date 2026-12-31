@@ -130,12 +130,12 @@ const usesIpsec = (protocol: RemoteProtocol) =>
   protocol === "IKEv2" || protocol === "L2TP";
 
 /**
- * The profile document the backend checks (`mastervpn-remote-access`). Only
+ * The profile document the backend checks (`pyxis-remote-access`). Only
  * fields the chosen protocol and sign-in use are written.
  */
 export function remoteAccessDocument(draft: RemoteAccessDraft): string {
   const document: Record<string, unknown> = {
-    format: "mastervpn-remote-access",
+    format: "pyxis-remote-access",
     version: 1,
     protocol: draft.protocol,
     server: draft.server.trim(),

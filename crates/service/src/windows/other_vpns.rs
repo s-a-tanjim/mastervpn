@@ -1,6 +1,6 @@
 //! Other VPN software on Windows, read when a session connects and in every
 //! full check. What the readings mean is decided in
-//! [`mastervpn_core::other_vpn::windows`], tested on any platform.
+//! [`pyxis_core::other_vpn::windows`], tested on any platform.
 use super::{
     name_rules, names, net, ras,
     registry::Key,
@@ -16,14 +16,14 @@ use crate::{
     remote_access_windows::ENTRY,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     other_vpn::{
         OtherVpnProgram,
         windows::{self, Adapter, Device, Found, NameRules, Origin, RasConnection},
     },
 };
-use mastervpn_ipc::{network_devices, ras_connections};
+use pyxis_ipc::{network_devices, ras_connections};
 use std::{collections::BTreeMap, io, net::IpAddr, path::Path, time::Duration};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
@@ -179,7 +179,7 @@ pub(super) fn recheck(
 }
 
 /// `link` is the LUID value of the session's own interface. Another of
-/// MasterVPN's is left out by its GUID, but only with its device: a dialled
+/// Pyxis's is left out by its GUID, but only with its device: a dialled
 /// connection can name any GUID.
 fn read(seen: Seen, link: Option<u64>) -> io::Result<Snapshot> {
     let own = names::own_adapters();

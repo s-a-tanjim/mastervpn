@@ -278,7 +278,7 @@ export function hostResolvers(host: HostNetwork | null): {
   const others: OtherResolver[] = [];
   for (const resolver of host?.resolvers ?? []) {
     const { owner, servers, domains } = resolver;
-    if (owner === "masterVpn") continue;
+    if (owner === "pyxis") continue;
     const chosen = domains.some(
       ({ name, routeOnly }) =>
         routeOnly && (name !== "." || resolver.interface !== null),

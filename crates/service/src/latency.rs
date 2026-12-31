@@ -9,7 +9,7 @@ use crate::names::bind_to_index;
 use crate::names::forwarder::{raw, unspecified};
 #[cfg(windows)]
 use crate::windows::bind_to_index;
-use mastervpn_core::connection::LatencySample;
+use pyxis_core::connection::LatencySample;
 use std::{
     io,
     net::{IpAddr, SocketAddr},

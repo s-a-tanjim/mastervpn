@@ -37,9 +37,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ipc_client import exact, require  # noqa: E402
 import lab_machine  # noqa: E402
 
-SERVICE = "/usr/lib/mastervpn/mastervpn-service"
-CONTROL = "/run/mastervpn/control.sock"
-STATE = Path("/var/lib/mastervpn/host-network")
+SERVICE = "/usr/lib/pyxis/pyxis-service"
+CONTROL = "/run/pyxis/control.sock"
+STATE = Path("/var/lib/pyxis/host-network")
 WORK = Path("/run/host-network-smoke")
 PROGRAM = Path("/usr/local/lib/host-network-smoke")
 RULE = Path("/etc/polkit-1/rules.d/10-host-network-smoke.rules")
@@ -58,7 +58,7 @@ KEEP_SECONDS = 30
 LINK_SERVICE = f"""[Unit]
 Description=Test link of host-network-smoke.py
 After=NetworkManager.service
-Before=mastervpn.service
+Before=pyxis.service
 
 [Service]
 Type=oneshot
@@ -73,7 +73,7 @@ ExecStop=-/bin/sh -c 'ip link del {LINK}; ip netns del {SPACE}'
 WantedBy=multi-user.target
 """
 RULE_TEXT = """polkit.addRule(function (action, subject) {
-  if (action.id == "app.mastervpn.host-network" && subject.user.indexOf("hostsmoke") == 0) {
+  if (action.id == "app.pyxis.host-network" && subject.user.indexOf("hostsmoke") == 0) {
     return polkit.Result.YES;
   }
 });
@@ -449,8 +449,8 @@ def check_cut(client, before):
 
     client = at_terminal(USERS[0], 7)
     client.refused("locked", "state")
-    for stop, how in ((("restart", "mastervpn"), "restart"),
-                      (("kill", "--signal=KILL", "mastervpn"), "crash")):
+    for stop, how in ((("restart", "pyxis"), "restart"),
+                      (("kill", "--signal=KILL", "pyxis"), "crash")):
         client.ok("unlock")
         client.apply(routes=[route(DEAD)])
         run("systemctl", *stop)
@@ -518,16 +518,16 @@ def check_keep_and_restore(client, before):
 
     kept_change = client.apply(routes=[route(metric=77)])
     client.ok("keep", change=kept_change)
-    run("systemctl", "stop", "mastervpn")
+    run("systemctl", "stop", "pyxis")
     run(SERVICE, "restore-host-network")
-    run("systemctl", "start", "mastervpn")
+    run("systemctl", "start", "pyxis")
     controller_is_back()
     require(saved_settings() == before and reachable(), "The original was not restored without a controller.")
     step("and with no controller running")
 
 
 def check_logs(since):
-    text = run("journalctl", "-u", "mastervpn", "--since", f"@{since}", "-o", "cat")
+    text = run("journalctl", "-u", "pyxis", "--since", f"@{since}", "-o", "cat")
     for word in ("Applied", "Kept", "Reverted", "Restored"):
         require(f"{word} " in text, f"The log misses {word}.")
     lines = [line for line in text.splitlines() if "host-network" in line]
@@ -583,7 +583,7 @@ def purge(archive):
     others = other_connections()
     client.apply(routes=[route(DEAD)])
     waiting = journal().read_text()
-    run("systemctl", "stop", "mastervpn")
+    run("systemctl", "stop", "pyxis")
     require(saved_settings() == kept and not journal().exists(), "Stopping the controller did not revert the change.")
     # As a controller that crashed would leave it.
     run("nmcli", "connection", "modify", UUID, "ipv4.routes", f"{FAR_NET} {DEAD}")
@@ -596,7 +596,7 @@ def purge(archive):
     wait(lambda: saved_settings() == kept and reachable() and not journal().exists(), 5, "The revert by the removal")
     step("removal reverts the change nobody kept and leaves the kept one")
     said = run("dpkg", "--purge", package, timeout=180)
-    require([str(STATE) in line and "install MasterVPN again" in line for line in said.splitlines()].count(True) == 1,
+    require([str(STATE) in line and "install Pyxis again" in line for line in said.splitlines()].count(True) == 1,
             f"Purge did not say once where the originals are: {said}")
     require(saved_settings() == kept and reachable(), "Purge changed the kept edit.")
     require(list(STATE.parent.iterdir()) == [STATE] and [path.name for path in STATE.iterdir()] == [ORIGINAL.name],

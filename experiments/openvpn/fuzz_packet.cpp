@@ -14,7 +14,7 @@ Time now;
 struct Session {
     Peer client, server;
     static ProtoContext::ProtoConfig::Ptr end(bool server, bool epoch) {
-        auto config = configuration(MVP_OVPN_TEST_CERTIFICATES, server, now);
+        auto config = configuration(PYXIS_OVPN_TEST_CERTIFICATES, server, now);
         config->enable_op32 = true;
         config->remote_peer_id = 0;
         config->dc.set_use_epoch_keys(epoch);

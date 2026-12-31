@@ -2,8 +2,8 @@
 //! the window when it or the network changed. It runs here because web views slow down or stop
 //! the timers of a window hidden to the tray.
 use crate::tray;
-use mastervpn_core::{connection::model::ConnectionPhase, model::RuntimeStatus};
-use mastervpn_ipc::{ControllerStatus, client::ClientError};
+use pyxis_core::{connection::model::ConnectionPhase, model::RuntimeStatus};
+use pyxis_ipc::{ControllerStatus, client::ClientError};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
@@ -19,7 +19,7 @@ pub(super) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut wake = Wake::default();
         loop {
-            let result = mastervpn_ipc::client::status().await;
+            let result = pyxis_ipc::client::status().await;
             let observed = Instant::now();
             #[cfg(mobile)]
             let goes_on = keeps_reading(&result, has_window(&app));
@@ -44,7 +44,7 @@ pub(super) fn start(app: tauri::AppHandle) {
 
 #[cfg(target_os = "android")]
 fn can_tell_window() -> bool {
-    mastervpn_mobile::android::is_visible()
+    pyxis_mobile::android::is_visible()
 }
 #[cfg(not(target_os = "android"))]
 fn can_tell_window() -> bool {
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_phone_reads_on_with_a_window_or_a_session() {
-        use mastervpn_core::connection::model::SessionIdentity;
+        use pyxis_core::connection::model::SessionIdentity;
         let answer = |session: bool| {
             let mut status = ControllerStatus {
                 network_changes: 0,

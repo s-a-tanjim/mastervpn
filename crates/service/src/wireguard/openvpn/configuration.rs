@@ -5,13 +5,13 @@ use crate::openvpn_server::Pin;
 use crate::openvpn_server::{Server, attempt_limit};
 use crate::other_vpns::OtherVpns;
 use crate::sign_in::SignIn;
-use mastervpn_core::connection::RetryPolicy;
-use mastervpn_core::domain::DomainRules;
-use mastervpn_core::{
+use pyxis_core::connection::RetryPolicy;
+use pyxis_core::domain::DomainRules;
+use pyxis_core::{
     openvpn::profile::{Consents, OpenVpnProfile},
     policy::MAX_DESTINATIONS,
 };
-use mastervpn_ipc::{DomainSelection, OpenVpnInput};
+use pyxis_ipc::{DomainSelection, OpenVpnInput};
 use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -29,7 +29,7 @@ pub struct Configuration {
     /// Other VPN software to keep reachable.
     pub(super) other_vpns: Arc<OtherVpns>,
     /// The user's apps set apart; set by the controller, which knows the user.
-    pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
+    pub(crate) app_rules: Option<pyxis_core::app_rules::AppRules>,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub(super) dns_servers: Vec<std::net::IpAddr>,
     username: Zeroizing<String>,
@@ -176,8 +176,8 @@ impl Configuration {
             None => Ok(policy),
         }
     }
-    pub(super) fn session_routing(&self) -> mastervpn_core::connection::model::SessionRouting {
-        mastervpn_core::connection::model::SessionRouting {
+    pub(super) fn session_routing(&self) -> pyxis_core::connection::model::SessionRouting {
+        pyxis_core::connection::model::SessionRouting {
             other_vpns: self.other_vpns.summary(),
             ..DomainState::session_routing(&self.routes, self.domains.as_deref(), &self.dns_servers)
         }
@@ -429,7 +429,7 @@ mod tests {
         assert!(plain.domains.is_none() && plain.dns_servers.is_empty());
         let split = || {
             let mut split = input();
-            split.dns = Some(mastervpn_core::model::DnsChoice {
+            split.dns = Some(pyxis_core::model::DnsChoice {
                 split: true,
                 block_app_dns: true,
                 servers: vec![
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn added_resolvers_are_routed_or_reach_the_guards_pass() {
         use crate::names::state::resolver_choice;
-        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        use pyxis_core::domain::DomainExit::{Direct, Tunnel};
         let parse = |exit| {
             let mut value = input();
             value.destinations = vec!["10.8.0.0/24".into()];

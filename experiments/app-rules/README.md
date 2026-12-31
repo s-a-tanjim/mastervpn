@@ -31,7 +31,7 @@ The guard can recognise a direct app's packet in several ways, which are compare
 
 ## Running it
 
-Root, in a VM without a MasterVPN session, lockdown or another VPN. On Ubuntu 24.04:
+Root, in a VM without a Pyxis session, lockdown or another VPN. On Ubuntu 24.04:
 
 ```sh
 sudo apt-get install -y nftables wireguard-tools iproute2 iputils-ping util-linux systemd-resolved python3 libpam-systemd dbus-user-session
@@ -42,7 +42,7 @@ sudo python3 spike.py clean          # only after a crash; a run cleans up by it
 
 Each line is `PASS`, `FAIL` or `INFO`, the question, and its evidence. `FAIL` is an answer, not an error. Exit status 2 means the harness itself broke, and the sections it names have no complete answer. `run binding guard` runs single sections; `list` names them.
 
-The harness refuses to start outside a VM, beside a `mvpn_` table, an unknown policy rule, or routes in its test networks. It creates the users `apprules1` and `apprules2`, the links `arsup0` and `arswg0`, the namespaces `arsuplink` and `arstunnel`, two nftables tables, its own policy rules, and a Snap named `app-rules-spike`, and removes them all.
+The harness refuses to start outside a VM, beside a `pyxis_` table, an unknown policy rule, or routes in its test networks. It creates the users `apprules1` and `apprules2`, the links `arsup0` and `arswg0`, the namespaces `arsuplink` and `arstunnel`, two nftables tables, its own policy rules, and a Snap named `app-rules-spike`, and removes them all.
 
 ## Results
 
@@ -77,7 +77,7 @@ The harness refuses to start outside a VM, beside a `mvpn_` table, an unknown po
 
 | Question | Expected | Result |
 |---|---|---|
-| `c.slice-path` | INFO: `…/mastervpn.slice/mastervpn-direct.slice`, level 5 | As expected |
+| `c.slice-path` | INFO: `…/pyxis.slice/pyxis-direct.slice`, level 5 | As expected |
 | `c.<m>.includes-{service,nested-slice,scope}` | PASS | PASS |
 | `c.<m>.excludes-{common-prefix,parent-slice,other-user,same-tail}` | PASS | PASS |
 
@@ -123,7 +123,7 @@ The Flatpak app and its runtime are built on the spot around busybox; nothing is
 | `f.podman.network-private-outside` | PASS: tunnel | Not measured: added after the run |
 | `f.scope-ids-in-a-set` | PASS | PASS |
 
-If a launcher is reported as `INFO`, check by hand: start the app with `systemd-run --user --slice=mastervpn-direct.slice flatpak run <app>` (or `snap run <app>`) and read `/proc/<pid>/cgroup` of its process.
+If a launcher is reported as `INFO`, check by hand: start the app with `systemd-run --user --slice=pyxis-direct.slice flatpak run <app>` (or `snap run <app>`) and read `/proc/<pid>/cgroup` of its process.
 
 ### g. Today's guard and routing (`guard`)
 

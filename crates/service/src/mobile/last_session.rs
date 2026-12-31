@@ -1,10 +1,10 @@
 //! What the app of iOS shows of a session whose controller is gone: the tunnel
 //! extension ends with its session, and the reason of a failure with it.
 use super::controller::idle_with;
-use mastervpn_core::connection::model::{
+use pyxis_core::connection::model::{
     ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
 };
-use mastervpn_ipc::ControllerStatus;
+use pyxis_ipc::ControllerStatus;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 

@@ -1,6 +1,6 @@
 //! The bounded negotiation POD, copied across ABI version 11 for this experiment.
 use super::{Session, Snapshot};
-use mastervpn_core::openvpn::{TunPlan, TunPolicyError, abi::TunOffer as Offer};
+use pyxis_core::openvpn::{TunPlan, TunPolicyError, abi::TunOffer as Offer};
 use std::{
     ffi::c_void,
     time::{Duration, Instant},
@@ -11,14 +11,14 @@ mod fd;
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_test_prepare_tun(handle: *mut c_void, fixture: u32) -> i32;
-    fn mvp_ovpn_tun_read(handle: *mut c_void, out: *mut Offer) -> i32;
-    fn mvp_ovpn_tun_reject(handle: *mut c_void, generation: u64) -> i32;
+    fn pyxis_ovpn_test_prepare_tun(handle: *mut c_void, fixture: u32) -> i32;
+    fn pyxis_ovpn_tun_read(handle: *mut c_void, out: *mut Offer) -> i32;
+    fn pyxis_ovpn_tun_reject(handle: *mut c_void, generation: u64) -> i32;
 }
 fn read(session: &Session) -> Offer {
     let mut offer = Offer::default();
     assert_eq!(
-        unsafe { mvp_ovpn_tun_read(session.handle.as_ptr(), &mut offer) },
+        unsafe { pyxis_ovpn_tun_read(session.handle.as_ptr(), &mut offer) },
         0
     );
     offer
@@ -27,7 +27,7 @@ fn begin(fixture: u32) -> (Session, Offer) {
     let mut session = Session::new();
     // This fixture entry point exists only in the separate test library.
     assert_eq!(
-        unsafe { mvp_ovpn_test_prepare_tun(session.handle.as_ptr(), fixture) },
+        unsafe { pyxis_ovpn_test_prepare_tun(session.handle.as_ptr(), fixture) },
         0
     );
     session.start();
@@ -88,12 +88,12 @@ pub(super) fn check() {
         Some(TunPolicyError::Unsupported)
     );
     assert_eq!(
-        unsafe { mvp_ovpn_tun_reject(session.handle.as_ptr(), offer.generation + 1) },
+        unsafe { pyxis_ovpn_tun_reject(session.handle.as_ptr(), offer.generation + 1) },
         4
     );
     assert_eq!(read(&session).state, 2);
     assert_eq!(
-        unsafe { mvp_ovpn_tun_reject(session.handle.as_ptr(), offer.generation) },
+        unsafe { pyxis_ovpn_tun_reject(session.handle.as_ptr(), offer.generation) },
         0
     );
     let deadline = Instant::now() + Duration::from_secs(2);

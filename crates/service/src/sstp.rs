@@ -1,5 +1,5 @@
 //! SSTP for the Linux, macOS and phone controllers: the sans-IO client in
-//! `mastervpn-sstp` driven by one thread that owns the TLS connection and the
+//! `pyxis-sstp` driven by one thread that owns the TLS connection and the
 //! tunnel device. UNVERIFIED on a real Mac and on a phone.
 //!
 //! Nothing outlives the controller: the device goes with its last descriptor
@@ -11,8 +11,8 @@ use crate::{
     session_age::{RENEWAL, SessionAge},
     stop_signal::{StopSignal, Stopper, poll_for, stop_signal, wait},
 };
-use mastervpn_core::connection::model::FailureCode;
-use mastervpn_sstp::{
+use pyxis_core::connection::model::FailureCode;
+use pyxis_sstp::{
     Config, Failure, Identity, Link, Output, Session,
     binding::certificate_hash,
     tls::{self, TlsFailure, Trust},

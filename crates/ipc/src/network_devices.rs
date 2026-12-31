@@ -1,12 +1,12 @@
 //! The network devices Windows lists as present, for the service and the
 //! desktop alike. What they say of an adapter is decided in
-//! [`mastervpn_core::other_vpn::windows`].
+//! [`pyxis_core::other_vpn::windows`].
 //!
 //! NDIS registers an interface of class `GUID_DEVINTERFACE_NET` for every
 //! miniport, and that leads to the device and its driver's key, whatever setup
 //! class the key is under: that of a tunnel is not always the class of network
 //! adapters.
-use mastervpn_core::other_vpn::windows::{Device, luid};
+use pyxis_core::other_vpn::windows::{Device, luid};
 use std::{collections::BTreeSet, io, ptr};
 use windows_sys::Win32::{
     Devices::{

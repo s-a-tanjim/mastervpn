@@ -121,7 +121,7 @@ mod linux {
         } else {
             "The systemd-resolved socket was not found. The initial Linux backend requires systemd-resolved."
         }));
-        result.push(check("tunnel", "VPN engine and traffic protection", CheckState::Unverified, "Checked for each connection: MasterVPN reports Connected only after it verifies routes, DNS and traffic protection. This check does not change networking."));
+        result.push(check("tunnel", "VPN engine and traffic protection", CheckState::Unverified, "Checked for each connection: Pyxis reports Connected only after it verifies routes, DNS and traffic protection. This check does not change networking."));
         result
     }
 }

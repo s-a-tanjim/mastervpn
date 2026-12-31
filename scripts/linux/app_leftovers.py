@@ -10,7 +10,7 @@ import subprocess
 
 PRIORITIES = {9990, 9991, 9992}
 TUNNEL_ONLY_TABLE = 0x6E000002
-SLICES = "user.slice/user-*.slice/user@*.service/mastervpn.slice/mastervpn-*.slice"
+SLICES = "user.slice/user-*.slice/user@*.service/pyxis.slice/pyxis-*.slice"
 BPF = {"x86_64": 321, "aarch64": 280}
 PROG_QUERY, SOCK_CREATE = 16, 2
 

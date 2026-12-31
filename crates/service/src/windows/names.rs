@@ -26,7 +26,7 @@ use crate::names::{
 };
 use crate::{bounded::within, store_windows::LEARNED_ROUTES};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     domain::{DomainExit, Learned, Placement},
 };
@@ -429,7 +429,7 @@ pub(super) fn application_id() -> io::Result<Vec<u8>> {
     super::wfp::application_id(&std::env::current_exe()?)
 }
 
-/// LUID values of MasterVPN's own adapters that exist now.
+/// LUID values of Pyxis's own adapters that exist now.
 pub(super) fn own_adapters() -> Vec<u64> {
     [super::tunnel::ADAPTER_GUID, super::openvpn::ADAPTER_GUID]
         .iter()

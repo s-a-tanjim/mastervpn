@@ -20,8 +20,8 @@ use crate::{
     unix_socket::{bind, require_root, validate_directory},
     vital,
 };
-use mastervpn_core::{connection::ConnectionManager, model::Protocol};
-use mastervpn_ipc::frame;
+use pyxis_core::{connection::ConnectionManager, model::Protocol};
+use pyxis_ipc::frame;
 use std::{
     error::Error,
     fs, io,
@@ -39,7 +39,7 @@ use tokio::{
     task::JoinSet,
 };
 
-const RUN_DIRECTORY: &str = "/var/run/mastervpn";
+const RUN_DIRECTORY: &str = "/var/run/pyxis";
 /// One request per connection, answered within this or dropped.
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 /// The request itself must arrive within this, so a silent client does not
@@ -97,7 +97,7 @@ fn lock_instance() -> io::Result<fs::File> {
         return Err(if error.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
                 io::ErrorKind::AddrInUse,
-                "Another MasterVPN controller is already running.",
+                "Another Pyxis controller is already running.",
             )
         } else {
             error
@@ -232,7 +232,7 @@ async fn recover(
             };
             crate::log_warn!(
                 "service",
-                "MasterVPN traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
+                "Pyxis traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
                 record.session_id()
             );
             Ok((record.protocol(), record.manager(SHARED_OWNER)?))
@@ -240,7 +240,7 @@ async fn recover(
     }
 }
 
-/// `mastervpn-service macos-service`, started by launchd, which keeps nothing
+/// `pyxis-service macos-service`, started by launchd, which keeps nothing
 /// of what it prints: whatever ends it goes to the log.
 pub fn run() -> Result<(), Box<dyn Error>> {
     require_root()?;
@@ -266,7 +266,7 @@ fn run_controller() -> Result<(), Box<dyn Error>> {
         "service",
         "Starting version {}, IPC protocol {}.",
         env!("CARGO_PKG_VERSION"),
-        mastervpn_ipc::PROTOCOL_VERSION
+        pyxis_ipc::PROTOCOL_VERSION
     );
     authorization::log_policy();
     let _instance = instance::wait_for(lock_instance)?;
@@ -293,12 +293,12 @@ fn run_controller() -> Result<(), Box<dyn Error>> {
             Err(error) => {
                 crate::log_warn!("service", "OpenVPN is unavailable: {error}");
                 // A package built without OpenVPN has no library to load.
-                unavailable.push(mastervpn_core::model::UnavailableProtocol {
-                    protocol: mastervpn_core::model::Protocol::OpenVPN,
+                unavailable.push(pyxis_core::model::UnavailableProtocol {
+                    protocol: pyxis_core::model::Protocol::OpenVPN,
                     reason: if error.kind() == std::io::ErrorKind::NotFound {
-                        mastervpn_core::model::UnavailableReason::NotInBuild
+                        pyxis_core::model::UnavailableReason::NotInBuild
                     } else {
-                        mastervpn_core::model::UnavailableReason::EngineNotLoaded
+                        pyxis_core::model::UnavailableReason::EngineNotLoaded
                     },
                 });
                 None
@@ -385,7 +385,7 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     })
 }
 
-/// "Restore networking": removes the MasterVPN pf anchors, then whatever else a
+/// "Restore networking": removes the Pyxis pf anchors, then whatever else a
 /// session left (helpers, the L2TP service, routes, the DNS entry, the journal)
 /// and the lockdown setting. Every step is tried, and those that failed are
 /// named together. For administrators and the uninstaller, with the daemon

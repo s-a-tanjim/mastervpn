@@ -38,12 +38,12 @@ struct Fake {
 
 impl Platform for Fake {
     type Configuration = u32;
-    fn routing(config: &u32) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(mastervpn_core::connection::model::SessionRouting {
+    fn routing(config: &u32) -> Option<pyxis_core::connection::model::SessionRouting> {
+        Some(pyxis_core::connection::model::SessionRouting {
             other_vpns: Vec::new(),
             dns: None,
             domains: None,
-            mode: mastervpn_core::model::RoutingMode::Split,
+            mode: pyxis_core::model::RoutingMode::Split,
             destination_count: *config,
             local_networks_excluded: false,
             incoming_allowed: false,
@@ -119,7 +119,7 @@ impl Platform for Fake {
                 if log.challenge {
                     log.challenge = false;
                     return Event::AuthenticationRequired {
-                        challenge: mastervpn_core::authentication::Challenge::new(
+                        challenge: pyxis_core::authentication::Challenge::new(
                             "Private provider prompt",
                             false,
                             true,
@@ -214,8 +214,8 @@ impl Platform for Fake {
     }
 }
 
-fn verification_for_test() -> mastervpn_core::connection::Verification {
-    mastervpn_core::connection::Verification {
+fn verification_for_test() -> pyxis_core::connection::Verification {
+    pyxis_core::connection::Verification {
         tunnel_established: true,
         routes_verified: true,
         dns_verified: true,

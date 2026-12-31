@@ -11,7 +11,7 @@ use core_foundation::{
     dictionary::CFDictionary,
     string::{CFString, CFStringRef},
 };
-use mastervpn_core::{auto_connect::SignIns, connection::model::ConnectionSnapshot};
+use pyxis_core::{auto_connect::SignIns, connection::model::ConnectionSnapshot};
 use security_framework_sys::{
     access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
     base::{errSecItemNotFound, errSecSuccess},
@@ -35,10 +35,10 @@ unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
 }
 
-const SERVICE: &str = "app.mastervpn.on-demand";
+const SERVICE: &str = "app.pyxis.on-demand";
 /// In both `Info.plist`s; Xcode puts the team before it when it signs.
-const GROUP_KEY: &str = "MasterVPNSharedKeychainGroup";
-const GROUP: &str = "app.mastervpn.mobile.shared";
+const GROUP_KEY: &str = "PyxisSharedKeychainGroup";
+const GROUP: &str = "app.pyxis.mobile.shared";
 
 struct Keychain;
 

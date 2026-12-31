@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  WiX v3 fragment (Tauri 2's MSI bundler uses WiX v3) that adds the MasterVPN
+  WiX v3 fragment (Tauri 2's MSI bundler uses WiX v3) that adds the Pyxis
   networking service and WireGuardNT to the Tauri-built MSI. Wire it in through
   tauri.conf.json:
 
     "bundle": { "windows": { "wix": {
       "fragmentPaths": ["../../../packaging/windows/service-fragment.wxs"],
-      "componentGroupRefs": ["MasterVPNServiceComponents"]
+      "componentGroupRefs": ["PyxisServiceComponents"]
     } } }
 
   Inputs staged by packaging/windows/build-installer.ps1 into target\windows-stage (found
   relative to this file; Tauri's WiX step does not pass our environment on):
-    mastervpn-service.exe  - built with cargo, Authenticode-signed by us
+    pyxis-service.exe  - built with cargo, Authenticode-signed by us
     wireguard.dll          - from the official WireGuardNT release, signed by
                              WireGuard LLC; never re-signed. It carries the
                              signed kernel driver and installs it the first
                              time the service creates an adapter.
-    mastervpn_openvpn.dll  - OpenVPN 3 Core adapter, built from experiments/openvpn
+    pyxis_openvpn.dll  - OpenVPN 3 Core adapter, built from experiments/openvpn
                              with MSVC and a static C runtime, signed by us.
     wintun.dll             - from the official Wintun release, signed by
                              WireGuard LLC; never re-signed. It installs its
@@ -37,8 +37,8 @@
          launch conditions below refuse.
          The service checks the place too (crates/service/src/windows/installation.rs). -->
     <DirectoryRef Id="ProgramFiles64Folder">
-      <Directory Id="MasterVPNProgramDir" Name="MasterVPN">
-        <Directory Id="MasterVPNServiceDir" Name="service" />
+      <Directory Id="PyxisProgramDir" Name="Pyxis">
+        <Directory Id="PyxisServiceDir" Name="service" />
       </Directory>
     </DirectoryRef>
 
@@ -46,9 +46,9 @@
          place: whatever INSTALLDIR was is replaced before Windows Installer
          resolves the directories, in the elevated sequence too. So the dialog
          that asks for a directory is skipped. -->
-    <CustomAction Id="MasterVPNFixedInstallDir" Property="INSTALLDIR" Value="[ProgramFiles64Folder]MasterVPN\" />
+    <CustomAction Id="PyxisFixedInstallDir" Property="INSTALLDIR" Value="[ProgramFiles64Folder]Pyxis\" />
     <InstallUISequence>
-      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
+      <Custom Action="PyxisFixedInstallDir" Before="CostFinalize" />
     </InstallUISequence>
     <UI>
       <!-- Of several NewDialog events the last counts; Tauri's has the order 2. -->
@@ -56,14 +56,14 @@
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3">NOT Installed</Publish>
     </UI>
 
-    <ComponentGroup Id="MasterVPNServiceComponents" Directory="MasterVPNServiceDir">
+    <ComponentGroup Id="PyxisServiceComponents" Directory="PyxisServiceDir">
       <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
-      <Component Id="MasterVPNServiceExe" Guid="1ECB22CB-D72C-4C6F-A794-3AFF6877E33B" Win64="yes">
-        <File Id="MasterVPNServiceExeFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\mastervpn-service.exe" KeyPath="yes" />
-        <ServiceInstall Id="MasterVPNServiceInstall"
-                        Name="MasterVPN"
-                        DisplayName="MasterVPN networking controller"
-                        Description="Creates MasterVPN tunnels and applies their routes, DNS and traffic protection for signed-in users."
+      <Component Id="PyxisServiceExe" Guid="AA5FC770-D2CD-4E27-9275-F5856D91DF39" Win64="yes">
+        <File Id="PyxisServiceExeFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\pyxis-service.exe" KeyPath="yes" />
+        <ServiceInstall Id="PyxisServiceInstall"
+                        Name="Pyxis"
+                        DisplayName="Pyxis networking controller"
+                        Description="Creates Pyxis tunnels and applies their routes, DNS and traffic protection for signed-in users."
                         Type="ownProcess"
                         Start="auto"
                         ErrorControl="normal"
@@ -85,16 +85,16 @@
              on Linux; the custom action below releases it on uninstall and the
              launch condition refuses an install or upgrade while a session is
              active. -->
-        <ServiceControl Id="MasterVPNServiceControl" Name="MasterVPN"
+        <ServiceControl Id="PyxisServiceControl" Name="Pyxis"
                         Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
-      <Component Id="WireGuardNtDll" Guid="5A5AF6F6-B88C-45C3-8BEB-86EC7FC8B5B6" Win64="yes">
+      <Component Id="WireGuardNtDll" Guid="DC1E9D77-D162-4EF2-968B-D4DFAE90560E" Win64="yes">
         <File Id="WireGuardNtDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wireguard.dll" KeyPath="yes" />
       </Component>
-      <Component Id="OpenVpnEngineDll" Guid="9B3E61A4-2F7C-4D18-A5E0-6C2D84F1B937" Win64="yes">
-        <File Id="OpenVpnEngineDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\mastervpn_openvpn.dll" KeyPath="yes" />
+      <Component Id="OpenVpnEngineDll" Guid="F355291E-EBC3-48A5-8605-0D23990D1795" Win64="yes">
+        <File Id="OpenVpnEngineDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\pyxis_openvpn.dll" KeyPath="yes" />
       </Component>
-      <Component Id="WintunDll" Guid="E47C0D25-61B9-4A3F-8E72-1F5B9C3A60D4" Win64="yes">
+      <Component Id="WintunDll" Guid="056C590C-2D03-40D0-A3E0-DDE72785F854" Win64="yes">
         <File Id="WintunDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wintun.dll" KeyPath="yes" />
       </Component>
       <!-- The service's source in the Application event log, removed with the
@@ -102,8 +102,8 @@
            administrators and LocalSystem write to it. EventCreate.exe is part
            of Windows; its messages are a lone %1, so event text is never read
            as a format (see crates/service/src/windows/event_log.rs). -->
-      <Component Id="MasterVPNEventSource" Guid="E04523D2-3532-4F50-810E-D3DC70FA4D73" Win64="yes">
-        <util:EventSource Log="Application" Name="MasterVPN"
+      <Component Id="PyxisEventSource" Guid="94C07190-E035-414F-A737-5C34A3F26FFF" Win64="yes">
+        <util:EventSource Log="Application" Name="Pyxis"
                           EventMessageFile="%SystemRoot%\System32\EventCreate.exe"
                           SupportsInformationals="yes" SupportsWarnings="yes" SupportsErrors="yes"
                           KeyPath="yes" />
@@ -114,12 +114,12 @@
          something in it is referenced, and Tauri references the group. -->
     <!-- The service publishes this volatile value while a session or its
          retained protection exists (crates/service/src/windows/store.rs). -->
-    <Property Id="MASTERVPN_SESSION">
-      <RegistrySearch Id="MasterVPNSessionSearch" Root="HKLM" Key="SOFTWARE\MasterVPN\Runtime"
+    <Property Id="PYXIS_SESSION">
+      <RegistrySearch Id="PyxisSessionSearch" Root="HKLM" Key="SOFTWARE\Pyxis\Runtime"
                       Name="SessionActive" Type="raw" Win64="yes" />
     </Property>
-    <Condition Message="Disconnect MasterVPN before installing or updating it.">
-      <![CDATA[Installed OR NOT MASTERVPN_SESSION]]>
+    <Condition Message="Disconnect Pyxis before installing or updating it.">
+      <![CDATA[Installed OR NOT PYXIS_SESSION]]>
     </Condition>
 
     <!-- Only for all users of this computer: for one user, Windows Installer
@@ -131,15 +131,15 @@
          names it, which is where the service looks for itself. Secure, because
          the elevated sequence does not search again what the dialogs' found.
          msiexec /x always passes. -->
-    <Property Id="MASTERVPN_PROGRAM_FILES" Secure="yes">
-      <RegistrySearch Id="MasterVPNProgramFilesSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion"
+    <Property Id="PYXIS_PROGRAM_FILES" Secure="yes">
+      <RegistrySearch Id="PyxisProgramFilesSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion"
                       Name="ProgramFilesDir" Type="raw" Win64="yes" />
     </Property>
-    <Condition Message="MasterVPN can only be installed for all users of this computer.">
+    <Condition Message="Pyxis can only be installed for all users of this computer.">
       <![CDATA[Installed OR ALLUSERS="1"]]>
     </Condition>
-    <Condition Message="MasterVPN can only be installed for all users of this computer.">
-      <![CDATA[(Installed AND REMOVE="ALL") OR (MASTERVPN_PROGRAM_FILES AND ProgramFiles64Folder ~<< MASTERVPN_PROGRAM_FILES)]]>
+    <Condition Message="Pyxis can only be installed for all users of this computer.">
+      <![CDATA[(Installed AND REMOVE="ALL") OR (PYXIS_PROGRAM_FILES AND ProgramFiles64Folder ~<< PYXIS_PROGRAM_FILES)]]>
     </Condition>
 
     <!-- Uninstall must never strand the machine behind retained filters. Runs
@@ -147,12 +147,12 @@
          removed, and takes the service's own registry key with it; a major upgrade
          keeps the guard and the key. Return="check" rolls the
          uninstall back if the filters could not be released. -->
-    <CustomAction Id="MasterVPNRestoreNetworking" FileKey="MasterVPNServiceExeFile"
+    <CustomAction Id="PyxisRestoreNetworking" FileKey="PyxisServiceExeFile"
                   ExeCommand="windows-restore-networking --uninstall" Execute="deferred"
                   Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="MasterVPNFixedInstallDir" Before="CostFinalize" />
-      <Custom Action="MasterVPNRestoreNetworking" After="StopServices">
+      <Custom Action="PyxisFixedInstallDir" Before="CostFinalize" />
+      <Custom Action="PyxisRestoreNetworking" After="StopServices">
         <![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE]]>
       </Custom>
     </InstallExecuteSequence>

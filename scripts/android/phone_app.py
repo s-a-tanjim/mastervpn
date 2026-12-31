@@ -1,4 +1,4 @@
-"""MasterVPN's window on a phone, driven as a user does. The names are those of tests/ui/phone.spec.ts."""
+"""Pyxis's window on a phone, driven as a user does. The names are those of tests/ui/phone.spec.ts."""
 import time
 
 from webview import PageError, target

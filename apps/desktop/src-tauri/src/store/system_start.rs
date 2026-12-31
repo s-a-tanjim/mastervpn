@@ -3,7 +3,7 @@
 //! sign-ins went. Only phones have the table.
 use super::{CredentialStore, ProfileStore, database_error};
 #[cfg(not(target_os = "ios"))]
-use mastervpn_core::auto_connect::SignIns;
+use pyxis_core::auto_connect::SignIns;
 use rusqlite::{Connection, OptionalExtension};
 
 const NONE_CHOSEN: &str = "Choose a profile to connect automatically first.";

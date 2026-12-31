@@ -7,15 +7,15 @@ use std::collections::BTreeMap;
 
 /// `COPIED_KEYS` of `saved-settings.ts`. None of them holds a secret.
 pub(super) const KEYS: [&str; 9] = [
-    "mastervpn-routing-map",
-    "mastervpn-routing",
-    "mastervpn-routing-dns",
-    "mastervpn.trafficChoice",
-    "mastervpn.allowLan",
-    "mastervpn.lockdownAllowLan",
-    "mastervpn.blockedVpns",
-    "mastervpn-selected-profile",
-    "mastervpn-theme",
+    "pyxis-routing-map",
+    "pyxis-routing",
+    "pyxis-routing-dns",
+    "pyxis.trafficChoice",
+    "pyxis.allowLan",
+    "pyxis.lockdownAllowLan",
+    "pyxis.blockedVpns",
+    "pyxis-selected-profile",
+    "pyxis-theme",
 ];
 /// About what a webview keeps for one page.
 pub(super) const MAX_BYTES: usize = 5 * 1024 * 1024;

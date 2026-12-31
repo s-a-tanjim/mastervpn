@@ -1,4 +1,4 @@
 #![no_main]
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    mastervpn_fuzz_targets::sstp_reply(data);
+    pyxis_fuzz_targets::sstp_reply(data);
 });

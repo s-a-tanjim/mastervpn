@@ -14,12 +14,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub(crate) const TABLE: &str = "mvpn_lockdown";
+pub(crate) const TABLE: &str = "pyxis_lockdown";
 const CHAIN: &str = "egress";
 /// After the session guards (300); the order does not change any verdict.
 const PRIORITY: i32 = 310;
 /// The mark of the controller's own server-name lookups while lockdown
-/// holds: the high byte MasterVPN's routing marks share (`routing::table_id`)
+/// holds: the high byte Pyxis's routing marks share (`routing::table_id`)
 /// with zero low bits. A mark alone proves nothing (CAP_NET_RAW, which
 /// `ping` and `mtr-packet` hold, may set it), so the rule also requires a
 /// socket of root's, as the controller's are. A session's transport
@@ -118,7 +118,7 @@ impl StandingPolicy {
         let mut rule = |tag: String, expr: Vec<Value>| {
             objects.push(
                 json!({"rule": {"family": "inet", "table": TABLE, "chain": CHAIN,
-                "comment": format!("mastervpn:lockdown:{tag}"), "expr": expr}}),
+                "comment": format!("pyxis:lockdown:{tag}"), "expr": expr}}),
             );
         };
         for id in &self.sessions {

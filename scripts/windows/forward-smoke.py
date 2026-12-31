@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whether Windows forwards another machine's packets while MasterVPN blocks: under lockdown, in a
+"""Whether Windows forwards another machine's packets while Pyxis blocks: under lockdown, in a
 split and a full session, and once the service was killed.
 
 Run as LocalSystem in the VM of remote-access-smoke.py, with its lab server up, the controller
@@ -133,7 +133,7 @@ def held(when, provider):
 
 def run(protocol):
     expect(not smoke.leftovers(), f"dirty before start: {smoke.leftovers()}")
-    passes("without MasterVPN")
+    passes("without Pyxis")
     lockdown = {"type": "setLockdown", "allowLan": True}
     smoke.request({**lockdown, "enabled": True})
     held("under lockdown", smoke.LOCKDOWN_PROVIDER)

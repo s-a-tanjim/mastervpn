@@ -1,15 +1,15 @@
 //! The way to the controller on iOS: it runs in the tunnel extension, and only
 //! while a session needs it. Each command goes there as the JSON of a desktop's
 //! socket. UNVERIFIED on a device.
-use mastervpn_ipc::{
+use pyxis_ipc::{
     Command, ErrorCode, PROTOCOL_VERSION, Reply, Request,
     client::{ClientError, decode_reply},
     frame,
     in_process::Handler,
 };
-use mastervpn_mobile::ios::{LastSession, answer_without_controller};
+use pyxis_mobile::ios::{LastSession, answer_without_controller};
 use std::sync::Arc;
-use tauri_plugin_mastervpn::{Answer, Exchange};
+use tauri_plugin_pyxis::{Answer, Exchange};
 use zeroize::Zeroizing;
 
 /// The one request of an exchange, as on a desktop's connection.
@@ -82,7 +82,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     if matches!(asked, Asked::Connect { .. } | Asked::Disconnect) {
         LAST.forget();
     }
-    let answer = tauri_plugin_mastervpn::exchange(&text(command)?, kind)
+    let answer = tauri_plugin_pyxis::exchange(&text(command)?, kind)
         .await
         .map_err(|_| ClientError::InvalidResponse)?;
     let shown = match (answer, asked) {

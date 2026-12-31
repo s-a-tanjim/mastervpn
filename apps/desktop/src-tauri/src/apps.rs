@@ -11,9 +11,9 @@ mod entry;
 #[cfg(target_os = "linux")]
 mod linux;
 
-use mastervpn_core::app_rules::{AppMode, InstalledApp};
+use pyxis_core::app_rules::{AppMode, InstalledApp};
 #[cfg(target_os = "linux")]
-use mastervpn_ipc::Command;
+use pyxis_ipc::Command;
 
 /// More apps than one map sets apart.
 const MAX_APPS: usize = 64;
@@ -113,7 +113,7 @@ pub(super) async fn prepare(mode: Option<AppMode>) -> Result<(), String> {
 pub(super) async fn hold_apps(mode: AppMode) -> Result<(), String> {
     prepare(Some(mode)).await?;
     #[cfg(target_os = "linux")]
-    mastervpn_ipc::client::request(Command::EnsureAppRules {})
+    pyxis_ipc::client::request(Command::EnsureAppRules {})
         .await
         .map_err(|error| error.to_string())?;
     Ok(())

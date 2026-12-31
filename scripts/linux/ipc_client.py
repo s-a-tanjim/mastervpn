@@ -7,7 +7,7 @@ import struct
 import sys
 import time
 
-SOCKET = Path("/run/mastervpn/control.sock")
+SOCKET = Path("/run/pyxis/control.sock")
 # crates/ipc/src/lib.rs
 PROTOCOL_VERSION = 43
 # crates/ipc/src/frame.rs: MAX_REPLY_BYTES, and MAX_LOG_BYTES for logs.
@@ -104,4 +104,4 @@ def request_connect(uid, command):
 
 
 if __name__ == "__main__":
-    sys.exit("This is a module. To ask the controller: mastervpn-service status")
+    sys.exit("This is a module. To ask the controller: pyxis-service status")

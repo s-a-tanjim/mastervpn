@@ -3,7 +3,7 @@
 //!
 //! They come from the device's apps and from the VPN, so nothing in them is
 //! trusted: what is cut short or malformed is `None` or refused.
-use mastervpn_core::domain::message::Readdressed;
+use pyxis_core::domain::message::Readdressed;
 use std::net::{IpAddr, SocketAddr};
 
 const ICMP: u8 = 1;

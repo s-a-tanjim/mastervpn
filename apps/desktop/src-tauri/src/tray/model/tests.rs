@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionSnapshot, SessionIdentity},
     model::{ProfileSummary, RoutingMode, StorageMode},
 };
@@ -241,7 +241,7 @@ fn recent_entries_are_bounded_sanitized_and_survive_temporary_metadata_unavailab
 
 #[test]
 fn lockdown_offers_a_pause_after_the_profiles_and_names_its_state() {
-    use mastervpn_core::model::LockdownStatus;
+    use pyxis_core::model::LockdownStatus;
     let office = profile(1, Protocol::WireGuard);
     let mut status = runtime();
     status.lockdown = Some(LockdownStatus {

@@ -20,7 +20,7 @@ use super::{
     registry::{self, Key, Value},
 };
 use crate::sign_in_windows::{RULE as SIGN_IN, Stored, rule_values};
-use mastervpn_core::other_vpn::windows::{NAME_RULES, NameRules, POLICY_NAME_RULES, StoredRule};
+use pyxis_core::other_vpn::windows::{NAME_RULES, NameRules, POLICY_NAME_RULES, StoredRule};
 use std::io;
 
 /// Our rules' keys, and how many names Windows takes in one rule.

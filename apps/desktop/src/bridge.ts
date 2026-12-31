@@ -59,7 +59,7 @@ export type SavedSettings = {
 export const isDesktop = () => isTauri();
 const desktopOnly = () =>
   Promise.reject(
-    new Error("Open the MasterVPN desktop app to manage your profiles."),
+    new Error("Open the Pyxis desktop app to manage your profiles."),
   );
 
 export const backend = {

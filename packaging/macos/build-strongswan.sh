@@ -6,13 +6,13 @@
 #   packaging/macos/build-strongswan.sh <payload root>
 #
 # Stages, relative to the payload root:
-#   Library/PrivilegedHelperTools/mastervpn-charon          charon (GPLv2 or later)
-#   Library/PrivilegedHelperTools/mastervpn-remote-hook     the updown hook
-#   Library/PrivilegedHelperTools/mastervpn-strongswan/     its libraries, licences,
+#   Library/PrivilegedHelperTools/pyxis-charon          charon (GPLv2 or later)
+#   Library/PrivilegedHelperTools/pyxis-remote-hook     the updown hook
+#   Library/PrivilegedHelperTools/pyxis-strongswan/     its libraries, licences,
 #                                                           source record and source
 #
 # charon is a separate program the controller starts; it is not linked into
-# MasterVPN. OpenSSL is built static and linked into charon's libraries, its
+# Pyxis. OpenSSL is built static and linked into charon's libraries, its
 # legacy provider included. It supplies the algorithms; strongSwan's own MD4 and
 # DES, which MS-CHAPv2 needs, are built as well.
 set -eu
@@ -36,7 +36,7 @@ payload="${1:?usage: build-strongswan.sh <payload root>}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$root/target/macos-strongswan"
 helpers=/Library/PrivilegedHelperTools
-prefix="$helpers/mastervpn-strongswan"
+prefix="$helpers/pyxis-strongswan"
 case "$(uname -m)" in
 arm64) openssl_target=darwin64-arm64-cc ;;
 x86_64) openssl_target=darwin64-x86_64-cc ;;
@@ -45,7 +45,7 @@ esac
 jobs="$(sysctl -n hw.ncpu)"
 
 # The flags charon is built with; written to the source record as well.
-STRONGSWAN_FLAGS="--prefix=$prefix --sysconfdir=$prefix/etc --with-piddir=/var/run/mastervpn \
+STRONGSWAN_FLAGS="--prefix=$prefix --sysconfdir=$prefix/etc --with-piddir=/var/run/pyxis \
 --enable-monolithic --enable-openssl --disable-gmp \
 --enable-libipsec --enable-kernel-libipsec --enable-kernel-pfroute --disable-kernel-netlink \
 --enable-vici --enable-updown --disable-stroke --disable-ikev1 \
@@ -101,14 +101,14 @@ tar -xjf "$work/strongswan-$STRONGSWAN_VERSION.tar.bz2" -C "$work/build"
 # 3. The program, the hook, licences and the source record.
 staged="$payload$prefix"
 install -d -m 755 "$payload$helpers" "$staged/share/licenses" "$staged/share/source"
-install -m 755 "$staged/libexec/ipsec/charon" "$payload$helpers/mastervpn-charon"
-install -m 755 "$root/packaging/macos/remote-hook" "$payload$helpers/mastervpn-remote-hook"
+install -m 755 "$staged/libexec/ipsec/charon" "$payload$helpers/pyxis-charon"
+install -m 755 "$root/packaging/macos/remote-hook" "$payload$helpers/pyxis-remote-hook"
 install -m 644 "$work/build/strongswan-$STRONGSWAN_VERSION/COPYING" "$staged/share/licenses/strongSwan-COPYING"
 install -m 644 "$work/build/openssl-$OPENSSL_VERSION/LICENSE.txt" "$staged/share/licenses/OpenSSL-LICENSE.txt"
 # The corresponding source of the GPL program travels with it.
 install -m 644 "$work/strongswan-$STRONGSWAN_VERSION.tar.bz2" "$staged/share/source/"
 cat >"$staged/share/source/SOURCE" <<EOF
-mastervpn-charon is strongSwan's charon, unmodified.
+pyxis-charon is strongSwan's charon, unmodified.
 strongSwan $STRONGSWAN_VERSION (GPLv2 or later)
   $STRONGSWAN_URL
   sha256 $STRONGSWAN_SHA256 (included in this directory)
@@ -117,7 +117,7 @@ OpenSSL $OPENSSL_VERSION (Apache-2.0), static
   $OPENSSL_URL
   sha256 $OPENSSL_SHA256
   Configure $openssl_target $OPENSSL_FLAGS
-Build script: packaging/macos/build-strongswan.sh in the MasterVPN repository.
+Build script: packaging/macos/build-strongswan.sh in the Pyxis repository.
 EOF
 # Only charon is run; the rest of strongSwan's install is not shipped.
 rm -rf "$staged/etc" "$staged/sbin" "$staged/bin" "$staged/share/man" "$staged/share/strongswan"
@@ -128,7 +128,7 @@ find "$staged/lib" -type f \( -name '*.a' -o -name '*.la' \) -exec rm -f {} +
 # the installed directory: a path of the build tree or of a home directory is one
 # that someone else than root could create on a user's Mac.
 binaries="$work/binaries"
-find "$staged/lib" "$staged/libexec" "$payload$helpers/mastervpn-charon" -type f >"$binaries"
+find "$staged/lib" "$staged/libexec" "$payload$helpers/pyxis-charon" -type f >"$binaries"
 found_openssl_directory=0
 while IFS= read -r binary; do
   strings -a "$binary" >"$work/strings"

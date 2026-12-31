@@ -4,16 +4,16 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 
 | Concern | Windows |
 | --- | --- |
-| Process | Service `MasterVPN`, LocalSystem (`mastervpn-service windows-service`) |
-| Transport | `\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control`, length-prefixed JSON |
+| Process | Service `Pyxis`, LocalSystem (`pyxis-service windows-service`) |
+| Transport | `\\.\pipe\ProtectedPrefix\Administrators\pyxis-control`, length-prefixed JSON |
 | WireGuard | WireGuardNT (`wireguard.dll`) |
-| OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
+| OpenVPN | OpenVPN 3 Core as `pyxis_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
 | AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos), a service of its own, over Wintun; status reports `notInBuild` without it, `engineNotLoaded` if it was changed |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), [everything as two halves](#routes); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
-| State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB); a copy in the [Event Log](#event-log) |
+| State, log | `%ProgramData%\Pyxis`: `session.json`, `service.log` (rotated at 4 MiB); a copy in the [Event Log](#event-log) |
 | Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
 | Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
@@ -42,11 +42,11 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 14, last | permit | with "Allow incoming connections", TCP, UDP and echo requests that arrive on the tunnel for one of its addresses; the 64-bit weight `15·2^60 − 1` puts them above the block and below 15. Windows Defender Firewall still decides about each |
 | 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted |
 | 13 | permit | connections this computer opens on the tunnel interface |
-| 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
-| 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
-| 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
+| 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `pyxis-service.exe` only |
+| 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `pyxis-service.exe` only |
+| 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `pyxis-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
 | 13 | permit | outbound port 53 to a reachable VPN's DNS servers on its interface, the DNS Client service only, by its service SID; only while Windows asks them [that VPN's names alone](#other-vpn-software) |
-| 13 | permit | web sign-in: this network's DNS servers, port 53, `mastervpn-service.exe` as LocalSystem only |
+| 13 | permit | web sign-in: this network's DNS servers, port 53, `pyxis-service.exe` as LocalSystem only |
 | 12 | block | outbound port 53, 853, 5353, 5355; everything outbound of the DNS Client service, by its service SID; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
 | 11 | permit | a reachable VPN's interface, to the networks pinned at Connect |
@@ -95,7 +95,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Code: `w
 | --- | --- | --- | --- |
 | 15 | permit | everything, while a session's guard is armed or a pause runs | no, ends with the service's process |
 | 14 | permit | loopback | yes |
-| 13 | permit | UDP 53 to this computer's DNS servers, `mastervpn-service.exe` running as LocalSystem only | yes |
+| 13 | permit | UDP 53 to this computer's DNS servers, `pyxis-service.exe` running as LocalSystem only | yes |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 133–137 | yes |
 | 10 | permit | attached private subnets, when local networks are allowed | yes |
 | 0 | block | everything, and in the IP forward layers everything this computer forwards | yes |
@@ -104,9 +104,9 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Code: `w
 - **The pass at 15** is added through a dynamic engine session that the service keeps open as long as the pass is to stand, and is taken away by closing it. Windows does the same when the service's process ends, so until the service runs again everything is blocked, what a split session sends directly too, and a pause is over. A pass left by an earlier build, which outlives its process, goes in the first transaction at the start.
 - **Sessions:** each engine arms its guard and reads it back, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A session found at the service's start gets no pass. A pass whose session guard is gone is dropped at the next check.
 - **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all persistent filters in one transaction if they or the setting changed, or a filter is missing.
-- **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping MasterVPN's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
+- **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping Pyxis's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
 - **On or off** is the value `Lockdown` of the [service's record](#lifetime-and-recovery); `lockdown.json` only says whether local networks stay reachable. A file without the value turns nothing on. The value without the file (deleted, or moved aside as not the service's own) blocks everything, local networks too; Status then reports `settingLost`, until an administrator or the user at the screen turns lockdown off or on anew, or `windows-restore-networking` runs.
-- **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.
+- **Setting:** `%ProgramData%\Pyxis\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.
 - **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. The guard goes whatever the state of the data directory. A major upgrade keeps both.
 
 ## Routes
@@ -133,24 +133,24 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Crash or error stop** restarts the service after 5 s.
 - **Web sign-in window:** its filters are dynamic, so they end with the process; its name rule is removed at the next start.
 - **OpenConnect helper:** its job ends it with the service. One that is left is stopped when the service starts and before each attempt. The job limits it to one process and 256 MiB. The service's own job allows 512 MiB per process and 32 processes.
-- **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive` when it journals a session, and the MSI reads it.
-- **Uninstall** runs `mastervpn-service.exe windows-restore-networking --uninstall`; failure rolls it back. Administrators can run it any time without the option, which only makes it forget the [service's record](#lifetime-and-recovery) altogether.
-- **The OpenConnect helper's user profile**, in a package with the helper, exists from the install on, as the installer [runs the helper once](#packaging). It outlasts an uninstall if the helper has started since Windows did, so always one without a restart since the install: Windows keeps the profile loaded until it restarts. What stays is a folder under `%SystemRoot%\ServiceProfiles` and its `ProfileList` key, with nothing of MasterVPN's in them; only SYSTEM, Administrators and the removed service's own SID may write to the folder. A restart before the uninstall avoids it; to remove one that was left, install, restart and uninstall.
-- **Data directory** (SYSTEM and Administrators only) is opened without following reparse points. A planted or foreign-owned object is renamed `MasterVPN.untrusted-<uuid>`; after three, the service refuses to start.
-- **The service's record** is the registry key `HKLM\SOFTWARE\MasterVPN Service`, which only SYSTEM and Administrators may write: `OwnDirectory` (it has made its data directory) and `Lockdown` (lockdown is on). The service creates it. An upgrade keeps it. An uninstall removes it once nothing else failed. So does `windows-restore-networking`, except that `OwnDirectory` stays if the directory is still there and the next start would have kept it as it was found; if others had been let into it, `OwnDirectory` goes even when a step failed.
+- **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\Pyxis\Runtime\SessionActive` when it journals a session, and the MSI reads it.
+- **Uninstall** runs `pyxis-service.exe windows-restore-networking --uninstall`; failure rolls it back. Administrators can run it any time without the option, which only makes it forget the [service's record](#lifetime-and-recovery) altogether.
+- **The OpenConnect helper's user profile**, in a package with the helper, exists from the install on, as the installer [runs the helper once](#packaging). It outlasts an uninstall if the helper has started since Windows did, so always one without a restart since the install: Windows keeps the profile loaded until it restarts. What stays is a folder under `%SystemRoot%\ServiceProfiles` and its `ProfileList` key, with nothing of Pyxis's in them; only SYSTEM, Administrators and the removed service's own SID may write to the folder. A restart before the uninstall avoids it; to remove one that was left, install, restart and uninstall.
+- **Data directory** (SYSTEM and Administrators only) is opened without following reparse points. A planted or foreign-owned object is renamed `Pyxis.untrusted-<uuid>`; after three, the service refuses to start.
+- **The service's record** is the registry key `HKLM\SOFTWARE\Pyxis Service`, which only SYSTEM and Administrators may write: `OwnDirectory` (it has made its data directory) and `Lockdown` (lockdown is on). The service creates it. An upgrade keeps it. An uninstall removes it once nothing else failed. So does `windows-restore-networking`, except that `OwnDirectory` stays if the directory is still there and the next start would have kept it as it was found; if others had been let into it, `OwnDirectory` goes even when a step failed.
 - **First start:** without `OwnDirectory` in the record nothing at the data directory's path counts, whoever owns it: it is moved aside as a whole and a new directory is made. That is so too after an uninstall, and after an upgrade from a release without the record (0.2.1 and older, which have no lockdown on Windows).
-- **What is the service's own**, the directory and everything in it, at every later start: a plain directory or file with one name, owned by SYSTEM or Administrators, that nobody else may change. Anything else is moved by its handle into a new `MasterVPN.untrusted-<uuid>` directory for SYSTEM and Administrators only, itself unchanged and never listed; in a directory of the service's own, only the foreign parts go.
+- **What is the service's own**, the directory and everything in it, at every later start: a plain directory or file with one name, owned by SYSTEM or Administrators, that nobody else may change. Anything else is moved by its handle into a new `Pyxis.untrusted-<uuid>` directory for SYSTEM and Administrators only, itself unchanged and never listed; in a directory of the service's own, only the foreign parts go.
 - **If an administrator let others change it,** a handle opened meanwhile outlives any new access list, so nothing they could have open stays in use. The directory is moved aside, and `lockdown.json` and `learned-routes` are written anew into a new one; in a directory of the service's own, either file is replaced by a new one with its content. `learned-routes` is kept whoever owns the file: its reader takes nothing but host routes, which it deletes.
 - **Time limits:** a program can hold a file with an oplock and never answer. The take-over opens files without waiting for that (`FILE_COMPLETE_IF_OPLOCKED`), and what still waits is ended after 10 s. The start then fails and is tried again every 5 s. Each step of `windows-restore-networking` ends after 30 s.
-- **Files that every user can hold**, outside the data directory (`public_files.rs`): the libraries beside the service, the OpenConnect helper, `ipconfig.exe` and `sc.exe` are opened the same way first, for about 1 s, and kept open while Windows loads or starts them; one that is held fails what needed it. OpenVPN is loaded at the start only, so it is then unavailable until the service starts again; so is every protocol if `mastervpn-service.exe` or a directory above it was held at the start.
+- **Files that every user can hold**, outside the data directory (`public_files.rs`): the libraries beside the service, the OpenConnect helper, `ipconfig.exe` and `sc.exe` are opened the same way first, for about 1 s, and kept open while Windows loads or starts them; one that is held fails what needed it. OpenVPN is loaded at the start only, so it is then unavailable until the service starts again; so is every protocol if `pyxis-service.exe` or a directory above it was held at the start.
 - **The hosts file** is replaced through a file beside it, within 5 s. A program that has it open without sharing its deletion, or holds it with an oplock, fails that: Connect ends as `engineFailed`, and as `cleanupIncomplete` if the line may be there. The session then stays failed with the guard blocking and every permit on an interface withdrawn, and Disconnect tries again; so does the next connection of these protocols, before it looks its server up. A line that stays makes every program on this computer find the server's name at the address it had. If one stays at a start without a session, the service runs, keeps the ended session's record and tries again every minute, except while a connection of these protocols holds a line of its own.
 - **Locked objects:** the take-over and `windows-restore-networking` open them with `SeBackupPrivilege` and `SeRestorePrivilege`, enabled on one thread for that time. The service is registered without a list of required privileges, so LocalSystem's token has both. While its owner holds a planted object open, it cannot be renamed and the service does not start; it is tried again every 5 s.
 - **A guard whose permits cannot be withdrawn** ends the start with an error. Windows starts the service again every 5 s, without a limit (`service-fragment.wxs`: three restarts, the last one repeated), until it succeeds. The filters keep blocking, the app says that the controller is not running, and `windows-restore-networking` or an uninstall releases them.
-- **`windows-restore-networking`** refuses while the service runs, or without elevation. It removes the filters and the record's `Lockdown` before it touches the data directory, then moves what is foreign there aside, and runs every step after a failed one. No permit that could not be withdrawn first fails it: afterwards the filters are counted, and any left of the session's or lockdown's do, as does a RAS connection that is still up. It fails if something else of MasterVPN's own is left, or if a directory the service once had, or its `learned-routes`, cannot be read; not if a planted directory could not be moved.
+- **`windows-restore-networking`** refuses while the service runs, or without elevation. It removes the filters and the record's `Lockdown` before it touches the data directory, then moves what is foreign there aside, and runs every step after a failed one. No permit that could not be withdrawn first fails it: afterwards the filters are counted, and any left of the session's or lockdown's do, as does a RAS connection that is still up. It fails if something else of Pyxis's own is left, or if a directory the service once had, or its `learned-routes`, cannot be read; not if a planted directory could not be moved.
 
 ## Event Log
 
-The records of `service.log`, except debug ones, also go to the **Application** log under the source `MasterVPN`, one event each: the message is `<part>: <text>`, the level Information, Warning or Error.
+The records of `service.log`, except debug ones, also go to the **Application** log under the source `Pyxis`, one event each: the message is `<part>: <text>`, the level Information, Warning or Error.
 
 | Event ID | Part of the service |
 | --- | --- |
@@ -166,7 +166,7 @@ The records of `service.log`, except debug ones, also go to the **Application** 
 - A slow or stopped Event Log service costs events, never time: a thread with a queue of 256 records writes them. `service.log` is written the same way, with a queue of 1024.
 
 ```powershell
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MasterVPN' } -MaxEvents 50
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Pyxis' } -MaxEvents 50
 ```
 
 ## OpenVPN
@@ -176,22 +176,22 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 ## Packaging
 
 - `packaging/windows/service-fragment.wxs` adds the service (auto start, restart on failure, depends on BFE and NSI), the three DLLs, the Event Log source, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI. Component GUIDs are fixed; never change them.
-- Everything is installed in `C:\Program Files\MasterVPN`, the service in `service\` there. Tauri's template takes `INSTALLDIR` from HKCU, the command line or a dialog, so the fragment gives the service directories of its own, sets `INSTALLDIR` again and skips the dialog. Launch conditions refuse an install for one user (`ALLUSERS=""`, or `ALLUSERS=2 MSIINSTALLPERUSER=1`), which Windows Installer would put below that user's profile. A transform can take all of this out. An upgrade moves an install that is elsewhere but leaves its `Uninstall MasterVPN.lnk`, which no longer works.
+- Everything is installed in `C:\Program Files\Pyxis`, the service in `service\` there. Tauri's template takes `INSTALLDIR` from HKCU, the command line or a dialog, so the fragment gives the service directories of its own, sets `INSTALLDIR` again and skips the dialog. Launch conditions refuse an install for one user (`ALLUSERS=""`, or `ALLUSERS=2 MSIINSTALLPERUSER=1`), which Windows Installer would put below that user's profile. A transform can take all of this out. An upgrade moves an install that is elsewhere but leaves its `Uninstall Pyxis.lnk`, which no longer works.
 - The service checks its place and the access lists there (`installation.rs`) when it starts and before it loads a library or starts the helper. If its own directory fails, it logs `No connection is possible`, and every protocol is unavailable (`engineNotLoaded`) until it starts again from a sound install. A service in a build directory therefore offers none.
 - The MSI carries Microsoft's WebView2 bootstrapper, whose signature `build-installer.ps1` checks, and runs it where Windows has no WebView2.
 - `packaging/windows/openconnect-fragment.wxs` adds the OpenConnect helper as a service of its own when it was built. The installer runs it once without waiting for it, so that Windows' first check of its files, which may need the network, does not fall into the first Connect.
-- `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports and an engine whose ABI version is not the service's, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs only with `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
-- `packaging/windows/build-openconnect.ps1` builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) with a pinned MinGW into `target\openconnect-stage`. When that exists, the MSI installs it in `openconnect\` beside the service, as the demand-start service `MasterVPNOpenConnect` (`openconnect-fragment.wxs`: virtual account, `SeChangeNotifyPrivilege` alone, restricted SID, start and change for LocalSystem only). Administrators cannot stop it with `sc`.
+- `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports and an engine whose ABI version is not the service's, and writes `target\release-artifacts\pyxis-<version>-windows-x64.msi`. It signs only with `PYXIS_SIGN_CERT_SHA1` and `PYXIS_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
+- `packaging/windows/build-openconnect.ps1` builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) with a pinned MinGW into `target\openconnect-stage`. When that exists, the MSI installs it in `openconnect\` beside the service, as the demand-start service `PyxisOpenConnect` (`openconnect-fragment.wxs`: virtual account, `SeChangeNotifyPrivilege` alone, restricted SID, start and change for LocalSystem only). Administrators cannot stop it with `sc`.
 - DLLs load only from beside the service (`dll.rs`); other libraries only from System32.
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
-- [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. A helper's profile that is left passes only while it is loaded and closed to others. So do an install that a user steers to another directory (`steered-*`, `upgrade-from-elsewhere`), one for a single user, which is refused (`refused-*`), and one whose service directory or helper library users may write (`unsafe-directory`). `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
+- [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. A helper's profile that is left passes only while it is loaded and closed to others. So do an install that a user steers to another directory (`steered-*`, `upgrade-from-elsewhere`), one for a single user, which is refused (`refused-*`), and one whose service directory or helper library users may write (`unsafe-directory`). `%ProgramData%\Pyxis` keeps `service.log` and the empty `ras` directory.
 
 CI runs clippy and unit tests on `windows-latest` in `check.yml`; its `windows-packages` job builds the OpenVPN DLL with its ABI test, the OpenConnect helper and the MSI when the engine or packaging inputs change. Type-check on Linux:
 
 ```sh
 printf '#!/bin/sh\nexit 0\n' > /tmp/fakecc && chmod +x /tmp/fakecc
 CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
-  cargo clippy --workspace --exclude mastervpn-desktop --target x86_64-pc-windows-gnu --locked --all-targets -- -D warnings
+  cargo clippy --workspace --exclude pyxis-desktop --target x86_64-pc-windows-gnu --locked --all-targets -- -D warnings
 ```
 
 ## What must be proven
@@ -204,7 +204,7 @@ In a Windows 11 VM, every protocol but GlobalProtect and Fortinet passes the [qu
 4. Pipe identity under Fast User Switching, Remote Desktop (`pipe-rdp` in `local-attacks-smoke.py`, not yet run) and lock screen.
 5. Sleep and resume (Modern Standby too).
 6. Installer: signed packages, SmartScreen, the desktop app's own install and update paths, an install that another user's administrator account approves, and one without WebView2.
-7. Other VPN software: full tunnels beside a kept VPN with MasterVPN over anything but WireGuard; Twingate; whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
+7. Other VPN software: full tunnels beside a kept VPN with Pyxis over anything but WireGuard; Twingate; whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
 8. Routes: whether Windows shows the tunnel as Internet access without a `/0`; whether lockdown's block at boot leaves one of two default gateways marked dead (seen once in the lab, cause unproven).
 9. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants; see [remote access](remote-access.md#windows).
 10. The OpenConnect helper: the relay's throughput, and that a failed upgrade restores the service's settings.

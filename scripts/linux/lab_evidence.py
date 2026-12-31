@@ -10,7 +10,7 @@ import time
 
 import root_directory
 
-DIRECTORY = Path("/var/tmp/mastervpn-lab/logs")
+DIRECTORY = Path("/var/tmp/pyxis-lab/logs")
 LOOKS = [
     "ip -br addr", "ip -s -s neigh", "ip rule", "ip -6 rule", "ip route show table all", "ip -6 route show table all",
     "ip -s link", "ip -s xfrm state list nokeys", "ip -s xfrm policy", "nft list ruleset", "ss -anup",
@@ -87,5 +87,5 @@ def save(label, namespaces, probes, logs):
         for log in logs:
             with contextlib.suppress(OSError):
                 add(str(log), log.read_bytes()[-LOG_BYTES:].decode(errors="replace"))
-        add("the controller's journal", look("journalctl -u mastervpn -n 400 -o short-precise --no-pager"))
+        add("the controller's journal", look("journalctl -u pyxis -n 400 -o short-precise --no-pager"))
     return path

@@ -18,7 +18,7 @@
 
 enum { MISUSED = 2, NO_SOCKETS = 3, STARTED = 0x100, MOST = 8, SECONDS = 4 };
 
-#define NAME "probe.mastervpn.test"
+#define NAME "probe.pyxis.test"
 
 /* A DNS query's parts: an id with one recursive question, and after the name its
  * type A and class IN. Each label of the name is preceded by its length, which

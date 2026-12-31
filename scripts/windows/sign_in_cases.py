@@ -2,7 +2,7 @@
 
 The lab server holds each client until openvpn-sign-in-peer.py, asked over SSH, lets it in or refuses
 it. The profile takes the full tunnel, so outside it only the attached networks stay reachable. The
-user's browser is browser.py, started as the ordinary user mvpn-lab (tokens.run): the window is open to
+user's browser is browser.py, started as the ordinary user pyxis-lab (tokens.run): the window is open to
 any program. What opened is seen from three sides: Windows' filters and name rules, what a program can
 reach, and what came to the pages and the resolver of the server, or left this computer (pktmon).
 

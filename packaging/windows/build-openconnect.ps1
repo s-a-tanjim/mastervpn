@@ -4,7 +4,7 @@
 #
 # Needs git, Python 3 as `python`, and about 6 GB; no Visual Studio. Everything
 # else is fetched by the SHA-256 below, or taken from the download directory
-# (target\openconnect-downloads, or MASTERVPN_OPENCONNECT_DOWNLOADS, which CI
+# (target\openconnect-downloads, or PYXIS_OPENCONNECT_DOWNLOADS, which CI
 # caches) if a file there has the right hash:
 #   - openconnect's release, pinned in helpers\openconnect\source.env.
 #   - WinLibs' GCC with mingw-w64 (UCRT, POSIX threads). openconnect's own CI
@@ -20,7 +20,7 @@ Set-StrictMode -Version Latest
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
 
-$Triplet = 'x64-mingw-mastervpn'
+$Triplet = 'x64-mingw-pyxis'
 $WinLibs = @{
     Name   = 'winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip'
     Url    = 'https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip'
@@ -51,7 +51,7 @@ $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $payload = Join-Path $root 'packaging\openconnect_payload.py'
 $stage = Join-Path $root 'target\openconnect-stage'
 $work = Join-Path $root 'target\openconnect-windows'
-$downloads = $env:MASTERVPN_OPENCONNECT_DOWNLOADS
+$downloads = $env:PYXIS_OPENCONNECT_DOWNLOADS
 if (-not $downloads) { $downloads = Join-Path $root 'target\openconnect-downloads' }
 New-Item -ItemType Directory -Force $work, $downloads | Out-Null
 # No earlier result may stand in for a build that fails.

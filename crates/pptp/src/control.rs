@@ -79,8 +79,8 @@ impl Message {
                 out.extend_from_slice(&CAPABILITIES.to_be_bytes());
                 out.extend_from_slice(&0u16.to_be_bytes()); // maximum channels
                 out.extend_from_slice(&1u16.to_be_bytes()); // firmware revision
-                name(&mut out, b"mastervpn");
-                name(&mut out, b"MasterVPN");
+                name(&mut out, b"pyxis");
+                name(&mut out, b"Pyxis");
                 out
             }
             Message::StopRequest { reason } => {

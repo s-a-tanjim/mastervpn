@@ -1,8 +1,8 @@
 //! What needs the app on a phone: asking the user for a VPN, the system's VPN
 //! settings and, on iOS, everything between the app and its tunnel extension.
-//! The rest goes through `mastervpn-mobile`. UNVERIFIED on a device.
+//! The rest goes through `pyxis-mobile`. UNVERIFIED on a device.
 //!
-//! `android/` holds all of the app's own Kotlin, also what `mastervpn-mobile`
+//! `android/` holds all of the app's own Kotlin, also what `pyxis-mobile`
 //! calls, because Tauri adds a plugin's Gradle module to the app it generates.
 //! `ios/` holds the app's Swift; the extension's is in `native/ios`. A desktop
 //! build is empty.
@@ -23,10 +23,10 @@ pub use ios::{Answer, Exchange, exchange, is_on_demand, open_url, set_on_demand}
 static PLUGIN: OnceLock<PluginHandle<Wry>> = OnceLock::new();
 
 pub fn init() -> TauriPlugin<Wry> {
-    Builder::new("mastervpn")
+    Builder::new("pyxis")
         .setup(|_app, api| {
             #[cfg(target_os = "android")]
-            let plugin = api.register_android_plugin("app.mastervpn.vpn", "VpnPlugin")?;
+            let plugin = api.register_android_plugin("app.pyxis.vpn", "VpnPlugin")?;
             #[cfg(target_os = "ios")]
             let plugin = ios::register(&api)?;
             let _ = PLUGIN.set(plugin);

@@ -18,12 +18,12 @@ static bool same_file(int left, int right) {
 
 // One socket offered to the host by Core's callback, on its own thread.
 struct OfferedSocket {
-    mvp_ovpn client;
+    pyxis_ovpn client;
     openvpn::ScopedFD fd;
     bool released = false;
     std::thread engine;
     uint64_t generation = 0;
-    OfferedSocket(openvpn::ScopedFD socket, const mvp_transport_target &target) : fd(std::move(socket)) {
+    OfferedSocket(openvpn::ScopedFD socket, const pyxis_transport_target &target) : fd(std::move(socket)) {
         const bool ipv6 = target.remote.family == 6;
         engine = std::thread([this, target, ipv6] {
             released = client.transport.protect(fd(), target, ipv6 ? "2001:db8::1" : "198.51.100.1", ipv6);
@@ -36,7 +36,7 @@ struct OfferedSocket {
     }
     openvpn::ScopedFD lend() {
         int32_t lent = -1;
-        CHECK(mvp_ovpn_transport_lend(&client, generation, &lent) == MVP_OK && lent >= 0);
+        CHECK(pyxis_ovpn_transport_lend(&client, generation, &lent) == PYXIS_OK && lent >= 0);
         return openvpn::ScopedFD(lent);
     }
     bool finish(uint32_t state) {
@@ -51,50 +51,50 @@ static void check_phone_sockets() {
     static_assert(review_limit == std::chrono::seconds(25));
     for (const bool ipv6 : {false, true}) {
         for (const bool tcp : {false, true}) {
-            mvp_transport_target target{};
+            pyxis_transport_target target{};
             target.remote.family = ipv6 ? 6 : 4; target.port = 1194;
-            target.protocol = tcp ? MVP_TRANSPORT_TCP : MVP_TRANSPORT_UDP;
+            target.protocol = tcp ? PYXIS_TRANSPORT_TCP : PYXIS_TRANSPORT_UDP;
             openvpn::IP::Addr::from_string(ipv6 ? "2001:db8::1" : "198.51.100.1").to_byte_string_variable(target.remote.bytes);
             const int family = ipv6 ? AF_INET6 : AF_INET, type = tcp ? SOCK_STREAM : SOCK_DGRAM;
 
             OfferedSocket good(new_socket(family, type), target);
             good.review();
             int32_t stale = 0;
-            CHECK(mvp_ovpn_transport_lend(&good.client, good.generation + 1, &stale) == MVP_INVALID_STATE && stale == -1);
+            CHECK(pyxis_ovpn_transport_lend(&good.client, good.generation + 1, &stale) == PYXIS_INVALID_STATE && stale == -1);
             {
                 const auto lent = good.lend();
                 CHECK(lent() != good.fd() && same_file(lent(), good.fd()));
                 CHECK(::fcntl(lent(), F_GETFD) & FD_CLOEXEC);
                 CHECK(same_file(good.lend()(), good.fd())); // The host may ask again.
             }
-            CHECK(mvp_ovpn_transport_approve(&good.client, good.generation, 42) == MVP_UNSUPPORTED);
-            CHECK(mvp_ovpn_transport_approve_protected(&good.client, good.generation + 1) == MVP_INVALID_STATE);
-            CHECK(mvp_ovpn_transport_approve_protected(&good.client, good.generation) == MVP_OK);
-            CHECK(good.finish(MVP_TRANSPORT_RELEASED));
-            CHECK(mvp_ovpn_transport_lend(&good.client, good.generation, &stale) == MVP_INVALID_STATE && stale == -1);
-            CHECK(mvp_ovpn_transport_approve_protected(&good.client, good.generation) == MVP_INVALID_STATE);
+            CHECK(pyxis_ovpn_transport_approve(&good.client, good.generation, 42) == PYXIS_UNSUPPORTED);
+            CHECK(pyxis_ovpn_transport_approve_protected(&good.client, good.generation + 1) == PYXIS_INVALID_STATE);
+            CHECK(pyxis_ovpn_transport_approve_protected(&good.client, good.generation) == PYXIS_OK);
+            CHECK(good.finish(PYXIS_TRANSPORT_RELEASED));
+            CHECK(pyxis_ovpn_transport_lend(&good.client, good.generation, &stale) == PYXIS_INVALID_STATE && stale == -1);
+            CHECK(pyxis_ovpn_transport_approve_protected(&good.client, good.generation) == PYXIS_INVALID_STATE);
 
             OfferedSocket never_lent(new_socket(family, type), target);
             never_lent.review();
-            CHECK(mvp_ovpn_transport_approve_protected(&never_lent.client, never_lent.generation) == MVP_UNSUPPORTED);
-            CHECK(!never_lent.finish(MVP_TRANSPORT_INVALID));
+            CHECK(pyxis_ovpn_transport_approve_protected(&never_lent.client, never_lent.generation) == PYXIS_UNSUPPORTED);
+            CHECK(!never_lent.finish(PYXIS_TRANSPORT_INVALID));
 
             for (auto &[other_family, other_type] : {std::pair{ipv6 ? AF_INET : AF_INET6, type},
                 {family, tcp ? SOCK_DGRAM : SOCK_STREAM}, {AF_UNIX, type}}) {
                 OfferedSocket wrong(new_socket(other_family, other_type), target);
-                CHECK(!wrong.finish(MVP_TRANSPORT_INVALID));
-                CHECK(wrong.client.transport.read().error == MVP_TRANSPORT_BAD_SOCKET);
+                CHECK(!wrong.finish(PYXIS_TRANSPORT_INVALID));
+                CHECK(wrong.client.transport.read().error == PYXIS_TRANSPORT_BAD_SOCKET);
             }
         }
     }
-    const mvp_transport_target target{{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
+    const pyxis_transport_target target{{4, {198, 51, 100, 1}}, 1194, PYXIS_TRANSPORT_UDP};
     sockaddr_in loopback{};
     loopback.sin_family = AF_INET; loopback.sin_port = htons(9); loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     const auto connect = [&](int fd) { CHECK(::connect(fd, reinterpret_cast<sockaddr *>(&loopback), sizeof(loopback)) == 0); };
     auto connected = new_socket(AF_INET, SOCK_DGRAM);
     connect(connected());
     OfferedSocket refused(std::move(connected), target);
-    CHECK(!refused.finish(MVP_TRANSPORT_INVALID));
+    CHECK(!refused.finish(PYXIS_TRANSPORT_INVALID));
     // Connected or bound through the lent duplicate, after the first look.
     for (const bool bind : {false, true}) {
         OfferedSocket changed(new_socket(AF_INET, SOCK_DGRAM), target);
@@ -104,8 +104,8 @@ static void check_phone_sockets() {
         if (bind) CHECK(::bind(lent(), reinterpret_cast<sockaddr *>(&loopback), sizeof(loopback)) == 0);
         loopback.sin_port = htons(9);
         if (!bind) connect(lent());
-        CHECK(mvp_ovpn_transport_approve_protected(&changed.client, changed.generation) == MVP_UNSUPPORTED);
-        CHECK(!changed.finish(MVP_TRANSPORT_INVALID));
+        CHECK(pyxis_ovpn_transport_approve_protected(&changed.client, changed.generation) == PYXIS_UNSUPPORTED);
+        CHECK(!changed.finish(PYXIS_TRANSPORT_INVALID));
     }
     std::puts("Phone sockets: lent duplicates, stale and unlent refusals, and changed-state refusals passed.");
 }
@@ -122,7 +122,7 @@ struct PacketPair {
 
 // As on iOS when `ios`: Core puts the address family before each packet and
 // leaves the descriptor to the adapter.
-class PhoneClient : public mvp_ovpn {
+class PhoneClient : public pyxis_ovpn {
 public:
     explicit PhoneClient(bool ios) { core_retains_tun = ios; }
 };
@@ -149,10 +149,10 @@ static void check_phone_packet_flow(bool ios) {
         openvpn::CryptoDCSettings crypto;
         std::thread engine([&] { tun->tun_start(options, transport, crypto); });
         const auto offer = review(&client);
-        CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation, pair.core()) == MVP_OK);
+        CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation, pair.core()) == PYXIS_OK);
         pair.core.reset();
         engine.join();
-        CHECK(parent.connected && !parent.failed && client.read_offer().state == MVP_TUN_HANDED_OFF);
+        CHECK(parent.connected && !parent.failed && client.read_offer().state == PYXIS_TUN_HANDED_OFF);
 
         for (const bool ipv6 : {false, true}) {
             std::vector<unsigned char> packet(ipv6 ? 40 : 20);
@@ -188,26 +188,26 @@ static void check_phone_packet_flow(bool ios) {
         CHECK(!parent.failed);
         tun->stop();
         context.poll();
-        CHECK(client.read_offer().state == MVP_TUN_CLOSED);
+        CHECK(client.read_offer().state == PYXIS_TUN_CLOSED);
         CHECK(pair.core_end_open() == ios); // Core closes it, or leaves it to the adapter.
     }
     CHECK(!pair.core_end_open());
 }
 
 static void check_phone_packets() {
-    mvp_ovpn client;
+    pyxis_ovpn client;
     configure_test_tun(client, test_tun_source(2));
     int received = -1;
     std::thread engine([&] { received = client.tun_builder_establish(); });
     const auto offer = review(&client);
     PacketPair stream(SOCK_STREAM), sequenced(SOCK_SEQPACKET), good;
     for (const auto &wrong : {new_socket(AF_INET, SOCK_DGRAM), new_socket(AF_UNIX, SOCK_DGRAM)})
-        CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation, wrong()) == MVP_UNSUPPORTED);
-    CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation, stream.core()) == MVP_UNSUPPORTED);
-    CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation, sequenced.core()) == MVP_UNSUPPORTED);
-    CHECK(mvp_ovpn_tun_approve(&client, offer.generation, good.core()) == MVP_UNSUPPORTED);
-    CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation + 1, good.core()) == MVP_INVALID_STATE);
-    CHECK(mvp_ovpn_tun_approve_packets(&client, offer.generation, good.core()) == MVP_OK);
+        CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation, wrong()) == PYXIS_UNSUPPORTED);
+    CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation, stream.core()) == PYXIS_UNSUPPORTED);
+    CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation, sequenced.core()) == PYXIS_UNSUPPORTED);
+    CHECK(pyxis_ovpn_tun_approve(&client, offer.generation, good.core()) == PYXIS_UNSUPPORTED);
+    CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation + 1, good.core()) == PYXIS_INVALID_STATE);
+    CHECK(pyxis_ovpn_tun_approve_packets(&client, offer.generation, good.core()) == PYXIS_OK);
     engine.join();
     openvpn::ScopedFD handed(received);
     CHECK(handed.defined() && handed() != good.core() && same_file(handed(), good.core()));

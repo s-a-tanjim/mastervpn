@@ -5,10 +5,10 @@
 #   assemble-assets.sh ARTIFACTS OUTPUT
 #
 # ARTIFACTS holds one directory per downloaded workflow artifact:
-#   build-linux-<image>/<codename>/mastervpn_<version>_<arch>.deb
-#                                           -> mastervpn-<codename>-<arch>.deb
-#   mastervpn-macos-arm64[-unsigned]/mastervpn-<version>-macos-<arch>.pkg (as is)
-#   mastervpn-windows-x64[-unsigned]/mastervpn-<version>-windows-x64.msi (as is)
+#   build-linux-<image>/<codename>/pyxis_<version>_<arch>.deb
+#                                           -> pyxis-<codename>-<arch>.deb
+#   pyxis-macos-arm64[-unsigned]/pyxis-<version>-macos-<arch>.pkg (as is)
+#   pyxis-windows-x64[-unsigned]/pyxis-<version>-windows-x64.msi (as is)
 # Marker files are never copied. scripts/install.sh and scripts/install.ps1 are
 # added too, so the release serves the installers it checksums.
 set -eu
@@ -19,16 +19,16 @@ out=$2
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 mkdir -p "$out"
 
-for deb in "$artifacts"/*/*/mastervpn_*.deb; do
+for deb in "$artifacts"/*/*/pyxis_*.deb; do
   [ -f "$deb" ] || continue
   codename=$(basename "$(dirname "$deb")")
   arch=${deb##*_}
-  cp "$deb" "$out/mastervpn-$codename-$arch"
+  cp "$deb" "$out/pyxis-$codename-$arch"
 done
-for pkg in "$artifacts"/mastervpn-macos-*/mastervpn-*-macos-*.pkg; do
+for pkg in "$artifacts"/pyxis-macos-*/pyxis-*-macos-*.pkg; do
   [ -f "$pkg" ] && cp "$pkg" "$out/"
 done
-for msi in "$artifacts"/mastervpn-windows-x64*/mastervpn-*-windows-x64.msi; do
+for msi in "$artifacts"/pyxis-windows-x64*/pyxis-*-windows-x64.msi; do
   [ -f "$msi" ] && cp "$msi" "$out/"
 done
 

@@ -1,6 +1,6 @@
 //! Windows service entry point.
 //!
-//! The installer registers `mastervpn-service.exe windows-service` as an
+//! The installer registers `pyxis-service.exe windows-service` as an
 //! own-process service running as LocalSystem (`packaging/windows`). The
 //! Service Control Manager starts the dispatcher, which calls
 //! [`service_main`] on a new thread.
@@ -38,7 +38,7 @@ use crate::{
     remote_access_windows::openconnect::Unfit,
     vital,
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::ConnectionManager,
     model::{Protocol, UnavailableProtocol, UnavailableReason},
 };
@@ -123,7 +123,7 @@ fn recover(directory: &Path, journal: &Journal) -> Result<Left, Box<dyn Error>> 
     };
     crate::log_warn!(
         "service",
-        "MasterVPN traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
+        "Pyxis traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
         record.session_id()
     );
     store::set_session_flag(true)?;
@@ -320,7 +320,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             "service",
             "Starting version {}, IPC protocol {}.",
             env!("CARGO_PKG_VERSION"),
-            mastervpn_ipc::PROTOCOL_VERSION
+            pyxis_ipc::PROTOCOL_VERSION
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -342,7 +342,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 .inspect_err(|error| {
                     crate::log_error!(
                         "service",
-                        "No connection is possible: {error}. Install MasterVPN again."
+                        "No connection is possible: {error}. Install Pyxis again."
                     );
                 })
                 .is_ok();

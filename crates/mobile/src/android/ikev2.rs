@@ -1,12 +1,10 @@
 //! Android's own IKEv2 client (`SystemVpn.kt`) as the controller's
 //! [`SystemIkev2`].
 use super::bridge;
-use mastervpn_core::model::UnavailableReason;
-use mastervpn_service::mobile::{
-    HostFailure, Ikev2Settings, SystemIkev2, SystemSession, SystemVpn,
-};
+use pyxis_core::model::UnavailableReason;
+use pyxis_service::mobile::{HostFailure, Ikev2Settings, SystemIkev2, SystemSession, SystemVpn};
 
-/// On an older version MasterVPN does not use it (`SystemVpn.kt`).
+/// On an older version Pyxis does not use it (`SystemVpn.kt`).
 const ANDROID: u32 = 14;
 
 pub(super) struct AndroidIkev2;

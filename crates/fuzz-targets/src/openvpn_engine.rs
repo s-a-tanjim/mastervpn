@@ -1,5 +1,5 @@
 use crate::input::Input;
-use mastervpn_core::{
+use pyxis_core::{
     authentication::displayable,
     domain::{AutomaticNames, normalize_query_name},
     openvpn::{

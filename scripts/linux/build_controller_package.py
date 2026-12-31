@@ -23,23 +23,23 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'packaging'))
 import binary_hardening  # noqa: E402
 
-PACKAGE = 'mastervpn-controller-dev'
+PACKAGE = 'pyxis-controller-dev'
 REVISION = 'dev4'
-NETWORK_PACKAGE = 'mastervpn-controller'
+NETWORK_PACKAGE = 'pyxis-controller'
 NETWORK_REVISION = 'net2'
 # The packages that install the same controller; dpkg replaces one with another.
-REPLACED = f'mastervpn, {PACKAGE}'
+REPLACED = f'pyxis, {PACKAGE}'
 NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
 # IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp;
 # AnyConnect, GlobalProtect and Fortinet openconnect. The controller offers each protocol whose helpers are installed and names the
 # packages of the others. Suggested, not recommended: charon-systemd and xl2tpd
-# start system daemons on installation that MasterVPN does not use.
+# start system daemons on installation that Pyxis does not use.
 NETWORK_SUGGESTS = ('charon-systemd, libstrongswan-standard-plugins, libstrongswan-extra-plugins, '
                     'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux, openconnect')
 REMOTE_HOOK_LINKS = ('remote-ip-up', 'remote-ip-down')
 # The controller under the name openconnect runs it by, to report a tunnel.
 OPENCONNECT_REPORT = 'openconnect-report'
-POLICY = 'app.mastervpn.network-control.policy'
+POLICY = 'app.pyxis.network-control.policy'
 SCRIPTS = ('preinst', 'prerm', 'postinst', 'postrm')
 
 
@@ -96,14 +96,14 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
     if network:
         openvpn_library = openvpn_library.resolve(strict=True)
         require(openvpn_library.is_file() and elf(openvpn_library, architecture, (3,)),
-                'Expected the native libmastervpn_openvpn.so built for this architecture.')
-        abi, expected = ctypes.CDLL(str(openvpn_library)).mvp_ovpn_abi_version(), expected_engine_abi()
+                'Expected the native libpyxis_openvpn.so built for this architecture.')
+        abi, expected = ctypes.CDLL(str(openvpn_library)).pyxis_ovpn_abi_version(), expected_engine_abi()
         require(abi == expected,
                 f'{openvpn_library} has ABI version {abi}, but the controller expects {expected}. Build it again.')
         binary_hardening.check(openvpn_library)
         # The library is installed beside the controller, never on the system path.
         require(runpaths(binary) == ['$ORIGIN'],
-                'Build the networking controller with MASTERVPN_OPENVPN_RPATH=$ORIGIN.')
+                'Build the networking controller with PYXIS_OPENVPN_RPATH=$ORIGIN.')
     # $ORIGIN finds the library only once both are installed side by side.
     info = json.loads(run(str(binary), '--build-info',
                           library_path=openvpn_library.parent if network else None))
@@ -118,7 +118,7 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
             and info['maintenanceProtocol'] == 1, 'Controller identity does not match this package and startup protocol.')
     # This is an unsigned local artifact. Its input digest is not a build attestation.
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.mastervpn-package-', dir=output.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.pyxis-package-', dir=output.parent) as temporary:
         work = Path(temporary)
         root = work / 'root'
         metadata = root / 'DEBIAN'
@@ -129,33 +129,33 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
             path.write_text(contents)
             path.chmod(mode)
             return path
-        installed = root / 'usr/lib/mastervpn/mastervpn-service'
+        installed = root / 'usr/lib/pyxis/pyxis-service'
         installed.parent.mkdir(parents=True)
         shutil.copyfile(binary, installed)
         installed.chmod(0o755)
         libraries = []
         if network:
-            library = root / 'usr/lib/mastervpn/libmastervpn_openvpn.so'
+            library = root / 'usr/lib/pyxis/libpyxis_openvpn.so'
             shutil.copyfile(openvpn_library, library)
             library.chmod(0o644)
             libraries.append(library)
         sources = ROOT / 'packaging/linux'
-        unit = 'mastervpn-network.service' if network else 'mastervpn.service'
-        write('usr/lib/systemd/system/mastervpn.service', (sources / unit).read_text())
+        unit = 'pyxis-network.service' if network else 'pyxis.service'
+        write('usr/lib/systemd/system/pyxis.service', (sources / unit).read_text())
         if network:
             # polkit authorizes users; there is no UID to configure.
             write(f'usr/share/polkit-1/actions/{POLICY}', (sources / POLICY).read_text())
-            write('usr/lib/systemd/system/mastervpn-lockdown.service',
-                  (sources / 'mastervpn-lockdown.service').read_text())
+            write('usr/lib/systemd/system/pyxis-lockdown.service',
+                  (sources / 'pyxis-lockdown.service').read_text())
             # Reports IKEv2, L2TP and PPTP links; pppd runs it through two names.
-            write('usr/lib/mastervpn/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
+            write('usr/lib/pyxis/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
             for name in REMOTE_HOOK_LINKS:
-                (root / 'usr/lib/mastervpn' / name).symlink_to('remote-hook')
-            (root / 'usr/lib/mastervpn' / OPENCONNECT_REPORT).symlink_to(installed.name)
-            write('usr/lib/sysusers.d/mastervpn.conf', (sources / 'mastervpn.sysusers').read_text())
+                (root / 'usr/lib/pyxis' / name).symlink_to('remote-hook')
+            (root / 'usr/lib/pyxis' / OPENCONNECT_REPORT).symlink_to(installed.name)
+            write('usr/lib/sysusers.d/pyxis.conf', (sources / 'pyxis.sysusers').read_text())
         else:
-            write('etc/mastervpn/controller.env', (sources / 'controller.env.example').read_text(), 0o600)
-            write('DEBIAN/conffiles', '/etc/mastervpn/controller.env\n')
+            write('etc/pyxis/controller.env', (sources / 'controller.env.example').read_text(), 0o600)
+            write('DEBIAN/conffiles', '/etc/pyxis/controller.env\n')
         for name in SCRIPTS:
             fragment = sources / f'network-{name}'
             if not (network and fragment.exists()):
@@ -186,17 +186,17 @@ def build(binary, output, epoch, openvpn_library=None, build_id=None):
         if network:
             depends += ', ' + NETWORK_DEPENDS
             relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {REPLACED}\nReplaces: {REPLACED}\n'
-            description = '''MasterVPN connection controller
+            description = '''Pyxis connection controller
  Runs the WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP, AnyConnect,
  GlobalProtect and Fortinet connection controller as a system service,
  enabled and started on installation. Users signed in at this
- computer (polkit action app.mastervpn.network-control) can connect and
+ computer (polkit action app.pyxis.network-control) can connect and
  disconnect; connections change this computer's routes, DNS and firewall.
  Upgrades and removal are refused while a connection owns networking.
 '''
         else:
             relations = ''
-            description = '''MasterVPN read-only development controller
+            description = '''Pyxis read-only development controller
  Local, unsigned development package. Does not enable VPN connections,
  start or enable its service, install OpenVPN Core, or alter networking.
  Administrator UID configuration and explicit service start are required.
@@ -206,13 +206,13 @@ Version: {package_version(version, NETWORK_REVISION if network else REVISION, bu
 Section: net
 Priority: optional
 Architecture: {architecture}
-Maintainer: Local MasterVPN build <root@localhost>
+Maintainer: Local Pyxis build <root@localhost>
 Depends: {depends}, systemd, init-system-helpers (>= 1.54)
 Pre-Depends: util-linux
 {relations}Installed-Size: {(size + 1023) // 1024}
 Description: {description}''')
         paths = sorted(path for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents
-                       and path != root / 'etc/mastervpn/controller.env')
+                       and path != root / 'etc/pyxis/controller.env')
         checksums = []
         for path in paths:
             with path.open('rb') as source:
@@ -235,10 +235,10 @@ Description: {description}''')
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=Path, help='trusted local release mastervpn-service build')
+    parser.add_argument('binary', type=Path, help='trusted local release pyxis-service build')
     parser.add_argument('output', type=Path, help='new .deb path; existing files are refused')
     parser.add_argument('--openvpn-library', type=Path,
-                        help='libmastervpn_openvpn.so; builds the networking controller package')
+                        help='libpyxis_openvpn.so; builds the networking controller package')
     parser.add_argument('--build-id',
                         help='added to the package version, so that a newer build upgrades an older one of the same version')
     args = parser.parse_args()

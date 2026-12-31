@@ -20,7 +20,7 @@ diff --git a/libopenconnect.map.in b/libopenconnect.map.in
 index b713c2b..c11c59b 100644
 --- a/libopenconnect.map.in
 +++ b/libopenconnect.map.in
-@@ -136,6 +136,7 @@ OPENCONNECT_MASTERVPN {
+@@ -136,6 +136,7 @@ OPENCONNECT_PYXIS {
   global:
  	openconnect_disable_external_auth;
  	openconnect_require_modern_tls;
@@ -69,11 +69,11 @@ index a2d2897..94b62e3 100644
  void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
  int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
  
-+/* MasterVPN: a server's certificate must be one for TLS servers, if it says
++/* Pyxis: a server's certificate must be one for TLS servers, if it says
 +   what it is for. OpenSSL builds only. */
 +int openconnect_require_server_usage(struct openconnect_info *vpninfo);
 +
- /* MasterVPN: the client's certificate, with any others of its chain after it,
+ /* Pyxis: the client's certificate, with any others of its chain after it,
     and its unencrypted key, and the authorities to trust, as PEM text instead of
     files. The library keeps copies, and wipes the key's. OpenSSL builds only. */
 diff --git a/openssl.c b/openssl.c

@@ -2673,158 +2673,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mastervpn-core"
-version = "0.3.1"
-dependencies = [
- "base64 0.22.1",
- "idna",
- "ipnet",
- "rustls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ts-rs",
- "uuid",
- "x509-cert",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-desktop"
-version = "0.3.1"
-dependencies = [
- "base64 0.22.1",
- "core-foundation 0.10.1",
- "dbus-secret-service",
- "gio",
- "jni",
- "keyring",
- "libc",
- "libloading 0.8.9",
- "mastervpn-core",
- "mastervpn-ipc",
- "mastervpn-mobile",
- "mastervpn-service",
- "rtnetlink",
- "rusqlite",
- "serde",
- "serde_json",
- "system-configuration",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-mastervpn",
- "tauri-plugin-notification",
- "tauri-plugin-single-instance",
- "tokio",
- "uuid",
- "windows",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-fuzz-targets"
-version = "0.3.1"
-dependencies = [
- "base64 0.22.1",
- "ipnet",
- "mastervpn-core",
- "mastervpn-ipc",
- "mastervpn-pptp",
- "mastervpn-sstp",
- "serde_json",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-ipc"
-version = "0.3.1"
-dependencies = [
- "libc",
- "mastervpn-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-mobile"
-version = "0.3.1"
-dependencies = [
- "core-foundation 0.10.1",
- "jni",
- "libc",
- "mastervpn-core",
- "mastervpn-ipc",
- "mastervpn-service",
- "security-framework 3.7.0",
- "security-framework-sys",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-pptp"
-version = "0.3.1"
-dependencies = [
- "des",
- "libc",
- "md4",
- "rc4",
- "sha1",
- "socket2",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-service"
-version = "0.3.1"
-dependencies = [
- "base64 0.22.1",
- "core-foundation 0.10.1",
- "futures-util",
- "gotatun",
- "ipnet",
- "ipnetwork",
- "libc",
- "mastervpn-core",
- "mastervpn-ipc",
- "mastervpn-pptp",
- "mastervpn-sstp",
- "rtnetlink",
- "rustls",
- "security-framework 3.7.0",
- "serde",
- "serde_json",
- "socket2",
- "system-configuration",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
- "windows-service",
- "windows-sys 0.61.2",
- "zbus 6.10.0",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-sstp"
-version = "0.3.1"
-dependencies = [
- "aws-lc-rs",
- "mastervpn-pptp",
- "rustls",
- "zeroize",
-]
-
-[[package]]
 name = "md4"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3717,6 +3565,158 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pyxis-core"
+version = "0.3.1"
+dependencies = [
+ "base64 0.22.1",
+ "idna",
+ "ipnet",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ts-rs",
+ "uuid",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-desktop"
+version = "0.3.1"
+dependencies = [
+ "base64 0.22.1",
+ "core-foundation 0.10.1",
+ "dbus-secret-service",
+ "gio",
+ "jni",
+ "keyring",
+ "libc",
+ "libloading 0.8.9",
+ "pyxis-core",
+ "pyxis-ipc",
+ "pyxis-mobile",
+ "pyxis-service",
+ "rtnetlink",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "system-configuration",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-notification",
+ "tauri-plugin-pyxis",
+ "tauri-plugin-single-instance",
+ "tokio",
+ "uuid",
+ "windows",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-fuzz-targets"
+version = "0.3.1"
+dependencies = [
+ "base64 0.22.1",
+ "ipnet",
+ "pyxis-core",
+ "pyxis-ipc",
+ "pyxis-pptp",
+ "pyxis-sstp",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-ipc"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "pyxis-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-mobile"
+version = "0.3.1"
+dependencies = [
+ "core-foundation 0.10.1",
+ "jni",
+ "libc",
+ "pyxis-core",
+ "pyxis-ipc",
+ "pyxis-service",
+ "security-framework 3.7.0",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-pptp"
+version = "0.3.1"
+dependencies = [
+ "des",
+ "libc",
+ "md4",
+ "rc4",
+ "sha1",
+ "socket2",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-service"
+version = "0.3.1"
+dependencies = [
+ "base64 0.22.1",
+ "core-foundation 0.10.1",
+ "futures-util",
+ "gotatun",
+ "ipnet",
+ "ipnetwork",
+ "libc",
+ "pyxis-core",
+ "pyxis-ipc",
+ "pyxis-pptp",
+ "pyxis-sstp",
+ "rtnetlink",
+ "rustls",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_json",
+ "socket2",
+ "system-configuration",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "windows-service",
+ "windows-sys 0.61.2",
+ "zbus 6.10.0",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-sstp"
+version = "0.3.1"
+dependencies = [
+ "aws-lc-rs",
+ "pyxis-pptp",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -4876,15 +4876,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-plugin-mastervpn"
-version = "0.3.1"
-dependencies = [
- "serde",
- "tauri",
- "tauri-plugin",
-]
-
-[[package]]
 name = "tauri-plugin-notification"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4902,6 +4893,15 @@ dependencies = [
  "time",
  "url",
  "zbus 5.19.2",
+]
+
+[[package]]
+name = "tauri-plugin-pyxis"
+version = "0.3.1"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

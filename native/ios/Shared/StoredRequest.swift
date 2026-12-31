@@ -1,6 +1,6 @@
 import Foundation
 
-/// The request for a start by iOS, by what `mastervpn_stored_request` gave:
+/// The request for a start by iOS, by what `pyxis_stored_request` gave:
 /// one of the three, or none after a fault in Rust.
 func requestToConnect(_ request: Data?, refused: Data?, failure: Data?) throws -> Data {
   if let request = request { return request }

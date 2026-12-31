@@ -36,7 +36,7 @@ pub(crate) fn unless_running<T>(claimed: io::Result<T>) -> io::Result<Option<T>>
         Ok(lock) => Ok(Some(lock)),
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
-            "A MasterVPN controller is running. Turn blocking off and disconnect in MasterVPN, or stop its service first.",
+            "A Pyxis controller is running. Turn blocking off and disconnect in Pyxis, or stop its service first.",
         )),
         Err(error) => {
             crate::log_warn!(

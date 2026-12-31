@@ -4,7 +4,7 @@
 //!
 //! The Higher-Layer Authentication Key (3.2.5.2.4) of an MS-CHAPv2 client is
 //! its MasterSendKey followed by its MasterReceiveKey, which is what
-//! [`mastervpn_pptp::link::Ppp::binding_key`] returns. The specification
+//! [`pyxis_pptp::link::Ppp::binding_key`] returns. The specification
 //! defines an all-zero key for a sign-in that yields none; there is no way to
 //! ask for that here.
 use aws_lc_rs::{digest, hmac};

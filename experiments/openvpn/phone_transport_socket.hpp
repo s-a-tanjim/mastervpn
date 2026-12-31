@@ -33,8 +33,8 @@ class PhoneTransportSocket {
     }
     // The kind of socket the target needs, not connected and not bound, so
     // nothing was sent from it yet. Darwin has no SO_DOMAIN or SO_PROTOCOL.
-    static bool matches(int fd, const mvp_transport_target &target) {
-        const bool tcp = target.protocol == MVP_TRANSPORT_TCP;
+    static bool matches(int fd, const pyxis_transport_target &target) {
+        const bool tcp = target.protocol == PYXIS_TRANSPORT_TCP;
         const int family = target.remote.family == 4 ? AF_INET : AF_INET6;
         struct stat file{};
         int type = 0;
@@ -51,7 +51,7 @@ class PhoneTransportSocket {
 public:
     // What the gate's approval says in place of a mark or an interface index.
     static constexpr uint32_t protected_by_host = 1;
-    bool capture(int fd, mvp_transport_offer &offer) {
+    bool capture(int fd, pyxis_transport_offer &offer) {
         fd_.reset(duplicate(fd));
         lent_ = false;
         if (fd_.defined() && matches(fd_(), offer.target)) return true;
@@ -64,7 +64,7 @@ public:
         return copy;
     }
     // A host that never took the socket cannot have protected it.
-    bool approve(const mvp_transport_offer &offer, uint32_t approval) {
+    bool approve(const pyxis_transport_offer &offer, uint32_t approval) {
         return approval == protected_by_host && lent_ && matches(fd_(), offer.target);
     }
     void close() { fd_.reset(); lent_ = false; }

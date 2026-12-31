@@ -2,7 +2,7 @@
 //! two allocators meet, and wipes it first: one can hold a profile.
 use zeroize::Zeroizing;
 
-/// `MasterVpnBytes`. Without data it says that there is nothing.
+/// `PyxisBytes`. Without data it says that there is nothing.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Bytes {

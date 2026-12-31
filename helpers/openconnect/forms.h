@@ -1,8 +1,8 @@
 /* What a server's sign-in form gets, decided by the name and type of each field
  * and never by its place. A field with no known meaning refuses the whole form
  * before anything is sent. */
-#ifndef MASTERVPN_OPENCONNECT_FORMS_H
-#define MASTERVPN_OPENCONNECT_FORMS_H
+#ifndef PYXIS_OPENCONNECT_FORMS_H
+#define PYXIS_OPENCONNECT_FORMS_H
 
 #include "channel.h"
 

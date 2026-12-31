@@ -4,8 +4,8 @@ use crate::{
     sstp::{Client, Device, Framing, Settings, socket},
     wireguard::journal::ChildRecord,
 };
-use mastervpn_core::remote_access::ipv4_server;
-use mastervpn_sstp::tls::Trust;
+use pyxis_core::remote_access::ipv4_server;
+use pyxis_sstp::tls::Trust;
 use std::net::IpAddr;
 
 pub(in crate::wireguard) struct Sstp {

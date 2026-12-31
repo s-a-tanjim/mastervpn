@@ -1,6 +1,6 @@
 # Preserve the verified checkout. Compile reviewed, hash-checked header overlays.
 # Included, this file makes the patched copies build outputs; the build then runs
-# it as a script to write them. Each copy defines MASTERVPN_OVERLAY_<NAME> as this
+# it as a script to write them. Each copy defines PYXIS_OVERLAY_<NAME> as this
 # file's own hash, and core_overlays.hpp stops the compiler when a target gets
 # another copy or upstream's header.
 set(overlay_headers client/cliproto client/clicreds common/unicode transport/client/httpcli http/reply
@@ -37,7 +37,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     add_dependencies(${target} core_overlay_headers)
     target_include_directories(${target} BEFORE PRIVATE "${core_overlay}")
     # A changed recipe changes every compile command, so nothing stale is kept.
-    target_compile_definitions(${target} PRIVATE "MASTERVPN_OVERLAYS=0x${overlay_recipe}")
+    target_compile_definitions(${target} PRIVATE "PYXIS_OVERLAYS=0x${overlay_recipe}")
   endfunction()
   return()
 endif()
@@ -73,7 +73,7 @@ function(write_overlay name guard text)
   get_filename_component(marker "${name}" NAME)
   string(TOUPPER "${marker}" marker)
   set(guard "#define ${guard}\n")
-  patch_header(text "${guard}" "${guard}#define MASTERVPN_OVERLAY_${marker} 0x${overlay_recipe}\n")
+  patch_header(text "${guard}" "${guard}#define PYXIS_OVERLAY_${marker} 0x${overlay_recipe}\n")
   file(WRITE "${core_overlay}/openvpn/${name}.hpp" "${text}")
 endfunction()
 
@@ -87,20 +87,20 @@ patch_header(core_header_text "namespace openvpn::ClientProto {"
   "#include \"push_policy.hpp\"\n\nnamespace openvpn::ClientProto {")
 set(control_anchor "    void control_recv(BufferPtr &&app_bp) override\n    {\n        const std::string msg = ProtoContext::read_control_string<std::string>(*app_bp);")
 set(control_hook [=[
-        // MasterVPN: inspect push text before Core ignores or transforms options.
-        if (!mastervpn_push_policy.accept(msg))
+        // Pyxis: inspect push text before Core ignores or transforms options.
+        if (!pyxis_push_policy.accept(msg))
         {
-            ::mastervpn::refused_push = mastervpn_push_policy.refused();
-            transport_error(Error::CLIENT_HALT, "MasterVPN rejected server push");
+            ::pyxis::refused_push = pyxis_push_policy.refused();
+            transport_error(Error::CLIENT_HALT, "Pyxis rejected server push");
             return;
         }
 ]=])
 patch_header(core_header_text "${control_anchor}" "${control_anchor}\n${control_hook}")
 set(member_anchor "    OptionListContinuation received_options;")
 set(policy_member [=[
-    ::mastervpn::PushPolicy mastervpn_push_policy;
-#ifdef MVP_OVPN_CONTROL_TEST
-    friend struct ::mastervpn::ControlPolicyTest;
+    ::pyxis::PushPolicy pyxis_push_policy;
+#ifdef PYXIS_OVPN_CONTROL_TEST
+    friend struct ::pyxis::ControlPolicyTest;
 #endif
 ]=])
 patch_header(core_header_text "${member_anchor}" "${member_anchor}\n${policy_member}")
@@ -110,7 +110,7 @@ patch_header(core_header_text "creds->get_password(), buf" "creds->take_auth_pas
 # server calls it.
 set(temporary_anchor "            log_reason = \"AUTH_FAILED_TEMP:\" + parse_auth_failed_temp(std::string(reason, 4));")
 patch_header(core_header_text "${temporary_anchor}" "${temporary_anchor}
-            // MasterVPN: a temporary refusal is final like any other.
+            // Pyxis: a temporary refusal is final like any other.
             fatal_ = Error::AUTH_FAILED;
             fatal_reason_ = reason;")
 write_overlay(client/cliproto OPENVPN_CLIENT_CLIPROTO_H "${core_header_text}")
@@ -123,34 +123,34 @@ endif()
 file(READ "${creds_header}" creds_header_text)
 patch_header(creds_header_text "#include <string>" "#include <string>\n#include <openvpn/error/excode.hpp>")
 set(auth_hook [=[
-    // MasterVPN: a fresh TLS authentication must never replay a challenge reply.
+    // Pyxis: a fresh TLS authentication must never replay a challenge reply.
     // Transport retransmission uses Core's existing encrypted packet buffers.
     std::string take_auth_password()
     {
-        if (mastervpn_response_used && !session_id_defined())
+        if (pyxis_response_used && !session_id_defined())
             throw ErrorCode(Error::NEED_CREDS, true, "Fresh challenge response required");
         auto result = get_password();
         if (!response.empty() || dynamic_challenge)
-            mastervpn_response_used = true;
+            pyxis_response_used = true;
         if (!session_id_defined() && !result.empty())
-            mastervpn_password_unanswered = true;
+            pyxis_password_unanswered = true;
         return result;
     }
 
-    // MasterVPN: a password went to the server, which has not let the client in since.
+    // Pyxis: a password went to the server, which has not let the client in since.
     bool password_unanswered() const
     {
-        return mastervpn_password_unanswered;
+        return pyxis_password_unanswered;
     }
 
     void password_accepted()
     {
-        mastervpn_password_unanswered = false;
+        pyxis_password_unanswered = false;
     }
 
 ]=])
 patch_header(creds_header_text "    std::string get_password() const" "${auth_hook}    std::string get_password() const")
-patch_header(creds_header_text "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool mastervpn_response_used = false;\n    bool mastervpn_password_unanswered = false;")
+patch_header(creds_header_text "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool pyxis_response_used = false;\n    bool pyxis_password_unanswered = false;")
 write_overlay(client/clicreds OPENVPN_CLIENT_CLICREDS_H "${creds_header_text}")
 
 # Upstream utf8_length() clamps a sequence to the whole string, not the bytes left,
@@ -167,7 +167,7 @@ set(unicode_anchor [=[
                            (int)size);
 ]=])
 set(unicode_fix [=[
-        // MasterVPN: bound by the bytes remaining, not the whole string.
+        // Pyxis: bound by the bytes remaining, not the whole string.
         int len = (int)trailingBytesForUTF8[(unsigned char)str[pos]] + 1;
         if ((size_t)len > size - pos)
             len = 1;
@@ -214,14 +214,14 @@ patch_header(proxy_header_text [=[                     || http_reply.status_code
   [=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable
                      || http_reply.status_code == 504)]=])
 patch_header(proxy_header_text [=[proxy_error(Error::UNDEF, "HTTP proxy server could not connect to OpenVPN server");]=]
-  [=[proxy_error(Error::PROXY_ERROR, "MasterVPN proxy could not reach the server");]=])
+  [=[proxy_error(Error::PROXY_ERROR, "Pyxis proxy could not reach the server");]=])
 patch_header(proxy_header_text [=[        os << "on " << proxy_host << ':' << proxy_port << ": " << what;
 ]=] [=[        os << what;
 ]=])
 patch_header(proxy_header_text [=[        os << "Transport error on '" << server_host]=]
   [=[        if (!proxy_established)
         {
-            proxy_error(Error::PROXY_ERROR, "MasterVPN proxy unreachable");
+            proxy_error(Error::PROXY_ERROR, "Pyxis proxy unreachable");
             return;
         }
         os << "Transport error on '" << server_host]=])
@@ -231,7 +231,7 @@ patch_header(proxy_header_text [=[                stop();
         }
     }
 
-    void http_proxy_send()]=] [=[                proxy_error(Error::PROXY_ERROR, "MasterVPN proxy unreachable");
+    void http_proxy_send()]=] [=[                proxy_error(Error::PROXY_ERROR, "Pyxis proxy unreachable");
             }
         }
     }
@@ -251,7 +251,7 @@ file(READ "${reply_header}" reply_header_text)
 foreach(field http_version_major http_version_minor status_code)
   set(reply_anchor "            else if (Util::is_digit(input))\n            {\n                req.${field} =")
   patch_header(reply_header_text "${reply_anchor}"
-    "            else if (Util::is_digit(input) && req.${field} < 100) // MasterVPN: at most 999.\n            {\n                req.${field} =")
+    "            else if (Util::is_digit(input) && req.${field} < 100) // Pyxis: at most 999.\n            {\n                req.${field} =")
 endforeach()
 write_overlay(http/reply OPENVPN_HTTP_REPLY_H "${reply_header_text}")
 
@@ -294,7 +294,7 @@ set(rekey_anchor "        {\n            new_secondary_key(false);\n            
 patch_header(proto_header_text "${rekey_anchor}" [=[
         {
             next_requested_renewal_ = *now_ + Time::Duration::seconds(2);
-            // MasterVPN: never discard a new established key for one still in negotiation.
+            // Pyxis: never discard a new established key for one still in negotiation.
             if (secondary && secondary->become_primary_time().defined() && !secondary->invalidated())
                 promote_secondary_to_primary();
             new_secondary_key(false);
@@ -303,12 +303,12 @@ patch_header(proto_header_text "${rekey_anchor}" [=[
 patch_header(proto_header_text "    bool renegotiate_request(Packet &pkt)\n    {\n" [=[
     bool renegotiate_request(Packet &pkt)
     {
-        // MasterVPN: at most one renewal every two seconds at the server's request.
+        // Pyxis: at most one renewal every two seconds at the server's request.
         if (*now_ < next_requested_renewal_)
             return false;
 
 ]=])
 patch_header(proto_header_text "    Time keepalive_expire; // time in future" [=[
-    Time next_requested_renewal_; // MasterVPN: see renegotiate_request().
+    Time next_requested_renewal_; // Pyxis: see renegotiate_request().
     Time keepalive_expire; // time in future]=])
 write_overlay(ssl/proto OPENVPN_SSL_PROTO_H "${proto_header_text}")

@@ -4,10 +4,10 @@
 import PackageDescription
 
 let package = Package(
-  name: "tauri-plugin-mastervpn",
+  name: "tauri-plugin-pyxis",
   platforms: [.iOS(.v15)],
   products: [
-    .library(name: "tauri-plugin-mastervpn", type: .static, targets: ["tauri-plugin-mastervpn"])
+    .library(name: "tauri-plugin-pyxis", type: .static, targets: ["tauri-plugin-pyxis"])
   ],
   dependencies: [
     // tauri-plugin puts Tauri's own Swift here.
@@ -15,7 +15,7 @@ let package = Package(
   ],
   targets: [
     .target(
-      name: "tauri-plugin-mastervpn",
+      name: "tauri-plugin-pyxis",
       dependencies: [.byName(name: "Tauri")],
       path: "Sources")
   ]

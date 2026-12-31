@@ -83,7 +83,7 @@ static Outcome attempt(std::vector<std::string> replies, uint32_t sign_in, bool 
     client->stop();
     proxy.finish();
     const auto cause = parent.connected ? 0
-        : mastervpn::failure_event(openvpn::Error::name(parent.code), parent.failure, {}, false);
+        : pyxis::failure_event(openvpn::Error::name(parent.code), parent.failure, {}, false);
     return {parent.connected, cause, parent.failure, parent.received, proxy.requests};
 }
 
@@ -103,51 +103,51 @@ int main() {
     const std::string ntlm = "HTTP/1.1 407 Sign in\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
     const auto status = [](const std::string &line, const std::string &headers = "") { return "HTTP/1.1 " + line + "\r\n" + headers + "\r\n"; };
 
-    auto result = attempt({ok}, MVP_PROXY_NONE);
+    auto result = attempt({ok}, PYXIS_PROXY_NONE);
     CHECK(result.connected && result.requests.size() == 1 && result.received == "abc");
     // The proxy gets the name to look up, and nothing about the user.
     CHECK(result.requests[0] == "CONNECT vpn.example.com:443 HTTP/1.0\r\nHost: vpn.example.com\r\n\r\n");
 
-    result = attempt({digest, ok}, MVP_PROXY_DIGEST);
+    result = attempt({digest, ok}, PYXIS_PROXY_DIGEST);
     CHECK(result.connected && result.requests.size() == 2 && !count(result.requests[0], "proxy-user"));
     CHECK(count(result.requests[1], "Proxy-Authorization: Digest username=\"proxy-user\"") == 1);
     CHECK(!count(result.requests[1], "proxy-secret"));
 
     // Credentials wait for the request; Digest is preferred where both are offered.
-    result = attempt({basic, ok}, MVP_PROXY_BASIC);
+    result = attempt({basic, ok}, PYXIS_PROXY_BASIC);
     CHECK(result.connected && !count(result.requests[0], "Authorization") && count(result.requests[1], "Proxy-Authorization: Basic ") == 1);
-    result = attempt({both, ok}, MVP_PROXY_BASIC);
+    result = attempt({both, ok}, PYXIS_PROXY_BASIC);
     CHECK(result.connected && count(result.requests[1], "Digest username=") == 1 && !count(result.requests[1], "Basic"));
 
     // Without consent a proxy that offers only Basic learns nothing.
     for (const auto &[replies, sign_in] : std::vector<std::pair<std::vector<std::string>, uint32_t>>{
-        {{basic, ok}, MVP_PROXY_DIGEST}, {{ntlm, ok}, MVP_PROXY_DIGEST}, {{ntlm, ok}, MVP_PROXY_BASIC},
-        {{digest, ok}, MVP_PROXY_NONE}, {{status("407 Sign in"), ok}, MVP_PROXY_BASIC}}) {
+        {{basic, ok}, PYXIS_PROXY_DIGEST}, {{ntlm, ok}, PYXIS_PROXY_DIGEST}, {{ntlm, ok}, PYXIS_PROXY_BASIC},
+        {{digest, ok}, PYXIS_PROXY_NONE}, {{status("407 Sign in"), ok}, PYXIS_PROXY_BASIC}}) {
         result = attempt(replies, sign_in);
-        CHECK(!result.connected && result.failure == MVP_FAILURE_PROXY_AUTHENTICATION && result.requests.size() == 1);
+        CHECK(!result.connected && result.failure == PYXIS_FAILURE_PROXY_AUTHENTICATION && result.requests.size() == 1);
         CHECK(!count(result.requests[0], "Authorization") && !count(result.text, "lab"));
     }
     // A proxy that keeps asking gets one answer.
     for (const auto &challenge : {digest, basic}) {
-        result = attempt({challenge}, MVP_PROXY_BASIC);
-        CHECK(result.failure == MVP_FAILURE_PROXY_AUTHENTICATION && result.requests.size() == 2);
+        result = attempt({challenge}, PYXIS_PROXY_BASIC);
+        CHECK(result.failure == PYXIS_FAILURE_PROXY_AUTHENTICATION && result.requests.size() == 2);
     }
     // Redirects are not followed, and no answer is waited for past its header.
     for (const auto &reply : {status("302 Found", "Location: http://203.0.113.9:80/\r\n"), status("403 Forbidden"),
             status("400 Bad"), status("500 Secret-Sentinel"), status("4294967496 OK"), // 200 in 32 bits.
             std::string("SSH-2.0-sentinel\r\n\r\n"),
             status("200 OK").substr(0, 9) + std::string(70000, 'x'), status("403 No", "X: " + std::string(70000, 'x') + "\r\n")}) {
-        result = attempt({reply}, MVP_PROXY_BASIC);
-        CHECK(!result.connected && result.failure == MVP_FAILURE_PROXY_REFUSED && result.requests.size() == 1);
+        result = attempt({reply}, PYXIS_PROXY_BASIC);
+        CHECK(!result.connected && result.failure == PYXIS_FAILURE_PROXY_REFUSED && result.requests.size() == 1);
         CHECK(!count(result.text, "entinel") && !count(result.text, "203.0.113.9"));
     }
     std::string lines = "HTTP/1.1 403 No\r\n";
     for (int i = 0; i < 2000; ++i) lines += "A: b\r\n";
-    CHECK(attempt({lines}, MVP_PROXY_NONE).failure == MVP_FAILURE_PROXY_REFUSED);
-    CHECK(attempt({""}, MVP_PROXY_NONE).failure == MVP_FAILURE_PROXY_REFUSED); // Hangs up unasked.
+    CHECK(attempt({lines}, PYXIS_PROXY_NONE).failure == PYXIS_FAILURE_PROXY_REFUSED);
+    CHECK(attempt({""}, PYXIS_PROXY_NONE).failure == PYXIS_FAILURE_PROXY_REFUSED); // Hangs up unasked.
     for (const char *line : {"502 Bad Gateway", "503 Unavailable", "504 Timeout", "404 Not Found"})
-        CHECK(attempt({status(line)}, MVP_PROXY_NONE).failure == MVP_FAILURE_PEER_UNREACHABLE);
-    CHECK(attempt({ok}, MVP_PROXY_NONE, false).failure == MVP_FAILURE_PROXY_UNREACHABLE);
+        CHECK(attempt({status(line)}, PYXIS_PROXY_NONE).failure == PYXIS_FAILURE_PEER_UNREACHABLE);
+    CHECK(attempt({ok}, PYXIS_PROXY_NONE, false).failure == PYXIS_FAILURE_PROXY_UNREACHABLE);
     std::puts("OpenVPN HTTP proxy: sign-in, consent, bounded replies, refusals and failure causes passed.");
     return 0;
 }

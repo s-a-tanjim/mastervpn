@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a MasterVPN Linux release for the distribution this runs on.
+"""Build a Pyxis Linux release for the distribution this runs on.
 
 Produces, under OUTPUT/<codename>/:
-  mastervpn_<version>_<arch>.deb   the desktop app and its networking controller (system service)
+  pyxis_<version>_<arch>.deb   the desktop app and its networking controller (system service)
   apt/                             an APT repository serving it
   SHA256SUMS, release.json
 
@@ -10,7 +10,7 @@ The app and the controller speak one IPC version, so they ship as one package
 and always upgrade together. A controller-only package for headless machines
 can be built with build_controller_package.py.
 
-The repository is signed when MASTERVPN_SIGNING_KEY names a secret key in the
+The repository is signed when PYXIS_SIGNING_KEY names a secret key in the
 GnuPG home (GNUPGHOME). Without one, --unsigned is required and the result is
 for local testing only. Nothing is uploaded or published.
 
@@ -38,8 +38,8 @@ ROOT = controller.ROOT
 DESKTOP = ROOT / 'apps/desktop'
 LIBRARY_DIR = ROOT / 'target/openvpn-release'
 NETWORK_TARGET = ROOT / 'target/network'
-ORIGIN = 'MasterVPN'
-PACKAGE = 'mastervpn'
+ORIGIN = 'Pyxis'
+PACKAGE = 'pyxis'
 COMPONENT = 'main'
 
 
@@ -67,13 +67,13 @@ def source_epoch():
 
 def build_controller(output, epoch):
     run('cmake', '-S', 'experiments/openvpn', '-B', LIBRARY_DIR, '-DCMAKE_BUILD_TYPE=Release')
-    run('cmake', '--build', LIBRARY_DIR, '--target', 'mastervpn_openvpn', '--parallel')
-    run('cargo', 'build', '-p', 'mastervpn-service', '--release', '--locked', '--features', 'openvpn-native',
+    run('cmake', '--build', LIBRARY_DIR, '--target', 'pyxis_openvpn', '--parallel')
+    run('cargo', 'build', '-p', 'pyxis-service', '--release', '--locked', '--features', 'openvpn-native',
         '--target-dir', NETWORK_TARGET,
-        env={'MASTERVPN_OPENVPN_LIB_DIR': str(LIBRARY_DIR), 'MASTERVPN_OPENVPN_RPATH': '$ORIGIN'})
+        env={'PYXIS_OPENVPN_LIB_DIR': str(LIBRARY_DIR), 'PYXIS_OPENVPN_RPATH': '$ORIGIN'})
     staged = output / 'controller.deb'
-    info = controller.build(NETWORK_TARGET / 'release/mastervpn-service', staged, epoch,
-                            LIBRARY_DIR / 'libmastervpn_openvpn.so')
+    info = controller.build(NETWORK_TARGET / 'release/pyxis-service', staged, epoch,
+                            LIBRARY_DIR / 'libpyxis_openvpn.so')
     return staged, info
 
 
@@ -81,7 +81,7 @@ def build_desktop(epoch):
     run('npm', 'ci')  # the workspace root owns the lockfile
     run('npm', 'run', 'tauri', '--', 'build', '--bundles', 'deb', cwd=DESKTOP,
         env={'SOURCE_DATE_EPOCH': str(epoch)})
-    controller.binary_hardening.check(ROOT / 'target/release/mastervpn-desktop')
+    controller.binary_hardening.check(ROOT / 'target/release/pyxis-desktop')
     bundles = sorted((ROOT / 'target/release/bundle/deb').glob('*.deb'), key=lambda path: path.stat().st_mtime)
     if not bundles:
         raise SystemExit('The desktop build produced no .deb.')
@@ -89,7 +89,7 @@ def build_desktop(epoch):
 
 
 def merge(controller_deb, desktop_deb, output, epoch):
-    """Combine the controller and desktop packages into one `mastervpn` package.
+    """Combine the controller and desktop packages into one `pyxis` package.
 
     The controller package (from build_controller_package.py, with its tested
     maintainer scripts) is the base; the desktop's files are added beside it.
@@ -101,7 +101,7 @@ def merge(controller_deb, desktop_deb, output, epoch):
     version = controller_fields['Version']
     if version.split('~')[0] != desktop_fields['Version']:
         raise SystemExit(f"The desktop version {desktop_fields['Version']} does not match the controller version {version}.")
-    with tempfile.TemporaryDirectory(prefix='mastervpn-merge-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='pyxis-merge-') as temporary:
         root, desktop = Path(temporary) / 'root', Path(temporary) / 'desktop'
         run('dpkg-deb', '--raw-extract', controller_deb, root)
         run('dpkg-deb', '--raw-extract', desktop_deb, desktop)
@@ -140,11 +140,11 @@ def merge(controller_deb, desktop_deb, output, epoch):
             ('Depends', ', '.join(dict.fromkeys(depends))),
             # The remote-access helpers: named in the app, never pulled in.
             *([('Suggests', controller_fields['Suggests'])] if 'Suggests' in controller_fields else []),
-            # The controller-only package, and the earlier separate desktop package.
-            ('Conflicts', ', '.join([controller_fields['Package'], desktop_fields['Package'], *others])),
+            # The packages that install only the controller.
+            ('Conflicts', ', '.join([controller_fields['Package'], *others])),
             ('Replaces', ', '.join([controller_fields['Package'], *others])),
-            ('Description', 'MasterVPN desktop app and connection controller\n'
-                            ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP,\n'
+            ('Description', 'Pyxis desktop app and connection controller\n'
+                            ' The Pyxis app for WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP,\n'
                             ' AnyConnect, GlobalProtect and Fortinet profiles, with the controller\n'
                             ' it uses to change networking.\n .\n' + description),
         ]
@@ -193,10 +193,10 @@ def sign_repository(repository, codename, key):
     base = ['gpg', '--batch', '--yes', '--local-user', key]
     run(*base, '--clearsign', '--output', release.parent / 'InRelease', release)
     run(*base, '--armor', '--detach-sign', '--output', release.parent / 'Release.gpg', release)
-    run('gpg', '--batch', '--yes', '--export', '--output', repository / 'mastervpn-archive-keyring.gpg', key)
+    run('gpg', '--batch', '--yes', '--export', '--output', repository / 'pyxis-archive-keyring.gpg', key)
     # Prove the signature with only the exported public key, as apt will.
-    with tempfile.TemporaryDirectory(prefix='mastervpn-verify-') as home:
-        run('gpgv', '--keyring', repository / 'mastervpn-archive-keyring.gpg', release.parent / 'InRelease',
+    with tempfile.TemporaryDirectory(prefix='pyxis-verify-') as home:
+        run('gpgv', '--keyring', repository / 'pyxis-archive-keyring.gpg', release.parent / 'InRelease',
             env={'GNUPGHOME': home})
 
 
@@ -238,12 +238,12 @@ def main():
     parser.add_argument('--sign-existing', type=Path, metavar='DIR',
                         help='Sign the repository of a release built with --unsigned, in place; builds nothing.')
     args = parser.parse_args()
-    key = os.environ.get('MASTERVPN_SIGNING_KEY', '').strip()
+    key = os.environ.get('PYXIS_SIGNING_KEY', '').strip()
     if args.sign_existing:
         if args.output or args.unsigned:
             parser.error('--sign-existing takes no output directory and no --unsigned.')
         if not key:
-            parser.error('Set MASTERVPN_SIGNING_KEY (and GNUPGHOME) to sign the repository.')
+            parser.error('Set PYXIS_SIGNING_KEY (and GNUPGHOME) to sign the repository.')
         require_tools(signed=True, build=False)
         sign_existing(args.sign_existing.resolve(), key)
         print(f'Signed the repository in {args.sign_existing}')
@@ -251,7 +251,7 @@ def main():
     if not args.output:
         parser.error('Name the release directory.')
     if not key and not args.unsigned:
-        parser.error('Set MASTERVPN_SIGNING_KEY (and GNUPGHOME) to sign the repository, or pass --unsigned.')
+        parser.error('Set PYXIS_SIGNING_KEY (and GNUPGHOME) to sign the repository, or pass --unsigned.')
     release = os_release()
     codename = release.get('VERSION_CODENAME')
     if not codename:
@@ -296,7 +296,7 @@ def require_tools(signed, build=True):
 
 def build(output, codename, release, key):
     epoch = source_epoch()
-    with tempfile.TemporaryDirectory(prefix='mastervpn-parts-') as parts:
+    with tempfile.TemporaryDirectory(prefix='pyxis-parts-') as parts:
         controller_deb, info = build_controller(Path(parts), epoch)
         package, fields = merge(controller_deb, build_desktop(epoch), output, epoch)
     repository = build_repository(output, [package], codename, fields['Architecture'], key or None)

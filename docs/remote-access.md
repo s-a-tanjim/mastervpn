@@ -10,7 +10,7 @@ One engine per platform runs these protocols under the same controller, guard, r
 | SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun | [`crates/sstp`](android.md#sstp) | [`crates/sstp`](ios.md#trust) |
 | AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | [Bundled helper](#helper-on-windows-and-macos) over Wintun | [Bundled helper](#helper-on-windows-and-macos) on a utun | – | – |
 
-Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
+Tests: `cargo test -p pyxis-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
 ## Qualification
 
@@ -19,7 +19,7 @@ Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/s
 - Linux: `scripts/linux/remote-access-smoke.py`, as root.
 - Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
 
-Cases per protocol, each ending with a check that nothing of the session remains. On Linux a failed one leaves the addresses, routes, SAs, guard, counters, logs and some packets of both ends in `/var/tmp/mastervpn-lab/logs`:
+Cases per protocol, each ending with a check that nothing of the session remains. On Linux a failed one leaves the addresses, routes, SAs, guard, counters, logs and some packets of both ends in `/var/tmp/pyxis-lab/logs`:
 
 - `connect`, `full`: split and full tunnel. The inside page arrives through the tunnel, the internet page shows the expected exit, and a capture shows name lookups only at the tunnel's resolver (Linux: port 53 and 853 on the underlay links; Windows: 53, 853, 5353 and 5355 on every adapter, and at the server).
 - `wrong-secret`, `wrong-psk`, `untrusted-ca`: `authenticationRejected` or `certificateRejected`.
@@ -94,7 +94,7 @@ Windows Server RRAS is not available in this lab. It would add what CHR cannot: 
 A JSON document, written by **Add server** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read. Their routing, app, proxy and keepalive settings, `certreq`, the EAP sign-in and a revocation check turned off are listed as ignored in the import; `remote.revocation.crl`, `ocsp` or `strict` set to true and any unknown setting are refused by name.
 
 ```json
-{ "format": "mastervpn-remote-access", "version": 1,
+{ "format": "pyxis-remote-access", "version": 1,
   "protocol": "IKEv2",
   "server": "vpn.example.com", "dnsServers": [], "mtu": null, "legacyCrypto": false,
   "ikev2": { "auth": "eapMschapv2", "remoteId": null, "localId": null,
@@ -106,7 +106,7 @@ A JSON document, written by **Add server** in the import dialog; strongSwan `.ss
 - IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; `%any`, wildcards, address networks and ranges, and typed or hexadecimal forms that can hide one (`{1}:`, `fqdn:#…`) are refused. With `caCertificates`, only those authorities vouch; without, the system's. Revocation is not checked: strongSwan (Linux, macOS) runs without a plugin that fetches revocation lists or OCSP answers.
 - L2TP, PPTP and SSTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
 - SSTP proves the server by a certificate for its name, or address when it has no name, against the system's trusted roots. `caCertificates` replaces those roots. `certificateSha256`, the SHA-256 of the whole certificate, replaces the chain and the dates: only that certificate is accepted, and it must still name the server. Both together are refused, and Windows refuses either (**Windows roots only**). No setting names a proxy or turns a check off.
-- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused, and so is a proposal without both encryption and integrity, for IKE and ESP alike. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
+- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused, and so is a proposal without both encryption and integrity, for IKE and ESP alike. It covers only proposals Pyxis writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
 
 ### OpenConnect profiles
 
@@ -135,16 +135,16 @@ A protocol is offered when its helpers are installed and root-owned, checked aga
 | L2TP | `charon-systemd`, `xl2tpd`, `pppd` | `charon-systemd libstrongswan-standard-plugins libstrongswan-extra-plugins xl2tpd ppp` |
 | PPTP | `pppd`, `pptp` | `ppp pptp-linux` |
 | SSTP | none | none |
-| AnyConnect, GlobalProtect, Fortinet | `openconnect` 9.1 or newer built with GnuTLS, and the user `mastervpn-openconnect`, which the package creates | `openconnect` |
+| AnyConnect, GlobalProtect, Fortinet | `openconnect` 9.1 or newer built with GnuTLS, and the user `pyxis-openconnect`, which the package creates | `openconnect` |
 
-The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and MasterVPN does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path, and so is an `openconnect` that is too old or built without GnuTLS.
+The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and Pyxis does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path, and so is an `openconnect` that is too old or built without GnuTLS.
 
-Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
+Session files live in `/run/pyxis/remote-access/s<session>`; `/usr/lib/pyxis/remote-hook` reports addresses and DNS.
 
-- **IKEv2.** xfrm interface `mvpi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. It ignores network events (`roam_events = no`), because it would look for a new path through the tunnel; a lost path is found by dead peer detection: a check after 10 s of silence, given up after about 24 s, then a reconnect. Credentials load over VICI only.
-- **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel, and tells the server the name `localhost`) runs `pppd` on `mvpp…`.
+- **IKEv2.** xfrm interface `pyxi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. It ignores network events (`roam_events = no`), because it would look for a new path through the tunnel; a lost path is found by dead peer detection: a check after 10 s of silence, given up after about 24 s, then a reconnect. Credentials load over VICI only.
+- **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel, and tells the server the name `localhost`) runs `pppd` on `pyxp…`.
 - **PPTP.** `pppd` with `pty "pptp <server> --nolaunchpppd"` and `require-mppe-128`.
-- **SSTP.** The [client](#sstp-client) runs as a thread of the controller on TUN `mvpp…`, which goes with the controller and stays until it stops the attempt, also after the call has ended. It trusts `/etc/ssl/certs/ca-certificates.crt` unless the profile says otherwise. Its socket carries mark *M*.
+- **SSTP.** The [client](#sstp-client) runs as a thread of the controller on TUN `pyxp…`, which goes with the controller and stays until it stops the attempt, also after the call has ended. It trusts `/etc/ssl/certs/ca-certificates.crt` unless the profile says otherwise. Its socket carries mark *M*.
 - **Guard** additions to the [Linux guard](linux-controller.md): L2TP and PPTP packets to the server are marked to route off-tunnel; L2TP UDP 1701 leaves only through `ipsec out reqid M`, and `l2tp-clear` drops it otherwise. SSTP adds only an accept for root's marked TCP to the server's address and port, so other programs' connections there stay in the tunnel. OpenConnect: [below](#openconnect).
 - **Recovery.** Helpers are stopped only if PID and start time match the journal; IPsec state and policies for request ID *M* are removed.
 
@@ -156,10 +156,10 @@ Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
 
 This is the Linux engine; [Windows and macOS](#helper-on-windows-and-macos) run a helper of ours on the same library.
 
-`openconnect` parses everything these servers send, so it runs apart from the controller, one process per attempt, as the user `mastervpn-openconnect` with no capability, no supplementary group and `no_new_privs`. Code: `wireguard/remote/openconnect.rs`, `openconnect_report.rs`; what is read from it: `crates/core/src/remote_access/openconnect.rs`.
+`openconnect` parses everything these servers send, so it runs apart from the controller, one process per attempt, as the user `pyxis-openconnect` with no capability, no supplementary group and `no_new_privs`. Code: `wireguard/remote/openconnect.rs`, `openconnect_report.rs`; what is read from it: `crates/core/src/remote_access/openconnect.rs`.
 
 - **Started with** options in a sealed memory file, and the certificate, key and authorities in others; the password and code go through its standard input. Its command line holds only the server's address and path. `--non-inter` makes it fail where it would ask, an untrusted certificate included. `--resolve` pins the approved address.
-- **TUN.** The controller creates it (`mvpp…`) and keeps it until it stops the attempt, also after `openconnect` has ended. With `--script-tun`, `openconnect` hands packets to `/usr/lib/mastervpn/openconnect-report`, the controller's own binary under another name and the same user, which relays them over a socket the controller opened. Neither ever holds the TUN or changes the network.
+- **TUN.** The controller creates it (`pyxp…`) and keeps it until it stops the attempt, also after `openconnect` has ended. With `--script-tun`, `openconnect` hands packets to `/usr/lib/pyxis/openconnect-report`, the controller's own binary under another name and the same user, which relays them over a socket the controller opened. Neither ever holds the TUN or changes the network.
 - **Report.** The relay's first message says what the server assigned: at most 16 KiB, addresses, MTU, at most 8 DNS servers and the usual number of domains. The controller checks it as untrusted. Pushed routes are counted, never applied: the user's selection decides, and a family the server gives no route for is blocked. A proxy script is ignored, and of a banner only the length is logged.
 - **Guard and routing.** Accepts only that user's packets to the pinned address, on the profile's TCP port, and on UDP 443 when the profile turns DTLS on. A policy rule for that user and address routes them outside the tunnel. A server that names another DTLS port, or another host, is not followed.
 - **TLS** 1.2 or 1.3 with AEAD ciphers, forward secrecy and RSA and DH of at least 2048 bits, and no SHA-1 signature, set by a GnuTLS priority string. It does not bind DTLS, where `openconnect` takes the cipher the server names; so DTLS is off by default. Revocation is not checked.
@@ -178,7 +178,7 @@ Open: GlobalProtect and Fortinet.
 
 [`helpers/openconnect`](../helpers/openconnect/README.md) links a patched libopenconnect 9.21 ([source](dependencies.md#openconnect-helper-windows-macos)). It runs one attempt, without privileges, and never holds the tunnel's device: the controller owns that and passes packets on after a check. Code: `crates/core/src/remote_access/openconnect/channel.rs` and `openconnect_session.rs` for both, `windows/openconnect.rs`, `macos/remote/openconnect.rs`.
 
-- **Confinement.** Windows: the service `MasterVPNOpenConnect` under its own virtual account, in a job of one process and 256 MiB ([packaging](windows.md#packaging)). macOS: the user `_mastervpnoc` ([packaging](macos.md#packaging)). Neither has a system-call filter ([accepted risk](security.md#accepted-risks)).
+- **Confinement.** Windows: the service `PyxisOpenConnect` under its own virtual account, in a job of one process and 256 MiB ([packaging](windows.md#packaging)). macOS: the user `_pyxisoc` ([packaging](macos.md#packaging)). Neither has a system-call filter ([accepted risk](security.md#accepted-risks)).
 - **Channel.** Two pipes on Windows, socket pairs on macOS; `channel.h` is the specification. The controller sends options and secrets once. The helper reports that the server is proven, then what it assigned, when it loses the server and has it back, and at the end why it ended.
 - **Checks.** Both ways a packet must be whole, of a family the tunnel carries, within the MTU (at most 1400; IPv6 needs 1280), and carry the tunnel's own address on this side. A second report ends the session.
 - **Server.** As on Linux, and with a CA or the system's authorities the certificate must allow server use. The system's authorities are the machine's root store on Windows, `/etc/ssl/cert.pem` on macOS and not the Keychain. TLS only.
@@ -201,10 +201,10 @@ Open: GlobalProtect and Fortinet.
 
 RAS runs IKEv2, L2TP, PPTP and SSTP, so they are always offered; the others need the [helper](#helper-on-windows-and-macos). Code: `windows/remote.rs`, `windows/ras.rs`.
 
-- Each attempt writes `%ProgramData%\MasterVPN\ras\session.pbk` with one entry and dials it with `RasDialW`: one protocol, maximum encryption, never the remote default gateway, no stored credentials.
-- IKEv2 dials the server identity, which must be the profile's server name (the certificate's) and needs the lookup approval; the name is pinned in the hosts file (`# MasterVPN session`) for the session. L2TP and PPTP dial the IPv4 address.
+- Each attempt writes `%ProgramData%\Pyxis\ras\session.pbk` with one entry and dials it with `RasDialW`: one protocol, maximum encryption, never the remote default gateway, no stored credentials.
+- IKEv2 dials the server identity, which must be the profile's server name (the certificate's) and needs the lookup approval; the name is pinned in the hosts file (`# Pyxis session`) for the session. L2TP and PPTP dial the IPv4 address.
 - SSTP dials the server as written, with its port unless that is 443. A name is looked up once with approval and pinned in the hosts file as for IKEv2, so Windows connects to the pinned address and checks the certificate against the name. Before the tunnel is up the network sees that name in the TLS handshake; the MS-CHAPv2 sign-in is inside TLS, and its keys sign the certificate Windows saw (crypto binding), which lets the server refuse a relayed call.
-- Windows also requires SSTP certificates to pass a revocation check, and MasterVPN never sets `NoCertRevocationCheck`. The guard blocks DNS and, in a full tunnel, the fetch of a revocation list, so a server certificate whose revocation data Windows has not cached is refused as `certificateRejected` (`0x80092013` in the log).
+- Windows also requires SSTP certificates to pass a revocation check, and Pyxis never sets `NoCertRevocationCheck`. The guard blocks DNS and, in a full tunnel, the fetch of a revocation list, so a server certificate whose revocation data Windows has not cached is refused as `certificateRejected` (`0x80092013` in the log).
 - Not available: IKEv2 certificate or PSK sign-in, own CAs for IKEv2 or SSTP (the server certificate must chain to a root in Windows' machine store), chosen proposals, legacy crypto, local ID. Windows' IKEv2 offers only 3DES or AES-256 with SHA-1 or SHA-2 and MODP-1024, so the server must accept those.
 - Connect arms the [WFP guard](windows.md#traffic-guard-wfp), dials, polls for up to 45 s, finds the PPP interface, sets DNS (none fails as `dnsMissing`), routes the selection with the server carved out, then permits it. RAS errors map to failure codes in `remote_access_windows.rs`.
 - A RAS connection outlives the service; at start one from the phonebook is recovered as a failed session: its traffic is blocked, and Disconnect hangs it up.
@@ -217,8 +217,8 @@ Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows'
 
 L2TP, PPTP and SSTP are offered on every Mac; IKEv2 only with the bundled charon installed, AnyConnect, GlobalProtect and Fortinet only with the [helper](#helper-on-windows-and-macos). Code: `macos/remote.rs`, `macos/remote/`.
 
-- **IKEv2.** Package component `com.mastervpn.strongswan` (strongSwan 6.2.0 with `kernel-libipsec`, `kernel-pfroute`, `vici`, `eap-mschapv2`, static OpenSSL 3.5.10) at `/Library/PrivilegedHelperTools/mastervpn-charon`. Utun MTU from the profile or 1400. kernel-libipsec routes the traffic selectors itself, so the CHILD_SA proposes only the selection; the server is routed via the physical default route first.
-- **L2TP.** A System Configuration service `MasterVPN L2TP`, MS-CHAPv2, `OverridePrimary = 0`. Secrets go only into `SCNetworkConnectionStart` options; without `linger`, it stops if the controller dies.
+- **IKEv2.** Package component `com.pyxis.strongswan` (strongSwan 6.2.0 with `kernel-libipsec`, `kernel-pfroute`, `vici`, `eap-mschapv2`, static OpenSSL 3.5.10) at `/Library/PrivilegedHelperTools/pyxis-charon`. Utun MTU from the profile or 1400. kernel-libipsec routes the traffic selectors itself, so the CHILD_SA proposes only the selection; the server is routed via the physical default route first.
+- **L2TP.** A System Configuration service `Pyxis L2TP`, MS-CHAPv2, `OverridePrimary = 0`. Secrets go only into `SCNetworkConnectionStart` options; without `linger`, it stops if the controller dies.
 - **PPTP.** macOS dropped PPTP, so `crates/pptp` implements the client: the RFC 2637 control connection and GRE, LCP, MS-CHAPv2 with the server's proof checked, stateless MPPE-128 only, and IPCP with DNS. It is sans-IO and tested against RFC 2759 and 3079 vectors and its own server role. One thread in the controller (`macos/remote/pptp.rs`) drives it over TCP 1723, a raw GRE socket and a utun it creates, which stays until the controller stops the attempt. The server is routed via the physical default route first; IPv4 only.
 - **SSTP.** macOS never had SSTP. The [client](#sstp-client) runs as a thread of the controller on a utun, trusts `/etc/ssl/cert.pem` unless the profile says otherwise, and routes the server as PPTP does.
 - **Guard.** The [macOS anchor](macos.md#guard) passes UDP 500 and 4500 to the server; L2TP adds UDP 1701 and ESP; PPTP passes only TCP 1723 and GRE; SSTP only its TCP port, as do the helper's protocols, for its user alone.

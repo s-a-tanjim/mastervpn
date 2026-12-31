@@ -10,10 +10,10 @@
 //!
 //! | Linux | Windows (this module) |
 //! | --- | --- |
-//! | `/run/mastervpn/control.sock`, peer credentials | [`PIPE_NAME`] with a restrictive DACL, client token via impersonation ([`identity`]) |
+//! | `/run/pyxis/control.sock`, peer credentials | [`PIPE_NAME`] with a restrictive DACL, client token via impersonation ([`identity`]) |
 //! | polkit `allow_active` | [`authorization::decide`]: the console session's user, or LocalSystem |
 //! | kernel WireGuard + `wg` | `wireguard.dll` (WireGuardNT) through [`wireguard_nt`] |
-//! | OpenVPN 3 Core + TUN fd | `mastervpn_openvpn.dll` over `wintun.dll` ([`openvpn`]) |
+//! | OpenVPN 3 Core + TUN fd | `pyxis_openvpn.dll` over `wintun.dll` ([`openvpn`]) |
 //! | `openconnect` as its own user | `openconnect-helper.exe` as a service with its own account ([`openconnect`]) |
 //! | strongSwan, xl2tpd, pppd | the built-in client, RAS ([`remote`]) |
 //! | netlink routes / addresses | IP Helper ([`net`]) |
@@ -27,7 +27,7 @@
 //! the executor's platform. A small journal ([`store`]) lets a restarted
 //! service offer the same session to Disconnect while the WFP guard is retained.
 //!
-//! OpenVPN runs the OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`) over a
+//! OpenVPN runs the OpenVPN 3 Core adapter (`pyxis_openvpn.dll`) over a
 //! Wintun adapter with the same guard, routes and DNS modules ([`openvpn`]).
 //! IKEv2, L2TP, PPTP and SSTP dial through Windows' own Remote Access Service
 //! with a private phonebook, and the same guard, routes and DNS ([`remote`]).
@@ -99,8 +99,8 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 /// files that another user can delay.
 const RESTORE_STEP_LIMIT: Duration = Duration::from_secs(30);
 
-/// "Restore networking": hangs up MasterVPN's IKEv2, L2TP, PPTP or SSTP
-/// connection, removes its phonebook and hosts pin, every MasterVPN filter and
+/// "Restore networking": hangs up Pyxis's IKEv2, L2TP, PPTP or SSTP
+/// connection, removes its phonebook and hosts pin, every Pyxis filter and
 /// name rule, the journal, the lockdown setting and what the service
 /// remembers; for a recovery, not that the data directory is its own if it is.
 /// For administrators and the uninstaller, with the service stopped, or it
@@ -174,10 +174,10 @@ fn or_no_engine(removed: io::Result<()>) -> io::Result<()> {
 
 /// The control pipe. Only Administrators and LocalSystem can create a pipe
 /// under `ProtectedPrefix\Administrators`. The desktop still verifies that
-/// the server end belongs to the MasterVPN service
+/// the server end belongs to the Pyxis service
 /// (`GetNamedPipeServerProcessId` + the service SID) before sending anything,
 /// as the Linux client checks for a root peer.
-pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control";
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\pyxis-control";
 
 /// Service name registered by the installer (`packaging/windows`).
-pub const SERVICE_NAME: &str = "MasterVPN";
+pub const SERVICE_NAME: &str = "Pyxis";

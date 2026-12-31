@@ -1,6 +1,6 @@
 #!/bin/bash
 # Local IKEv2, L2TP/IPsec, PPTP, SSTP, AnyConnect, WireGuard and OpenVPN servers for qualifying the engines.
-# Run as root in a disposable VM (mvpn-lab); it never touches the VM's own routes
+# Run as root in a disposable VM (pyxis-lab); it never touches the VM's own routes
 # except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and, while the router is on, the
 # default routes. It uses only documentation ranges.
 #
@@ -245,7 +245,7 @@ SCRIPT
 ipv6-network = fdc0:207:$number::/64
 ipv6-subnet-prefix = 128
 dns = fdc0:200::2
-split-dns = corp.mastervpn.test
+split-dns = corp.pyxis.test
 CONF
   done
   echo 'udp-port = 443' >> "$dir/ocserv/main.conf"
@@ -765,13 +765,13 @@ log $dir/openvpn.log
 verb 3
 OVPN
     if [[ $mode == ns ]]; then
-      # The obsolete tun-ipv6 flag older servers push is one MasterVPN refuses.
+      # The obsolete tun-ipv6 flag older servers push is one Pyxis refuses.
       install -d "$dir/openvpn-clients"; echo 'push-remove tun-ipv6' > "$dir/openvpn-clients/DEFAULT"
       cat >> "$dir/openvpn.conf" <<OVPN
 server-ipv6 fdc0:205::/64
 client-config-dir $dir/openvpn-clients
 push "dhcp-option DNS6 fdc0:200::2"
-push "dhcp-option DOMAIN corp.mastervpn.test"
+push "dhcp-option DOMAIN corp.pyxis.test"
 OVPN
     fi
     (in_srv openvpn --config "$dir/openvpn.conf" >> "$dir/openvpn.log" 2>&1 < /dev/null & record openvpn $!)

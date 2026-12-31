@@ -2,7 +2,7 @@
 //! without a request then, so the app leaves one where both can read it,
 //! beside how the sign-ins with its profile went. The app writes the request
 //! and removes it; the extension reads it, and both note a refused sign-in.
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::{Hold, SignIns, refusal},
     connection::model::{ConnectionSnapshot, FailureCode},
 };
@@ -72,7 +72,7 @@ pub(crate) fn save_sign_ins(store: &impl Store, sign_ins: &SignIns) -> Result<()
 /// The request for a start by iOS at `now`, in Unix milliseconds, which counts
 /// as an attempt. Nothing is contacted without one.
 pub(crate) fn request(store: &impl Store, now: u64) -> Result<Zeroizing<Vec<u8>>, NoRequest> {
-    let nothing = || NoRequest::Failed("Open MasterVPN and connect a profile there.".into());
+    let nothing = || NoRequest::Failed("Open Pyxis and connect a profile there.".into());
     let request = store.load(Item::Request)?.ok_or_else(nothing)?;
     // The app writes them first. Without them a refusal could be forgotten.
     let mut sign_ins = sign_ins(store)?.ok_or_else(nothing)?;
@@ -222,12 +222,12 @@ pub async fn wait_at_most(limit: Duration, work: impl Future<Output = ()> + Send
 mod tests {
     use super::*;
     use crate::envelope;
-    use mastervpn_core::{
+    use pyxis_core::{
         auto_connect::{HOURLY_ATTEMPTS, RETRY_DELAYS},
         connection::model::{ConnectionPhase, SessionIdentity},
         model::Protocol,
     };
-    use mastervpn_ipc::{Command, ErrorCode, PROTOCOL_VERSION, Request, Response, frame};
+    use pyxis_ipc::{Command, ErrorCode, PROTOCOL_VERSION, Request, Response, frame};
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},

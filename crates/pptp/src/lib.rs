@@ -14,7 +14,7 @@
 //! server's proof checked, and stateless 128-bit MPPE; a server that offers
 //! less is refused.
 //!
-//! [`link::Ppp`] is PPP without PPTP's transport; `mastervpn-sstp` runs it over
+//! [`link::Ppp`] is PPP without PPTP's transport; `pyxis-sstp` runs it over
 //! TLS.
 #![forbid(unsafe_code)]
 

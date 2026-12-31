@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define SERVICE_NAME "MasterVPNOpenConnect"
+#define SERVICE_NAME "PyxisOpenConnect"
 #define PIPE_ID_LENGTH 32
 
 static HANDLE control_pipe = INVALID_HANDLE_VALUE;
@@ -181,7 +181,7 @@ static DWORD WINAPI control_handler(DWORD control, DWORD event, void *data, void
 static HANDLE open_pipe(const char *id, const char *kind)
 {
 	char name[96];
-	int length = snprintf(name, sizeof(name), "\\\\.\\pipe\\MasterVPN-openconnect-%s-%s", id, kind);
+	int length = snprintf(name, sizeof(name), "\\\\.\\pipe\\Pyxis-openconnect-%s-%s", id, kind);
 
 	if (length < 0 || (size_t)length >= sizeof(name))
 		return INVALID_HANDLE_VALUE;

@@ -40,7 +40,7 @@ impl Value {
 }
 
 fn open() -> io::Result<SCDynamicStore> {
-    SCDynamicStoreBuilder::new("mastervpn")
+    SCDynamicStoreBuilder::new("pyxis")
         .build()
         .ok_or_else(|| io::Error::other("The System Configuration store could not be opened."))
 }

@@ -1,27 +1,27 @@
 #!/bin/sh
-# Install or update MasterVPN from the latest GitHub release on Linux or macOS.
+# Install or update Pyxis from the latest GitHub release on Linux or macOS.
 #
 # Release assets this script expects, each listed in SHA256SUMS:
-#   mastervpn-<codename>-<arch>.deb        Linux (apt): ubuntu noble/resolute, debian trixie
-#   mastervpn-<version>-macos-<arch>.pkg   macOS, arch is arm64 or x86_64
-# With a release key, also SHA256SUMS.asc and mastervpn-release-key.gpg.
+#   pyxis-<codename>-<arch>.deb        Linux (apt): ubuntu noble/resolute, debian trixie
+#   pyxis-<version>-macos-<arch>.pkg   macOS, arch is arm64 or x86_64
+# With a release key, also SHA256SUMS.asc and pyxis-release-key.gpg.
 set -eu
 
 # Fingerprint of the release signing key; empty until there is one.
-# MASTERVPN_RELEASE_FINGERPRINT overrides it. When set, Linux requires
+# PYXIS_RELEASE_FINGERPRINT overrides it. When set, Linux requires
 # SHA256SUMS.asc from that key (gpgv).
 RELEASE_FINGERPRINT=""
 # Developer ID team of the signed macOS package; empty while it is unsigned.
 # When set, the package must be signed by that team.
 MACOS_TEAM_ID=""
 
-downloads=${MASTERVPN_DOWNLOADS:-https://github.com/s-a-tanjim/mastervpn/releases/latest/download}
+downloads=${PYXIS_DOWNLOADS:-https://github.com/s-a-tanjim/pyxis/releases/latest/download}
 case "$downloads" in
 https://*) proto='=https' ;;
 file://*) proto='=file' ;;
-*) echo "MASTERVPN_DOWNLOADS must be an https:// or file:// URL." >&2; exit 1 ;;
+*) echo "PYXIS_DOWNLOADS must be an https:// or file:// URL." >&2; exit 1 ;;
 esac
-fingerprint="$(printf '%s' "${MASTERVPN_RELEASE_FINGERPRINT:-$RELEASE_FINGERPRINT}" | tr -d ' ' | tr abcdef ABCDEF)"
+fingerprint="$(printf '%s' "${PYXIS_RELEASE_FINGERPRINT:-$RELEASE_FINGERPRINT}" | tr -d ' ' | tr abcdef ABCDEF)"
 case "$fingerprint" in *[!0123456789ABCDEF]*) echo "Invalid release key fingerprint." >&2; exit 1 ;; esac
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -40,13 +40,13 @@ fetch_sums() {
   command -v gpgv >/dev/null ||
     { echo "Install gpgv (sudo apt-get install gpgv) to check the release signature." >&2; exit 1; }
   fetch SHA256SUMS.asc
-  fetch mastervpn-release-key.gpg
+  fetch pyxis-release-key.gpg
   mkdir -m 700 gnupg
   # VALIDSIG names the signing key and, last, its primary key.
   printf '%s\n' "$sums" |
-    GNUPGHOME="$work/gnupg" gpgv --status-fd 1 --keyring ./mastervpn-release-key.gpg SHA256SUMS.asc - 2>/dev/null |
+    GNUPGHOME="$work/gnupg" gpgv --status-fd 1 --keyring ./pyxis-release-key.gpg SHA256SUMS.asc - 2>/dev/null |
     awk -v key="$fingerprint" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == key || $12 == key) { ok = 1 } END { exit !ok }' ||
-    { echo "SHA256SUMS is not signed by the MasterVPN release key $fingerprint." >&2; exit 1; }
+    { echo "SHA256SUMS is not signed by the Pyxis release key $fingerprint." >&2; exit 1; }
 }
 # Leaves the package's expected hash in `want`.
 verify() {
@@ -70,7 +70,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
 cd /
-held="$(mktemp -d /var/tmp/mastervpn-install.XXXXXX)"
+held="$(mktemp -d /var/tmp/pyxis-install.XXXXXX)"
 trap "rm -rf -- \"$held\"" EXIT
 chmod 755 "$held"
 package="$held/$1"
@@ -88,7 +88,7 @@ if [ "$os" = Darwin ]; then
     signature="$(pkgutil --check-signature "$package")" || { echo "$1 is not signed." >&2; exit 1; }
     { printf "%s\n" "$signature" | grep -q "Status: signed by a developer certificate issued by Apple" &&
       printf "%s\n" "$signature" | grep -q "^ *1\. Developer ID Installer: .*($3)"; } ||
-      { echo "$1 is not signed by the MasterVPN Developer ID (team $3)." >&2; exit 1; }
+      { echo "$1 is not signed by the Pyxis Developer ID (team $3)." >&2; exit 1; }
   fi
   installer -pkg "$package" -target /
 else
@@ -104,73 +104,73 @@ else
 fi
 '
 install_package() {
-  sudo /bin/sh -c "$install_as_root" install-mastervpn "$1" "$want" "$MACOS_TEAM_ID" <"$1"
+  sudo /bin/sh -c "$install_as_root" install-pyxis "$1" "$want" "$MACOS_TEAM_ID" <"$1"
 }
 
 case "$os" in
 Linux)
-  command -v apt-get >/dev/null || { echo "MasterVPN ships a .deb; this needs an apt-based distribution." >&2; exit 1; }
+  command -v apt-get >/dev/null || { echo "Pyxis ships a .deb; this needs an apt-based distribution." >&2; exit 1; }
   codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
   deb_arch="$(dpkg --print-architecture)"
-  file="mastervpn-$codename-$deb_arch.deb"
+  file="pyxis-$codename-$deb_arch.deb"
   fetch_sums
   printf '%s\n' "$sums" | grep -q "  $file\$" ||
-    { echo "No MasterVPN package for $codename ($deb_arch) in the latest release." >&2; exit 1; }
+    { echo "No Pyxis package for $codename ($deb_arch) in the latest release." >&2; exit 1; }
   fetch "$file"
   verify "$file"
   version="$(dpkg-deb --field "$file" Version)"
-  installed="$(dpkg-query -W -f='${Version}' mastervpn 2>/dev/null || true)"
+  installed="$(dpkg-query -W -f='${Version}' pyxis 2>/dev/null || true)"
   if [ -n "$installed" ]; then
     if [ "$installed" = "$version" ]; then
-      echo "MasterVPN $version is already up to date."
+      echo "Pyxis $version is already up to date."
       exit 0
     fi
     if dpkg --compare-versions "$installed" gt "$version"; then
-      echo "Installed MasterVPN $installed is newer than release $version."
+      echo "Installed Pyxis $installed is newer than release $version."
       exit 0
     fi
-    echo "Updating MasterVPN from $installed to $version."
+    echo "Updating Pyxis from $installed to $version."
   fi
-  # apt resolves the package's dependencies and replaces the earlier master-vpn
-  # and mastervpn-controller packages. It refuses to replace the controller
+  # apt resolves the package's dependencies and replaces the
+  # pyxis-controller package. It refuses to replace the controller
   # while a connection is active; disconnect and rerun.
   install_package "$file"
-  echo "Installed MasterVPN $version."
+  echo "Installed Pyxis $version."
   ;;
 Darwin)
   # A shell running under Rosetta reports x86_64 on an Apple silicon Mac.
   if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then arch=arm64; fi
-  case "$arch" in arm64 | x86_64) ;; *) echo "No MasterVPN build for $arch." >&2; exit 1 ;; esac
+  case "$arch" in arm64 | x86_64) ;; *) echo "No Pyxis build for $arch." >&2; exit 1 ;; esac
   fetch_sums
   file="$(printf '%s\n' "$sums" | awk -v suffix="-macos-$arch.pkg" '
-    NF == 2 && $2 ~ /^mastervpn-[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*-macos-/ &&
+    NF == 2 && $2 ~ /^pyxis-[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*-macos-/ &&
       substr($2, length($2) - length(suffix) + 1) == suffix { print $2; n++ }
     END { if (n != 1) exit 1 }')" ||
-    { echo "The latest MasterVPN release has no macOS $arch installer yet." >&2; exit 1; }
-  version=${file#mastervpn-}
+    { echo "The latest Pyxis release has no macOS $arch installer yet." >&2; exit 1; }
+  version=${file#pyxis-}
   version=${version%"-macos-$arch.pkg"}
-  app=/Applications/MasterVPN.app
+  app=/Applications/Pyxis.app
   installed="$(defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
   if [ "$installed" = "$version" ]; then
-    echo "MasterVPN $version is already up to date."
+    echo "Pyxis $version is already up to date."
     exit 0
   fi
   if [ -n "$installed" ]; then
     if [ "$(printf '%s\n%s\n' "$installed" "$version" | sort -V | tail -n 1)" = "$installed" ]; then
-      echo "Installed MasterVPN $installed is newer than release $version."
+      echo "Installed Pyxis $installed is newer than release $version."
       exit 0
     fi
-    echo "Updating MasterVPN from $installed to $version."
+    echo "Updating Pyxis from $installed to $version."
   fi
   fetch "$file"
   verify "$file"
   # The package installs the app and the controller (a LaunchDaemon), and refuses
   # to replace the controller while a connection is active: disconnect and rerun.
   install_package "$file"
-  echo "Installed MasterVPN $version. Open it from Applications."
+  echo "Installed Pyxis $version. Open it from Applications."
   ;;
 *)
-  echo "No MasterVPN package for $os; on Windows run scripts/install.ps1." >&2
+  echo "No Pyxis package for $os; on Windows run scripts/install.ps1." >&2
   exit 1
   ;;
 esac

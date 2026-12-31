@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MasterVPN network-policy adapters against an upstream peer in an isolated lab.
+# Pyxis network-policy adapters against an upstream peer in an isolated lab.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -7,12 +7,12 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 if [[ ${1:-} == --help ]]; then
-  printf '%s\n' 'Usage: sudo bash scripts/linux/wireguard-smoke.sh [path/to/mastervpn-service] [path/to/service-tests]' \
-    'Build first with: cargo build -p mastervpn-service --locked' \
+  printf '%s\n' 'Usage: sudo bash scripts/linux/wireguard-smoke.sh [path/to/pyxis-service] [path/to/service-tests]' \
+    'Build first with: cargo build -p pyxis-service --locked' \
     'Run on a disposable Linux VM with wireguard-tools, nftables, systemd-resolved, dbus, iproute2, util-linux, iputils-ping, procps and Python 3.' \
     'Creates private mount/network namespaces before making any network changes.' \
     'An optional service test executable checks resolver notifications against the private bus.' \
-    'Set MASTERVPN_DESKTOP=path/to/linux-lab mastervpn-desktop and MASTERVPN_TAURI_DRIVER=path/to/tauri-driver' \
+    'Set PYXIS_DESKTOP=path/to/linux-lab pyxis-desktop and PYXIS_TAURI_DRIVER=path/to/tauri-driver' \
     'to run only the native desktop-to-tunnel scenario (needs Xvfb, dbus and WebKitWebDriver; ordinary UID 1000).'
   exit 0
 fi
@@ -26,21 +26,21 @@ done
 
 if [[ ${1:-} != --isolated ]]; then
   [[ $# -le 2 ]] || fail 'Unexpected arguments. See --help.'
-  binary=$(readlink -f -- "${1:-target/debug/mastervpn-service}")
-  [[ -x $binary ]] || fail 'Build mastervpn-service before running this experiment.'
+  binary=$(readlink -f -- "${1:-target/debug/pyxis-service}")
+  [[ -x $binary ]] || fail 'Build pyxis-service before running this experiment.'
   tests_binary=''
   if [[ -n ${2:-} ]]; then
     tests_binary=$(readlink -f -- "$2")
     [[ -x $tests_binary ]] || fail 'The supplied service test executable is unavailable.'
   fi
-  if [[ -n ${MASTERVPN_DESKTOP:-} ]]; then
-    MASTERVPN_DESKTOP=$(readlink -f -- "$MASTERVPN_DESKTOP")
-    MASTERVPN_TAURI_DRIVER=$(readlink -f -- "${MASTERVPN_TAURI_DRIVER:-}")
-    [[ -x $MASTERVPN_DESKTOP && -x $MASTERVPN_TAURI_DRIVER ]] || fail 'The desktop scenario needs MASTERVPN_DESKTOP and MASTERVPN_TAURI_DRIVER executables.'
+  if [[ -n ${PYXIS_DESKTOP:-} ]]; then
+    PYXIS_DESKTOP=$(readlink -f -- "$PYXIS_DESKTOP")
+    PYXIS_TAURI_DRIVER=$(readlink -f -- "${PYXIS_TAURI_DRIVER:-}")
+    [[ -x $PYXIS_DESKTOP && -x $PYXIS_TAURI_DRIVER ]] || fail 'The desktop scenario needs PYXIS_DESKTOP and PYXIS_TAURI_DRIVER executables.'
     for tool in Xvfb dbus-run-session WebKitWebDriver; do
       command -v "$tool" >/dev/null || fail "Missing desktop prerequisite: $tool"
     done
-    export MASTERVPN_DESKTOP MASTERVPN_TAURI_DRIVER
+    export PYXIS_DESKTOP PYXIS_TAURI_DRIVER
   fi
   script=$(readlink -f -- "${BASH_SOURCE[0]}")
   entry_net=$(readlink /proc/self/ns/net)
@@ -60,8 +60,8 @@ tests_binary=$5
 
 mount --make-rprivate /
 # /run/netns and ephemeral keys exist only in this private tmpfs mount.
-mount -t tmpfs -o mode=0755,nosuid,nodev,noexec mastervpn-lab /run
-workdir=$(mktemp -d /run/mastervpn-lab.XXXXXX)
+mount -t tmpfs -o mode=0755,nosuid,nodev,noexec pyxis-lab /run
+workdir=$(mktemp -d /run/pyxis-lab.XXXXXX)
 dns_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/dns-fixture.py")
 lab_mounts=()
 mount_owned() {
@@ -77,8 +77,8 @@ cleanup() {
     kill -TERM "$pid" >/dev/null 2>&1 || true
     wait "$pid" >/dev/null 2>&1 || true
   done
-  ip netns del mvpn-client >/dev/null 2>&1 || true
-  ip netns del mvpn-server >/dev/null 2>&1 || true
+  ip netns del pyxis-client >/dev/null 2>&1 || true
+  ip netns del pyxis-server >/dev/null 2>&1 || true
   local unmounted=true
   for ((i=${#lab_mounts[@]}-1; i>=0; i--)); do
     umount -- "${lab_mounts[i]}" >/dev/null 2>&1 || unmounted=false
@@ -90,61 +90,61 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-ip netns add mvpn-client
-ip netns add mvpn-server
-ip -n mvpn-client link add lan0 type veth peer name server0
-ip -n mvpn-client link set server0 netns mvpn-server
-ip -n mvpn-server link set server0 name lan0
-ip -n mvpn-client address add 192.0.2.1/30 dev lan0
-ip -n mvpn-server address add 192.0.2.2/30 dev lan0
-ip -n mvpn-client -6 address add 2001:db8:0::1/64 dev lan0 nodad
-ip -n mvpn-server -6 address add 2001:db8:0::2/64 dev lan0 nodad
+ip netns add pyxis-client
+ip netns add pyxis-server
+ip -n pyxis-client link add lan0 type veth peer name server0
+ip -n pyxis-client link set server0 netns pyxis-server
+ip -n pyxis-server link set server0 name lan0
+ip -n pyxis-client address add 192.0.2.1/30 dev lan0
+ip -n pyxis-server address add 192.0.2.2/30 dev lan0
+ip -n pyxis-client -6 address add 2001:db8:0::1/64 dev lan0 nodad
+ip -n pyxis-server -6 address add 2001:db8:0::2/64 dev lan0 nodad
 # This changes only the test namespace. The adapter itself refuses strict RPF
 # and never adjusts a host's sysctls; mark-aware RPF support remains pending.
-ip netns exec mvpn-client sysctl -qw net.ipv4.conf.all.rp_filter=0 \
+ip netns exec pyxis-client sysctl -qw net.ipv4.conf.all.rp_filter=0 \
   net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lan0.rp_filter=0
 
 for side in client server; do
-  ip -n "mvpn-$side" link set lo up
-  ip -n "mvpn-$side" link set lan0 up
+  ip -n "pyxis-$side" link set lo up
+  ip -n "pyxis-$side" link set lan0 up
   wg genkey > "$workdir/$side.key"
   wg pubkey < "$workdir/$side.key" > "$workdir/$side.pub"
 done
 
-ip -n mvpn-server link add wg0 type wireguard
-ip netns exec mvpn-server wg set wg0 \
+ip -n pyxis-server link add wg0 type wireguard
+ip netns exec pyxis-server wg set wg0 \
   private-key "$workdir/server.key" listen-port 51820 \
   peer "$(cat "$workdir/client.pub")" \
   allowed-ips 10.200.0.1/32,fdc0:200::1/128 endpoint 192.0.2.1:51820
 
-ip -n mvpn-server address add 10.200.0.2/30 dev wg0
-ip -n mvpn-server -6 address add fdc0:200::2/64 dev wg0 nodad
-ip -n mvpn-server link set wg0 up
-ip -n mvpn-server address add 203.0.113.9/32 dev lo
-ip -n mvpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
+ip -n pyxis-server address add 10.200.0.2/30 dev wg0
+ip -n pyxis-server -6 address add fdc0:200::2/64 dev wg0 nodad
+ip -n pyxis-server link set wg0 up
+ip -n pyxis-server address add 203.0.113.9/32 dev lo
+ip -n pyxis-server -6 address add 2001:db8:200::9/128 dev lo nodad
 # A subdomain only a lookup can reveal, for the domain-rule first-packet check.
-ip -n mvpn-server address add 203.0.113.10/32 dev lo
-ip -n mvpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
+ip -n pyxis-server address add 203.0.113.10/32 dev lo
+ip -n pyxis-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # These ordinary routes make protected destinations reachable without WireGuard,
 # so failure checks can distinguish a working guard from mere lack of a route.
-ip -n mvpn-client route add 203.0.113.9/32 via 192.0.2.2 dev lan0
-ip -n mvpn-client route add 10.200.0.2/32 via 192.0.2.2 dev lan0
-ip -n mvpn-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
-ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
-ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
-ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
+ip -n pyxis-client route add 203.0.113.9/32 via 192.0.2.2 dev lan0
+ip -n pyxis-client route add 10.200.0.2/32 via 192.0.2.2 dev lan0
+ip -n pyxis-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
+ip -n pyxis-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
+ip -n pyxis-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
+ip -n pyxis-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
 # Resolvers a routing map adds: one on the uplink, one behind the tunnel that
 # the uplink reaches too, so a lookup leaving the wrong way would be answered,
 # and one on the uplink where nobody answers (.54).
-ip -n mvpn-server address add 192.0.2.53/32 dev lan0
-ip -n mvpn-server address add 203.0.113.53/32 dev lo
+ip -n pyxis-server address add 192.0.2.53/32 dev lan0
+ip -n pyxis-server address add 203.0.113.53/32 dev lo
 for resolver in 203.0.113.53 192.0.2.53 192.0.2.54; do
-  ip -n mvpn-client route add "$resolver/32" via 192.0.2.2 dev lan0
+  ip -n pyxis-client route add "$resolver/32" via 192.0.2.2 dev lan0
 done
-ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
+ip netns exec pyxis-client nft add table inet unrelated_pyxis_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
-ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'
-table inet mastervpn_observer {
+ip netns exec pyxis-client nft -f - <<'NFT_OBSERVER'
+table inet pyxis_observer {
   counter dns {}
   chain egress {
     type filter hook postrouting priority 400; policy accept;
@@ -164,7 +164,7 @@ mkdir "$workdir/etc-upper" "$workdir/etc-work"
 # The merged /etc takes its root mode from the upper layer; umask 077 would
 # otherwise hide /etc from systemd-resolved after it drops to its own user.
 chmod 0755 "$workdir/etc-upper"
-mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
+mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" pyxis-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
 mkdir "$workdir/systemd" "$workdir/empty"
 chmod 0755 "$workdir/systemd" "$workdir/empty"
@@ -211,7 +211,7 @@ for _ in {1..100}; do
 done
 [[ -S /run/dbus/system_bus_socket ]] || fail 'The private bus did not create its socket.'
 chmod 0666 /run/dbus/system_bus_socket
-ip netns exec mvpn-client env -i PATH="$PATH" SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=warning \
+ip netns exec pyxis-client env -i PATH="$PATH" SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=warning \
   /usr/lib/systemd/systemd-resolved > "$workdir/resolved.log" 2>&1 &
 resolver_pid=$!
 resolver_ready=false
@@ -226,10 +226,10 @@ for _ in {1..100}; do
 done
 [[ $resolver_ready == true ]] || fail 'The private resolver did not become ready.'
 if [[ -n $tests_binary ]]; then
-  timeout 30s ip netns exec mvpn-client "$tests_binary" --ignored --exact \
+  timeout 30s ip netns exec pyxis-client "$tests_binary" --ignored --exact \
     wireguard::dns::changes::tests::private_resolver_dns_change_reaches_monitor
 fi
-ip netns exec mvpn-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" \
+ip netns exec pyxis-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" \
   --also 192.0.2.53 --also 203.0.113.53 > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
@@ -238,8 +238,8 @@ for _ in {1..100}; do
   sleep 0.1
 done
 [[ -f $workdir/dns.ready ]] || fail 'The synthetic DNS server did not become ready.'
-ip -n mvpn-client -j -4 route show table main > "$workdir/main4.before"
-ip -n mvpn-client -j -6 route show table main > "$workdir/main6.before"
+ip -n pyxis-client -j -4 route show table main > "$workdir/main4.before"
+ip -n pyxis-client -j -6 route show table main > "$workdir/main6.before"
 
 cat > "$workdir/client.conf" <<EOF
 [Interface]
@@ -255,18 +255,18 @@ Endpoint = 192.0.2.2:51820
 AllowedIPs = 10.200.0.2/32, fdc0:200::2/128
 PersistentKeepalive = 25
 EOF
-if [[ -n ${MASTERVPN_DESKTOP:-} ]]; then
+if [[ -n ${PYXIS_DESKTOP:-} ]]; then
   # The desktop scenario replaces the adapter checks; it shares this topology only.
   desktop_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/desktop-smoke.py")
-  ip netns exec mvpn-client python3 "$desktop_fixture" "$binary" "$MASTERVPN_DESKTOP" \
-    "$MASTERVPN_TAURI_DRIVER" "$workdir/client.conf"
+  ip netns exec pyxis-client python3 "$desktop_fixture" "$binary" "$PYXIS_DESKTOP" \
+    "$PYXIS_TAURI_DRIVER" "$workdir/client.conf"
   exit 0
 fi
-# Development shortcut: MASTERVPN_SMOKE_ONLY=domains runs only the domain-rule
+# Development shortcut: PYXIS_SMOKE_ONLY=domains runs only the domain-rule
 # and exclude-mode checks on this topology. Qualification runs the whole file.
-if [[ ${MASTERVPN_SMOKE_ONLY:-} == domains ]]; then
+if [[ ${PYXIS_SMOKE_ONLY:-} == domains ]]; then
   sed -i 's|AllowedIPs = 10.200.0.2/32, fdc0:200::2/128|AllowedIPs = 0.0.0.0/0, ::/0|' "$workdir/client.conf"
-  ip netns exec mvpn-client python3 "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py" "$binary" "$workdir/client.conf"
+  ip netns exec pyxis-client python3 "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py" "$binary" "$workdir/client.conf"
   exit 0
 fi
 start_client() {
@@ -275,7 +275,7 @@ start_client() {
   [[ -z ${2:-} ]] || options+=("$2")
   # Create the log before forking so the first readiness check cannot race redirection.
   : > "$workdir/client.log"
-  ip netns exec mvpn-client "$binary" wireguard-lab "${options[@]}" \
+  ip netns exec pyxis-client "$binary" wireguard-lab "${options[@]}" \
     < "$workdir/client.conf" > "$workdir/client.log" 2> "$workdir/client.error" &
   client_pid=$!
   wait_ready "$expected_mode"
@@ -315,7 +315,7 @@ for line in reversed(Path(sys.argv[1]).read_text().splitlines()):
         continue
     if event.get('event') == 'ready' and event.get('interface') != sys.argv[2]:
         name = event['interface']
-        assert re.fullmatch(r'mvpn[0-9a-f]{11}', name)
+        assert re.fullmatch(r'pyxn[0-9a-f]{11}', name)
         print(name)
         break
 PY
@@ -324,11 +324,11 @@ PY
     if ! kill -0 "$client_pid" 2>/dev/null; then
       cat "$workdir/client.error" >&2
       report_session
-      fail 'MasterVPN device setup failed.'
+      fail 'Pyxis device setup failed.'
     fi
     sleep 0.1
   done
-  [[ -n $interface ]] || fail 'MasterVPN did not report its device in time.'
+  [[ -n $interface ]] || fail 'Pyxis did not report its device in time.'
   routing_table=$(python3 - "$workdir/client.log" "$expected_mode" <<'PY_TABLE'
 import json, sys
 from pathlib import Path
@@ -356,7 +356,7 @@ for line in reversed(Path(sys.argv[1]).read_text().splitlines()):
         continue
     if event.get('event') == 'ready':
         name = event['firewallTable']
-        assert re.fullmatch(r'mvpn_[0-9a-f]{32}', name)
+        assert re.fullmatch(r'pyxis_[0-9a-f]{32}', name)
         print(name)
         break
 PY_FIREWALL
@@ -365,13 +365,13 @@ PY_FIREWALL
 }
 
 check_firewall_removed() {
-  ip netns exec mvpn-client nft -j list ruleset > "$workdir/firewall.json"
+  ip netns exec pyxis-client nft -j list ruleset > "$workdir/firewall.json"
   python3 - "$workdir/firewall.json" "$1" <<'PY_FIREWALL_REMOVED'
 import json, sys
 from pathlib import Path
 tables = [obj['table']['name'] for obj in json.loads(Path(sys.argv[1]).read_text())['nftables'] if 'table' in obj]
 assert sys.argv[2] not in tables, 'Owned traffic guard remains after explicit release'
-assert 'unrelated_mastervpn_test' in tables, 'Unrelated firewall table was removed'
+assert 'unrelated_pyxis_test' in tables, 'Unrelated firewall table was removed'
 PY_FIREWALL_REMOVED
 }
 
@@ -410,16 +410,16 @@ PY_CONNECTION
 
 blocked_ping() {
   local status=0
-  timeout 5s ip netns exec mvpn-client ping "$1" -c 1 -W 2 "$2" >/dev/null 2>&1 || status=$?
+  timeout 5s ip netns exec pyxis-client ping "$1" -c 1 -W 2 "$2" >/dev/null 2>&1 || status=$?
   [[ $status == 1 ]] || fail "Protected traffic was not blocked as expected (status $status)."
 }
 
 dns_query() {
-  timeout 4s ip netns exec mvpn-client python3 "$dns_fixture" query "$@"
+  timeout 4s ip netns exec pyxis-client python3 "$dns_fixture" query "$@"
 }
 
 underlay_dns_packets() {
-  ip netns exec mvpn-client nft -j list counter inet mastervpn_observer dns \
+  ip netns exec pyxis-client nft -j list counter inet pyxis_observer dns \
     | python3 -c 'import json, sys; print(next(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"] if "counter" in o))'
 }
 
@@ -427,9 +427,9 @@ check_dns() {
   local mode=$1 before
   dns_query 127.0.0.53 --record A
   dns_query 127.0.0.53 --record AAAA
-  timeout 10s ip netns exec mvpn-client python3 - <<'PY_SYSTEM_DNS'
+  timeout 10s ip netns exec pyxis-client python3 - <<'PY_SYSTEM_DNS'
 import socket
-addresses = {record[4][0] for record in socket.getaddrinfo('probe.mastervpn.test', None)}
+addresses = {record[4][0] for record in socket.getaddrinfo('probe.pyxis.test', None)}
 assert {'10.200.0.2', 'fdc0:200::2'} <= addresses, 'System DNS did not use the tunnel resolver'
 PY_SYSTEM_DNS
   for server in 10.200.0.2 fdc0:200::2; do
@@ -455,7 +455,7 @@ PY_SYSTEM_DNS
 
 check_route() {
   local family=$1 destination=$2 expected=$3
-  ip -n mvpn-client -j "$family" route get "$destination" > "$workdir/lookup.json"
+  ip -n pyxis-client -j "$family" route get "$destination" > "$workdir/lookup.json"
   python3 - "$workdir/lookup.json" "$expected" <<'PY_ROUTE'
 import json, sys
 from pathlib import Path
@@ -467,8 +467,8 @@ PY_ROUTE
 check_removed_routes() {
   local table=$1
   for family in -4 -6; do
-    ip -n mvpn-client -j "$family" rule show > "$workdir/rules.json"
-    ip -n mvpn-client -j "$family" route show table all > "$workdir/routes.json"
+    ip -n pyxis-client -j "$family" rule show > "$workdir/rules.json"
+    ip -n pyxis-client -j "$family" route show table all > "$workdir/routes.json"
     python3 - "$workdir/rules.json" "$workdir/routes.json" "$table" <<'PY_REMOVED'
 import json, sys
 from pathlib import Path
@@ -479,8 +479,8 @@ PY_REMOVED
 }
 
 check_main_routes() {
-  ip -n mvpn-client -j -4 route show table main > "$workdir/main4.after"
-  ip -n mvpn-client -j -6 route show table main > "$workdir/main6.after"
+  ip -n pyxis-client -j -4 route show table main > "$workdir/main4.after"
+  ip -n pyxis-client -j -6 route show table main > "$workdir/main6.after"
   python3 - "$workdir" <<'PY_MAIN'
 import json, sys
 from pathlib import Path
@@ -498,59 +498,59 @@ crash_client() {
   wait "$client_pid" 2>/dev/null || status=$?
   client_pid=
   [[ $status == 137 ]] || fail "Expected SIGKILL, got status $status."
-  [[ -s /run/mastervpn-wireguard-lab/device.json ]] || fail 'Crash lost the ownership journal.'
+  [[ -s /run/pyxis-wireguard-lab/device.json ]] || fail 'Crash lost the ownership journal.'
 }
 
 # Existing policy must be rejected without creating an interface or replacing it.
-ip -n mvpn-client rule add priority 9000 table main
+ip -n pyxis-client rule add priority 9000 table main
 conflict_status=0
-timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
+timeout 15s ip netns exec pyxis-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || conflict_status=$?
 [[ $conflict_status == 1 ]] || fail 'Conflicting policy was not rejected promptly.'
 case $(< "$workdir/conflict.error") in
   'The existing routing policy conflicts'*) ;;
   *) fail 'Routing preflight failed for an unexpected reason.' ;;
 esac
-[[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Conflicting policy created device intent.'
-ip -n mvpn-client rule del priority 9000 table main
+[[ ! -e /run/pyxis-wireguard-lab/device.json ]] || fail 'Conflicting policy created device intent.'
+ip -n pyxis-client rule del priority 9000 table main
 # Another VPN's catch-all routing domain is rejected without replacing its DNS.
 # The local network's own is not: the dummy link is of a kind no network card has.
 # More specific search/routing domains are accepted: the guard blocks their
 # off-tunnel queries.
-ip -n mvpn-client link add othervpn type dummy
-ip -n mvpn-client link set othervpn up
-ip netns exec mvpn-client resolvectl dns othervpn 192.0.2.2
-ip netns exec mvpn-client resolvectl domain othervpn '~.'
+ip -n pyxis-client link add othervpn type dummy
+ip -n pyxis-client link set othervpn up
+ip netns exec pyxis-client resolvectl dns othervpn 192.0.2.2
+ip netns exec pyxis-client resolvectl domain othervpn '~.'
 dns_conflict=0
-timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
+timeout 15s ip netns exec pyxis-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || dns_conflict=$?
 [[ $dns_conflict == 1 ]] || fail 'Conflicting resolver policy was not rejected.'
 case $(< "$workdir/conflict.error") in
   "Another interface's DNS servers answer every name"*) ;;
   *) fail 'Resolver preflight failed for an unexpected reason.' ;;
 esac
-case $(ip netns exec mvpn-client resolvectl dns othervpn) in
+case $(ip netns exec pyxis-client resolvectl dns othervpn) in
   *192.0.2.2*) ;;
   *) fail "The other VPN's DNS was changed." ;;
 esac
-[[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Resolver conflict created device intent.'
-ip -n mvpn-client link del othervpn
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 203.0.113.9
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9
+[[ ! -e /run/pyxis-wireguard-lab/device.json ]] || fail 'Resolver conflict created device intent.'
+ip -n pyxis-client link del othervpn
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 203.0.113.9
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:200::9
 dns_query 192.0.2.2
 dns_query 2001:db8:0::2 --tcp
 start_client
 
-timeout 15s ip netns exec mvpn-client ping -4 -c 3 -W 2 10.200.0.2
-timeout 15s ip netns exec mvpn-client ping -6 -c 3 -W 2 fdc0:200::2
+timeout 15s ip netns exec pyxis-client ping -4 -c 3 -W 2 10.200.0.2
+timeout 15s ip netns exec pyxis-client ping -6 -c 3 -W 2 fdc0:200::2
 check_route -4 10.200.0.2 "$interface"
 check_route -6 fdc0:200::2 "$interface"
 check_route -4 192.0.2.2 lan0
 check_route -6 2001:db8:0::2 lan0
 check_main_routes
 check_dns split
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 192.0.2.2
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:0::2
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 192.0.2.2
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:0::2
 # Let the adapter publish a sample after the ping traffic.
 sleep 2
 kill -TERM "$client_pid"
@@ -561,18 +561,18 @@ python3 - "$workdir/client.log" <<'PY'
 import json, sys
 from pathlib import Path
 events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
-assert events[-1]['event'] == 'stopped', 'MasterVPN did not confirm cleanup'
+assert events[-1]['event'] == 'stopped', 'Pyxis did not confirm cleanup'
 samples = [event['stats'] for event in events if event['event'] == 'statistics']
-assert any(s['handshakenPeers'] == 1 and s['receivedBytes'] > 0 and s['sentBytes'] > 0 for s in samples), 'No verified handshake and bidirectional counters from MasterVPN'
+assert any(s['handshakenPeers'] == 1 and s['receivedBytes'] > 0 and s['sentBytes'] > 0 for s in samples), 'No verified handshake and bidirectional counters from Pyxis'
 PY
-if ip -n mvpn-client link show "$interface" >/dev/null 2>&1; then
-  fail 'MasterVPN left its interface behind.'
+if ip -n pyxis-client link show "$interface" >/dev/null 2>&1; then
+  fail 'Pyxis left its interface behind.'
 fi
 check_removed_routes "$routing_table"
 check_firewall_removed "$firewall_table"
-read -r _ handshake < <(ip netns exec mvpn-server wg show wg0 latest-handshakes)
+read -r _ handshake < <(ip netns exec pyxis-server wg show wg0 latest-handshakes)
 [[ $handshake =~ ^[0-9]+$ && $handshake -gt 0 ]] || fail 'No server handshake.'
-read -r _ received sent < <(ip netns exec mvpn-server wg show wg0 transfer)
+read -r _ received sent < <(ip netns exec pyxis-server wg show wg0 transfer)
 [[ $received =~ ^[0-9]+$ && $sent =~ ^[0-9]+$ ]] || fail 'Invalid server counters.'
 [[ $received -gt 0 && $sent -gt 0 ]] || fail 'No bidirectional server traffic.'
 # An in-process retry keeps the guard while replacing the interface identity.
@@ -602,7 +602,7 @@ PY_RETRY_READY
   sleep 0.1
 done
 [[ $retry_ready == true ]] || fail 'Guarded retry did not reach its blocking stage.'
-if ip -n mvpn-client link show "$old_interface" >/dev/null 2>&1; then
+if ip -n pyxis-client link show "$old_interface" >/dev/null 2>&1; then
   fail 'Retry kept the old interface.'
 fi
 check_removed_routes "$old_table"
@@ -610,40 +610,40 @@ blocked_ping -4 10.200.0.2
 blocked_ping -6 fdc0:200::2
 dns_query 192.0.2.2 --blocked
 dns_query 2001:db8:0::2 --tcp --blocked
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 192.0.2.2
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 192.0.2.2
 kill -USR1 "$client_pid"
 wait_ready split "$old_interface"
 [[ $firewall_table == "$old_firewall" && $routing_table == "$old_table" ]] || fail 'Retry replaced the protection identity.'
-timeout 10s ip netns exec mvpn-client ping -4 -c 2 -W 2 10.200.0.2
-timeout 10s ip netns exec mvpn-client ping -6 -c 2 -W 2 fdc0:200::2
+timeout 10s ip netns exec pyxis-client ping -4 -c 2 -W 2 10.200.0.2
+timeout 10s ip netns exec pyxis-client ping -6 -c 2 -W 2 fdc0:200::2
 dns_query 127.0.0.53 --record A
 dns_query 127.0.0.53 --record AAAA
 check_main_routes
-python3 - /run/mastervpn-wireguard-lab/device.json "$interface" <<'PY_RETRY_RECORD'
+python3 - /run/pyxis-wireguard-lab/device.json "$interface" <<'PY_RETRY_RECORD'
 import json, sys, uuid
 from pathlib import Path
 record = json.loads(Path(sys.argv[1]).read_text())
 assert record['version'] == 5
-assert 'mvpn' + uuid.UUID(record['interfaceId']).hex[:11] == sys.argv[2]
+assert 'pyxn' + uuid.UUID(record['interfaceId']).hex[:11] == sys.argv[2]
 assert record['interfaceId'] != record['deviceId']
 PY_RETRY_RECORD
 # Split protection survives a process crash and interface loss after that retry.
 crash_client
-ip -n mvpn-client link del "$interface"
+ip -n pyxis-client link del "$interface"
 check_route -4 10.200.0.2 lan0
 check_route -6 fdc0:200::2 lan0
 blocked_ping -4 10.200.0.2
 blocked_ping -6 fdc0:200::2
 dns_query 192.0.2.2 --blocked
 dns_query 2001:db8:0::2 --tcp --blocked
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 192.0.2.2
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:0::2
-timeout 20s ip netns exec mvpn-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 192.0.2.2
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:0::2
+timeout 20s ip netns exec pyxis-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
 check_removed_routes "$routing_table"
 check_firewall_removed "$firewall_table"
 dns_query 192.0.2.2
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 10.200.0.2
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 fdc0:200::2
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 10.200.0.2
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 fdc0:200::2
 # Full routing must reach destinations outside the tunnel's address prefixes.
 python3 - "$workdir/client.conf" <<'PY_FULL'
 import sys
@@ -652,13 +652,13 @@ path = Path(sys.argv[1])
 path.write_text(path.read_text().replace('AllowedIPs = 10.200.0.2/32, fdc0:200::2/128', 'AllowedIPs = 0.0.0.0/0, ::/0'))
 PY_FULL
 start_client full
-timeout 15s ip netns exec mvpn-client ping -4 -c 3 -W 2 203.0.113.9
-timeout 15s ip netns exec mvpn-client ping -6 -c 3 -W 2 2001:db8:200::9
+timeout 15s ip netns exec pyxis-client ping -4 -c 3 -W 2 203.0.113.9
+timeout 15s ip netns exec pyxis-client ping -6 -c 3 -W 2 2001:db8:200::9
 check_route -4 203.0.113.9 "$interface"
 check_route -6 2001:db8:200::9 "$interface"
 check_main_routes
 check_dns full
-ip -n mvpn-client -j -4 route get 192.0.2.2 mark "$routing_table" > "$workdir/transport.json"
+ip -n pyxis-client -j -4 route get 192.0.2.2 mark "$routing_table" > "$workdir/transport.json"
 python3 - "$workdir/transport.json" <<'PY_TRANSPORT'
 import json, sys
 from pathlib import Path
@@ -668,7 +668,7 @@ PY_TRANSPORT
 old_interface=$interface
 old_table=$routing_table
 crash_client
-ip -n mvpn-client link del "$interface"
+ip -n pyxis-client link del "$interface"
 check_route -4 203.0.113.9 lan0
 check_route -6 2001:db8:200::9 lan0
 blocked_ping -4 203.0.113.9
@@ -676,7 +676,7 @@ blocked_ping -6 2001:db8:200::9
 dns_query 192.0.2.2 --blocked
 dns_query 2001:db8:0::2 --tcp --blocked
 restart_status=0
-timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
+timeout 15s ip netns exec pyxis-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/restart.log" 2> "$workdir/restart.error" || restart_status=$?
 [[ $restart_status == 1 ]] || fail 'Restart silently released an existing guard.'
 case $(< "$workdir/restart.error") in
@@ -684,56 +684,56 @@ case $(< "$workdir/restart.error") in
   *) fail 'Restart failed for an unexpected reason.' ;;
 esac
 blocked_ping -4 203.0.113.9
-timeout 20s ip netns exec mvpn-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
+timeout 20s ip netns exec pyxis-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
 check_firewall_removed "$firewall_table"
 check_removed_routes "$old_table"
-timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 203.0.113.9
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9
+timeout 5s ip netns exec pyxis-client ping -4 -c 1 -W 2 203.0.113.9
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:200::9
 start_client full
 [[ $interface != "$old_interface" ]] || fail 'Restart reused a crashed interface name.'
-if ip -n mvpn-client link show "$old_interface" >/dev/null 2>&1; then
+if ip -n pyxis-client link show "$old_interface" >/dev/null 2>&1; then
   fail 'Restart left the previous interface behind.'
 fi
 check_removed_routes "$old_table"
 
 # Explicit recovery must refuse a changed owner and preserve unrelated links.
 crash_client
-ip -n mvpn-client link add mvpn-foreign type dummy
-ip -n mvpn-client link set dev "$interface" alias foreign-owner
+ip -n pyxis-client link add pyxis-foreign type dummy
+ip -n pyxis-client link set dev "$interface" alias foreign-owner
 recovery_status=0
-timeout 20s ip netns exec mvpn-client "$binary" wireguard-lab --recover \
+timeout 20s ip netns exec pyxis-client "$binary" wireguard-lab --recover \
   > "$workdir/recovery.log" 2> "$workdir/recovery.error" || recovery_status=$?
 [[ $recovery_status == 1 ]] || fail 'Recovery did not reject the ownership change promptly.'
 case $(< "$workdir/recovery.error") in
   'The interface identity or ownership changed.'*) ;;
   *) fail 'Recovery failed for an unexpected reason.' ;;
 esac
-ip -n mvpn-client link show "$interface" >/dev/null
-[[ -s /run/mastervpn-wireguard-lab/device.json ]] || fail 'Failed recovery erased its journal.'
+ip -n pyxis-client link show "$interface" >/dev/null
+[[ -s /run/pyxis-wireguard-lab/device.json ]] || fail 'Failed recovery erased its journal.'
 # Restore only this fixture's original alias, then perform authorized cleanup.
 fixture_alias=$(python3 - <<'PY_ALIAS'
 import json, uuid
 from pathlib import Path
-record = json.loads(Path('/run/mastervpn-wireguard-lab/device.json').read_text())
-print(f"mastervpn:{uuid.UUID(record.get('interfaceId') or record['deviceId'])}")
+record = json.loads(Path('/run/pyxis-wireguard-lab/device.json').read_text())
+print(f"pyxis:{uuid.UUID(record.get('interfaceId') or record['deviceId'])}")
 PY_ALIAS
 )
-ip -n mvpn-client link set dev "$interface" alias "$fixture_alias"
-timeout 20s ip netns exec mvpn-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
-timeout 20s ip netns exec mvpn-client "$binary" wireguard-lab --recover >> "$workdir/recovery.log"
+ip -n pyxis-client link set dev "$interface" alias "$fixture_alias"
+timeout 20s ip netns exec pyxis-client "$binary" wireguard-lab --recover > "$workdir/recovery.log"
+timeout 20s ip netns exec pyxis-client "$binary" wireguard-lab --recover >> "$workdir/recovery.log"
 python3 - "$workdir/recovery.log" <<'PY_RECOVERY'
 import json, sys
 from pathlib import Path
 assert [json.loads(line)['event'] for line in Path(sys.argv[1]).read_text().splitlines()] == ['recovered', 'recovered']
 PY_RECOVERY
-if ip -n mvpn-client link show "$interface" >/dev/null 2>&1; then
+if ip -n pyxis-client link show "$interface" >/dev/null 2>&1; then
   fail 'Explicit recovery left its interface behind.'
 fi
-[[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Successful recovery left its journal.'
+[[ ! -e /run/pyxis-wireguard-lab/device.json ]] || fail 'Successful recovery left its journal.'
 check_removed_routes "$routing_table"
 check_firewall_removed "$firewall_table"
-ip -n mvpn-client link show mvpn-foreign >/dev/null
-ip -n mvpn-client link del mvpn-foreign
+ip -n pyxis-client link show pyxis-foreign >/dev/null
+ip -n pyxis-client link del pyxis-foreign
 check_main_routes
 
 # All IPv4 without the IPv6 Internet (an IPv4-only server) must block IPv6
@@ -746,24 +746,24 @@ path = Path(sys.argv[1])
 path.write_text(path.read_text().replace('AllowedIPs = 0.0.0.0/0, ::/0', 'AllowedIPs = 0.0.0.0/0, fdc0:200::2/128'))
 PY_IPV4
 start_client split
-timeout 15s ip netns exec mvpn-client ping -4 -c 2 -W 2 203.0.113.9
+timeout 15s ip netns exec pyxis-client ping -4 -c 2 -W 2 203.0.113.9
 check_route -4 203.0.113.9 "$interface"
-timeout 10s ip netns exec mvpn-client ping -6 -c 2 -W 2 fdc0:200::2
+timeout 10s ip netns exec pyxis-client ping -6 -c 2 -W 2 fdc0:200::2
 check_route -6 fdc0:200::2 "$interface"
-if ip -n mvpn-client -6 route get 2001:db8:200::9 >/dev/null 2>&1; then
+if ip -n pyxis-client -6 route get 2001:db8:200::9 >/dev/null 2>&1; then
   fail 'IPv6 Internet was routable beside an IPv4-only tunnel.'
 fi
 # Unreachable, not silently dropped: applications fall back to IPv4 at once.
 started=$(date +%s%N)
-if timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
+if timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
   fail 'IPv6 left directly beside an IPv4-only tunnel.'
 fi
 (( ($(date +%s%N) - started) < 1000000000 )) || fail 'Blocked IPv6 timed out instead of failing at once.'
 # A socket bound to the uplink skips policy routing; the guard still drops it.
-if timeout 5s ip netns exec mvpn-client ping -6 -I lan0 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
+if timeout 5s ip netns exec pyxis-client ping -6 -I lan0 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
   fail 'Device-bound IPv6 bypassed the guard beside an IPv4-only tunnel.'
 fi
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 ff02::1%lan0 >/dev/null || fail 'IPv6 link-local multicast was blocked.'
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 ff02::1%lan0 >/dev/null || fail 'IPv6 link-local multicast was blocked.'
 ipv4_table=$routing_table
 ipv4_firewall=$firewall_table
 kill -TERM "$client_pid"
@@ -771,29 +771,29 @@ wait "$client_pid"
 client_pid=
 check_removed_routes "$ipv4_table"
 check_firewall_removed "$ipv4_firewall"
-timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null || fail 'Disconnect did not restore IPv6.'
+timeout 5s ip netns exec pyxis-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null || fail 'Disconnect did not restore IPv6.'
 check_main_routes
 mv "$workdir/full.conf" "$workdir/client.conf"
 
 # The same native adapter now runs through ConnectionManager and its executor.
 : > "$workdir/client.log"
-ip netns exec mvpn-client "$binary" wireguard-session-lab --owner 1000 \
+ip netns exec pyxis-client "$binary" wireguard-session-lab --owner 1000 \
   < "$workdir/client.conf" > "$workdir/client.log" 2> "$workdir/client.error" &
 client_pid=$!
 wait_ready full
-timeout 10s ip netns exec mvpn-client ping -4 -c 2 -W 2 10.200.0.2
-timeout 10s ip netns exec mvpn-client ping -6 -c 2 -W 2 fdc0:200::2
+timeout 10s ip netns exec pyxis-client ping -4 -c 2 -W 2 10.200.0.2
+timeout 10s ip netns exec pyxis-client ping -6 -c 2 -W 2 fdc0:200::2
 wait_connection connected
 dns_query 127.0.0.53 --record A
 dns_query 127.0.0.53 --record AAAA
 old_interface=$interface
 old_firewall=$firewall_table
 old_table=$routing_table
-ip -n mvpn-client link del "$old_interface"
+ip -n pyxis-client link del "$old_interface"
 wait_ready full "$old_interface"
 [[ $firewall_table == "$old_firewall" && $routing_table == "$old_table" ]] || fail 'Automatic retry released its protection identity.'
-timeout 10s ip netns exec mvpn-client ping -4 -c 2 -W 2 10.200.0.2
-timeout 10s ip netns exec mvpn-client ping -6 -c 2 -W 2 fdc0:200::2
+timeout 10s ip netns exec pyxis-client ping -4 -c 2 -W 2 10.200.0.2
+timeout 10s ip netns exec pyxis-client ping -6 -c 2 -W 2 fdc0:200::2
 wait_connection connected 1
 dns_query 127.0.0.53 --record AAAA
 kill -TERM "$client_pid"
@@ -830,15 +830,15 @@ assert snapshots[-1]['statistics'] is None
 PY_SESSION_CLEANUP
 check_removed_routes "$routing_table"
 check_firewall_removed "$firewall_table"
-[[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Lifecycle disconnect left its journal.'
+[[ ! -e /run/pyxis-wireguard-lab/device.json ]] || fail 'Lifecycle disconnect left its journal.'
 check_main_routes
 network_controller_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/network-controller-smoke.py")
-ip netns exec mvpn-client python3 "$network_controller_fixture" "$binary" "$workdir/client.conf" "$workdir/dns.counts"
+ip netns exec pyxis-client python3 "$network_controller_fixture" "$binary" "$workdir/client.conf" "$workdir/dns.counts"
 check_main_routes
 domain_rules_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py")
-ip netns exec mvpn-client python3 "$domain_rules_fixture" "$binary" "$workdir/client.conf"
+ip netns exec pyxis-client python3 "$domain_rules_fixture" "$binary" "$workdir/client.conf"
 check_main_routes
-ip -n mvpn-server link del wg0
+ip -n pyxis-server link del wg0
 
 printf '%s\n' 'PASS: isolated WireGuard full/split/IPv4-only (IPv6 blocked) traffic, system DNS, domain rules, exclude mode, retained protection, lifecycle verification/retry, explicit release, and journaled SIGKILL recovery.' \
   'This does not qualify sleep/wake, DHCP, strict reverse-path filtering, or production connection orchestration.'

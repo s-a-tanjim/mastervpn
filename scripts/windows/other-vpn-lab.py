@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""WireGuard for Windows and Tailscale beside MasterVPN, for other-vpn-matrix.py.
+"""WireGuard for Windows and Tailscale beside Pyxis, for other-vpn-matrix.py.
 
 Run as LocalSystem or elevated in the disposable Windows VM, with an administrator signed in at its
-screen, MasterVPN disconnected and lockdown off, and both labs up on the server VM: remote-access-peer.sh
+screen, Pyxis disconnected and lockdown off, and both labs up on the server VM: remote-access-peer.sh
 and ../linux/other-vpn-server.py. The latter's `up` writes FILE.
 
     python other-vpn-lab.py up FILE --wireguard MSI --tailscale MSI
@@ -64,10 +64,10 @@ TAILSCALE_DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Tailsca
 SERVICES = {"WireGuardTunnel$wglab0", "WireGuardManager", "Tailscale"}
 POLICY = r"HKLM:\SOFTWARE\Policies\Tailscale"
 NO_LOGS = "TS_NO_LOGS_NO_SUPPORT"
-# MasterVPN refuses a request that names an interface starting with "mastervpn". An earlier lab's did.
-TASK, RAS, OLD_RAS = "mastervpn-lab-tailscale", "othervpn-lab-pptp", "mastervpn-lab-pptp"
+# Pyxis refuses a request that names an interface starting with "pyxis". An earlier lab's did.
+TASK, RAS, OLD_RAS = "pyxis-lab-tailscale", "othervpn-lab-pptp", "pyxis-lab-pptp"
 VENDOR = [*(f"{name}.tailscale.com" for name in ("controlplane", "login", "log", "api", "pkgs")), "tailscale.com", "log.tailscale.io"]
-OURS = "# MasterVPN lab: other VPNs, begin", "# MasterVPN lab: other VPNs, end"
+OURS = "# Pyxis lab: other VPNs, begin", "# Pyxis lab: other VPNs, end"
 TAILSCALES = "# TailscaleHostsSectionStart", "# TailscaleHostsSectionEnd"
 # The lab's control server and peers: scripts/linux/other-vpn-server.py.
 SERVERS = ipaddress.ip_network("198.51.100.0/24")
@@ -223,7 +223,7 @@ def describe(peer):
     common = {
         "profile": r"C:\py\lab\wg-client.conf",
         "transport": [[smoke.SERVER, "udp", 51820]],
-        "tunnel": {"networks": ["10.200.0.0/24"], "page": smoke.INSIDE, "name": "probe.mastervpn.test", "address": smoke.RESOLVER},
+        "tunnel": {"networks": ["10.200.0.0/24"], "page": smoke.INSIDE, "name": "probe.pyxis.test", "address": smoke.RESOLVER},
         "internet": {"pages": [smoke.INTERNET], "directExits": [smoke.CLIENT], "tunnelExits": ["10.204.0.2"]},
     }
     outside = [urlsplit(smoke.INTERNET).hostname, 80]

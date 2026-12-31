@@ -1,5 +1,5 @@
 use crate::input::Input;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     remote_access::openconnect::{
         MAX_REPORT, Report,

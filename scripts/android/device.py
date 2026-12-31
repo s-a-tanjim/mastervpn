@@ -10,7 +10,7 @@ import subprocess
 from xml.etree import ElementTree
 import zipfile
 
-PACKAGE = "app.mastervpn.mobile"
+PACKAGE = "app.pyxis.mobile"
 CONSENT = "ACTIVATE_VPN"
 # Shows the running VPN with a button that disconnects it; Android's own notification opens it.
 VPN_DIALOGS = "com.android.vpndialogs"
@@ -101,7 +101,7 @@ def require_fit(adb, apk):
         raise Refused("The device has not finished starting.")
     sdk = int(adb.property("ro.build.version.sdk") or 0)
     if sdk < OLDEST_SDK:
-        raise Refused(f"The device has API level {sdk}. MasterVPN needs {OLDEST_SDK} (Android 10) or later.")
+        raise Refused(f"The device has API level {sdk}. Pyxis needs {OLDEST_SDK} (Android 10) or later.")
     abis, runs = apk_abis(apk), adb.property("ro.product.cpu.abilist").split(",")
     if not abis.intersection(runs):
         raise Refused(f"The APK is for {', '.join(sorted(abis)) or 'no processor'}, the device runs {', '.join(runs)}. "

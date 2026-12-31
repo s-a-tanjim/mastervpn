@@ -12,7 +12,7 @@
 //!    binary configuration; addresses, routes, DNS and firewall are the
 //!    caller's job.
 //!
-//! MasterVPN's plan assigns ownership of every route, DNS setting and firewall
+//! Pyxis's plan assigns ownership of every route, DNS setting and firewall
 //! rule to its network-policy module and keeps one controller process. Option
 //! 1 would hand those to a second service that competes with our guard and
 //! needs the private key in a file. Option 2 matches the Linux design (kernel
@@ -268,7 +268,7 @@ impl Adapter {
     /// guarded retries, which the WFP guard relies on only as an optimisation.
     pub fn create(library: Arc<Library>, name: &str, guid: &GUID) -> io::Result<Self> {
         let name = wide(name.as_ref());
-        let tunnel_type = wide("MasterVPN".as_ref());
+        let tunnel_type = wide("Pyxis".as_ref());
         // SAFETY: NUL-terminated strings and a valid GUID pointer.
         let handle = unsafe { (library.create)(name.as_ptr(), tunnel_type.as_ptr(), guid) };
         if handle.is_null() {

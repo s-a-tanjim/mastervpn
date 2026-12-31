@@ -13,7 +13,7 @@ use crate::names::{
 use crate::other_vpns::Tunnel;
 use crate::routes_macos::{Expected, follow_addresses, foreign_routes, has_foreign_address};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     other_vpn::macos::{self, Uplinks, is_tunnel},
 };
@@ -28,7 +28,7 @@ use std::{
 
 /// The service ID under which DNS is published. A fixed name means a restart
 /// or "restore networking" removes exactly our entry and no one else's.
-pub(super) const DNS_SERVICE: &str = "com.mastervpn.tunnel";
+pub(super) const DNS_SERVICE: &str = "com.pyxis.tunnel";
 
 /// Our entry's place among those for the same domain: the lowest is asked
 /// first, and other programs' entries come at 100000 or later.
@@ -36,7 +36,7 @@ const MATCH_ORDER: i64 = 1;
 
 /// Names the session's links in our entry, for the desktop: macOS ignores the
 /// key, and a utun does not tell whose it is.
-const LINKS_KEY: &str = "MasterVPNInterfaces";
+const LINKS_KEY: &str = "PyxisInterfaces";
 
 /// Only a utun, or an L2TP service's ppp link, is ever configured or routed.
 fn require_link(interface: &str) -> io::Result<()> {

@@ -2034,9 +2034,9 @@ export const offersMap = (routing: ConnectRouting | null): boolean =>
   routing !== null &&
   (routing.destinations !== null || routing.appRules !== undefined);
 
-const STORAGE_KEY = "mastervpn-routing-map";
+const STORAGE_KEY = "pyxis-routing-map";
 /** Before one map served every profile: a map per profile id. */
-const PLANS_KEY = "mastervpn-routing";
+const PLANS_KEY = "pyxis-routing";
 const isExit = (value: unknown): value is Exit =>
   value === "tunnel" || value === "direct";
 const isExitId = (value: unknown): value is ExitId =>
@@ -2242,7 +2242,7 @@ export function storeMap(map: RoutingMap | null): boolean {
 /** The routing one session was started with. */
 export type AppliedRouting = ConnectRouting & { session: string };
 
-const APPLIED_KEY = "mastervpn-routing-applied";
+const APPLIED_KEY = "pyxis-routing-applied";
 const isList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 

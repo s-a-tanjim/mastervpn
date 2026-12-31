@@ -13,13 +13,13 @@ use gotatun::{
     x25519::{PublicKey, StaticSecret},
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::PackageRules,
     connection::model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState},
     model::{DnsChoice, Protocol, UnavailableProtocol, UnavailableReason},
     remote_access::Platform,
 };
-use mastervpn_ipc::{
+use pyxis_ipc::{
     AppMode, Command, ControllerFeature, ControllerStatus, DomainSelection, ErrorCode,
     HostNetworkRequest, PROTOCOL_VERSION, Reply, Request, Response,
 };
@@ -1167,7 +1167,7 @@ async fn app_rules_that_cannot_hold_are_refused() {
         (&android, apart(AppMode::Direct, &[])),
         (&android, apart(AppMode::TunnelOnly, &[])),
         (&android, apart(AppMode::TunnelOnly, &["not a package"])),
-        // MasterVPN alone would leave the VPN to nobody.
+        // Pyxis alone would leave the VPN to nobody.
         (&android, apart(AppMode::TunnelOnly, &[OWN_PACKAGE])),
         (&android, apart(AppMode::Direct, &[BROWSER, OWN_PACKAGE])),
         (&android, without_mode),
@@ -1374,7 +1374,7 @@ async fn no_socket_leads_to_an_apps_controller_and_no_call_to_a_services() {
     let app = controller(&FakeHost::new());
     for uid in [0, OWNER, crate::SHARED_OWNER] {
         assert!(!app.permits(uid));
-        let answer = app.handle(uid, mastervpn_ipc::Request::status(1)).await;
+        let answer = app.handle(uid, pyxis_ipc::Request::status(1)).await;
         assert!(matches!(answer.result, Err(ErrorCode::PermissionDenied)));
     }
     let service = Controller::new(OWNER).unwrap();

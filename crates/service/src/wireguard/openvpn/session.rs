@@ -7,11 +7,11 @@ use crate::{
     openvpn_server::attempt_limit,
     sign_in::SignIn,
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, CounterSample, Effect, Event, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
 };
-use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
+use pyxis_core::openvpn::auth::{AuthState, AuthStatus};
 use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -188,12 +188,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
 {
     type Configuration = Configuration;
 
-    fn routing(
-        config: &Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+    fn routing(config: &Configuration) -> Option<pyxis_core::connection::model::SessionRouting> {
         Some(config.session_routing())
     }
-    fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
+    fn retry_policy(config: &Configuration) -> pyxis_core::connection::RetryPolicy {
         config.retry_policy()
     }
     fn sign_in(config: &Configuration) -> Option<&SignIn> {

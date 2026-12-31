@@ -2,14 +2,14 @@
 use super::{names::with_resolver, system_ikev2::SystemIkev2};
 use crate::{session_config::Session, userspace_wireguard::DEFAULT_MTU};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::{AppMode, PackageRules},
     connection::model::FailureCode,
     model::UnavailableReason,
     policy::{RoutePlan, everything_but},
     remote_access::Platform,
 };
-use mastervpn_sstp::tls::Trust;
+use pyxis_sstp::tls::Trust;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::net::SocketAddr;

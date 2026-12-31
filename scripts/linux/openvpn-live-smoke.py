@@ -18,7 +18,7 @@ import uuid
 
 from ipc_client import request, SOCKET
 
-JOURNAL = Path('/run/mastervpn-openvpn-transport-lab/device.json')
+JOURNAL = Path('/run/pyxis-openvpn-transport-lab/device.json')
 OWNER = 1000
 OBSERVER = """table inet mvlive_observer {
   set seen {

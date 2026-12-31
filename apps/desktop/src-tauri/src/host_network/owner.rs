@@ -1,7 +1,7 @@
 //! Who put an entry on this computer, judged from its table, protocol and
 //! interface. The interface decides first: software that brings its own
 //! interface owns what leaves through it, whoever installed the route.
-use mastervpn_core::{
+use pyxis_core::{
     model::{HostOwner, HostRouteOrigin},
     other_vpn::FORWARDER_RANGE,
 };
@@ -27,7 +27,7 @@ fn from_origin(origin: HostRouteOrigin) -> HostOwner {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) mod linux {
     use super::*;
-    use mastervpn_core::{
+    use pyxis_core::{
         app_rules::{DIRECT_MARK, TUNNEL_ONLY_MARK},
         model::HostMark,
         other_vpn::{
@@ -56,7 +56,7 @@ pub(super) mod linux {
 
     pub(crate) fn interface(name: &str) -> Option<HostOwner> {
         if SESSION_LINKS.iter().any(|link| name.starts_with(link)) {
-            Some(HostOwner::MasterVpn)
+            Some(HostOwner::Pyxis)
         } else if let Some(program) = named_program(name) {
             match program {
                 OtherVpnProgram::Tailscale => Some(HostOwner::Tailscale),
@@ -74,7 +74,7 @@ pub(super) mod linux {
 
     pub(crate) fn route(name: Option<&str>, table: u32, protocol: u8) -> HostOwner {
         if is_session(table, protocol) {
-            HostOwner::MasterVpn
+            HostOwner::Pyxis
         } else if let Some(owner) = name.and_then(interface) {
             owner
         } else if table == TAILSCALE_TABLE {
@@ -94,7 +94,7 @@ pub(super) mod linux {
                 mark.mask == u32::MAX && [DIRECT_MARK, TUNNEL_ONLY_MARK].contains(&mark.value)
             });
         if of_apps || table.is_some_and(|table| is_session(table, protocol)) {
-            HostOwner::MasterVpn
+            HostOwner::Pyxis
         } else if table == Some(TAILSCALE_TABLE) || marked {
             HostOwner::Tailscale
         } else {
@@ -113,8 +113,8 @@ pub(super) mod windows {
     /// (`ADAPTER_NAME`, `plan::ENTRY`).
     pub(crate) fn interface(name: &str, description: &str) -> Option<HostOwner> {
         let begins = |start: &str| name.starts_with(start) || description.starts_with(start);
-        if begins("MasterVPN") {
-            Some(HostOwner::MasterVpn)
+        if begins("Pyxis") {
+            Some(HostOwner::Pyxis)
         } else if begins("Tailscale") {
             Some(HostOwner::Tailscale)
         } else if begins("Twingate") {
@@ -146,7 +146,7 @@ pub(super) fn macos_route(origin: HostRouteOrigin, tunnel: bool, leased: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::model::HostMark;
+    use pyxis_core::model::HostMark;
 
     #[test]
     fn linux_routes_by_interface_then_table_then_protocol() {
@@ -167,9 +167,9 @@ mod tests {
             ("br-lan", 254, 2, HostOwner::Kernel),
             ("br-guestnetwork", 254, 2, HostOwner::Kernel),
             ("virbr0", 254, 2, HostOwner::Libvirt),
-            ("mvpn0123456789a", 255, 2, HostOwner::MasterVpn),
-            ("mvpt0123456789a", 254, 2, HostOwner::MasterVpn),
-            ("eth0", 0x6d12_3456, 253, HostOwner::MasterVpn),
+            ("pyxn0123456789a", 255, 2, HostOwner::Pyxis),
+            ("pyxt0123456789a", 254, 2, HostOwner::Pyxis),
+            ("eth0", 0x6d12_3456, 253, HostOwner::Pyxis),
             // Either half alone proves nothing.
             ("eth0", 0x6d12_3456, 3, HostOwner::Static),
             ("eth0", 254, 253, HostOwner::Unknown),
@@ -182,8 +182,8 @@ mod tests {
         }
         // A blackhole has no interface.
         assert_eq!(linux::route(None, 254, 4), HostOwner::Static);
-        assert_eq!(linux::route(None, 0x6d00_0001, 253), HostOwner::MasterVpn);
-        assert_eq!(linux::route(None, 0x6e00_0002, 253), HostOwner::MasterVpn);
+        assert_eq!(linux::route(None, 0x6d00_0001, 253), HostOwner::Pyxis);
+        assert_eq!(linux::route(None, 0x6e00_0002, 253), HostOwner::Pyxis);
     }
 
     #[test]
@@ -196,16 +196,16 @@ mod tests {
                 Some(0x6d12_3456),
                 mark(0x6d12_3456, u32::MAX),
                 253,
-                HostOwner::MasterVpn,
+                HostOwner::Pyxis,
             ),
             // A session's rules for apps with an exit of their own.
             (
                 Some(254),
                 mark(0x6e00_0001, u32::MAX),
                 253,
-                HostOwner::MasterVpn,
+                HostOwner::Pyxis,
             ),
-            (None, mark(0x6e00_0001, u32::MAX), 253, HostOwner::MasterVpn),
+            (None, mark(0x6e00_0001, u32::MAX), 253, HostOwner::Pyxis),
             (Some(254), mark(0x6e00_0001, u32::MAX), 3, HostOwner::Static),
             (Some(52), None, 3, HostOwner::Tailscale),
             (Some(254), mark(0x80000, 0xff0000), 3, HostOwner::Tailscale),
@@ -224,7 +224,7 @@ mod tests {
             ("Ethernet", "Example Controller", Dhcp, HostOwner::Dhcp),
             ("Ethernet", "Example Controller", Kernel, HostOwner::Kernel),
             ("Ethernet", "Example Controller", Static, HostOwner::Static),
-            ("MasterVPN OpenVPN", "", Static, HostOwner::MasterVpn),
+            ("Pyxis OpenVPN", "", Static, HostOwner::Pyxis),
             (
                 "Tailscale",
                 "Tailscale Tunnel",

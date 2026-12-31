@@ -58,7 +58,7 @@ export type AutoConnectState = {
   rejected: FailureCode | null;
 };
 
-const SESSION_KEY = "mastervpn.autoSession";
+const SESSION_KEY = "pyxis.autoSession";
 function loadSession(): string | null {
   try {
     return localStorage.getItem(SESSION_KEY);
@@ -74,7 +74,7 @@ function storeSession(id: string) {
   }
 }
 
-const SIGN_INS_KEY = "mastervpn.autoSignIns";
+const SIGN_INS_KEY = "pyxis.autoSignIns";
 function loadSignIns(): SignIns {
   try {
     return parseSignIns(localStorage.getItem(SIGN_INS_KEY));

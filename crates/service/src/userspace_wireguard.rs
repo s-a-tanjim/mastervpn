@@ -6,7 +6,7 @@ use gotatun::{
     noise::PresharedKey,
     x25519::PublicKey,
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     CounterSample, HandshakeSample,
     model::{FailureCode, ResolverActivity, SessionDns, SessionRouting},
 };

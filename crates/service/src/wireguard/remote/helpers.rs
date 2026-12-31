@@ -6,7 +6,7 @@ use crate::wireguard::{
     journal::ChildRecord,
     process::{self, KILL_WAIT, Role},
 };
-use mastervpn_core::{
+use pyxis_core::{
     openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::RemoteProtocol,
 };
@@ -28,9 +28,9 @@ use tokio::process::{Child, Command};
 /// Where the report hook is installed. charon runs it as an updown script
 /// with the session directory as its argument; pppd runs it as ip-up and
 /// ip-down through the two links, with the directory as `ipparam`.
-pub(super) const HOOK: &str = "/usr/lib/mastervpn/remote-hook";
-pub(super) const IP_UP: &str = "/usr/lib/mastervpn/remote-ip-up";
-pub(super) const IP_DOWN: &str = "/usr/lib/mastervpn/remote-ip-down";
+pub(super) const HOOK: &str = "/usr/lib/pyxis/remote-hook";
+pub(super) const IP_UP: &str = "/usr/lib/pyxis/remote-ip-up";
+pub(super) const IP_DOWN: &str = "/usr/lib/pyxis/remote-ip-down";
 
 const MAX_REPORT: u64 = 4096;
 

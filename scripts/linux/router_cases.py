@@ -20,8 +20,8 @@ FREEZE_SECONDS, LONG_FREEZE_SECONDS, CLOCK_JUMP = 20, 75, 8 * 3600
 # What a check may report only after something really changed the guard, routes or DNS.
 FALSE_ALARMS = {"protectionLost", "policyVerificationFailed", "cleanupIncomplete", "otherVpnChanged"}
 ROUTER_SECONDS = 60
-CHARON_SOCKETS = Path("/run/mastervpn/remote-access")
-CGROUP = Path("/sys/fs/cgroup/system.slice/mastervpn.service/cgroup.events")
+CHARON_SOCKETS = Path("/run/pyxis/remote-access")
+CGROUP = Path("/sys/fs/cgroup/system.slice/pyxis.service/cgroup.events")
 
 
 @contextlib.contextmanager
@@ -163,7 +163,7 @@ def ike_leaves_by_the_uplink(lab):
     lab.expect(states == ["ESTABLISHED"] and len(local) == 1, f"charon's IKE_SAs: {listing.strip()[:400] or 'none'}")
     links = json.loads(lab.sh("ip", "-j", "addr", "show", check=True))
     owners = [link["ifname"] for link in links for info in link["addr_info"] if info["local"] == local[0]]
-    lab.expect(owners and not any(name.startswith("mvp") for name in owners),
+    lab.expect(owners and not any(name.startswith("pyx") for name in owners),
                f"charon talks to the server from {local[0]}, an address of {owners or 'no link'}")
 
 
@@ -289,13 +289,13 @@ def case_link_down_75s(lab, case):
 def frozen(lab):
     """The controller and its helpers stand still."""
     if not CGROUP.exists():
-        raise lab.Skip("mastervpn.service has no cgroup of its own to freeze")
-    lab.sh("systemctl", "freeze", "mastervpn", check=True)
+        raise lab.Skip("pyxis.service has no cgroup of its own to freeze")
+    lab.sh("systemctl", "freeze", "pyxis", check=True)
     try:
         lab.expect("frozen 1" in CGROUP.read_text(), "the controller did not freeze")
         yield
     finally:
-        lab.sh("systemctl", "thaw", "mastervpn", check=True)
+        lab.sh("systemctl", "thaw", "pyxis", check=True)
 
 
 def lockdown(lab, enabled):
@@ -317,7 +317,7 @@ def case_resume_changed(lab, case):
     going on, and until then and after the guard holds."""
     with router(lab, case), full_tunnel(lab, case):
         links = json.loads(lab.sh("ip", "-j", "link", "show", check=True))
-        tunnel = next(link["ifname"] for link in links if link["ifname"].startswith("mvp"))
+        tunnel = next(link["ifname"] for link in links if link["ifname"].startswith("pyx"))
         last = transitions(lab)[-1]["sequence"]
         with frozen(lab):
             lab.sh("ip", "link", "set", tunnel, "down", check=True)

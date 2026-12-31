@@ -123,14 +123,14 @@ import { saveSettings } from "./saved-settings";
 
 function initialTheme(): Theme {
   try {
-    const value = localStorage.getItem("mastervpn-theme");
+    const value = localStorage.getItem("pyxis-theme");
     return value === "light" || value === "dark" ? value : "system";
   } catch {
     return "system";
   }
 }
 
-const SELECTED_KEY = "mastervpn-selected-profile";
+const SELECTED_KEY = "pyxis-selected-profile";
 function loadSelected(): string | null {
   try {
     return localStorage.getItem(SELECTED_KEY);
@@ -710,7 +710,7 @@ export function App() {
     apply();
     media?.addEventListener("change", apply);
     try {
-      saveSettings({ "mastervpn-theme": theme });
+      saveSettings({ "pyxis-theme": theme });
     } catch {
       /* Appearance can remain session-only. */
     }
@@ -736,7 +736,7 @@ export function App() {
     if (storeMap(map)) forgetTunnelStored();
     else
       setError(
-        "The routing map could not be stored on this device. It applies until you quit MasterVPN.",
+        "The routing map could not be stored on this device. It applies until you quit Pyxis.",
       );
   }
 
@@ -745,7 +745,7 @@ export function App() {
     setChangedDns(next);
     if (!storeDns(next))
       setError(
-        "DNS settings could not be stored on this device. They apply until you quit MasterVPN.",
+        "DNS settings could not be stored on this device. They apply until you quit Pyxis.",
       );
   }
 
@@ -1495,7 +1495,7 @@ export function App() {
                 <strong className="font-semibold text-foreground">
                   {managed.name}
                 </strong>{" "}
-                and its stored credentials from MasterVPN? Your original
+                and its stored credentials from Pyxis? Your original
                 configuration file is kept.
                 {status?.connection?.session?.profileId === managed.id &&
                   " The active VPN session will continue. Use Disconnect on Overview to end it."}

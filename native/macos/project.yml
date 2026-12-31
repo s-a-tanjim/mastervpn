@@ -1,13 +1,13 @@
 # UNVERIFIED: XcodeGen spec (https://github.com/yonaskolb/XcodeGen), never
-# generated or built. `xcodegen generate` produces MasterVPNMac.xcodeproj,
+# generated or built. `xcodegen generate` produces PyxisMac.xcodeproj,
 # which stays out of source control. See docs/macos.md.
 #
 # Xcode builds only the system extension. The desktop app bundle is built by
 # Tauri; packaging/macos/build-dmg.sh copies the extension into
-# MasterVPN.app/Contents/Library/SystemExtensions and signs inside-out.
-name: MasterVPNMac
+# Pyxis.app/Contents/Library/SystemExtensions and signs inside-out.
+name: PyxisMac
 options:
-  bundleIdPrefix: app.mastervpn
+  bundleIdPrefix: app.pyxis
   deploymentTarget:
     macOS: "14.0"
 settings:
@@ -19,7 +19,7 @@ settings:
     MARKETING_VERSION: "0.3.1"
     CURRENT_PROJECT_VERSION: "1"
 packages:
-  MasterVPNMac:
+  PyxisMac:
     path: .
   WireGuardKit:
     url: https://git.zx2c4.com/wireguard-apple
@@ -35,26 +35,26 @@ targets:
       arguments: $(ACTION)
       # PLACEHOLDER: path to the checked-out package's Sources/WireGuardKitGo.
       workingDirectory: $(BUILD_DIR)/../../SourcePackages/checkouts/wireguard-apple/Sources/WireGuardKitGo
-  MasterVPNTunnel:
+  PyxisTunnel:
     type: system-extension
     platform: macOS
     sources:
-      - Sources/MasterVPNTunnel
+      - Sources/PyxisTunnel
     info:
       path: Extension/Info.plist
     entitlements:
-      path: Extension/MasterVPNTunnel.entitlements
+      path: Extension/PyxisTunnel.entitlements
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.mastervpn.desktop.tunnel
-        PRODUCT_MODULE_NAME: MasterVPNTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: app.pyxis.desktop.tunnel
+        PRODUCT_MODULE_NAME: PyxisTunnel
         # PLACEHOLDER: Developer ID provisioning profile with the
         # packet-tunnel-provider-systemextension entitlement.
         PROVISIONING_PROFILE_SPECIFIER: ""
         CODE_SIGN_IDENTITY: "Developer ID Application"
     dependencies:
       - target: WireGuardGoBridgemacOS
-      - package: MasterVPNMac
-        product: MasterVPNShared
+      - package: PyxisMac
+        product: PyxisShared
       - package: WireGuardKit
         product: WireGuardKit

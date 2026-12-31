@@ -3,7 +3,7 @@
 //! the guard is the attempt's ordinary one.
 use super::*;
 use crate::sign_in::{PAGE_WAIT, late};
-use mastervpn_core::openvpn::web_sign_in::{PageRefusal, SignInRequest};
+use pyxis_core::openvpn::web_sign_in::{PageRefusal, SignInRequest};
 
 fn ended(code: FailureCode) -> EngineError {
     EngineError::OpenVpnFailure(code)

@@ -1,6 +1,6 @@
 # Security checklist
 
-What must hold for MasterVPN on Linux, Windows, macOS and phones, for every protocol engine. An agent cross-checks the code against it on request. [Security status](security.md) records accepted risks and where each safeguard is described; this page and the files it names list only the requirements.
+What must hold for Pyxis on Linux, Windows, macOS and phones, for every protocol engine. An agent cross-checks the code against it on request. [Security status](security.md) records accepted risks and where each safeguard is described; this page and the files it names list only the requirements.
 
 ## Files
 

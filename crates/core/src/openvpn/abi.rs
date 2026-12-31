@@ -1,9 +1,9 @@
 //! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 17.
 //! Check the native ABI version before reading. Counts and flags require validation.
 pub const ABI_VERSION: u32 = 17;
-/// `mvp_ovpn_create`: tell the server this client can sign in at a web page.
+/// `pyxis_ovpn_create`: tell the server this client can sign in at a web page.
 pub const CREATE_WEB_SIGN_IN: u32 = 1;
-/// Buffer size for `mvp_ovpn_failure_reason` (adapter.h MVP_FAILURE_REASON_SIZE).
+/// Buffer size for `pyxis_ovpn_failure_reason` (adapter.h PYXIS_FAILURE_REASON_SIZE).
 pub const FAILURE_REASON_SIZE: usize = 128;
 
 #[repr(C)]
@@ -77,7 +77,7 @@ pub struct TransportTarget {
     pub protocol: u32,
 }
 
-/// `mvp_proxy`. The credentials are borrowed for the call that takes it.
+/// `pyxis_proxy`. The credentials are borrowed for the call that takes it.
 #[repr(C)]
 pub struct Proxy<'a> {
     pub target: TransportTarget,

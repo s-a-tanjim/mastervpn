@@ -1,6 +1,6 @@
 use super::*;
 use crate::executor::{Executor, Handle};
-use mastervpn_core::connection::model::{
+use pyxis_core::connection::model::{
     ConnectionPhase, FailureCode, ProtectionMode, ProtectionState,
 };
 use std::time::Duration;
@@ -248,7 +248,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
         );
         let (handle, executor) = Executor::new(1000, platform).unwrap();
         let profile = profile_ref();
-        let config = Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        let config = Configuration::parse(pyxis_ipc::OpenVpnInput {
             dns: None,
             domains: None,
             source: format!(

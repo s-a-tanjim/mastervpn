@@ -99,7 +99,7 @@ export function validateTrayAction(
   } else if (action.type === "pauseLockdown") {
     if (!status.lockdown?.enabled || status.connection?.session)
       throw new Error(
-        "Traffic is no longer blocked by MasterVPN. Review its current status.",
+        "Traffic is no longer blocked by Pyxis. Review its current status.",
       );
   } else {
     if (status?.connection?.session?.id !== action.sessionId)

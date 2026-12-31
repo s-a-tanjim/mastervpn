@@ -40,7 +40,7 @@ pub(crate) fn pin(file: &impl HostsFile, address: IpAddr, name: &str) -> io::Res
     file.replace(&plan::hosts_with_pin(&text, address, name))
 }
 
-/// Removes MasterVPN's lines, if any.
+/// Removes Pyxis's lines, if any.
 pub(crate) fn unpin(file: &impl HostsFile) -> io::Result<()> {
     match file.read()?.as_deref().and_then(plan::hosts_without_pin) {
         Some(contents) => file.replace(&contents),
@@ -219,7 +219,7 @@ mod tests {
 
     const OWN: &str = "192.0.2.1 printer.example.test\r\n";
     const PINNED: &str = "192.0.2.1 printer.example.test\r\n\
-        198.51.100.9 vpn.example.test # MasterVPN session\r\n";
+        198.51.100.9 vpn.example.test # Pyxis session\r\n";
 
     fn address() -> IpAddr {
         "198.51.100.9".parse().unwrap()
@@ -326,8 +326,7 @@ mod tests {
 
     #[test]
     fn a_record_is_kept_while_its_line_may_stay_and_a_later_sessions_always() {
-        let directory =
-            std::env::temp_dir().join(format!("mastervpn-hosts-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-hosts-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let journal = Journal::in_directory(&directory);
         let kept = |removed| KeptRecord::unless_removed(&journal, removed).unwrap();

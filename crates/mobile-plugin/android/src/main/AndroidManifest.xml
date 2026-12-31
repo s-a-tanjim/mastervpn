@@ -30,7 +30,7 @@
         <!-- Its type takes an exact-alarm permission or, as here, the user's
              consent to a VPN, which lint does not know of. -->
         <service
-            android:name=".MasterVpnService"
+            android:name=".PyxisService"
             android:exported="false"
             android:foregroundServiceType="systemExempted"
             android:permission="android.permission.BIND_VPN_SERVICE"

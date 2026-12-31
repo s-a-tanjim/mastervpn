@@ -56,7 +56,7 @@ The Direct exit opens into **This computer**: the default route and every networ
 
 A VPN another program runs is an exit of its own, named after the program (**Tailscale**, **Twingate**, else **Other VPN (interface)**) with **Managed by …** under the name (`other-vpns.ts`, `views/OtherVpns.tsx`). Its networks are a read-only row above the map's destinations, because the system applies them first; opened, it lists them and the names its DNS answers, which the exit counts. Neither can be wired or edited.
 
-- **Reachable while connected** is on by default and remembered per program, or per interface for an unknown one (`mastervpn.blockedVpns`). Off, the exit is tagged **Blocked while connected**. At most 4 are kept reachable. One with more than 1024 networks, or an eighth of either family's Internet, is blocked: its switch is disabled and the tag says **Too wide**.
+- **Reachable while connected** is on by default and remembered per program, or per interface for an unknown one (`pyxis.blockedVpns`). Off, the exit is tagged **Blocked while connected**. At most 4 are kept reachable. One with more than 1024 networks, or an eighth of either family's Internet, is blocked: its switch is disabled and the tag says **Too wide**.
 - An automatic connection keeps reachable only a VPN whose switch the window has shown and that was left on; never an unknown one on macOS, where the next VPN may get the same interface number. **New** tags one the first time it is shown; one that is too wide is not recorded until it no longer is.
 - While connected the tags show what the session holds; a changed switch, or **Routes changed**, takes effect with the next connection.
 - **When you connect** lists its networks with their own exit or Blocked. A blocked unknown VPN's networks follow the map where it sends them to the tunnel. The row's badge and wire say where most of its networks go, from the same rows.
@@ -65,7 +65,7 @@ A VPN another program runs is an exit of its own, named after the program (**Tai
 
 ## DNS lens
 
-**Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`mastervpn.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). A dashed wire follows the traffic: names in the tunnel are asked at the VPN's DNS, the others at this network's. A solid one was set by dragging its dot to a resolver, or with **Look up with** in the row's editor; dropped elsewhere, it follows the traffic again. The wires are saved with the map (`MapRule.resolver`, `RoutingMap.fallbackResolver`) and never change where traffic goes.
+**Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`pyxis.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). A dashed wire follows the traffic: names in the tunnel are asked at the VPN's DNS, the others at this network's. A solid one was set by dragging its dot to a resolver, or with **Look up with** in the row's editor; dropped elsewhere, it follows the traffic again. The wires are saved with the map (`MapRule.resolver`, `RoutingMap.fallbackResolver`) and never change where traffic goes.
 
 - **Resolvers:** the DNS of each VPN exit in use, this network's DNS (what the controller would use for names sent direct), **Blocked**, and other software's resolvers with the names they take, read-only. While connected, each server shows its lookups.
 - **Add resolver** adds DNS servers of your own (`RoutingMap.resolvers`), asked through the tunnel or directly: IP addresses, port 53. Removing one lets its names follow their traffic.
@@ -111,10 +111,10 @@ On Connect, a map that names hostnames cannot be started when the controller doe
 
 ## Storage
 
-- The map is saved in `localStorage` under `mastervpn-routing-map`, on a phone also in `profiles.db`, as its web view writes to disk late. It holds no secrets. Unreadable data is ignored, never repaired.
+- The map is saved in `localStorage` under `pyxis-routing-map`, on a phone also in `profiles.db`, as its web view writes to disk late. It holds no secrets. Unreadable data is ignored, never repaired.
 - With nothing saved, the page shows a default map that reproduces each profile's own routing.
-- An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
-- The older setting for names sent direct (`direct` in `mastervpn-routing-dns`) becomes wires to the VPN's DNS on the saved map, once. With no saved map it shows on the default one until a map is saved or removed.
-- A map applies when a connection starts. The app records what each session was sent (`mastervpn-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
+- An older per-profile record (`pyxis-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
+- The older setting for names sent direct (`direct` in `pyxis-routing-dns`) becomes wires to the VPN's DNS on the saved map, once. With no saved map it shows on the default one until a map is saved or removed.
+- A map applies when a connection starts. The app records what each session was sent (`pyxis-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
 
 Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `other-vpns.test.tsx`, `routing.test.tsx`, `dns-lens.test.ts`, `where-it-goes.test.ts`, `tests/ui/routing.spec.ts`.
