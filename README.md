@@ -1,13 +1,25 @@
-# Pyxis
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-with-name-dark.svg">
+    <img src="docs/images/logo-with-name.svg" alt="Pyxis VPN" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-with-name-dark.svg">
-  <img src="docs/images/logo-with-name.svg" alt="Pyxis VPN" width="320">
-</picture>
+<p align="center">
+  A VPN client that lets you choose what goes through the tunnel.<br>
+  Linux, Windows and macOS. Android and iOS in development.
+</p>
 
-A rich VPN client with custom routing support for Linux, Windows and macOS, with Android and iOS apps in development.
+<p align="center">
+  <a href="#install-or-update">Install</a> ·
+  <a href="#use-it">Use it</a> ·
+  <a href="#protocols">Protocols</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
 
-**Early development.** Testing is ongoing.
+> [!NOTE]
+> Early development. Testing is ongoing.
 
 ![Pyxis: send a work domain, a network and a chosen app through the tunnel and everything else direct, connect and watch live traffic](docs/images/demo.gif)
 
