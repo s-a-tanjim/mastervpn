@@ -73,20 +73,27 @@ jobs:
           ndk="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$tools/aarch64-linux-android29-clang"
+          test -x "$tools/armv7a-linux-androideabi29-clang"
           {
             echo "JAVA_HOME=$JAVA_HOME_21_X64"
             echo "NDK_HOME=$ndk"
             echo "CC_aarch64_linux_android=$tools/aarch64-linux-android29-clang"
             echo "CXX_aarch64_linux_android=$tools/aarch64-linux-android29-clang++"
             echo "AR_aarch64_linux_android=$tools/llvm-ar"
+            echo "CC_armv7_linux_androideabi=$tools/armv7a-linux-androideabi29-clang"
+            echo "CXX_armv7_linux_androideabi=$tools/armv7a-linux-androideabi29-clang++"
+            echo "AR_armv7_linux_androideabi=$tools/llvm-ar"
           } >> "$GITHUB_ENV"
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android armv7-linux-androideabi
         env:
           ANDROID_NDK_VERSION: 29.0.14206865
       - name: Build the OpenVPN engine for Android
         if: runner.os == 'Linux'
-        run: packaging/mobile/build-openvpn.sh android-arm64
-      # Without the engine too: the app then says that it has no OpenVPN.
+        run: |
+          packaging/mobile/build-openvpn.sh android-arm64
+          packaging/mobile/build-openvpn.sh android-arm
+      # Without the engine too: the app then says that it has no OpenVPN. For
+      # 32-bit phones only with it; their app is not built here.
       - name: Check the Rust code for Android
         if: runner.os == 'Linux'
         run: |
@@ -95,6 +102,9 @@ jobs:
               -p pyxis-service -p pyxis-ipc --features "$features" \
               --target aarch64-linux-android --locked -- -D warnings
           done
+          cargo clippy -p pyxis-desktop -p pyxis-mobile -p tauri-plugin-pyxis \
+            -p pyxis-service -p pyxis-ipc --features pyxis-desktop/openvpn-native \
+            --target armv7-linux-androideabi --locked -- -D warnings
       - name: Build the Android debug APK, test its Kotlin and lint it
         if: runner.os == 'Linux'
         working-directory: apps/desktop
@@ -121,7 +131,7 @@ jobs:
         # stays behind only costs space, so it does not fail the job.
         run: |
           (cd apps/desktop/src-tauri/gen/android && ./gradlew --stop) || true
-          sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android target/openvpn-mobile apps/desktop/src-tauri/gen/android ||
+          sudo rm -rf /usr/local/lib/android ~/.gradle target/aarch64-linux-android target/armv7-linux-androideabi target/openvpn-mobile apps/desktop/src-tauri/gen/android ||
             echo "::warning::Not all of the Android build could be removed."
       - run: npm run types:check
       - run: npm test

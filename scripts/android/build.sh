@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Android app; arguments go to `tauri android build`, for example
 #   scripts/android/build.sh --debug --apk --target aarch64
-# Without a target it builds both that the app is for: aarch64 and x86_64. Each
-# gets its OpenVPN engine first (packaging/mobile/build-openvpn.sh).
+# Without a target it builds all that the app is for: aarch64, armv7 (32-bit
+# phones) and x86_64. Each gets its OpenVPN engine first
+# (packaging/mobile/build-openvpn.sh).
 # The Android project is generated, not committed: this makes it when it is
 # missing, gives it the app's icon in place of Tauri's, takes out Tauri's offer
 # to televisions, and pins the Gradle, the plugins and the libraries it downloads.
@@ -24,7 +25,7 @@ for argument in "$@"; do
   esac
 done
 if [[ ${#targets[@]} == 0 ]]; then
-  targets=(aarch64 x86_64)
+  targets=(aarch64 armv7 x86_64)
   set -- "$@" --target "${targets[@]}"
 fi
 
@@ -32,9 +33,10 @@ cd "$(dirname "$0")/../.."
 for target in "${targets[@]}"; do
   case "$target" in
   aarch64) packaging/mobile/build-openvpn.sh android-arm64 ;;
+  armv7) packaging/mobile/build-openvpn.sh android-arm ;;
   x86_64) packaging/mobile/build-openvpn.sh android-x64 ;;
   *)
-    echo "The app is built for aarch64 and x86_64, not for $target." >&2
+    echo "The app is built for aarch64, armv7 and x86_64, not for $target." >&2
     exit 2
     ;;
   esac

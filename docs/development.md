@@ -8,7 +8,7 @@
 | Ubuntu 24.04 | `sudo apt-get install build-essential cmake pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf` |
 | Windows | Microsoft C++ Build Tools with CMake, WebView2 |
 | macOS | Xcode with its command-line tools, CMake |
-| Android app | JDK 21, the Android SDK with platform 37 and NDK 29, `ANDROID_HOME` and `NDK_HOME`, `rustup target add aarch64-linux-android x86_64-linux-android`; see [Android](android.md#build) |
+| Android app | JDK 21, the Android SDK with platform 37 and NDK 29, `ANDROID_HOME` and `NDK_HOME`, `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`; see [Android](android.md#build) |
 | iOS app | A Mac with Xcode and Homebrew, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`; see [iOS](ios.md#build) |
 
 See also the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). Linux service tests also use `/bin/sh`, core utilities and `/usr/bin/python3`.
@@ -69,7 +69,7 @@ npm run dev       # browser-only preview on 127.0.0.1:1420, mock data, no import
 | `npm run format` / `format:check` | Prettier |
 | `npm run desktop:build` | Tauri production build |
 | `scripts/android/build.sh --debug --apk` | [Android app](android.md#build) |
-| `packaging/mobile/build-openvpn.sh <android-arm64\|android-x64\|ios\|ios-sim>` | The OpenVPN engine for one phone target; the script above runs it |
+| `packaging/mobile/build-openvpn.sh <android-arm64\|android-arm\|android-x64\|ios\|ios-sim>` | The OpenVPN engine for one phone target; the script above runs it |
 | `scripts/android/pin-dependencies.sh` | [Checksums of what Gradle downloads](android.md#build) |
 | `npm run demo` | Record `docs/images/demo.gif` |
 | `cargo test --workspace --locked` | Rust tests, with the service as desktops ship it |

@@ -1,7 +1,7 @@
 """The Android device of smoke.py: adb, what its answers mean, and undoing what was changed.
 
 The readers were written from Android's source (LinkProperties, RouteInfo, NetworkAgentInfo and AppOpsService
-of Android 10, 14 and later) and have not met a real device yet."""
+of Android 10, 14 and later), and have read an emulator with Android 14 and a phone with Android 10."""
 from dataclasses import dataclass
 import re
 import shlex
@@ -17,6 +17,8 @@ VPN_DIALOGS = "com.android.vpndialogs"
 NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
 LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 OLDEST_SDK = 29
+# The targets of build.sh by what the device calls its processor, the best first.
+TARGETS = {"x86_64": "x86_64", "arm64-v8a": "aarch64", "armeabi-v7a": "armv7"}
 
 
 class Refused(Exception):
@@ -104,8 +106,9 @@ def require_fit(adb, apk):
         raise Refused(f"The device has API level {sdk}. Pyxis needs {OLDEST_SDK} (Android 10) or later.")
     abis, runs = apk_abis(apk), adb.property("ro.product.cpu.abilist").split(",")
     if not abis.intersection(runs):
+        target = next((name for abi, name in TARGETS.items() if abi in runs), "aarch64")
         raise Refused(f"The APK is for {', '.join(sorted(abis)) or 'no processor'}, the device runs {', '.join(runs)}. "
-                      "Build it with scripts/android/build.sh --debug --apk --target " + ("x86_64" if "x86_64" in runs else "aarch64"))
+                      "Build it with scripts/android/build.sh --debug --apk --target " + target)
     if "package:" not in adb.shell(f"pm path {VPN_DIALOGS}", check=False):
         raise Refused(f"The device has no {VPN_DIALOGS}, which ends a VPN from the system's side. "
                       "Use a full emulator image, not an automated test device (ATD).")
@@ -152,6 +155,17 @@ def read_link(text):
                       mtu=int(re.search(r"MTU: (\d+)", text)[1]),
                       carried=frozenset(network for network, kind in routes if kind == "->"),
                       refused=frozenset(network for network, kind in routes if kind == "unreachable"))
+
+
+def interface_addresses(text):
+    """`ip addr show`: the IPv4 addresses, each with its prefix length."""
+    return {address if "/" in address else f"{address}/32" for address in re.findall(r"\binet (\S+)", text)}
+
+
+def interface_mtu(text):
+    """`ip addr show`, as Android refuses the shell `ip link show`."""
+    found = re.search(r"\bmtu (\d+)", text)
+    return int(found[1]) if found else None
 
 
 def consent_mode(text):

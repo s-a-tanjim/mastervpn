@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a phone. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14; of the rest only the parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.pyxis.mobile`.
+In development. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14 and on a 32-bit phone with Android 10, where OpenVPN, SSTP and apps with their own exit ran too; no 64-bit phone has run it. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later, on 64-bit and 32-bit (ARMv7) phones; IKEv2, Android 14 or later. App ID `app.pyxis.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -160,7 +160,7 @@ wry has the camera app write to `Android/data/app.pyxis.mobile/files/Pictures` a
 Needs the [Android prerequisites](development.md#prerequisites), and CMake for the OpenVPN engine.
 
 ```sh
-scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
+scripts/android/build.sh --debug --apk --target aarch64 --target armv7 --target x86_64
 (cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-pyxis:testDebugUnitTest :tauri-plugin-pyxis:lintDebug :app:lintArm64Debug -x :app:rustBuildArm64Debug)
 ```
 
@@ -170,7 +170,7 @@ The release build has no signature, so Android does not install it:
 scripts/android/build.sh --apk --target aarch64
 ```
 
-The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64` and `x86_64`; the app is for no other. A release must start from an empty `target/openvpn-mobile`, as what is there already is only checked in part. OpenSSL's directories (`ENGINESDIR`, `MODULESDIR`) in the library hold the build's path; nothing uses them. CI checks that the app's library exports only `Java_` and `JNI_` functions and needs none outside the system.
+The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64`, `armv7` (32-bit phones) and `x86_64`; the app is for no other. CI builds the app for `aarch64` alone; for `armv7` it builds the engine and checks the Rust code. A release must start from an empty `target/openvpn-mobile`, as what is there already is only checked in part. OpenSSL's directories (`ENGINESDIR`, `MODULESDIR`) in the library hold the build's path; nothing uses them. CI checks that the app's library exports only `Java_` and `JNI_` functions and needs none outside the system.
 
 The release build is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
 
@@ -186,10 +186,10 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Smoke test
 
-[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. It has passed on an emulator with Android 14 and WebView 113, not on a phone yet. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
+[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. It has passed on an emulator with Android 14 and WebView 113, and on a 32-bit phone with Android 10. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
 
 ```sh
-scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone
+scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone, armv7 for a 32-bit one
 cargo build -p pyxis-service --features mobile --example smoke_peer --locked
 python3 scripts/android/smoke.py --names --private-dns
 ```
@@ -208,7 +208,7 @@ It needs `adb` on `PATH` or `ANDROID_HOME`, and an image of Android 10 to 16 wit
 
 - **What it changes** it puts back, also after a failure or Ctrl+C; `--help` has the list. An app that was installed before stays, with its profiles.
 - **After a failure** it prints a directory with its log, the app's logcat, page and status. A screenshot of the device shows the app black (`FLAG_SECURE`).
-- **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in.
+- **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in. It must stay unlocked. If it asks its user about each installation, install the APK once and pass `--installed`.
 - **Android 17** is refused: this computer is in the emulator's or phone's local network, which the app cannot reach there ([Known gaps](#known-gaps)).
 - **IPv6 outside the tunnel** is checked only while the emulator has a route for it. The Private DNS stage takes that route away, so restart the emulator before the next run, or the check says `[SKIP]`.
 - **Not covered:** apps with their own exit, OpenVPN, SSTP, IKEv2, always-on VPN and a change of network.

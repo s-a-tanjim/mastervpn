@@ -47,10 +47,11 @@ def fixture(name):
 
 class Readers(unittest.TestCase):
     def test_the_vpn_among_the_networks(self):
-        for name, own in (("full", {"198.51.100.2/32"}), ("android10", set())):
+        # Android 10 tells neither the address nor the MTU.
+        for name, addresses, mtu in (("full", {"198.51.100.2/32"}, 1380), ("android10", set(), 0)):
             [vpn] = device.vpn_networks(fixture(f"connectivity-{name}.txt"))
-            self.assertEqual((vpn.interface, vpn.addresses, vpn.dns, vpn.mtu), ("tun0", {"198.51.100.2/32"}, ("198.51.100.1",), 1380))
-            self.assertEqual((vpn.carried, vpn.refused), ({"0.0.0.0/0"} | own, {"::/0"}))
+            self.assertEqual((vpn.interface, vpn.addresses, vpn.dns, vpn.mtu), ("tun0", addresses, ("198.51.100.1",), mtu))
+            self.assertEqual((vpn.carried, vpn.refused), ({"0.0.0.0/0", "198.51.100.2/32"}, {"::/0"}))
         [vpn] = device.vpn_networks(fixture("connectivity-names.txt"))
         self.assertEqual((vpn.dns, vpn.carried, vpn.refused), (("198.18.0.1",), {"198.18.0.0/15", "198.51.100.1/32"}, set()))
 
@@ -273,7 +274,8 @@ class Refusals(WithLab):
 
     def test_what_the_device_is(self):
         self.refused("API level 28", sdk="28")
-        self.refused("for x86_64, the device runs arm64-v8a.*--target aarch64", abis="arm64-v8a")
+        self.refused("for x86_64, the device runs arm64-v8a, armeabi-v7a.*--target aarch64", abis="arm64-v8a,armeabi-v7a")
+        self.refused("for x86_64, the device runs armeabi-v7a, armeabi.*--target armv7", abis="armeabi-v7a,armeabi")
         self.refused("no com.android.vpndialogs", dialogs=False)
         self.refused("A VPN is up", vpn="full")
         self.refused("always-on VPN", settings={"always_on_vpn_app": "org.example.vpn"})

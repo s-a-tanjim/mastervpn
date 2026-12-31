@@ -10,7 +10,7 @@ to a server on this computer, which needs no root. It checks what the app says, 
 VPN, and what arrives at the server and outside the tunnel: while connected, while the server is gone,
 after it is back, after Disconnect and after the system took the VPN away.
 
-It has passed on an emulator with Android 14, not on a phone yet. Its parts are tested without one
+It has passed on an emulator with Android 14 and on a phone with Android 10. Its parts are tested without one
 (test_smoke.py, test_webview.py).
 
 It never creates, starts or stops an emulator. On the device it changes these, and puts them back:
@@ -106,11 +106,14 @@ class Smoke:
     # The app.
 
     def install(self):
-        before = self.adb.shell(f"pm path {PACKAGE}", check=False).startswith("package:")
+        before = self.is_installed()
+        if self.arguments.installed and not before:
+            raise Refused("The app is not installed: leave --installed out.")
         self.stays = before or self.arguments.keep
         if not self.stays:
             self.undo.add("uninstall the app", self.uninstall)
-        self.adb.run("install", "-r", str(self.arguments.apk), timeout=300)
+        if not self.arguments.installed:
+            self.adb.run("install", "-r", str(self.arguments.apk), timeout=300)
         if before:
             self.say("The app was installed already: it stays, with its data.")
         self.undo.add("stop the app", lambda: self.adb.shell(f"am force-stop {PACKAGE}"))
@@ -130,8 +133,12 @@ class Smoke:
 
     def uninstall(self):
         """Nothing to do if the installation was refused."""
-        if self.adb.shell(f"pm path {PACKAGE}", check=False).startswith("package:"):
+        if self.is_installed():
             self.adb.run("uninstall", PACKAGE, timeout=60)
+
+    def is_installed(self):
+        """An error if the device does not answer, which is no "no"."""
+        return self.adb.shell(f"pm path {PACKAGE} || true").startswith("package:")
 
     def grant(self, dump, permission):
         """Whether the app had it before; None if it does not ask for it."""
@@ -274,11 +281,14 @@ class Smoke:
         found = self.vpns()
         self.check("Android has one VPN", len(found) == 1, found)
         [vpn] = found
-        self.check("Its address, DNS server and MTU are the profile's", (vpn.addresses, vpn.dns, vpn.mtu) == ({CLIENT}, (SERVER,), MTU), vpn)
-        # Android 14 also lists a route to the VPN's own address.
-        self.check("It carries all IPv4 and makes IPv6 unreachable", vpn.carried - vpn.addresses == {"0.0.0.0/0"} and "::/0" in vpn.refused, vpn)
-        shown = self.adb.shell(f"ip -o addr show dev {vpn.interface}")
-        self.check("Its interface has the address", CLIENT.split("/")[0] in shown, shown)
+        # Android 10 can leave the address and the MTU out here ("MTU: 0"); the interface below tells them always.
+        self.check("Its DNS server is the profile's", vpn.dns == (SERVER,), vpn)
+        self.check("Android tells no other address or MTU", vpn.addresses <= {CLIENT} and vpn.mtu in (0, MTU), vpn)
+        # Android can also list a route to the VPN's own address.
+        self.check("It carries all IPv4 and makes IPv6 unreachable", vpn.carried - {CLIENT} == {"0.0.0.0/0"} and "::/0" in vpn.refused, vpn)
+        shown = self.adb.shell(f"ip addr show dev {vpn.interface}")
+        self.check("Its interface has the profile's IPv4 address alone", device.interface_addresses(shown) == {CLIENT}, shown)
+        self.check("Its interface has the profile's MTU", device.interface_mtu(shown) == MTU, shown)
         self.passes_traffic()
         self.keeps_traffic_in()
         self.same_process("the first connection")
@@ -469,6 +479,8 @@ def parse(arguments):
     parser.add_argument("--names", action="store_true", help="also route one name through the tunnel")
     parser.add_argument("--private-dns", action="store_true", help="also check that a Private DNS provider refuses such a session; "
                         "sets one for the whole device and puts the setting back")
+    parser.add_argument("--installed", action="store_true", help="test the app that is on the device and install none, "
+                        "for a phone that asks its user about each installation")
     parser.add_argument("--keep", action="store_true", help="leave the app installed")
     parser.add_argument("--output", type=Path, help="where to leave evidence of a failure (default: a new directory for temporary files)")
     return parser.parse_args(arguments)

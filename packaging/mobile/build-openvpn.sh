@@ -3,7 +3,7 @@
 # libraries for the app's own library: OpenSSL, LZ4 and Asio from the vcpkg
 # commit of the desktops' builds. Prints the directory of the libraries last.
 #
-#   build-openvpn.sh <android-arm64|android-x64|ios|ios-sim>
+#   build-openvpn.sh <android-arm64|android-arm|android-x64|ios|ios-sim>
 #
 # The Android targets need NDK_HOME, or without it ANDROID_NDK_HOME, with the NDK
 # pinned below; the iOS targets a Mac with Xcode. GitHub's runners build ios-sim
@@ -26,11 +26,12 @@ ios_version=15.0
 target=${1:-}
 case "$target" in
 android-arm64) triplet=arm64-android-pyxis abi=arm64-v8a clang=aarch64-linux-android ;;
+android-arm) triplet=arm-android-pyxis abi=armeabi-v7a clang=armv7a-linux-androideabi ;;
 android-x64) triplet=x64-android-pyxis abi=x86_64 clang=x86_64-linux-android ;;
 ios) triplet=arm64-ios-pyxis sdk=iphoneos clang=arm64-apple-ios$ios_version ;;
 ios-sim) triplet=arm64-ios-simulator-pyxis sdk=iphonesimulator clang=arm64-apple-ios$ios_version-simulator ;;
 *)
-  echo "usage: $0 <android-arm64|android-x64|ios|ios-sim>" >&2
+  echo "usage: $0 <android-arm64|android-arm|android-x64|ios|ios-sim>" >&2
   exit 2
   ;;
 esac
@@ -112,7 +113,7 @@ check=$work/$target/link-check
 case "$target" in
 android-*)
   "$tools/$clang$android_api-clang" -Wall -Werror -I "$root/experiments/openvpn" "$mobile/link-check.c" \
-    "${libraries[@]}" -lc++_static -lc++abi -o "$check"
+    "${libraries[@]}" -lc++_static -lc++abi -lm -o "$check"
   # libc++_shared.so would have to ship beside the app's library.
   if "$tools/llvm-readelf" --dynamic "$check" | grep NEEDED | grep -v -e '\[libc\.so\]' -e '\[libm\.so\]' -e '\[libdl\.so\]'; then
     echo "The engine needs a library outside the system." >&2

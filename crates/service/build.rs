@@ -92,6 +92,7 @@ fn link_phone_engine(os: &str) {
 fn built_engine(target: &str) -> String {
     let name = match target {
         "aarch64-linux-android" => "android-arm64",
+        "armv7-linux-androideabi" => "android-arm",
         "x86_64-linux-android" => "android-x64",
         "aarch64-apple-ios" => "ios",
         "aarch64-apple-ios-sim" => "ios-sim",
