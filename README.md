@@ -9,7 +9,7 @@ A rich VPN client with custom routing support for Linux, Windows and macOS, with
 
 **Early development.** Testing is ongoing.
 
-![Pyxis: route a network through the tunnel, send everything else direct, connect and watch live traffic](docs/images/demo.gif)
+![Pyxis: send a work domain, a network and a chosen app through the tunnel and everything else direct, connect and watch live traffic](docs/images/demo.gif)
 
 ## Protocols
 
