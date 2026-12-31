@@ -1,8 +1,8 @@
 # Pyxis
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-  <img src="docs/images/logo.svg" alt="Pyxis VPN" width="320">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-with-name-dark.svg">
+  <img src="docs/images/logo-with-name.svg" alt="Pyxis VPN" width="320">
 </picture>
 
 A rich VPN client with custom routing support for Linux, Windows and macOS, with Android and iOS apps in development.
