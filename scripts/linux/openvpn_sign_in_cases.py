@@ -204,7 +204,7 @@ class SignIn:
         lab.require(loads(lab), 'The provider is unreachable without a session.')
         self.recount()
         for name in ('plaintext', 'dns'):
-            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'pyxis_observer', name)
+            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         self.serve()
 
     def recount(self):

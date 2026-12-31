@@ -132,7 +132,7 @@ def check_no_resources(snapshot):
 def underlay_dns_packets():
     # wireguard-smoke.sh counts DNS on lan0 after the guard's postrouting hook.
     document = json.loads(subprocess.check_output(
-        ["nft", "-j", "list", "counter", "inet", "pyxis_observer", "dns"], timeout=5))
+        ["nft", "-j", "list", "counter", "inet", "lab_observer", "dns"], timeout=5))
     records = [item["counter"] for item in document["nftables"] if "counter" in item]
     require(len(records) == 1, "Missing underlay DNS observer.")
     return records[0]["packets"]

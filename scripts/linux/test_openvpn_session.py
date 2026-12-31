@@ -236,7 +236,7 @@ class Harness(unittest.TestCase):
 
     def test_preflight_resource_check_rejects_partial_cleanup(self):
         snapshot = {'protection': 'off', 'cleanupRequired': False, 'statistics': None}
-        rules = {'nftables': [{'table': {'name': 'pyxis_observer'}}]}
+        rules = {'nftables': [{'table': {'name': 'lab_observer'}}]}
         journal = self.directory / 'absent-journal'
         with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'base_state', return_value=[]):
             with mock.patch.object(session, 'ipc_status', return_value=snapshot), \

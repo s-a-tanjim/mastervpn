@@ -253,7 +253,7 @@ def query(server, *, blocked=False, tcp=False, port=53, record='A', check=True):
 
 def observe_plaintext():
     # Later than the guard: escaped packets would increment these counters.
-    run(*CLIENT, 'nft', '-f', '-', input='''table inet pyxis_observer {
+    run(*CLIENT, 'nft', '-f', '-', input='''table inet lab_observer {
  counter plaintext {}
  counter dns {}
  counter underlay {}
@@ -272,7 +272,7 @@ def observe_plaintext():
 
 
 def counter(name):
-    document = capture(*CLIENT, 'nft', '-j', 'list', 'counter', 'inet', 'pyxis_observer', name)
+    document = capture(*CLIENT, 'nft', '-j', 'list', 'counter', 'inet', 'lab_observer', name)
     records = [v['counter'] for v in document['nftables'] if 'counter' in v]
     require(len(records) == 1, 'Missing observer counter.')
     return records[0]['packets']
@@ -302,7 +302,7 @@ def recovered(service, initial, table=None, index=None):
     links = capture(*CLIENT, 'ip', '-j', 'link', 'show')
     require(not any(link['ifname'].startswith('pyxt') for link in links), 'Cleanup left a TUN.')
     tables = [v['table']['name'] for v in capture(*CLIENT, 'nft', '-j', 'list', 'ruleset')['nftables'] if 'table' in v]
-    require(tables == ['pyxis_observer'], 'Cleanup changed unrelated firewall state or left a guard.')
+    require(tables == ['lab_observer'], 'Cleanup changed unrelated firewall state or left a guard.')
     if table is not None:
         for family in ('-4', '-6'):
             routes = capture(*CLIENT, 'ip', '-j', family, 'route', 'show', 'table', 'all')
@@ -394,7 +394,7 @@ def case(binary, service, directory, protocol, full, outcome='graceful', negativ
         for host in UNDERLAY:
             query(host)
         for name in ('plaintext', 'dns'):
-            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'pyxis_observer', name)
+            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         if outcome == 'cancel':
             run(*SERVER, 'nft', '-f', '-', input='table inet cancel_wait {\n chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; }\n}\n')
         log = directory / f'{label}-client.log'
@@ -539,7 +539,7 @@ def check_clean_bootstrap(initial):
     require(not any(link['ifname'].startswith('pyxt') for link in capture(*CLIENT, 'ip', '-j', 'link', 'show')),
             'Bootstrap left a TUN device.')
     tables = [v['table']['name'] for v in capture(*CLIENT, 'nft', '-j', 'list', 'ruleset')['nftables'] if 'table' in v]
-    require(tables == ['pyxis_observer'], 'Bootstrap changed firewall state.')
+    require(tables == ['lab_observer'], 'Bootstrap changed firewall state.')
 
 
 def reject_unapproved(command, initial, counts_path):
@@ -619,7 +619,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
         for address in (*PROTECTED, *UNDERLAY, *DNS):
             ping(address)
         for name in ('plaintext', 'dns'):
-            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'pyxis_observer', name)
+            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         client = start(CLIENT + [binary, '--serve', '--owner', '1000'], directory / f'{label}-controller.log')
         wait_for(client, lambda: 'Ok' in ipc_request(1000, {'type': 'status'}).get('response', {}))
         value = SOCKET.lstat()

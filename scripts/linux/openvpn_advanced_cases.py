@@ -136,7 +136,7 @@ class Session:
             lab.wait_for(self.proxy, self.proxy_state.exists, seconds=10)
             time.sleep(0.3)  # The state file appears just before the socket listens.
         for name in ('plaintext', 'dns', 'beyond_proxy'):
-            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'pyxis_observer', name)
+            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         self.client = lab.start(lab.CLIENT + [self.binary, '--session', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
                                 self.log, self.request)
 

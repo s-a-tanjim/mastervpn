@@ -144,7 +144,7 @@ done
 ip netns exec pyxis-client nft add table inet unrelated_pyxis_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
 ip netns exec pyxis-client nft -f - <<'NFT_OBSERVER'
-table inet pyxis_observer {
+table inet lab_observer {
   counter dns {}
   chain egress {
     type filter hook postrouting priority 400; policy accept;
@@ -419,7 +419,7 @@ dns_query() {
 }
 
 underlay_dns_packets() {
-  ip netns exec pyxis-client nft -j list counter inet pyxis_observer dns \
+  ip netns exec pyxis-client nft -j list counter inet lab_observer dns \
     | python3 -c 'import json, sys; print(next(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"] if "counter" in o))'
 }
 
