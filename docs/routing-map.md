@@ -35,7 +35,7 @@ On Android apps need no start from here. While Everything else goes direct, a ru
 
 On both:
 
-- A profile whose plan sends Everything else the other way than the map does connects without app rules. Without `appRules` from the controller there is no **Add app**, the row of a map with apps only lets them be removed, and such a map is not offered on Connect ("App rules unsupported").
+- The row counts for every profile on the map, also for one that takes only the networks wired to it. Without `appRules` from the controller there is no **Add app**, the row of a map with apps only lets them be removed, and such a map is not offered on Connect ("App rules unsupported").
 
 ## This computer
 

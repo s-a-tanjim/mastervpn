@@ -2015,17 +2015,14 @@ export function connectRouting(
   const wired = sentLookups(compiled, splitsDns(features, phone, compiled));
   // Without routes, a phone's session has what it has without a map.
   const lookups = phone && !needsDnsRoutes(wired) ? null : wired;
-  // Where another profile takes everything else, this one's apps already go
-  // the way of the rest.
-  const mode = appMode(map);
-  const apart =
-    map.apps && (mode === "direct") === (projected.plan.fallback === "tunnel");
+  // The apps' row comes before every destination, so it also counts for a
+  // profile that takes some networks and not everything else.
   return {
     destinations: compiled.destinations,
     domains: compiled.domains,
     ...(lookups ? { lookups } : {}),
-    ...(apart ? { appRules: mode } : {}),
-    ...(apart && packages ? { apps: packages } : {}),
+    ...(map.apps ? { appRules: appMode(map) } : {}),
+    ...(packages ? { apps: packages } : {}),
   };
 }
 
