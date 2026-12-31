@@ -42,7 +42,7 @@ use gotatun::{
     device::Device,
     x25519::{PublicKey, StaticSecret},
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, Verification,
     model::{FailureCode, ProtectionState, SessionRouting},
 };

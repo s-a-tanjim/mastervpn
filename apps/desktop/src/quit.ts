@@ -58,7 +58,7 @@ export function watchQuit(
 export function quitMessage(status: RuntimeStatus | null): string {
   const connection = status?.controllerReachable ? status.connection : null;
   if (!connection)
-    return "Connection status is unavailable. The controller may still have an active session or retained traffic protection. Quitting closes the desktop only; reopen MasterVPN to check or restore networking.";
+    return "Connection status is unavailable. The controller may still have an active session or retained traffic protection. Quitting closes the desktop only; reopen Pyxis to check or restore networking.";
   if (
     connection.phase === "awaitingAuthentication" &&
     connection.protection === "blocking" &&

@@ -8,8 +8,8 @@ name: Release
 #
 # Signing key slot (repository secrets), seen only by job `sign`, which runs no
 # npm or cargo:
-#   MASTERVPN_SIGNING_PRIVATE_KEY  ASCII-armored secret key (gpg --export-secret-keys --armor KEYID)
-#   MASTERVPN_SIGNING_KEY          its fingerprint
+#   PYXIS_SIGNING_PRIVATE_KEY  ASCII-armored secret key (gpg --export-secret-keys --armor KEYID)
+#   PYXIS_SIGNING_KEY          its fingerprint
 # Without them the repositories are unsigned and marked so in the artifact
 # name, and the release has no SHA256SUMS.asc.
 
@@ -62,15 +62,15 @@ jobs:
 
   # Builds the Windows x64 MSI (qualified in a VM by scripts/windows/installer-smoke.py), with
   # the OpenConnect helper, which build-installer.ps1 takes from target/openconnect-stage. It is
-  # signed only when MASTERVPN_SIGN_CERT_SHA1 and MASTERVPN_TIMESTAMP_URL are set
+  # signed only when PYXIS_SIGN_CERT_SHA1 and PYXIS_TIMESTAMP_URL are set
   # as repository secrets and the certificate is on the runner; otherwise it is
   # unsigned and the artifact name says so.
   windows:
     runs-on: windows-latest
     continue-on-error: true
     env:
-      MASTERVPN_SIGN_CERT_SHA1: ${{ secrets.MASTERVPN_SIGN_CERT_SHA1 }}
-      MASTERVPN_TIMESTAMP_URL: ${{ secrets.MASTERVPN_TIMESTAMP_URL }}
+      PYXIS_SIGN_CERT_SHA1: ${{ secrets.PYXIS_SIGN_CERT_SHA1 }}
+      PYXIS_TIMESTAMP_URL: ${{ secrets.PYXIS_TIMESTAMP_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -88,7 +88,7 @@ jobs:
         id: name
         shell: bash
         run: |
-          if [ -f target/release-artifacts/UNSIGNED.txt ]; then echo "value=mastervpn-windows-x64-unsigned" >> "$GITHUB_OUTPUT"; else echo "value=mastervpn-windows-x64" >> "$GITHUB_OUTPUT"; fi
+          if [ -f target/release-artifacts/UNSIGNED.txt ]; then echo "value=pyxis-windows-x64-unsigned" >> "$GITHUB_OUTPUT"; else echo "value=pyxis-windows-x64" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.value }}
@@ -98,7 +98,7 @@ jobs:
   # Builds the macOS installer package for Apple silicon and installs, updates
   # and uninstalls it on the runner. Unsigned unless signing is set up (see
   # packaging/macos/build-pkg.sh); scripts/install.sh installs it either way.
-  # Repository variable MASTERVPN_MACOS_CLIENT_REQUIREMENT, when set, is the code
+  # Repository variable PYXIS_MACOS_CLIENT_REQUIREMENT, when set, is the code
   # requirement the controller checks callers against; build-pkg.sh drops it
   # when empty and requires it for a signed package. The package bundles the
   # OpenVPN engine, the strongSwan charon and the OpenConnect helper, so it
@@ -107,10 +107,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 150
     env:
-      MASTERVPN_MACOS_CLIENT_REQUIREMENT: ${{ vars.MASTERVPN_MACOS_CLIENT_REQUIREMENT }}
-      MASTERVPN_BUNDLE_OPENVPN: "1"
-      MASTERVPN_BUNDLE_STRONGSWAN: "1"
-      MASTERVPN_EXPECT_PROTOCOLS: "WireGuard OpenVPN IKEv2 L2TP PPTP SSTP AnyConnect GlobalProtect Fortinet"
+      PYXIS_MACOS_CLIENT_REQUIREMENT: ${{ vars.PYXIS_MACOS_CLIENT_REQUIREMENT }}
+      PYXIS_BUNDLE_OPENVPN: "1"
+      PYXIS_BUNDLE_STRONGSWAN: "1"
+      PYXIS_EXPECT_PROTOCOLS: "WireGuard OpenVPN IKEv2 L2TP PPTP SSTP AnyConnect GlobalProtect Fortinet"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -129,7 +129,7 @@ jobs:
       - name: Name the artifact
         id: name
         run: |
-          if [ -f target/release-artifacts/UNSIGNED-macos.txt ]; then echo "value=mastervpn-macos-arm64-unsigned" >> "$GITHUB_OUTPUT"; else echo "value=mastervpn-macos-arm64" >> "$GITHUB_OUTPUT"; fi
+          if [ -f target/release-artifacts/UNSIGNED-macos.txt ]; then echo "value=pyxis-macos-arm64-unsigned" >> "$GITHUB_OUTPUT"; else echo "value=pyxis-macos-arm64" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.value }}
@@ -153,7 +153,7 @@ jobs:
           path: artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: mastervpn-*
+          pattern: pyxis-*
           path: artifacts
       - name: Assemble the release assets
         run: ./scripts/release/assemble-assets.sh artifacts assets
@@ -175,7 +175,7 @@ jobs:
           path: artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: mastervpn-*
+          pattern: pyxis-*
           path: artifacts
       - name: Assemble the release assets
         run: ./scripts/release/assemble-assets.sh artifacts assets
@@ -208,20 +208,20 @@ jobs:
           path: artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: mastervpn-*
+          pattern: pyxis-*
           path: artifacts
       - name: Import the signing key
         id: key
         env:
-          PRIVATE_KEY: ${{ secrets.MASTERVPN_SIGNING_PRIVATE_KEY }}
-          KEY: ${{ secrets.MASTERVPN_SIGNING_KEY }}
+          PRIVATE_KEY: ${{ secrets.PYXIS_SIGNING_PRIVATE_KEY }}
+          KEY: ${{ secrets.PYXIS_SIGNING_KEY }}
         run: |
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           install -d -m 700 "$GNUPGHOME"
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
           if [ -n "$PRIVATE_KEY" ] && [ -n "$KEY" ]; then
             printf '%s\n' "$PRIVATE_KEY" | gpg --batch --import
-            echo "MASTERVPN_SIGNING_KEY=$KEY" >> "$GITHUB_ENV"
+            echo "PYXIS_SIGNING_KEY=$KEY" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::No signing key configured; the repositories and SHA256SUMS stay UNSIGNED, for testing only."
@@ -242,9 +242,9 @@ jobs:
           set -eu
           if [ "$MACOS_TESTED" != success ]; then
             echo "::warning::The macOS package was not built or did not pass its install test ($MACOS_TESTED); releasing without it."
-            rm -rf artifacts/mastervpn-macos-*
+            rm -rf artifacts/pyxis-macos-*
           fi
-          unsigned=$(cd artifacts && ls -d mastervpn-*-unsigned 2>/dev/null | tr '\n' ' ' || true)
+          unsigned=$(cd artifacts && ls -d pyxis-*-unsigned 2>/dev/null | tr '\n' ' ' || true)
           echo "unsigned=$unsigned" >> "$GITHUB_OUTPUT"
           ./scripts/release/assemble-assets.sh artifacts assets
           mkdir repositories
@@ -253,11 +253,11 @@ jobs:
         if: steps.key.outputs.signed == 'true'
         run: |
           set -eu
-          gpg --batch --yes --local-user "$MASTERVPN_SIGNING_KEY" --armor --detach-sign \
+          gpg --batch --yes --local-user "$PYXIS_SIGNING_KEY" --armor --detach-sign \
             --output assets/SHA256SUMS.asc assets/SHA256SUMS
-          gpg --batch --yes --export --output assets/mastervpn-release-key.gpg "$MASTERVPN_SIGNING_KEY"
+          gpg --batch --yes --export --output assets/pyxis-release-key.gpg "$PYXIS_SIGNING_KEY"
           # Prove the signature with only the exported public key, as install.sh will.
-          GNUPGHOME="$(mktemp -d)" gpgv --keyring ./assets/mastervpn-release-key.gpg \
+          GNUPGHOME="$(mktemp -d)" gpgv --keyring ./assets/pyxis-release-key.gpg \
             assets/SHA256SUMS.asc assets/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -303,4 +303,4 @@ jobs:
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease --latest=false) ;; esac
           gh release create "$TAG" assets/* --repo "$REPO" --verify-tag \
-            --title "MasterVPN $TAG" --generate-notes "${flags[@]}"
+            --title "Pyxis $TAG" --generate-notes "${flags[@]}"

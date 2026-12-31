@@ -10,7 +10,7 @@
 //! nothing is in flight, so a check never sees an address recorded but not
 //! yet installed (or removed from the sets but still in the kernel).
 use crate::other_vpns::OtherVpns;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{AddedResolverActivity, DomainActivity, ResolverActivity, SessionDns},
     domain::{
         Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, RememberedNames,
@@ -682,7 +682,7 @@ impl DomainState {
             .automatic
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let names = |patterns: &[mastervpn_core::domain::DomainPattern]| {
+        let names = |patterns: &[pyxis_core::domain::DomainPattern]| {
             patterns.iter().map(ToString::to_string).collect()
         };
         SessionDns {
@@ -734,7 +734,7 @@ impl DomainState {
         routes: &RoutePlan,
         state: Option<&DomainState>,
         tunnel: &[IpAddr],
-    ) -> mastervpn_core::connection::model::SessionRouting {
+    ) -> pyxis_core::connection::model::SessionRouting {
         let mut summary = routes.summary();
         summary.domains = state
             .filter(|state| !state.rules().is_empty())
@@ -1014,7 +1014,7 @@ pub(crate) fn learned_routes(learned: &Learned) -> LearnedRoutes {
 
 /// Loopback addresses a forwarder may use; never resolved's own 127.0.0.53/54.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) use mastervpn_core::other_vpn::FORWARDER_RANGE;
+pub(crate) use pyxis_core::other_vpn::FORWARDER_RANGE;
 
 /// A fresh per-session loopback address for the forwarder. Nothing off this
 /// computer can reach 127.0.0.0/8, and systemd-resolved accepts it as a
@@ -1043,7 +1043,7 @@ pub(crate) fn is_forwarder_address(address: IpAddr) -> bool {
 #[cfg(test)]
 pub(crate) fn resolver_choice(address: &str, exit: DomainExit) -> DnsChoice {
     DnsChoice {
-        resolvers: vec![mastervpn_core::model::DnsResolver {
+        resolvers: vec![pyxis_core::model::DnsResolver {
             id: "added".into(),
             addresses: vec![address.into()],
             exit,

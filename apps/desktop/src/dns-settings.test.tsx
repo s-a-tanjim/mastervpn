@@ -68,7 +68,7 @@ describe("DNS settings", () => {
     // Any stored value was the user's own choice.
     expect(storeDns({ ...settings, blockAppDns: true })).toBe(true);
     expect(loadDns(true).blockAppDns).toBe(true);
-    items.set("mastervpn-routing-dns", "not json");
+    items.set("pyxis-routing-dns", "not json");
     expect(loadDns(true).blockAppDns).toBe(false);
   });
 
@@ -78,10 +78,10 @@ describe("DNS settings", () => {
       "2001:db8::53",
     ]);
     expect(storeDns(settings)).toBe(true);
-    expect(JSON.parse(items.get("mastervpn-routing-dns")!)).toEqual(settings);
+    expect(JSON.parse(items.get("pyxis-routing-dns")!)).toEqual(settings);
     expect(loadDns()).toEqual(settings);
     items.set(
-      "mastervpn-routing-dns",
+      "pyxis-routing-dns",
       JSON.stringify({
         blockAppDns: "no",
         servers: { o: ["10.8.0.1", "nonsense"], bad: "10.8.0.1", empty: [] },
@@ -91,13 +91,13 @@ describe("DNS settings", () => {
       blockAppDns: true,
       servers: { o: ["10.8.0.1"] },
     });
-    items.set("mastervpn-routing-dns", "not json");
+    items.set("pyxis-routing-dns", "not json");
     expect(loadDns()).toEqual(DEFAULT_DNS);
   });
 
   describe("the old choice for names sent direct", () => {
-    const KEY = "mastervpn-routing-dns";
-    const MAP = "mastervpn-routing-map";
+    const KEY = "pyxis-routing-dns";
+    const MAP = "pyxis-routing-map";
     const old = (direct: string) =>
       items.set(
         KEY,

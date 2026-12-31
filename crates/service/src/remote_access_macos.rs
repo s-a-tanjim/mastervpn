@@ -11,7 +11,7 @@
 
 use crate::remote_access::Request;
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     remote_access::{
         Ikev2Auth, RemoteAccessProfile, RemoteProtocol, ipv4_server, pem::KeyKind, vici::Message,
@@ -31,20 +31,20 @@ pub(crate) mod openconnect;
 pub(crate) mod pf_key;
 
 /// The bundled charon (strongSwan, GPLv2, a separate program).
-pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";
+pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/pyxis-charon";
 /// The updown hook that reports the virtual addresses and DNS servers.
-pub(crate) const HOOK: &str = "/Library/PrivilegedHelperTools/mastervpn-remote-hook";
+pub(crate) const HOOK: &str = "/Library/PrivilegedHelperTools/pyxis-remote-hook";
 /// Session directories: `s<32 hex digits>`, mode 0700, root's.
-pub(crate) const RUN_ROOT: &str = "/var/run/mastervpn/remote-access";
+pub(crate) const RUN_ROOT: &str = "/var/run/pyxis/remote-access";
 /// charon's pid file, fixed at build time (`--with-piddir`).
-pub(crate) const PID_FILE: &str = "/var/run/mastervpn/charon.pid";
+pub(crate) const PID_FILE: &str = "/var/run/pyxis/charon.pid";
 /// The system's trusted authorities, as a PEM bundle.
 pub(crate) const SYSTEM_CAS: &str = "/etc/ssl/cert.pem";
 /// The name of the connection, its CHILD_SA and the IKE SA in `list-sas`.
-pub(crate) const CONNECTION: &str = "mvpn";
+pub(crate) const CONNECTION: &str = "pyxis";
 /// The L2TP service's name in System Settings. Services with this name are
 /// ours, so recovery finds them even without a record.
-pub(crate) const L2TP_SERVICE_NAME: &str = "MasterVPN L2TP";
+pub(crate) const L2TP_SERVICE_NAME: &str = "Pyxis L2TP";
 
 /// Plugins charon loads; `!` marks required ones. Each is one that
 /// `packaging/macos/build-strongswan.sh` builds; `openssl` has the ciphers,
@@ -380,7 +380,7 @@ pub(crate) fn child_counters(event: &Message) -> Option<(u64, u64)> {
     let children = event.section_of(CONNECTION)?.section_of("child-sas")?;
     let mut total = None;
     for (_, value) in &children.entries {
-        let mastervpn_core::remote_access::vici::Value::Section(child) = value else {
+        let pyxis_core::remote_access::vici::Value::Section(child) = value else {
             continue;
         };
         let read = |key: &str| child.str(key).and_then(|text| text.parse::<u64>().ok());
@@ -701,12 +701,12 @@ impl Leftovers {
 mod tests {
     use super::*;
     use crate::remote_access::dns_servers;
-    use mastervpn_core::policy::RoutePlan;
-    use mastervpn_core::{
+    use pyxis_core::policy::RoutePlan;
+    use pyxis_core::{
         model::DnsChoice,
         remote_access::{Platform, vici::Value},
     };
-    use mastervpn_ipc::RemoteAccessInput;
+    use pyxis_ipc::RemoteAccessInput;
     use serde_json::json;
 
     fn profile(document: serde_json::Value) -> RemoteAccessProfile {
@@ -715,7 +715,7 @@ mod tests {
 
     fn ikev2(auth: serde_json::Value) -> RemoteAccessProfile {
         profile(json!({
-            "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+            "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
             "server": "vpn.example.com", "ikev2": auth,
         }))
     }
@@ -728,10 +728,10 @@ mod tests {
         protocol: &str,
         dns: Option<DnsChoice>,
         destinations: &[&str],
-        domains: Option<mastervpn_ipc::DomainSelection>,
+        domains: Option<pyxis_ipc::DomainSelection>,
     ) -> Request {
         let mut document = json!({
-            "format": "mastervpn-remote-access", "version": 1,
+            "format": "pyxis-remote-access", "version": 1,
             "protocol": protocol, "server": "192.0.2.1",
         });
         match protocol {
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(unsupported(&request("IKEv2", Some(split))), None);
         // Names alone: not over IKEv2, whose selectors are the networks.
         let names = || {
-            Some(mastervpn_ipc::DomainSelection {
+            Some(pyxis_ipc::DomainSelection {
                 tunnel: vec!["example.com".into()],
                 ..Default::default()
             })
@@ -906,10 +906,10 @@ mod tests {
         let dir = session_dir(uuid::Uuid::nil());
         assert!(is_session_dir(&dir.to_string_lossy()));
         for other in [
-            "/var/run/mastervpn/remote-access/s",
-            "/var/run/mastervpn/remote-access/s0000/../x",
+            "/var/run/pyxis/remote-access/s",
+            "/var/run/pyxis/remote-access/s0000/../x",
             "/tmp/s00000000000000000000000000000000",
-            "/var/run/mastervpn/remote-access/x00000000000000000000000000000000",
+            "/var/run/pyxis/remote-access/x00000000000000000000000000000000",
         ] {
             assert!(!is_session_dir(other), "{other}");
         }
@@ -1024,8 +1024,8 @@ mod tests {
             Message::new().text("state", "ESTABLISHED").section(
                 "child-sas",
                 Message::new()
-                    .section("mvpn-1", child("100", "20"))
-                    .section("mvpn-2", child("5", "7")),
+                    .section("pyxis-1", child("100", "20"))
+                    .section("pyxis-2", child("5", "7")),
             ),
         );
         assert_eq!(child_counters(&event), Some((105, 27)));
@@ -1061,8 +1061,7 @@ mod tests {
 
     #[test]
     fn reports_are_read_only_from_private_files() {
-        let dir =
-            std::env::temp_dir().join(format!("mastervpn-mac-report-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("pyxis-mac-report-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(read_report(&dir, "up"), Ok(None));
         let path = dir.join("report-up");
@@ -1203,8 +1202,7 @@ ppp0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\tinet 203.0.113.9 
 
     #[test]
     fn leftovers_survive_a_restart_and_foreign_records_are_refused() {
-        let dir =
-            std::env::temp_dir().join(format!("mastervpn-leftovers-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("pyxis-leftovers-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         assert!(Leftovers::read(&dir).unwrap().is_empty());
         let record = Leftovers {

@@ -85,7 +85,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Secret Service on a bus of its own: see docs/development.md"]
     fn secrets_cross_the_bus_encrypted_and_keyring_finds_the_same_items() {
-        const SERVICE: &str = "app.mastervpn.test";
+        const SERVICE: &str = "app.pyxis.test";
         const SECRET: &str = "synthetic-secret-on-the-bus";
         let mut listener = Command::new("dbus-monitor")
             .arg("--session")

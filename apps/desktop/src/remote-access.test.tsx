@@ -124,7 +124,7 @@ describe("remote-access documents", () => {
       }),
     );
     expect(pptp).toEqual({
-      format: "mastervpn-remote-access",
+      format: "pyxis-remote-access",
       version: 1,
       protocol: "PPTP",
       server: "192.0.2.1",
@@ -182,7 +182,7 @@ describe("SSTP documents", () => {
   it("carries the port, and a CA or a certificate only when given", () => {
     expect(emptyDraft().port).toBe("443");
     expect(document("8443")).toEqual({
-      format: "mastervpn-remote-access",
+      format: "pyxis-remote-access",
       version: 1,
       protocol: "SSTP",
       server: "vpn.example.com",

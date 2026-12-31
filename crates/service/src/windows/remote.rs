@@ -66,7 +66,7 @@ use crate::{
     sign_in::SignIn,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
@@ -74,7 +74,7 @@ use mastervpn_core::{
     domain::Carriable,
     remote_access::RemoteProtocol,
 };
-use mastervpn_ipc::ControllerFeature;
+use pyxis_ipc::ControllerFeature;
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -1223,13 +1223,13 @@ pub fn hang_up(directory: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::remote_access::Platform;
-    use mastervpn_ipc::RemoteAccessInput;
+    use pyxis_core::remote_access::Platform;
+    use pyxis_ipc::RemoteAccessInput;
     use zeroize::Zeroizing;
 
     fn config(protocol: &str, destinations: &[&str]) -> RemoteAccessConfiguration {
         let mut document = serde_json::json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": protocol,
             "server": "192.0.2.1",

@@ -1,5 +1,5 @@
-#ifndef MASTERVPN_OPENCONNECT_TEXT_H
-#define MASTERVPN_OPENCONNECT_TEXT_H
+#ifndef PYXIS_OPENCONNECT_TEXT_H
+#define PYXIS_OPENCONNECT_TEXT_H
 
 #include <stdbool.h>
 #include <stddef.h>

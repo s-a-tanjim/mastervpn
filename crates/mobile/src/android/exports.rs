@@ -15,7 +15,7 @@ fn guarded(work: impl FnOnce()) {
 /// The first call, from a thread and a class of the app's own. An exception it
 /// leaves is thrown in Kotlin.
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_attach(mut env: JNIEnv, class: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_attach(mut env: JNIEnv, class: JClass) {
     guarded(|| {
         let _ = bridge::attach(&mut env, &class);
     });
@@ -23,7 +23,7 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_attach(mut env: JNIEnv, c
 
 /// The user turned the VPN off, or another app's took over.
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_vpnRevoked(_: JNIEnv, _: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_vpnRevoked(_: JNIEnv, _: JClass) {
     guarded(|| {
         if let Some(controller) = controller::running() {
             controller.vpn_revoked();
@@ -32,7 +32,7 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_vpnRevoked(_: JNIEnv, _: 
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_networkChanged(_: JNIEnv, _: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_networkChanged(_: JNIEnv, _: JClass) {
     guarded(|| {
         if let Some(controller) = controller::running() {
             controller.network_changed();
@@ -43,12 +43,12 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_networkChanged(_: JNIEnv,
 
 /// Android let go of a start of its own.
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_systemStartEnded(_: JNIEnv, _: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_systemStartEnded(_: JNIEnv, _: JClass) {
     guarded(system_start::wake);
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activityStarted(_: JNIEnv, _: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_activityStarted(_: JNIEnv, _: JClass) {
     guarded(|| {
         ACTIVITY_VISIBLE.store(true, Ordering::Relaxed);
         let listener = ACTIVITY_LISTENER
@@ -62,6 +62,6 @@ extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activityStarted(_: JNIEnv
 
 /// No activity is visible. Android stops an activity before it destroys it.
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_activitiesHidden(_: JNIEnv, _: JClass) {
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_activitiesHidden(_: JNIEnv, _: JClass) {
     guarded(|| ACTIVITY_VISIBLE.store(false, Ordering::Relaxed));
 }

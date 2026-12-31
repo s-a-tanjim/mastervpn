@@ -44,19 +44,19 @@ class Harness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.umask(0o077)
-        cls.temporary = tempfile.TemporaryDirectory(prefix='mastervpn-openvpn-fixtures-')
+        cls.temporary = tempfile.TemporaryDirectory(prefix='pyxis-openvpn-fixtures-')
         cls.directory = Path(cls.temporary.name)
         session.certificates(cls.directory)
-        cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
-        cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 17:
+        cls.native = ctypes.CDLL(os.environ['PYXIS_OPENVPN_LIBRARY'])
+        cls.native.pyxis_ovpn_abi_version.restype = ctypes.c_uint32
+        if cls.native.pyxis_ovpn_abi_version() != 17:
             raise RuntimeError('Fixture check requires native ABI 17.')
-        cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
-        cls.native.mvp_ovpn_create.restype = ctypes.c_int
-        cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]
-        cls.native.mvp_ovpn_destroy.restype = ctypes.c_int
-        cls.native.mvp_ovpn_transport_pin_resolved.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(TransportTarget)]
-        cls.native.mvp_ovpn_transport_pin_resolved.restype = ctypes.c_int
+        cls.native.pyxis_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
+        cls.native.pyxis_ovpn_create.restype = ctypes.c_int
+        cls.native.pyxis_ovpn_destroy.argtypes = [ctypes.c_void_p]
+        cls.native.pyxis_ovpn_destroy.restype = ctypes.c_int
+        cls.native.pyxis_ovpn_transport_pin_resolved.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(TransportTarget)]
+        cls.native.pyxis_ovpn_transport_pin_resolved.restype = ctypes.c_int
 
     @classmethod
     def tearDownClass(cls):
@@ -80,13 +80,13 @@ class Harness(unittest.TestCase):
                 source = request['profile'].encode()
                 self.assertEqual(request['destinations'], ['0.0.0.0/0', '::/0'] if full else session.SPLIT)
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.pyxis_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertTrue(handle.value)
                     self.assertEqual(info.requires_password, 0)
                     self.assertIn(f'remote {protocol[2]} 1194', request['profile'])
                 finally:
-                    self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                    self.assertEqual(self.native.pyxis_ovpn_destroy(handle), 0)
 
     def test_openvpn_parses_server_options_without_starting_networking(self):
         for protocol in session.PROTOCOLS:
@@ -102,23 +102,23 @@ class Harness(unittest.TestCase):
         for protocol in session.PROTOCOLS:
             for full in (False, True):
                 request = session.profile(self.directory, protocol, full, hostname=True)
-                self.assertIn('remote endpoint.mastervpn.test 1194', request['profile'])
+                self.assertIn('remote endpoint.pyxis.test 1194', request['profile'])
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.pyxis_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     address = ipaddress.ip_address(protocol[2])
                     raw = (ctypes.c_uint8 * 16)(*address.packed)
                     target = TransportTarget(Address(address.version, raw), 1194, 6 if protocol[0].startswith('tcp') else 17)
-                    self.assertEqual(self.native.mvp_ovpn_transport_pin_resolved(handle, 0, ctypes.byref(target)), 0)
+                    self.assertEqual(self.native.pyxis_ovpn_transport_pin_resolved(handle, 0, ctypes.byref(target)), 0)
                 finally:
-                    self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                    self.assertEqual(self.native.pyxis_ovpn_destroy(handle), 0)
 
     def test_bootstrap_preflight_drives_approval_and_nxdomain_before_setup(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
             path = Path(temporary) / 'counts'
             counts = Counts(path)
-            configuration = {'source': 'remote endpoint.mastervpn.test 1194', 'remote': 0, 'destinations': session.SPLIT}
+            configuration = {'source': 'remote endpoint.pyxis.test 1194', 'remote': 0, 'destinations': session.SPLIT}
             command = {'type': 'connectOpenVpn', 'configuration': configuration}
             idle = {'phase': 'disconnected', 'session': None}
             failed = {'phase': 'failed', 'session': {'id': 'failed-session'},
@@ -131,7 +131,7 @@ class Harness(unittest.TestCase):
                 commands.append(value)
                 if value['type'] == 'connectOpenVpn':
                     self.assertTrue(value['configuration']['allowBootstrapDns'])
-                    self.assertIn('missing.mastervpn.test', value['configuration']['source'])
+                    self.assertIn('missing.pyxis.test', value['configuration']['source'])
                     counts.record('other')
                     current = failed
                 else:
@@ -216,7 +216,7 @@ class Harness(unittest.TestCase):
             after = {**before, 'interfaceIndex': 43}
             session.check_pinned_remote(before, protocol)
             session.check_retry_policy(before, after)
-            for mutation in ({'endpoints': ['192.0.2.2:1195']}, {'endpoints': ['endpoint.mastervpn.test:1194']},
+            for mutation in ({'endpoints': ['192.0.2.2:1195']}, {'endpoints': ['endpoint.pyxis.test:1194']},
                              {'endpoints': ['[2001:db8::3]:1194']}, {'transport': 'sctp'}):
                 changed = {**after, 'guard': {**guard, **mutation}}
                 with self.assertRaises(RuntimeError):
@@ -236,7 +236,7 @@ class Harness(unittest.TestCase):
 
     def test_preflight_resource_check_rejects_partial_cleanup(self):
         snapshot = {'protection': 'off', 'cleanupRequired': False, 'statistics': None}
-        rules = {'nftables': [{'table': {'name': 'mastervpn_observer'}}]}
+        rules = {'nftables': [{'table': {'name': 'lab_observer'}}]}
         journal = self.directory / 'absent-journal'
         with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'base_state', return_value=[]):
             with mock.patch.object(session, 'ipc_status', return_value=snapshot), \
@@ -245,8 +245,8 @@ class Harness(unittest.TestCase):
             for change in ({'protection': 'blocking'}, {'cleanupRequired': True}, {'statistics': {}}):
                 with mock.patch.object(session, 'ipc_status', return_value={**snapshot, **change}), self.assertRaises(RuntimeError):
                     session.check_clean_bootstrap([])
-            for resources in ([ [{'ifname': 'mvpt-leaked'}] ], [[], {'nftables': []}],
-                              [[], {'nftables': rules['nftables'] + [{'table': {'name': 'mvpn_leaked'}}]}]):
+            for resources in ([ [{'ifname': 'pyxt-leaked'}] ], [[], {'nftables': []}],
+                              [[], {'nftables': rules['nftables'] + [{'table': {'name': 'pyxis_leaked'}}]}]):
                 with mock.patch.object(session, 'ipc_status', return_value=snapshot), \
                      mock.patch.object(session, 'capture', side_effect=resources), self.assertRaises(RuntimeError):
                     session.check_clean_bootstrap([])
@@ -257,14 +257,14 @@ class Harness(unittest.TestCase):
                 request = session.profile(self.directory, session.PROTOCOLS[0], False, authentication=mode)
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.pyxis_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertEqual(info.requires_password, 1)
                     self.assertEqual(info.static_challenge, mode == 'static')
                     self.assertEqual(info.challenge_echo, 0)
                     self.assertEqual('response' in request, mode == 'static')
                 finally:
-                    self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                    self.assertEqual(self.native.pyxis_ovpn_destroy(handle), 0)
                 config = self.directory / 'auth-server.conf'
                 config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], False, authentication=mode))
                 self.assertIn('remote-cert-tls client', config.read_text())
@@ -277,8 +277,8 @@ class Harness(unittest.TestCase):
                 request, extra = advanced.option_request(session, self.directory, name)
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
-                self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                self.assertEqual(self.native.pyxis_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.pyxis_ovpn_destroy(handle), 0)
                 config = self.directory / 'option-server.conf'
                 config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], False) + extra)
                 session.run('openvpn', '--config', str(config), '--show-ciphers')
@@ -324,7 +324,7 @@ class Harness(unittest.TestCase):
 
     def test_only_lookups_of_the_server_behind_the_proxy_count(self):
         name = proxy_fixture.SERVER_NAME
-        queries = [f'any {name}', f'any 0123456789ab.{name}', 'any .', f'any x{name}', 'any endpoint.mastervpn.test']
+        queries = [f'any {name}', f'any 0123456789ab.{name}', 'any .', f'any x{name}', 'any endpoint.pyxis.test']
         self.assertEqual(advanced.looked_up(queries, name), queries[:2])
 
     def test_proxy_fixture_accepts_only_its_own_credentials(self):
@@ -385,7 +385,7 @@ class Harness(unittest.TestCase):
                     marker, flags, cookie, username, prompt = reason.split(':', 4)
                     self.assertEqual(marker, 'CRV1')
                     self.assertEqual(flags, '' if mode == 'ack' else ('R,E' if mode == 'rounds' else 'R'))
-                    self.assertEqual(username, 'bWFzdGVydnBuLWxhYi11c2Vy')
+                    self.assertEqual(username, 'cHl4aXMtbGFiLXVzZXI=')
                     self.assertEqual(prompt, auth_fixture.ACK_PROMPT if mode == 'ack' else auth_fixture.PROMPT)
                     self.assertEqual(state['round'], round_number)
                     self.assertNotEqual(cookie, previous)
@@ -431,8 +431,8 @@ class Harness(unittest.TestCase):
         journal.write_text(json.dumps({'version': 8, 'interfaceIndex': 42, 'deviceId': '00000000-0000-0000-0000-000000000001'}))
         def capture(*args):
             if 'link' in args:
-                return [{'ifname': 'mvpt-fixture', 'ifindex': 42}]
-            return [] if 'main' in args else [{'dev': 'mvpt-fixture'}]
+                return [{'ifname': 'pyxt-fixture', 'ifindex': 42}]
+            return [] if 'main' in args else [{'dev': 'pyxt-fixture'}]
         for full in (False, True):
             with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'capture', side_effect=capture), \
                  mock.patch.object(session, 'run', return_value=mock.Mock(returncode=0)), \
@@ -444,7 +444,7 @@ class Harness(unittest.TestCase):
                 for address in session.UNDERLAY:
                     # Full routing reaches the underlay through the TUN; split uses lan0.
                     if full:
-                        ping.assert_any_call(address, interface='mvpt-fixture')
+                        ping.assert_any_call(address, interface='pyxt-fixture')
                     else:
                         ping.assert_any_call(address)
         with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'capture', side_effect=capture), \
@@ -568,6 +568,6 @@ time.sleep(30)
 
 if __name__ == '__main__':
     if len(sys.argv) != 2:
-        raise SystemExit('Usage: python3 scripts/linux/test_openvpn_session.py path/to/libmastervpn_openvpn.so')
-    os.environ['MASTERVPN_OPENVPN_LIBRARY'] = str(Path(sys.argv.pop()).resolve(strict=True))
+        raise SystemExit('Usage: python3 scripts/linux/test_openvpn_session.py path/to/libpyxis_openvpn.so')
+    os.environ['PYXIS_OPENVPN_LIBRARY'] = str(Path(sys.argv.pop()).resolve(strict=True))
     unittest.main()

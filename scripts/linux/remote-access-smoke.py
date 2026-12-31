@@ -14,7 +14,7 @@ Each case connects through the controller's IPC, checks routing, DNS, the traffi
 guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
 what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py,
 ipv6_only_cases.py, openconnect_cases.py and independent_cases.py. A failed case leaves the state of both ends in
-/var/tmp/mastervpn-lab/logs, and with --server chr every case leaves RouterOS's log there.
+/var/tmp/pyxis-lab/logs, and with --server chr every case leaves RouterOS's log there.
 """
 import argparse
 import base64
@@ -85,7 +85,7 @@ def pem(name):
 
 
 def profile(protocol, **extra):
-    document = {"format": "mastervpn-remote-access", "version": 1, "protocol": protocol,
+    document = {"format": "pyxis-remote-access", "version": 1, "protocol": protocol,
                 "server": SERVER, "dnsServers": [], "mtu": None, "legacyCrypto": False}
     document.update(extra)
     return json.dumps(document)
@@ -271,14 +271,14 @@ def leftovers():
                 problems.append(f"process: {name} {pid}")
     for table in sh("nft", "list", "tables").splitlines():
         # A session's table; lockdown's own is there while the setting is on.
-        if " mvpn_" in table and not table.endswith(" mvpn_lockdown"):
+        if " pyxis_" in table and not table.endswith(" pyxis_lockdown"):
             problems.append(f"nft: {table}")
     links = sh("ip", "-br", "link")
     for line in links.splitlines():
-        if line.startswith(("mvp", "ppp")):
+        if line.startswith(("pyx", "ppp")):
             problems.append(f"link: {line}")
     rules = sh("ip", "rule")
-    if any(word in rules for word in ("mastervpn", "fwmark", "uidrange")):
+    if any(word in rules for word in ("pyxis", "fwmark", "uidrange")):
         problems.append(f"ip rule: {rules.strip()}")
     # The kernel's own per-socket default policies are always present.
     blocks = [block for block in sh("ip", "xfrm", "policy").split("\nsrc ") if block.strip() and "socket" not in block]
@@ -385,20 +385,20 @@ def check_dns():
     time.sleep(1)
     sh("resolvectl", "flush-caches")
     started = time.time()
-    answer = sh("resolvectl", "query", "probe.mastervpn.test")
+    answer = sh("resolvectl", "query", "probe.pyxis.test")
     expect(time.time() - started < 5, f"system DNS took {time.time() - started:.0f}s (UDP replies dropped?)")
     time.sleep(1)
     leaked = []
     for capture in captures:
         capture.terminate()
         leaked.extend(line for line in capture.communicate()[0].splitlines() if "172.31" in line or "203.0" in line)
-    expect("10.200.0.2" in answer and "link: mvp" in answer, f"system DNS did not use the tunnel resolver: {answer.strip()[:200]}")
+    expect("10.200.0.2" in answer and "link: pyx" in answer, f"system DNS did not use the tunnel resolver: {answer.strip()[:200]}")
     expect(not leaked, f"DNS reached the underlay: {leaked[:3]}")
 
 
 def case_connect(case):
     """Split tunnel: the inside network through the tunnel, the internet direct."""
-    sh("systemctl", "reset-failed", "mastervpn")
+    sh("systemctl", "reset-failed", "pyxis")
     expect(not leftovers(), f"dirty before start: {leftovers()}")
     (PEER / "ocserv/client-name").unlink(missing_ok=True)
     connect(case, ["10.200.0.0/24"])
@@ -549,7 +549,7 @@ def case_controller_crash(case):
     expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
     page = fetch(INTERNET)
     expect(page == TUNNEL_EXIT, f"not through the tunnel before the kill: {page!r}")
-    pid = sh("systemctl", "show", "-p", "MainPID", "--value", "mastervpn").strip()
+    pid = sh("systemctl", "show", "-p", "MainPID", "--value", "pyxis").strip()
     sh("kill", "-9", pid)
     seen, deadline = set(), time.time() + 15
     while time.time() < deadline:
@@ -853,7 +853,7 @@ print("answered" if answered else "silence")"""
 def tunnel_link():
     """The session's link and its addresses, by family."""
     for link in json.loads(sh("ip", "-j", "addr", "show", check=True)):
-        if link.get("ifname", "").startswith("mvp"):
+        if link.get("ifname", "").startswith("pyx"):
             found = [ipaddress.ip_address(info["local"]) for info in link["addr_info"] if info["scope"] == "global"]
             return link["ifname"], {address.version: str(address) for address in found}
     raise Failure("the session has no link")

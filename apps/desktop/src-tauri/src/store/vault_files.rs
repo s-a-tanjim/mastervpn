@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "android")]
 mod sealing {
-    use mastervpn_mobile::android::vault;
+    use pyxis_mobile::android::vault;
     use std::io;
     use zeroize::Zeroizing;
 
@@ -126,8 +126,7 @@ mod tests {
 
     #[test]
     fn holds_large_profiles_and_sign_ins_bound_to_their_slot() {
-        let directory =
-            std::env::temp_dir().join(format!("mastervpn-vault-test-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-vault-test-{}", Uuid::new_v4()));
         let vault = VaultFiles::new(directory.clone(), "test");
         let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
         // Over Credential Manager's 2560-byte limit, like an .ovpn with inline certificates.

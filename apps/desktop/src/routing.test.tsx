@@ -633,8 +633,7 @@ describe("DNS on the routing map", () => {
   describe("in the DNS lens", () => {
     beforeEach(() => {
       vi.stubGlobal("localStorage", {
-        getItem: (key: string) =>
-          key === "mastervpn.routingLens" ? "dns" : null,
+        getItem: (key: string) => (key === "pyxis.routingLens" ? "dns" : null),
       });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -726,7 +725,7 @@ describe("DNS on the routing map", () => {
         const traffic = render({ draft, profiles });
         vi.stubGlobal("localStorage", {
           getItem: (key: string) =>
-            key === "mastervpn.routingLens" ? "dns" : null,
+            key === "pyxis.routingLens" ? "dns" : null,
         });
         return { dns, traffic };
       };

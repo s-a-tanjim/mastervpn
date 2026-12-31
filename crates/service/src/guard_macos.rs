@@ -22,7 +22,7 @@ pub(crate) mod left;
 pub(crate) mod sign_in;
 
 /// Addresses of the sign-in page's sites, open on TCP 443 during a sign-in.
-pub(crate) const SIGN_IN_TABLE: &str = "mvpn_sign_in";
+pub(crate) const SIGN_IN_TABLE: &str = "pyxis_sign_in";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -557,9 +557,9 @@ mod tests {
 
     #[test]
     fn name_tables_block_tunnel_addresses_and_pass_direct_ones_in_order() {
-        let tunnel_block = "block drop out quick to <mvpn_tunnel>";
-        let direct_pass = "pass out quick to <mvpn_direct>";
-        let resolvers = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
+        let tunnel_block = "block drop out quick to <pyxis_tunnel>";
+        let direct_pass = "pass out quick to <pyxis_direct>";
+        let resolvers = "pass out quick proto { udp tcp } to <pyxis_dns> port 53 user 0";
         let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
 
         // No name rules: no tables.
@@ -575,7 +575,7 @@ mod tests {
         assert!(at(dns_block) < at(direct_pass));
         assert!(at(direct_pass) < at("pass out quick inet to 198.51.100.0/24"));
         assert!(at(direct_pass) < at("block drop out quick all"));
-        assert!(!text.contains("mvpn_dns"));
+        assert!(!text.contains("pyxis_dns"));
 
         // Split DNS: root may ask this computer's servers, before the block.
         named.names = Some(Names { split: true });
@@ -598,7 +598,7 @@ mod tests {
             untrusted: false,
             generation: None,
             interface: interface.into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            program: pyxis_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: open.then(|| crate::other_vpns::Reachable {
                 networks: vec!["203.0.113.0/24".parse().unwrap()],
                 resolvers: vec!["203.0.113.53".parse().unwrap()],
@@ -627,16 +627,16 @@ mod tests {
             // Its DNS server for root only, then no DNS, its networks, nothing.
             let order = [
                 at("pass out quick on utun6 inet proto { udp tcp } to 203.0.113.53 port 53 user 0"),
-                at("block drop out quick to <mvpn_tunnel>"),
+                at("block drop out quick to <pyxis_tunnel>"),
                 at("block drop out quick on utun6 proto { udp tcp } to any port { 53"),
                 at("pass out quick on utun6 inet to 203.0.113.0/24"),
                 at("block drop out quick on utun6 all"),
                 at("pass out quick inet proto udp to 224.0.0.251"),
-                at("pass out quick to <mvpn_direct>"),
+                at("pass out quick to <pyxis_direct>"),
             ];
             assert!(order.is_sorted(), "{text}");
             assert!(
-                at("block drop out quick on utun7 all") < at("pass out quick to <mvpn_direct>")
+                at("block drop out quick on utun7 all") < at("pass out quick to <pyxis_direct>")
             );
             assert!(!text.contains("pass out quick on utun7"));
         }
@@ -941,8 +941,8 @@ mod tests {
 
     #[test]
     fn an_open_sign_in_window_adds_two_passes_and_moves_no_block() {
-        let lookups = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
-        let pages = "pass out quick proto tcp to <mvpn_sign_in> port 443 no state";
+        let lookups = "pass out quick proto { udp tcp } to <pyxis_dns> port 53 user 0";
+        let pages = "pass out quick proto tcp to <pyxis_sign_in> port 443 no state";
         let mut plain = policy(Scope::Full);
         plain.local.clear();
         plain.endpoints = vec!["192.0.2.2:1194".parse().unwrap()];
@@ -955,9 +955,9 @@ mod tests {
              pass out quick inet6 proto udp from any port 546 to any port 547 no state\n\
              pass out quick inet6 proto icmp6 icmp6-type { routersol, neighbrsol, neighbradv } no state\n\
              pass out quick inet proto udp to 192.0.2.2 port 1194\n\
-             pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0\n\
+             pass out quick proto { udp tcp } to <pyxis_dns> port 53 user 0\n\
              block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }\n\
-             pass out quick proto tcp to <mvpn_sign_in> port 443 no state\n\
+             pass out quick proto tcp to <pyxis_sign_in> port 443 no state\n\
              block drop out quick all\n"
         );
         let mut split = plain.clone();
@@ -972,13 +972,13 @@ mod tests {
                 .map(|line| format!("{line}\n"))
                 .collect();
             assert_eq!(rest, closed);
-            assert!(!closed.contains("mvpn_sign_in"));
+            assert!(!closed.contains("pyxis_sign_in"));
             assert_eq!(open.matches(lookups).count(), 1);
             assert_eq!(open.matches(pages).count(), 1);
             let at = |text: &str| open.find(text).unwrap();
             // The first match decides: every block that must win stands above.
             for block in [
-                "block drop out quick to <mvpn_tunnel>",
+                "block drop out quick to <pyxis_tunnel>",
                 "block drop out quick on utun6 all",
                 "block drop out quick proto { udp tcp } to any port { 53",
             ] {
@@ -1007,7 +1007,7 @@ mod tests {
             untrusted: false,
             generation: None,
             interface: "utun6".into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            program: pyxis_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(crate::other_vpns::Reachable {
                 networks: vec!["203.0.113.0/24".parse().unwrap()],
                 resolvers: vec!["203.0.113.53".parse().unwrap()],
@@ -1021,7 +1021,7 @@ mod tests {
     fn only_single_hosts_and_the_tunnel_keep_state() {
         let text = render(&everything(), &[tunnel("utun4", &["10.8.0.2"])]);
         for stateless in [
-            "pass out quick to <mvpn_direct> no state\n",
+            "pass out quick to <pyxis_direct> no state\n",
             "pass out quick inet to 198.51.100.0/24 no state\n",
             "pass out quick on utun6 inet to 203.0.113.0/24 no state\n",
         ] {
@@ -1033,7 +1033,7 @@ mod tests {
                 line.ends_with(" no state")
                     || (line.starts_with("pass out quick on utun4 ")
                         && line.ends_with(TUNNEL_STATE))
-                    || line == "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0"
+                    || line == "pass out quick proto { udp tcp } to <pyxis_dns> port 53 user 0"
                     || hosts
                         .iter()
                         .any(|host| line.contains(&format!(" to {host}"))),

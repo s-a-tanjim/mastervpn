@@ -359,7 +359,7 @@ impl Ppp {
         let challenge = self.identity.challenge;
         let mut data = vec![16];
         data.extend_from_slice(&challenge);
-        data.extend_from_slice(b"mastervpn-test-peer");
+        data.extend_from_slice(b"pyxis-test-peer");
         let sent = Packet {
             code: CHAP_CHALLENGE,
             id: 1,

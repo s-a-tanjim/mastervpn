@@ -17,7 +17,7 @@ index c8aed2b..b58d87e 100644
 +++ b/libopenconnect.map.in
 @@ -134,6 +134,7 @@ OPENCONNECT_5_9 {
  
- OPENCONNECT_MASTERVPN {
+ OPENCONNECT_PYXIS {
   global:
 +	openconnect_disable_external_auth;
  	openconnect_require_modern_tls;
@@ -47,10 +47,10 @@ index 814adb6..ade0422 100644
  void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
  int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
  
-+/* MasterVPN: what --no-external-auth does: servers are not told that this
++/* Pyxis: what --no-external-auth does: servers are not told that this
 +   client can sign in with a browser. */
 +void openconnect_disable_external_auth(struct openconnect_info *vpninfo);
 +
- /* MasterVPN: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
+ /* Pyxis: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
     signature over SHA-1. Also keeps OpenSSL from reading its configuration file,
     so call this before anything else that uses OpenSSL. OpenSSL builds only. */

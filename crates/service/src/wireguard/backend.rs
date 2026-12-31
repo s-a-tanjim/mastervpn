@@ -11,9 +11,7 @@ use crate::{
     sign_in::Sites,
 };
 use futures_util::{TryFutureExt, TryStreamExt};
-use mastervpn_core::{
-    app_rules::AppRules, domain::DomainExit, other_vpn::Detected, policy::RoutePlan,
-};
+use pyxis_core::{app_rules::AppRules, domain::DomainExit, other_vpn::Detected, policy::RoutePlan};
 use rtnetlink::{
     Handle, LinkUnspec, LinkWireguard,
     packet_route::{
@@ -119,7 +117,7 @@ impl LinuxBackend {
 
     /// A firewall seeded with the live session's learned addresses. The
     /// caller holds the domain lock for the whole operation.
-    pub(super) fn firewall(&self, learned: Option<&mastervpn_core::domain::Learned>) -> Firewall {
+    pub(super) fn firewall(&self, learned: Option<&pyxis_core::domain::Learned>) -> Firewall {
         let elements = match (learned, &self.domains) {
             (Some(learned), Some(state)) => Some(domains::guard_sets(learned, state)),
             _ => None,
@@ -586,7 +584,7 @@ impl Backend for LinuxBackend {
     async fn apply_dns(
         &mut self,
         index: u32,
-        plan: &mastervpn_core::policy::DnsPlan,
+        plan: &pyxis_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
         let cancelled = self.cancelled.clone();
         let extra = self.link_domains().await;
@@ -598,7 +596,7 @@ impl Backend for LinuxBackend {
     async fn verify_dns(
         &mut self,
         index: u32,
-        plan: &mastervpn_core::policy::DnsPlan,
+        plan: &pyxis_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
         let cancelled = self.cancelled.clone();
         let extra = self.link_domains().await;
@@ -610,7 +608,7 @@ impl Backend for LinuxBackend {
     fn dns_settled(&mut self) {
         self.resolver.settled();
     }
-    async fn clear_dns(&mut self, index: u32, plan: &mastervpn_core::policy::DnsPlan) {
+    async fn clear_dns(&mut self, index: u32, plan: &pyxis_core::policy::DnsPlan) {
         self.resolver.clear(index, plan).await
     }
     async fn dns_removed(&mut self, index: u32) {
@@ -728,13 +726,13 @@ impl Backend for LinuxBackend {
     fn stop_latency(&mut self) {
         self.latency = None;
     }
-    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+    fn latency(&self) -> Option<pyxis_core::connection::LatencySample> {
         self.latency.as_ref().and_then(|probe| probe.latest())
     }
     fn tunnel_addresses(&mut self, addresses: &[ipnet::IpNet]) {
         self.app_families(addresses);
         if let Some(state) = &self.domains {
-            state.set_carriable(mastervpn_core::domain::Carriable::new(addresses, None));
+            state.set_carriable(pyxis_core::domain::Carriable::new(addresses, None));
         }
     }
     fn vpn_names(&mut self, names: &[String]) {
@@ -857,13 +855,13 @@ impl Backend for LinuxBackend {
     async fn direct_counters(
         &mut self,
         id: uuid::Uuid,
-    ) -> Option<mastervpn_core::connection::DirectSample> {
+    ) -> Option<pyxis_core::connection::DirectSample> {
         let (received_bytes, sent_bytes) = super::firewall::Firewall::new(self.cancelled.clone())
             .direct_counters(id)
             .await
             .ok()
             .flatten()?;
-        Some(mastervpn_core::connection::DirectSample {
+        Some(pyxis_core::connection::DirectSample {
             received_bytes,
             sent_bytes,
         })

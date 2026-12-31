@@ -27,7 +27,7 @@ use crate::{
     other_vpns::OtherVpns,
     sign_in::Sites,
 };
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     io,
     net::{IpAddr, TcpListener, UdpSocket},

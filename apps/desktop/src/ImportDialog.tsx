@@ -342,8 +342,7 @@ export function ImportDialog({
           }}
         >
           <ModalDescription>
-            {legacy.file.name} uses encryption that MasterVPN refuses by
-            default:{" "}
+            {legacy.file.name} uses encryption that Pyxis refuses by default:{" "}
             <span className="font-mono text-foreground">
               {legacy.algorithms.join(", ")}
             </span>

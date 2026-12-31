@@ -1,6 +1,6 @@
 //! A desktop entry's `Exec` line as an argument vector, and the names of the
 //! systemd units an app runs in. Nothing is handed to a shell.
-use mastervpn_core::app_rules::AppKind;
+use pyxis_core::app_rules::AppKind;
 
 /// Programs that ask a running process to open the app: it would start
 /// outside the slice.
@@ -282,7 +282,7 @@ mod tests {
             r"app-gnome-google\x2dchrome-9742.scope",
             r"app-google\x2dchrome@0123abcd.service",
             r"app-google\x2dchrome-9742.scope",
-            r"app-mastervpn-google\x2dchrome-0123abcd.service",
+            r"app-pyxis-google\x2dchrome-0123abcd.service",
         ] {
             assert!(native.owns(unit), "{unit}");
         }

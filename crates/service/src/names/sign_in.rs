@@ -5,7 +5,7 @@
 //! what makes the system ask here are the platform's.
 use super::forwarder::{Answers, Host, Listener, Tasks, Upstream, Work, directly, hedged};
 use crate::{other_vpns::OtherVpns, sign_in::Sites};
-use mastervpn_core::{
+use pyxis_core::{
     domain::{
         Placement,
         message::{
@@ -173,7 +173,7 @@ impl<H: Host> Window<H> {
 mod tests {
     use super::*;
     use crate::names::forwarder::{Apply, RawSock};
-    use mastervpn_core::domain::{DomainPattern, message::address_query};
+    use pyxis_core::domain::{DomainPattern, message::address_query};
     use std::{collections::HashMap, sync::Mutex as StdMutex};
 
     const NETWORK_DNS: &str = "192.0.2.53";

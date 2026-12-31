@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Controller, executor::Executor};
-use mastervpn_core::{connection::model::ConnectionPhase, model::AuthenticationPrompt};
-use mastervpn_ipc::{
+use pyxis_core::{connection::model::ConnectionPhase, model::AuthenticationPrompt};
+use pyxis_ipc::{
     Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Reply, Request, Response, frame,
 };
 use std::time::Duration;

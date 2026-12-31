@@ -83,7 +83,7 @@ function matches(rule: HostRule, prefix: Prefix): boolean {
 }
 
 /**
- * This computer's routing without MasterVPN's own entries: how it sends the
+ * This computer's routing without Pyxis's own entries: how it sends the
  * ordinary traffic of an application, which carries no mark and is bound to
  * no address or interface.
  */
@@ -97,12 +97,12 @@ export class HostRouting {
 
   constructor(readonly host: HostNetwork) {
     this.singleTable = host.rules.length === 0;
-    this.rules = host.rules.filter((rule) => rule.owner !== "masterVpn");
+    this.rules = host.rules.filter((rule) => rule.owner !== "pyxis");
     const named = new Map<string, Prefix>();
     const name = (prefix: Prefix) => named.set(formatPrefix(prefix), prefix);
     for (const route of host.routes) {
       const prefix = parsePrefix(route.destination);
-      if (!prefix || route.owner === "masterVpn") continue;
+      if (!prefix || route.owner === "pyxis") continue;
       let table = this.tables.get(route.table);
       if (!table) this.tables.set(route.table, (table = new PrefixMap()));
       const current = table.get(prefix);
@@ -221,7 +221,7 @@ export class HostRouting {
     return this.host.routes.filter(
       (route) =>
         route.kind === "unicast" &&
-        route.owner !== "masterVpn" &&
+        route.owner !== "pyxis" &&
         tables.has(route.table) &&
         !ordinary.has(route.table),
     );

@@ -1,5 +1,5 @@
 //! strongSwan's `.sswan` profile files (the format of its Android and macOS
-//! apps), turned into a MasterVPN document. Only username/password IKEv2
+//! apps), turned into a Pyxis document. Only username/password IKEv2
 //! profiles map onto this app's model; the rest are refused with a reason. A
 //! setting that asks for a stricter server check than the engines make, and one
 //! this importer does not know, is refused by name; one that only concerns
@@ -23,7 +23,7 @@ type Others = BTreeMap<String, IgnoredAny>;
 struct Sswan {
     #[serde(rename = "type")]
     kind: String,
-    /// The profile's own name and ID in strongSwan's app: MasterVPN names it.
+    /// The profile's own name and ID in strongSwan's app: Pyxis names it.
     #[serde(default, rename = "uuid")]
     _uuid: IgnoredAny,
     #[serde(default, rename = "name")]
@@ -60,7 +60,7 @@ struct Remote {
 }
 
 /// How the server certificate's revocation is checked. charon has no way to
-/// fetch a CRL or an OCSP answer here, so MasterVPN promises no such check.
+/// fetch a CRL or an OCSP answer here, so Pyxis promises no such check.
 #[derive(Deserialize)]
 struct Revocation {
     #[serde(default)]
@@ -144,7 +144,7 @@ fn list(value: Option<String>) -> Vec<String> {
         .collect()
 }
 
-/// A canonical MasterVPN document from `.sswan` JSON, and the settings it
+/// A canonical Pyxis document from `.sswan` JSON, and the settings it
 /// leaves out. The result still goes through
 /// [`super::RemoteAccessProfile::from_document`].
 pub(super) fn read(text: &str) -> Result<(Document, Vec<IgnoredOption>), ImportError> {
@@ -188,7 +188,7 @@ pub(super) fn read(text: &str) -> Result<(Document, Vec<IgnoredOption>), ImportE
         ] {
             if value == Some(true) {
                 return Err(error(format!(
-                    "This .sswan profile requires remote.revocation.{key}, but MasterVPN does not check revocation for IKEv2."
+                    "This .sswan profile requires remote.revocation.{key}, but Pyxis does not check revocation for IKEv2."
                 )));
             }
         }

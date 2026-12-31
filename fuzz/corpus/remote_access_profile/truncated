@@ -1,1 +1,1 @@
-{"format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2", "server
+{"format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2", "server

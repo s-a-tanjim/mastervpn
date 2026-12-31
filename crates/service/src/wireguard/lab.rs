@@ -1,6 +1,6 @@
 use super::{Device, EngineError, backend::LinuxBackend, journal::Journal};
-use mastervpn_core::config::{MAX_PROFILE_BYTES, parse_profile};
-use mastervpn_core::policy::{DnsPlan, RoutePlan, RouteSelection};
+use pyxis_core::config::{MAX_PROFILE_BYTES, parse_profile};
+use pyxis_core::policy::{DnsPlan, RoutePlan, RouteSelection};
 use std::{
     error::Error,
     fs,
@@ -14,7 +14,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-pub(super) const JOURNAL: &str = "/run/mastervpn-wireguard-lab";
+pub(super) const JOURNAL: &str = "/run/pyxis-wireguard-lab";
 
 pub(crate) fn require_isolation() -> Result<(), Box<dyn Error>> {
     super::super::linux::require_root()?;

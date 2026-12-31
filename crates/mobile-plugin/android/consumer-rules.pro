@@ -1,4 +1,4 @@
 # Rust finds its methods by name, and they name its functions.
--keep class app.mastervpn.vpn.NativeBridge { *; }
+-keep class app.pyxis.vpn.NativeBridge { *; }
 # Tauri makes the plugin and finds its commands by name.
--keep class app.mastervpn.vpn.VpnPlugin { *; }
+-keep class app.pyxis.vpn.VpnPlugin { *; }

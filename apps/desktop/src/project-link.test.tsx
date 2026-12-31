@@ -31,6 +31,6 @@ describe("project links", () => {
       </SidebarProvider>,
     );
     expect(html).toContain(`href="${repositoryUrl}"`);
-    expect(html).toContain('aria-label="MasterVPN on GitHub"');
+    expect(html).toContain('aria-label="Pyxis on GitHub"');
   });
 });

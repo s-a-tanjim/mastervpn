@@ -18,7 +18,7 @@ fail() {
 }
 
 [ -f "$spec" ] || fail "Run 'npx tauri ios init' in apps/desktop first."
-grep -q '^  mastervpn-desktop_iOS:' "$spec" ||
+grep -q '^  pyxis-desktop_iOS:' "$spec" ||
   fail "The app's target has another name than extension.yml expects."
 
 if ! grep -qF "$fragment" "$spec"; then
@@ -27,9 +27,9 @@ if ! grep -qF "$fragment" "$spec"; then
   printf '\ninclude:\n  - path: %s\n' "$fragment" >>"$spec"
 fi
 
-MASTERVPN_VERSION=$(sed -n 's/^  "version": "\([^"]*\)",*$/\1/p' "$tauri/tauri.conf.json")
-[ -n "$MASTERVPN_VERSION" ] || fail "tauri.conf.json names no version."
-export MASTERVPN_VERSION
+PYXIS_VERSION=$(sed -n 's/^  "version": "\([^"]*\)",*$/\1/p' "$tauri/tauri.conf.json")
+[ -n "$PYXIS_VERSION" ] || fail "tauri.conf.json names no version."
+export PYXIS_VERSION
 
 cd "$project"
 xcodegen generate --spec project.yml

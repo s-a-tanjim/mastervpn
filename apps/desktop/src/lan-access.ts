@@ -1,7 +1,7 @@
 import { saveSettings } from "./saved-settings";
 
 /** Per-profile "allow local network access" choice; a convenience, not policy. */
-const KEY = "mastervpn.allowLan";
+const KEY = "pyxis.allowLan";
 
 function load(): Record<string, boolean> {
   try {
@@ -33,7 +33,7 @@ export const LAN_ACCESS_TITLE = "Allow access to my local network";
 export const LAN_ACCESS_DESCRIPTION =
   "Printers, file shares and similar stay reachable, by address only.";
 
-const LOCKDOWN_KEY = "mastervpn.lockdownAllowLan";
+const LOCKDOWN_KEY = "pyxis.lockdownAllowLan";
 
 /** Lockdown's local-network choice, kept while lockdown is off; on by default. */
 export function loadLockdownAllowLan(): boolean {

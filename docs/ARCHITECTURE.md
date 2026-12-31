@@ -1,6 +1,6 @@
-# MasterVPN architecture
+# Pyxis architecture
 
-How MasterVPN works, from the Connect button down to the firewall rule. Each section below is one diagram. This document describes the Linux path ([Windows](windows.md) and [macOS](macos.md) have their own); details are in the [Linux controller reference](linux-controller.md).
+How Pyxis works, from the Connect button down to the firewall rule. Each section below is one diagram. This document describes the Linux path ([Windows](windows.md) and [macOS](macos.md) have their own); details are in the [Linux controller reference](linux-controller.md).
 
 1. [The pieces](#1-the-pieces)
 2. [Pressing Connect](#2-pressing-connect)
@@ -12,7 +12,7 @@ How MasterVPN works, from the Connect button down to the firewall rule. Each sec
 
 ## 1. The pieces
 
-MasterVPN is two programs. The **desktop app** (Tauri, with a React UI) runs as your ordinary user: it imports and stores profiles and shows status. The **controller** (`mastervpn-service serve-network`) runs as root under systemd and is the only part that touches the network. They talk over one Unix socket, `/run/mastervpn/control.sock`, one request per connection.
+Pyxis is two programs. The **desktop app** (Tauri, with a React UI) runs as your ordinary user: it imports and stores profiles and shows status. The **controller** (`pyxis-service serve-network`) runs as root under systemd and is the only part that touches the network. They talk over one Unix socket, `/run/pyxis/control.sock`, one request per connection.
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,7 @@ flowchart LR
     tauri --> keychain
   end
 
-  sock["control.sock<br/><small>/run/mastervpn<br/>length + JSON</small>"]
+  sock["control.sock<br/><small>/run/pyxis<br/>length + JSON</small>"]
   tauri --> sock
 
   subgraph root["Controller · root"]
@@ -44,10 +44,10 @@ flowchart LR
 
   subgraph host["This computer"]
     guard["nftables guard<br/><small>drops leaks</small>"]
-    link["tunnel link<br/><small>mvpn* · mvpt*</small>"]
+    link["tunnel link<br/><small>pyxn* · pyxt*</small>"]
     routes["routes + rules<br/><small>own table · netlink</small>"]
     dns["systemd-resolved<br/><small>link DNS · D-Bus</small>"]
-    journal["recovery journal<br/><small>/run/mastervpn/…</small>"]
+    journal["recovery journal<br/><small>/run/pyxis/…</small>"]
   end
   wg --> guard & link & routes & dns & journal
   ovpn --> guard & link & routes & dns & journal
@@ -58,18 +58,18 @@ flowchart LR
 | React UI | Views: Overview, Connections, Routing, Traffic, Diagnostics, Settings. Polls status (step 12 below). | `apps/desktop/src`, `bridge.ts` → `invoke()`, `controller.ts` |
 | Tauri backend | The desktop's Rust side, running as you: import, profile edits, connect, disconnect, authentication, diagnostics, tray, quit. It never changes the network itself. | `apps/desktop/src-tauri/src/lib.rs` |
 | `profiles.db` | SQLite in the app data folder (mode 0700): names, summaries and revision numbers; on a phone also a copy of the window's settings (`saved-settings.ts`). A profile you choose not to save stays in memory only. | `src-tauri/src/store.rs` |
-| OS keychain | The private key and the rest of the profile text, under the service `app.mastervpn.profiles`. | `src-tauri/src/store.rs` (keyring crate) |
+| OS keychain | The private key and the rest of the profile text, under the service `app.pyxis.profiles`. | `src-tauri/src/store.rs` (keyring crate) |
 | `control.sock` | Root-owned folder, socket mode 0666: anyone can connect, and the controller decides whom it answers using the kernel's peer UID. Frames are a 4-byte length plus JSON. | `crates/ipc/src/lib.rs` (`PROTOCOL_VERSION`), `frame.rs` |
-| polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.mastervpn.network-control.policy`, `crates/service/src/linux/polkit.rs` |
-| Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with a few capabilities and a system-call deny-list ([unit](linux-controller.md#systemd-unit)). Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
+| polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.pyxis.network-control.policy`, `crates/service/src/linux/polkit.rs` |
+| Controller | Started by systemd as `pyxis.service` (source: `packaging/linux/pyxis-network.service`) with a few capabilities and a system-call deny-list ([unit](linux-controller.md#systemd-unit)). Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
 | WireGuard executor | Runs a WireGuard connection with the kernel WireGuard device, the `wg` tool, netlink and nft. | `wireguard/session.rs`, `executor.rs` |
 | OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. | `wireguard/openvpn.rs`, `lib.rs` |
 | Remote-access executor | IKEv2, L2TP and PPTP through strongSwan, xl2tpd and pppd, SSTP through our own client, AnyConnect, GlobalProtect and Fortinet through `openconnect` as its own user ([remote access](remote-access.md)). Only one engine may hold a session at a time. | `wireguard/remote.rs` |
 | nftables guard | One `inet` and one `arp` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355), and packets and ARP requests for the tunnel's own address that another interface brings. | `wireguard/firewall.rs` |
-| Tunnel link | WireGuard: a kernel `mvpn…` device configured with `wg`. OpenVPN: a TUN device `mvpt…` whose packets Core reads. | `wireguard/mod.rs`, `openvpn/tun.rs` |
+| Tunnel link | WireGuard: a kernel `pyxn…` device configured with `wg`. OpenVPN: a TUN device `pyxt…` whose packets Core reads. | `wireguard/mod.rs`, `openvpn/tun.rs` |
 | Routes + rules | A routing table for this session and rules that send traffic into it. The tunnel's own encrypted packets carry a firewall mark so they skip that table. | `wireguard/routing.rs` |
 | Link DNS | The DNS servers for the tunnel link, set through systemd-resolved's D-Bus API: the controller's DNS forwarder when it runs, otherwise the profile's servers (see [section 7](#7-dns-and-domain-rules)). | `wireguard/dns.rs` |
-| Recovery journal | A file under `/run` recording what the session created, so a restarted controller can clean up after a crash. It is lost on reboot, and so are the routes and links it describes. | `/run/mastervpn/wireguard`, `deployment.rs` |
+| Recovery journal | A file under `/run` recording what the session created, so a restarted controller can clean up after a crash. It is lost on reboot, and so are the routes and links it describes. | `/run/pyxis/wireguard`, `deployment.rs` |
 
 ## 2. Pressing Connect
 
@@ -107,9 +107,9 @@ sequenceDiagram
 1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, incoming connections, domain rules and the DNS choice.
 2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. An automatic connection sends the choices saved in Settings through the same commands. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
-4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
+4. **Over the socket.** The client connects to `/run/pyxis/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
 5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It limits clients, time and message size ([limits](linux-controller.md#wire-format)) and accepts only the current protocol version.
-6. **Ask polkit.** Every command except `Status` is checked against the polkit action `app.mastervpn.network-control`, for the exact calling process: its start time is read when the connection is accepted, before any request byte, and must be unchanged after polkit answers.
+6. **Ask polkit.** Every command except `Status` is checked against the polkit action `app.pyxis.network-control`, for the exact calling process: its start time is read when the connection is accepted, before any request byte, and must be unchanged after polkit answers.
 7. **Authorized.** A refusal returns `permissionDenied`. The log line names the UID, never the request body.
 8. **Check again, as root.** At most one connect every 500 ms (`throttle`). The controller parses the profile and compiles the plans itself; it does not trust the desktop's checks. `begin_connect` refuses with `busy` if the other engine already holds a session.
 9. **Hand to the executor.** The command goes over a 16-slot channel to the executor task, with a one-shot channel for the reply.
@@ -128,9 +128,9 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 | Resource | Prepare | ArmProtection | StartTunnel | VerifyPolicy | Connected | Disconnect |
 |---|---|---|---|---|---|---|
 | **VPN endpoint** | resolved, then pinned | · | · | · | · | · |
-| **Recovery journal** `/run/mastervpn/wireguard` | written: owner, session | · | + link index | · | · | cleared, the last step |
+| **Recovery journal** `/run/pyxis/wireguard` | written: owner, session | · | + link index | · | · | cleared, the last step |
 | **nftables guard** (two tables per session) | checked: no clash | installed: drops tunnel destinations | + rule accepting the tunnel link, + drops for its address elsewhere | · | re-checked every 5 s | blocking, then released |
-| **Tunnel link** `mvpn` + 11 hex | name checked: not in use | — | created: `wg`, address, up | handshake? ≤ 45 s, every 250 ms | counters every 1 s, full check every 5 s | deleted by kernel index |
+| **Tunnel link** `pyxn` + 11 hex | name checked: not in use | — | created: `wg`, address, up | handshake? ≤ 45 s, every 250 ms | counters every 1 s, full check every 5 s | deleted by kernel index |
 | **Link DNS** (systemd-resolved) | checked: resolved is up | — | servers set on the link | · | re-checked every 5 s | cleared |
 | **Routes + rules** (own table + mark) | checked: table free | — | table + rules (netlink) | · | re-checked every 5 s | rules removed, table verified empty |
 
@@ -156,20 +156,20 @@ On Linux a session can set chosen apps apart: they go direct while everything el
 
 ### Lockdown
 
-"Block traffic without VPN" adds a **standing guard**, the nftables table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, driven by `wireguard/lockdown.rs`). Its postrouting chain drops everything except loopback, DHCP and DHCPv6 from root's and systemd-networkd's sockets, IPv6 neighbour discovery, the controller's own server-name lookups (mark `0x6d000000` from root's sockets, UDP port 53; a mark alone proves nothing, since CAP_NET_RAW may set it), and, when local networks are allowed, the private subnets this computer is attached to plus link-scope discovery. The local subnets follow the interfaces: the controller re-checks and, if needed, replaces the table every 5 s.
+"Block traffic without VPN" adds a **standing guard**, the nftables table `pyxis_lockdown` (`wireguard/firewall/standing.rs`, driven by `wireguard/lockdown.rs`). Its postrouting chain drops everything except loopback, DHCP and DHCPv6 from root's and systemd-networkd's sockets, IPv6 neighbour discovery, the controller's own server-name lookups (mark `0x6d000000` from root's sockets, UDP port 53; a mark alone proves nothing, since CAP_NET_RAW may set it), and, when local networks are allowed, the private subnets this computer is attached to plus link-scope discovery. The local subnets follow the interfaces: the controller re-checks and, if needed, replaces the table every 5 s.
 
 - **Sessions.** Both base chains must accept a packet, so each session gets an `accept` rule at the top of the standing chain. It is added after the session's guard is armed (`arm_guard`) and removed before that guard is released (`release_guard`), so the session's own guard decides while it exists. A rule whose session table is gone is pruned.
 - **Server names.** With lockdown on, endpoint names are not looked up through systemd-resolved. The controller reads this computer's DNS servers from resolved and asks them for A and AAAA records itself, from root's sockets marked `0x6d000000` and bound to each server's link (`SystemLookup::Direct` in `wireguard/bootstrap.rs`).
 - **Pause.** `PauseLockdown` (at most 300 s) puts an `accept` rule first. The controller times it and removes the rule when it ends; the pause is not stored, so a restart ends it.
-- **Setting.** `/var/lib/mastervpn/lockdown.json`, root-only (`StateDirectory=`). An unreadable or invalid file counts as lockdown on without local networks.
-- **Boot.** `mastervpn-lockdown.service` runs `mastervpn-service lockdown restore` before `network-pre.target`, so the table is in place before any network is up. The controller takes it over when it starts.
-- **Off.** `SetLockdown` off, or `mastervpn-service lockdown off` (as root it works with no controller running). Package removal runs `lockdown off --offline`. Both refuse while a controller runs.
+- **Setting.** `/var/lib/pyxis/lockdown.json`, root-only (`StateDirectory=`). An unreadable or invalid file counts as lockdown on without local networks.
+- **Boot.** `pyxis-lockdown.service` runs `pyxis-service lockdown restore` before `network-pre.target`, so the table is in place before any network is up. The controller takes it over when it starts.
+- **Off.** `SetLockdown` off, or `pyxis-service lockdown off` (as root it works with no controller running). Package removal runs `lockdown off --offline`. Both refuse while a controller runs.
 
 Changes replace the whole table in one nftables transaction, so there is never a moment without it.
 
-**Windows** builds the same guard from WFP filters in their own provider and sublayer (`windows/wfp/standing.rs`, driven by `windows/lockdown.rs`); see [Windows](windows.md#lockdown). The filters are persistent, so they hold across reboots with no boot step; the session and pause pass is not. Server-name lookups go from the service's own sockets to this computer's DNS servers, which only the service running as LocalSystem may reach. The registry says whether it is on, `lockdown.json` in `%ProgramData%\MasterVPN` whether local networks stay reachable.
+**Windows** builds the same guard from WFP filters in their own provider and sublayer (`windows/wfp/standing.rs`, driven by `windows/lockdown.rs`); see [Windows](windows.md#lockdown). The filters are persistent, so they hold across reboots with no boot step; the session and pause pass is not. Server-name lookups go from the service's own sockets to this computer's DNS servers, which only the service running as LocalSystem may reach. The registry says whether it is on, `lockdown.json` in `%ProgramData%\Pyxis` whether local networks stay reachable.
 
-**macOS** uses a second pf anchor, `com.apple/251.mastervpn.lockdown` (`macos/guard/standing.rs`, driven by `macos/lockdown.rs`), evaluated after the session's anchor; see [macOS](macos.md#lockdown). Its passes keep no state. The daemon loads it when launchd starts it, so there is a gap after boot. Server-name lookups go from root's sockets to this Mac's DNS servers (`user 0`).
+**macOS** uses a second pf anchor, `com.apple/251.pyxis.lockdown` (`macos/guard/standing.rs`, driven by `macos/lockdown.rs`), evaluated after the session's anchor; see [macOS](macos.md#lockdown). Its passes keep no state. The daemon loads it when launchd starts it, so there is a gap after boot. Server-name lookups go from root's sockets to this Mac's DNS servers (`user 0`).
 
 ## 4. How the code is split up
 
@@ -177,10 +177,10 @@ Four Rust crates in one workspace, plus the React app. The two programs sit on t
 
 ```mermaid
 flowchart BT
-  core["mastervpn-core<br/><small>crates/core · shared logic</small>"]
-  ipc["mastervpn-ipc<br/><small>crates/ipc · socket protocol</small>"]
-  service["mastervpn-service<br/><small>crates/service · root controller</small>"]
-  desktop["mastervpn-desktop<br/><small>apps/desktop/src-tauri</small>"]
+  core["pyxis-core<br/><small>crates/core · shared logic</small>"]
+  ipc["pyxis-ipc<br/><small>crates/ipc · socket protocol</small>"]
+  service["pyxis-service<br/><small>crates/service · root controller</small>"]
+  desktop["pyxis-desktop<br/><small>apps/desktop/src-tauri</small>"]
   ui["React UI<br/><small>apps/desktop/src · TypeScript</small>"]
   core --> ipc
   ipc --> service
@@ -190,10 +190,10 @@ flowchart BT
   desktop --> ui
 ```
 
-- **mastervpn-core** is shared by both programs: profile parsing for WireGuard and OpenVPN, the route and DNS plans (`policy.rs`), domain rules and resolver choice (`domain.rs`), the types sent to the UI (generated into `apps/desktop/src/bindings/models.ts`), and `ConnectionManager`, the state machine in section 5. Because the logic lives here, the desktop and the controller apply the same checks.
-- **mastervpn-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, ConnectRemoteAccess, Disconnect, Authentication, AnswerAuthentication, Logs), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
-- **mastervpn-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows controller (`src/windows`, behind `cfg(windows)`) is a LocalSystem service; see [Windows](windows.md). The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, OpenVPN 3 Core on a utun it creates, a pf-anchor guard, SCDynamicStore DNS and the shared DNS forwarder; see [macOS](macos.md).
-- **mastervpn-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, keeps the auto-connect choice and trusted networks, builds the tray menu and the diagnostics report, and calls the controller through `mastervpn-ipc`. Connect commands need the `network` feature, which is on by default.
+- **pyxis-core** is shared by both programs: profile parsing for WireGuard and OpenVPN, the route and DNS plans (`policy.rs`), domain rules and resolver choice (`domain.rs`), the types sent to the UI (generated into `apps/desktop/src/bindings/models.ts`), and `ConnectionManager`, the state machine in section 5. Because the logic lives here, the desktop and the controller apply the same checks.
+- **pyxis-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, ConnectRemoteAccess, Disconnect, Authentication, AnswerAuthentication, Logs), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
+- **pyxis-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows controller (`src/windows`, behind `cfg(windows)`) is a LocalSystem service; see [Windows](windows.md). The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, OpenVPN 3 Core on a utun it creates, a pf-anchor guard, SCDynamicStore DNS and the shared DNS forwarder; see [macOS](macos.md).
+- **pyxis-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, keeps the auto-connect choice and trusted networks, builds the tray menu and the diagnostics report, and calls the controller through `pyxis-ipc`. Connect commands need the `network` feature, which is on by default.
 - **The React UI** reaches Rust only through `invoke()` in `bridge.ts`. In a plain browser preview every call returns an empty result or a "desktop only" error, so real credentials never go to a browser.
 
 Where to start reading:

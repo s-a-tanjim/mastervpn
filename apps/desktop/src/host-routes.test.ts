@@ -218,8 +218,8 @@ describe("host lookup", () => {
   it("leaves a session's own entries out", () => {
     const table = 0x6d000001;
     const network = host(
-      [DEFAULT, route("0.0.0.0/0", "mvpn0", { table, owner: "masterVpn" })],
-      [rule(10000, { table, owner: "masterVpn" }), ...STANDARD],
+      [DEFAULT, route("0.0.0.0/0", "pyxn0", { table, owner: "pyxis" })],
+      [rule(10000, { table, owner: "pyxis" }), ...STANDARD],
     );
     expect(asks(network)("203.0.113.1")).toBe("eth0 192.0.2.1");
   });

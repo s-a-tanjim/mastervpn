@@ -119,7 +119,7 @@ fn the_program_sets_one_mark_and_allows_the_socket() {
 
 #[test]
 fn a_directory_is_reached_without_links_and_only_its_owner_counts() {
-    let root = std::env::temp_dir().join(format!("mastervpn-slices-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("pyxis-slices-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(root.join("a/b")).unwrap();
     std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
     let text = root.to_str().unwrap();

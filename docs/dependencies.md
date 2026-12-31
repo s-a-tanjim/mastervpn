@@ -14,8 +14,8 @@ Output paths must be new; existing files are refused. Output is sorted and repea
 
 | Inventory | Source | Scope |
 | --- | --- | --- |
-| Controller | `mastervpn-service`, workspace `Cargo.lock` | Normal and build dependencies for the target |
-| Desktop | `mastervpn-desktop`, workspace `Cargo.lock` | Native Rust side only |
+| Controller | `pyxis-service`, workspace `Cargo.lock` | Normal and build dependencies for the target |
+| Desktop | `pyxis-desktop`, workspace `Cargo.lock` | Native Rust side only |
 | Frontend | npm lockfile SBOM | Includes development packages, not only shipped JavaScript |
 | OpenVPN | `experiments/openvpn/Cargo.lock` and the pinned Core archive | Native libraries inside Core are not listed |
 

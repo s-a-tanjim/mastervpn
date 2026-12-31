@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ElementTree
 
 GUARD = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
 LOCKDOWN = "54120230-cad2-4d45-a52d-44b84dc7217c"
-LOCKDOWN_PASS = "MasterVPN lockdown: a session's guard or a pause decides"
+LOCKDOWN_PASS = "Pyxis lockdown: a session's guard or a pause decides"
 # Where Windows judges what it forwards for others.
 FORWARD_LAYERS = {"FWPM_LAYER_IPFORWARD_V4", "FWPM_LAYER_IPFORWARD_V6"}
 # What an XML document may not hold, and netsh might copy from a filter of anybody's.
@@ -44,7 +44,7 @@ def parse(text):
                      int(number) if number.isdigit() else None,
                      " ".join(conditions.itertext()) if conditions is not None else "")
         if one.provider in (GUARD, LOCKDOWN) and not (one.name and one.layer and one.action and one.number):
-            raise ValueError(f"a filter of MasterVPN's is not understood: {one}")
+            raise ValueError(f"a filter of Pyxis's is not understood: {one}")
         found.append(one)
     if not found:
         raise ValueError("netsh listed no filters")
@@ -52,7 +52,7 @@ def parse(text):
 
 
 def counts(filters):
-    """{provider: [persistent, other]} of MasterVPN's own."""
+    """{provider: [persistent, other]} of Pyxis's own."""
     found = {GUARD: [0, 0], LOCKDOWN: [0, 0]}
     for one in filters:
         if one.provider in found:

@@ -1,7 +1,7 @@
 //! Runs every file under `fuzz/corpus` and `fuzz/regressions` through its
 //! target on stable Rust, then inputs of the largest size made from the corpus.
 //! Each input has a limit on its time and on its memory.
-use mastervpn_fuzz_targets::{TARGETS, Target};
+use pyxis_fuzz_targets::{TARGETS, Target};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,

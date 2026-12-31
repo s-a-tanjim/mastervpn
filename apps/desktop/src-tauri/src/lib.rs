@@ -36,9 +36,10 @@ mod text;
 #[cfg_attr(mobile, path = "phone/tray.rs")]
 mod tray;
 
+use network::by_user::Review;
 #[cfg(test)]
-use mastervpn_core::import::parse_import;
-use mastervpn_core::{
+use pyxis_core::import::parse_import;
+use pyxis_core::{
     import::{
         ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, legacy_requirement,
         start_import_with,
@@ -49,7 +50,6 @@ use mastervpn_core::{
     },
     readiness::{check, host_checks},
 };
-use network::by_user::Review;
 #[cfg(test)]
 use rusqlite::Connection;
 use std::{
@@ -80,7 +80,7 @@ async fn access<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || {
         let mut guard = state
             .lock()
-            .map_err(|_| "Profile storage is unavailable. Restart MasterVPN.".to_string())?;
+            .map_err(|_| "Profile storage is unavailable. Restart Pyxis.".to_string())?;
         if guard
             .pending
             .as_ref()
@@ -91,7 +91,7 @@ async fn access<T: Send + 'static>(
         work(&mut guard)
     })
     .await
-    .map_err(|_| "The profile operation could not finish. Restart MasterVPN.".to_string())?
+    .map_err(|_| "The profile operation could not finish. Restart Pyxis.".to_string())?
 }
 
 #[tauri::command]
@@ -389,7 +389,7 @@ fn direct_statistics(meter: State<'_, direct::SharedMeter>) -> Option<DirectStat
 
 #[tauri::command]
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
-    let result = mastervpn_ipc::client::status().await;
+    let result = pyxis_ipc::client::status().await;
     let mut status = controller_status(result);
     status.checks.extend(tray::readiness(&app));
     status
@@ -398,7 +398,7 @@ async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
 #[tauri::command]
 async fn connect_profile(
     id: String,
-    input: Option<mastervpn_core::model::WireGuardConnectInput>,
+    input: Option<pyxis_core::model::WireGuardConnectInput>,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     let review = Review::WireGuard(input.map(Box::new));
@@ -410,7 +410,7 @@ async fn wireguard_connection_options(
     id: String,
     expected_revision: u32,
     state: State<'_, SharedState>,
-) -> Result<mastervpn_core::model::WireGuardConnectionOptions, String> {
+) -> Result<pyxis_core::model::WireGuardConnectionOptions, String> {
     network::wireguard_options(state.inner().clone(), id, expected_revision).await
 }
 
@@ -419,14 +419,14 @@ async fn openvpn_connection_options(
     id: String,
     expected_revision: u32,
     state: State<'_, SharedState>,
-) -> Result<mastervpn_core::model::OpenVpnConnectionOptions, String> {
+) -> Result<pyxis_core::model::OpenVpnConnectionOptions, String> {
     network::openvpn::options(state.inner().clone(), id, expected_revision).await
 }
 
 #[tauri::command]
 async fn connect_openvpn_profile(
     id: String,
-    input: mastervpn_core::model::OpenVpnConnectInput,
+    input: pyxis_core::model::OpenVpnConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     let review = Review::OpenVpn(Box::new(input));
@@ -438,14 +438,14 @@ async fn remote_access_connection_options(
     id: String,
     expected_revision: u32,
     state: State<'_, SharedState>,
-) -> Result<mastervpn_core::model::RemoteAccessConnectionOptions, String> {
+) -> Result<pyxis_core::model::RemoteAccessConnectionOptions, String> {
     network::remote_access::options(state.inner().clone(), id, expected_revision).await
 }
 
 #[tauri::command]
 async fn connect_remote_access_profile(
     id: String,
-    input: mastervpn_core::model::RemoteAccessConnectInput,
+    input: pyxis_core::model::RemoteAccessConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     let review = Review::RemoteAccess(Box::new(input));
@@ -473,7 +473,7 @@ async fn pause_lockdown(seconds: u32) -> Result<RuntimeStatus, String> {
 
 /// The controller's log after the cursor `after`, a decimal sequence.
 #[tauri::command]
-async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::LogBatch, String> {
+async fn controller_logs(after: Option<String>) -> Result<pyxis_core::logs::LogBatch, String> {
     let after = after
         .map(|after| {
             after
@@ -481,10 +481,10 @@ async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::
                 .map_err(|_| "Invalid log cursor.".to_string())
         })
         .transpose()?;
-    mastervpn_ipc::client::logs(after)
+    pyxis_ipc::client::logs(after)
         .await
         .map_err(|error| match error {
-            mastervpn_ipc::client::ClientError::PermissionDenied => {
+            pyxis_ipc::client::ClientError::PermissionDenied => {
                 "Only users allowed to connect can read the controller log.".to_string()
             }
             error => error.to_string(),
@@ -494,13 +494,13 @@ async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::
 #[tauri::command]
 async fn authentication_prompt(
     session_id: String,
-) -> Result<mastervpn_core::model::AuthenticationPrompt, String> {
+) -> Result<pyxis_core::model::AuthenticationPrompt, String> {
     network::authentication::prompt(session_id).await
 }
 
 #[tauri::command]
 async fn answer_authentication(
-    input: mastervpn_core::model::AuthenticationResponse,
+    input: pyxis_core::model::AuthenticationResponse,
 ) -> Result<RuntimeStatus, String> {
     network::authentication::answer(input).await
 }
@@ -524,9 +524,9 @@ const CONTROLLER: &str = if cfg!(mobile) {
 };
 
 fn controller_status(
-    result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
+    result: Result<pyxis_ipc::ControllerStatus, pyxis_ipc::client::ClientError>,
 ) -> RuntimeStatus {
-    use mastervpn_ipc::client::ClientError;
+    use pyxis_ipc::client::ClientError;
     let available = network::ENABLED && result.as_ref().is_ok_and(|status| status.tunnel_available);
     let supported_protocols = result
         .as_ref()
@@ -594,7 +594,7 @@ fn controller_status(
         app_rules,
         checks,
         message: if available {
-            format!("MasterVPN can connect through the {CONTROLLER}.")
+            format!("Pyxis can connect through the {CONTROLLER}.")
         } else {
             "VPN connections are not available from this controller. You can securely prepare your profiles.".into()
         },
@@ -627,7 +627,7 @@ fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
 /// The system's own question before the first VPN.
 #[cfg(mobile)]
 fn system_parts(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    app.plugin(tauri_plugin_mastervpn::init())
+    app.plugin(tauri_plugin_pyxis::init())
 }
 
 /// Opens the profiles in `directory`, which only this user can read.
@@ -753,7 +753,7 @@ pub fn run() {
             apps::open_app
         ])
         .build(tauri::generate_context!())
-        .expect("MasterVPN could not start")
+        .expect("Pyxis could not start")
         .run(quit::handle);
 }
 
@@ -763,13 +763,13 @@ mod tests {
     async fn preview_import(
         content: String,
         state: tauri::State<'_, super::SharedState>,
-    ) -> Result<mastervpn_core::model::ImportPreview, String> {
+    ) -> Result<pyxis_core::model::ImportPreview, String> {
         match super::preview_import(content, None, state).await? {
-            mastervpn_core::model::ImportStep::Ready { preview } => Ok(*preview),
-            mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
+            pyxis_core::model::ImportStep::Ready { preview } => Ok(*preview),
+            pyxis_core::model::ImportStep::NeedsMaterial { .. } => {
                 Err("Select missing certificate/key files.".into())
             }
-            mastervpn_core::model::ImportStep::NeedsLegacyCrypto { .. } => {
+            pyxis_core::model::ImportStep::NeedsLegacyCrypto { .. } => {
                 Err("Allow legacy encryption for this profile.".into())
             }
         }
@@ -778,16 +778,16 @@ mod tests {
 
     #[test]
     fn diagnostics_distinguish_controller_access_from_tunnel_support() {
-        use mastervpn_core::connection::model::{
+        use pyxis_core::connection::model::{
             ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
         };
         let reported = ConnectionSnapshot {
             web_sign_in: None,
             interface_luid: None,
-            routing: Some(mastervpn_core::connection::model::SessionRouting {
+            routing: Some(pyxis_core::connection::model::SessionRouting {
                 other_vpns: Vec::new(),
                 dns: None,
-                mode: mastervpn_core::model::RoutingMode::Split,
+                mode: pyxis_core::model::RoutingMode::Split,
                 destination_count: 2,
                 local_networks_excluded: false,
                 incoming_allowed: false,
@@ -807,13 +807,13 @@ mod tests {
             retry_count: 1,
             failure: Some(FailureCode::CleanupIncomplete),
         };
-        let status = controller_status(Ok(mastervpn_ipc::ControllerStatus {
+        let status = controller_status(Ok(pyxis_ipc::ControllerStatus {
             network_changes: 0,
             version: "test".into(),
             tunnel_available: true,
-            supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+            supported_protocols: vec![pyxis_core::model::Protocol::WireGuard],
             unavailable_protocols: Vec::new(),
-            supported_features: vec![mastervpn_core::model::ControllerFeature::SplitDns],
+            supported_features: vec![pyxis_core::model::ControllerFeature::SplitDns],
             checks: vec![],
             connection: reported.clone(),
             lockdown: None,
@@ -822,13 +822,12 @@ mod tests {
         assert!(status.controller_reachable);
         assert_eq!(
             status.supported_features,
-            [mastervpn_core::model::ControllerFeature::SplitDns]
+            [pyxis_core::model::ControllerFeature::SplitDns]
         );
         assert_eq!(status.connection, Some(reported));
         assert_eq!(status.controller_available, network::ENABLED);
         assert_eq!(status.checks[0].state, CheckState::Detected);
-        let status =
-            controller_status(Err(mastervpn_ipc::client::ClientError::UntrustedController));
+        let status = controller_status(Err(pyxis_ipc::client::ClientError::UntrustedController));
         assert!(!status.controller_reachable);
         assert!(status.supported_features.is_empty());
         assert!(status.connection.is_none());
@@ -862,7 +861,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 preview.summary.protocol,
-                mastervpn_core::model::Protocol::OpenVPN
+                pyxis_core::model::Protocol::OpenVPN
             );
             let token = preview.token;
             let record = save_import(token.clone(), "OpenVPN".into(), false, app.state())

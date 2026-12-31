@@ -21,7 +21,7 @@ cargo fuzz --version >/dev/null 2>&1 || missing+=('cargo install cargo-fuzz --lo
 [[ ${#missing[@]} == 0 ]] || fail "$(printf '%s\n' 'Install the missing tools first:' "${missing[@]}")"
 
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-listed=$(cargo run --quiet --locked -p mastervpn-fuzz-targets --example targets)
+listed=$(cargo run --quiet --locked -p pyxis-fuzz-targets --example targets)
 selected=$listed
 [[ $wanted == all ]] || selected=$(grep -E "^$wanted " <<<"$listed") ||
   fail "$(printf '%s\n' "Unknown target: $wanted. Targets:" "$(cut -d' ' -f1 <<<"$listed")")"
@@ -54,4 +54,4 @@ while read -r target max_len; do
   printf 'Kept %s\n' "$regressions/$(basename -- "$failing")"
 done <<<"$selected"
 
-[[ $found == 0 ]] || fail 'Failing inputs were kept: fix the parser, then run cargo test -p mastervpn-fuzz-targets.'
+[[ $found == 0 ]] || fail 'Failing inputs were kept: fix the parser, then run cargo test -p pyxis-fuzz-targets.'

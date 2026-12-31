@@ -10,7 +10,7 @@ use crate::wireguard::{
     journal::ChildRecord,
     process::Role,
 };
-use mastervpn_core::remote_access::ipv4_server;
+use pyxis_core::remote_access::ipv4_server;
 use std::{
     ffi::OsStr,
     io::Read,
@@ -21,7 +21,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const LAC: &str = "mastervpn";
+const LAC: &str = "pyxis";
 /// The name L2TP servers are told for this computer, in place of its own.
 const LOCAL_NAME: &str = "localhost";
 
@@ -588,7 +588,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    const LINK: &str = "mvpp0123456789a";
+    const LINK: &str = "pyxp0123456789a";
     const OWN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
     const SERVERS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
 
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn a_link_that_is_gone_or_misnamed_is_refused() {
         let kernel = Kernel::new().unwrap();
-        for name in ["", "mvpp0123456789ab", "mvppnotthere"] {
+        for name in ["", "pyxp0123456789ab", "pyxpnotthere"] {
             assert!(drop_peer(&kernel, name, OWN).is_err(), "{name}");
         }
     }

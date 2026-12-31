@@ -6,7 +6,7 @@ use crate::{
     executor::{Error, Executor, Handle},
     sign_in::SignIn,
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         ControlError,
         model::{
@@ -41,7 +41,7 @@ fn asks(request: &str, timeout_seconds: u32) -> SignInOffer {
 }
 
 fn allowing(sites: Option<&[&str]>) -> Configuration {
-    Configuration::parse(mastervpn_ipc::OpenVpnInput {
+    Configuration::parse(pyxis_ipc::OpenVpnInput {
         source: include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),

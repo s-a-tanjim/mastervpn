@@ -12,7 +12,7 @@ const LENSES: Array<{ lens: Lens; label: string }> = [
   { lens: "traffic", label: "Traffic" },
   { lens: "dns", label: "DNS" },
 ];
-const LENS_KEY = "mastervpn.routingLens";
+const LENS_KEY = "pyxis.routingLens";
 
 /** The lens in use; remembered. */
 export function useLens(): [Lens, (lens: Lens) => void] {

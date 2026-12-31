@@ -29,7 +29,7 @@ fi
 [[ $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] ||
   fail 'Network namespace isolation failed.'
 [[ -c /dev/net/tun ]] || fail 'The VM must provide /dev/net/tun before this test runs.'
-mount -t tmpfs -o mode=0700,nosuid,nodev mastervpn-openvpn-phone /mnt
+mount -t tmpfs -o mode=0700,nosuid,nodev pyxis-openvpn-phone /mnt
 cd /mnt
 ip link set lo up
 ip address add 192.0.2.1/32 dev lo
@@ -89,5 +89,5 @@ SERVER
   } > "$transport/client.ovpn"
 done
 
-MASTERVPN_LIVE_OPENVPN=/mnt timeout --signal=TERM --kill-after=5 180 \
+PYXIS_LIVE_OPENVPN=/mnt timeout --signal=TERM --kill-after=5 180 \
   "$3" --ignored --test-threads=1 mobile::openvpn::tests::live::

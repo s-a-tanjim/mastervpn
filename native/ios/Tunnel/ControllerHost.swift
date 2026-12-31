@@ -1,8 +1,8 @@
 import Foundation
 import NetworkExtension
 
-/// What the controller asks of iOS: Swift's side of `MasterVpnHost` in
-/// `crates/mobile/include/mastervpn_mobile.h`. UNVERIFIED on a device.
+/// What the controller asks of iOS: Swift's side of `PyxisHost` in
+/// `crates/mobile/include/pyxis_mobile.h`. UNVERIFIED on a device.
 ///
 /// There is one for the life of the process, as there is one controller; iOS
 /// can use a process for one session after another, each with a provider of its
@@ -15,7 +15,7 @@ final class ControllerHost {
 
   /// Off the provider's own queue, on which iOS reports that settings are in
   /// force. One request at a time and in order, the first one being Connect.
-  let requests = DispatchQueue(label: "app.mastervpn.mobile.tunnel.requests")
+  let requests = DispatchQueue(label: "app.pyxis.mobile.tunnel.requests")
 
   private let network = UnderlyingNetwork()
   private let lock = NSLock()
@@ -40,10 +40,10 @@ final class ControllerHost {
   ) throws {
     network.watch()
     var host = Self.calls
-    var failure = MasterVpnBytes()
+    var failure = PyxisBytes()
     // First: it ends a session that an earlier provider left, whose end must
     // not be taken for the new one's.
-    guard mastervpn_start(&host, onDemand, &failure) else {
+    guard pyxis_start(&host, onDemand, &failure) else {
       let message = Self.take(failure).map { String(decoding: $0, as: UTF8.self) }
       throw StartError.failed(message ?? "The controller could not start.")
     }
@@ -92,13 +92,13 @@ final class ControllerHost {
   /// The controller's answer to one request, both JSON.
   static func answer(_ request: Data) -> Data? {
     request.withUnsafeBytes { bytes in
-      take(mastervpn_answer(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
+      take(pyxis_answer(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
     }
   }
 
   /// What the app left for a start by iOS. Contacts nothing.
   static func storedRequest() throws -> Data {
-    let stored = mastervpn_stored_request()
+    let stored = pyxis_stored_request()
     return try requestToConnect(
       take(stored.request), refused: take(stored.refused), failure: take(stored.failure))
   }
@@ -174,7 +174,7 @@ final class ControllerHost {
   // MARK: The C interface
 
   /// The context is `shared`, which is never freed.
-  private static let calls = MasterVpnHost(
+  private static let calls = PyxisHost(
     context: Unmanaged.passUnretained(shared).toOpaque(),
     establish: { context, settings, length, failure in
       do {
@@ -206,17 +206,17 @@ final class ControllerHost {
   }
 
   /// Bytes for Rust, which frees them.
-  private static func give(_ data: Data?) -> MasterVpnBytes {
-    guard let data = data else { return MasterVpnBytes() }
+  private static func give(_ data: Data?) -> PyxisBytes {
+    guard let data = data else { return PyxisBytes() }
     return data.withUnsafeBytes { bytes in
-      mastervpn_bytes_copy(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+      pyxis_bytes_copy(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
     }
   }
 
   /// A copy of bytes from Rust, which are wiped and freed.
-  private static func take(_ bytes: MasterVpnBytes) -> Data? {
+  private static func take(_ bytes: PyxisBytes) -> Data? {
     guard let data = bytes.data else { return nil }
-    defer { mastervpn_bytes_free(bytes) }
+    defer { pyxis_bytes_free(bytes) }
     return Data(bytes: data, count: bytes.length)
   }
 }

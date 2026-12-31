@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MasterVPN",
+  "productName": "Pyxis",
   "version": "0.3.1",
-  "identifier": "app.mastervpn.desktop",
+  "identifier": "app.pyxis.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "MasterVPN", "width": 1180, "height": 800, "minWidth": 760, "minHeight": 620, "dragDropEnabled": false, "visible": false, "backgroundThrottling": "disabled" }],
+    "windows": [{ "label": "main", "title": "Pyxis", "width": 1180, "height": 800, "minWidth": 760, "minHeight": 620, "dragDropEnabled": false, "visible": false, "backgroundThrottling": "disabled" }],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
       "capabilities": ["main"]
@@ -22,7 +22,7 @@
       "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
       "wix": {
         "fragmentPaths": ["../../../packaging/windows/service-fragment.wxs"],
-        "componentGroupRefs": ["MasterVPNServiceComponents"]
+        "componentGroupRefs": ["PyxisServiceComponents"]
       }
     },
     "active": true,

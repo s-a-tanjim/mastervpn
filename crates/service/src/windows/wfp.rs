@@ -7,7 +7,7 @@
 //! # Objects
 //!
 //! One provider ([`PROVIDER_KEY`]) and one sublayer ([`SUBLAYER_KEY`], weight
-//! `0xFFFF`) owned by MasterVPN. All filters carry the provider key, so
+//! `0xFFFF`) owned by Pyxis. All filters carry the provider key, so
 //! recovery can find and remove exactly ours and nothing else. Filters live in
 //! the four ALE authorization layers:
 //! `ALE_AUTH_CONNECT_V4/V6` (outbound) and `ALE_AUTH_RECV_ACCEPT_V4/V6`
@@ -106,7 +106,7 @@ use crate::{
     sign_in_windows::{self, Pass},
 };
 use ipnet::IpNet;
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     collections::BTreeSet,
     io, mem,
@@ -156,9 +156,9 @@ use windows_sys::{
 pub(super) mod standing;
 pub(super) use standing::local_system;
 
-/// MasterVPN's WFP provider for a session's guard. Never reuse for anything else.
+/// Pyxis's WFP provider for a session's guard. Never reuse for anything else.
 pub const PROVIDER_KEY: GUID = GUID::from_u128(0xd12e9fa5_9bd8_42c8_b567_4ee9fbb11994);
-/// MasterVPN's WFP sublayer for a session's guard.
+/// Pyxis's WFP sublayer for a session's guard.
 pub const SUBLAYER_KEY: GUID = GUID::from_u128(0xa987ce89_b0f7_49af_bcde_f706308642cd);
 
 /// Who owns a set of filters: a provider and its sublayer.
@@ -177,7 +177,7 @@ const SESSION: Owner = Owner {
     provider: PROVIDER_KEY,
     sublayer: SUBLAYER_KEY,
     sublayer_weight: u16::MAX,
-    description: "MasterVPN traffic protection",
+    description: "Pyxis traffic protection",
     persistent: false,
 };
 
@@ -409,7 +409,7 @@ pub struct BlockedTunnel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GuardError {
-    #[error("Filters from an earlier MasterVPN session are still installed.")]
+    #[error("Filters from an earlier Pyxis session are still installed.")]
     Retained,
     #[error("The Windows Filtering Platform refused a change.")]
     Platform(#[from] io::Error),
@@ -440,10 +440,10 @@ const TUNNEL_MARK: u8 = b'T';
 const WINDOW_MARK: u8 = b'W';
 
 /// The permit for what Tailscale's service sends outside the tunnel.
-const TAILSCALE_PACKETS: &str = "MasterVPN permit Tailscale's own packets";
+const TAILSCALE_PACKETS: &str = "Pyxis permit Tailscale's own packets";
 
 /// The block of what this computer forwards for others.
-const FORWARDED: &str = "MasterVPN block forwarded traffic";
+const FORWARDED: &str = "Pyxis block forwarded traffic";
 
 impl Engine {
     fn open(persistence: Persistence) -> io::Result<Self> {
@@ -487,7 +487,7 @@ impl Engine {
     }
 
     fn ensure_provider_and_sublayer(&self, owner: &Owner) -> io::Result<()> {
-        let mut name = wide("MasterVPN");
+        let mut name = wide("Pyxis");
         let mut description = wide(owner.description);
         let display = FWPM_DISPLAY_DATA0 {
             name: name.as_mut_ptr(),
@@ -885,7 +885,7 @@ struct Rule {
 
 fn loopback_rule(layer: Layer) -> Rule {
     Rule {
-        name: "MasterVPN permit loopback",
+        name: "Pyxis permit loopback",
         layer,
         weight: 14,
         action: FWP_ACTION_PERMIT,
@@ -897,7 +897,7 @@ fn loopback_rule(layer: Layer) -> Rule {
 fn link_rules(layer: Layer) -> Vec<Rule> {
     let (client, server) = if layer.v6 { (546, 547) } else { (68, 67) };
     let mut rules = vec![Rule {
-        name: "MasterVPN permit DHCP",
+        name: "Pyxis permit DHCP",
         layer,
         weight: 11,
         action: FWP_ACTION_PERMIT,
@@ -912,7 +912,7 @@ fn link_rules(layer: Layer) -> Vec<Rule> {
         // Router solicitation/advertisement, neighbor solicitation/advertisement, redirect.
         conditions.extend((133..=137).map(Condition::IcmpType));
         rules.push(Rule {
-            name: "MasterVPN permit neighbor discovery",
+            name: "Pyxis permit neighbor discovery",
             layer,
             weight: 11,
             action: FWP_ACTION_PERMIT,
@@ -946,7 +946,7 @@ fn remote_networks(layer: Layer, networks: &[IpNet]) -> Vec<Condition> {
 fn local_rule(layer: Layer, local: &[IpNet], weight: u8) -> Option<Rule> {
     let conditions = remote_networks(layer, local);
     (!conditions.is_empty()).then_some(Rule {
-        name: "MasterVPN permit local networks",
+        name: "Pyxis permit local networks",
         layer,
         weight,
         action: FWP_ACTION_PERMIT,
@@ -970,7 +970,7 @@ fn arrival_rules(index: u32, addresses: &[IpAddr]) -> Vec<Rule> {
             }
             conditions.extend([Condition::OtherInterface(index), Condition::NotLoopback]);
             Some(Rule {
-                name: "MasterVPN block the tunnel's address on other interfaces",
+                name: "Pyxis block the tunnel's address on other interfaces",
                 layer,
                 weight: 14,
                 action: FWP_ACTION_BLOCK,
@@ -992,7 +992,7 @@ fn unasked_rules(luid: u64) -> Vec<Rule> {
                 Condition::ArrivalInterface(luid),
             ]
             .map(|interface| Rule {
-                name: "MasterVPN block connections from the tunnel",
+                name: "Pyxis block connections from the tunnel",
                 layer,
                 weight: 14,
                 action: FWP_ACTION_BLOCK,
@@ -1003,7 +1003,7 @@ fn unasked_rules(luid: u64) -> Vec<Rule> {
 }
 
 /// The name of the permits of [`incoming_rules`].
-const INCOMING_CONNECTIONS: &str = "MasterVPN permit connections from the tunnel";
+const INCOMING_CONNECTIONS: &str = "Pyxis permit connections from the tunnel";
 
 /// Lets in TCP, UDP and pings that begin at the other end of the tunnel and are
 /// for one of its `addresses`: above [`unasked_rules`] only, and below what
@@ -1061,7 +1061,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
         rules.push(loopback_rule(layer));
         for account in policy.endpoints.iter().filter_map(|e| e.account.as_ref()) {
             rules.push(Rule {
-                name: "MasterVPN block all else of a VPN helper's account",
+                name: "Pyxis block all else of a VPN helper's account",
                 layer,
                 // What arrives has no permit of the account's own, and this is
                 // above the one for incoming connections.
@@ -1095,7 +1095,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
                 conditions.push(Condition::User(account.clone()));
             }
             rules.push(Rule {
-                name: "MasterVPN permit VPN server",
+                name: "Pyxis permit VPN server",
                 layer,
                 // Above the block of all else of its account.
                 weight: if endpoint.account.is_some() { 15 } else { 13 },
@@ -1105,7 +1105,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
         }
         if layer.connect {
             rules.push(Rule {
-                name: "MasterVPN block off-tunnel DNS",
+                name: "Pyxis block off-tunnel DNS",
                 layer,
                 weight: 12,
                 action: FWP_ACTION_BLOCK,
@@ -1115,7 +1115,7 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
                     .collect(),
             });
             rules.push(Rule {
-                name: "MasterVPN block Windows' lookups outside the tunnel",
+                name: "Pyxis block Windows' lookups outside the tunnel",
                 layer,
                 weight: 12,
                 action: FWP_ACTION_BLOCK,
@@ -1126,12 +1126,12 @@ fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
         rules.extend(local_rule(layer, &policy.local, 9));
         rules.extend(other_vpn_rules(layer, &policy.others, &policy.servers()));
         match &policy.scope {
-            Scope::Full => rules.push(block_all(layer, "MasterVPN block outside the tunnel")),
+            Scope::Full => rules.push(block_all(layer, "Pyxis block outside the tunnel")),
             Scope::Protected(protected) => {
                 let conditions = remote_networks(layer, protected);
                 if !conditions.is_empty() {
                     rules.push(Rule {
-                        name: "MasterVPN block protected destinations outside the tunnel",
+                        name: "Pyxis block protected destinations outside the tunnel",
                         layer,
                         weight: 1,
                         action: FWP_ACTION_BLOCK,
@@ -1194,7 +1194,7 @@ impl Rule {
 fn blocked_tunnel(layer: Layer, tunnel: BlockedTunnel, servers: &[IpNet]) -> Vec<Rule> {
     let interface = Condition::LocalInterface(tunnel.luid);
     let mut rules = vec![Rule {
-        name: "MasterVPN block another VPN",
+        name: "Pyxis block another VPN",
         layer,
         weight: 10,
         action: FWP_ACTION_BLOCK,
@@ -1204,7 +1204,7 @@ fn blocked_tunnel(layer: Layer, tunnel: BlockedTunnel, servers: &[IpNet]) -> Vec
     if tunnel.untrusted && !conditions.is_empty() {
         conditions.push(interface);
         rules.push(Rule {
-            name: "MasterVPN block the VPN server through another VPN",
+            name: "Pyxis block the VPN server through another VPN",
             layer,
             weight: 14,
             action: FWP_ACTION_BLOCK,
@@ -1231,7 +1231,7 @@ fn other_vpn_rules(layer: Layer, others: &Others, servers: &[IpNet]) -> Vec<Rule
             let mut conditions = vec![Condition::LocalInterface(tunnel.luid)];
             conditions.extend_from_slice(chunk);
             rules.push(Rule {
-                name: "MasterVPN permit another VPN's networks",
+                name: "Pyxis permit another VPN's networks",
                 layer,
                 weight: 11,
                 action: FWP_ACTION_PERMIT,
@@ -1246,7 +1246,7 @@ fn other_vpn_rules(layer: Layer, others: &Others, servers: &[IpNet]) -> Vec<Rule
                 conditions.push(Condition::Application(tailscaled.clone()));
                 conditions.push(Condition::User(others.system.clone()));
                 rules.push(Rule {
-                    name: "MasterVPN permit Tailscale's lookups in its network",
+                    name: "Pyxis permit Tailscale's lookups in its network",
                     layer,
                     weight: 13,
                     action: FWP_ACTION_PERMIT,
@@ -1260,7 +1260,7 @@ fn other_vpn_rules(layer: Layer, others: &Others, servers: &[IpNet]) -> Vec<Rule
             conditions.extend(dns_port());
             conditions.push(Condition::Application(others.service.clone()));
             rules.push(Rule {
-                name: "MasterVPN permit another VPN's DNS servers to the service",
+                name: "Pyxis permit another VPN's DNS servers to the service",
                 layer,
                 weight: 13,
                 action: FWP_ACTION_PERMIT,
@@ -1304,7 +1304,7 @@ fn lookup_rules(lookups: &[SystemLookups], dns_client: &[u8]) -> Vec<Rule> {
             conditions.extend(dns_port());
             conditions.push(Condition::User(dns_client.to_vec()));
             rules.push(Rule {
-                name: "MasterVPN permit another VPN's DNS servers to Windows' DNS Client",
+                name: "Pyxis permit another VPN's DNS servers to Windows' DNS Client",
                 layer,
                 weight: 13,
                 action: FWP_ACTION_PERMIT,
@@ -1320,7 +1320,7 @@ fn tunnel_rules(luid: u64, dns_only: &[IpAddr]) -> Vec<Rule> {
     let mut rules = Vec::new();
     for layer in LAYERS.into_iter().filter(|layer| layer.connect) {
         rules.push(Rule {
-            name: "MasterVPN permit tunnel interface",
+            name: "Pyxis permit tunnel interface",
             layer,
             weight: 13,
             action: FWP_ACTION_PERMIT,
@@ -1332,7 +1332,7 @@ fn tunnel_rules(luid: u64, dns_only: &[IpAddr]) -> Vec<Rule> {
         }
         conditions.push(Condition::LocalInterface(luid));
         rules.push(Rule {
-            name: "MasterVPN block all but DNS to a resolver in another VPN's network",
+            name: "Pyxis block all but DNS to a resolver in another VPN's network",
             layer,
             weight: 14,
             action: FWP_ACTION_BLOCK,
@@ -1340,7 +1340,7 @@ fn tunnel_rules(luid: u64, dns_only: &[IpAddr]) -> Vec<Rule> {
         });
         conditions.extend(dns_port());
         rules.push(Rule {
-            name: "MasterVPN permit DNS to a resolver in another VPN's network",
+            name: "Pyxis permit DNS to a resolver in another VPN's network",
             layer,
             weight: 15,
             action: FWP_ACTION_PERMIT,
@@ -1656,7 +1656,7 @@ fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<
         };
         for chunk in family(&sets.tunnel).chunks(SET_CHUNK) {
             rules.push(Rule {
-                name: "MasterVPN block learned tunnel addresses outside the tunnel",
+                name: "Pyxis block learned tunnel addresses outside the tunnel",
                 layer,
                 weight: 12,
                 action: FWP_ACTION_BLOCK,
@@ -1668,7 +1668,7 @@ fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<
         }
         for chunk in family(&sets.direct).chunks(SET_CHUNK) {
             rules.push(Rule {
-                name: "MasterVPN permit learned direct addresses",
+                name: "Pyxis permit learned direct addresses",
                 layer,
                 weight: 9,
                 action: FWP_ACTION_PERMIT,
@@ -1687,7 +1687,7 @@ fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<
             conditions.extend(dns_port());
             conditions.push(Condition::Application(application.to_vec()));
             rules.push(Rule {
-                name: "MasterVPN permit this computer's DNS servers to the service",
+                name: "Pyxis permit this computer's DNS servers to the service",
                 layer,
                 weight: 13,
                 action: FWP_ACTION_PERMIT,
@@ -1767,9 +1767,9 @@ fn pass_rules(pass: &Pass, service: &[u8], system: &[u8]) -> Vec<Rule> {
         }
         rules.push(Rule {
             name: if pass.service_only {
-                "MasterVPN permit sign-in lookups to the service"
+                "Pyxis permit sign-in lookups to the service"
             } else {
-                "MasterVPN permit sign-in sites"
+                "Pyxis permit sign-in sites"
             },
             layer,
             weight: pass.weight,
@@ -2168,7 +2168,7 @@ mod tests {
         let permit = rules.iter().find(|rule| rule.weight == 13).unwrap();
         let block = rules
             .iter()
-            .find(|rule| rule.name == "MasterVPN block off-tunnel DNS")
+            .find(|rule| rule.name == "Pyxis block off-tunnel DNS")
             .unwrap();
         assert!(permit.weight > block.weight);
     }
@@ -2484,9 +2484,9 @@ mod tests {
                     // Above both blocks, and above every block that names
                     // the kept VPN's interface.
                     for name in [
-                        "MasterVPN block off-tunnel DNS",
-                        "MasterVPN block Windows' lookups outside the tunnel",
-                        "MasterVPN block another VPN",
+                        "Pyxis block off-tunnel DNS",
+                        "Pyxis block Windows' lookups outside the tunnel",
+                        "Pyxis block another VPN",
                     ] {
                         let mut blocks = rules
                             .iter()

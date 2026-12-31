@@ -24,7 +24,7 @@ use super::{
 };
 use crate::remote_access::Request;
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         ConnectionManager, Event, ProfileRef, Verification,
         model::{FailureCode, ProtectionState},

@@ -1,15 +1,15 @@
 case "${1:-}" in
     remove|purge)
-        # The other MasterVPN package has taken the controller over: its units,
+        # The other Pyxis package has taken the controller over: its units,
         # setting and maintenance marker are not this package's any more.
         if packaged_controller /; then exit 0; fi
         # postrm can run after dependencies have been removed.
         if command -v deb-systemd-helper >/dev/null 2>&1; then
             if [ "$1" = purge ]; then
-                deb-systemd-helper purge mastervpn.service
-                deb-systemd-helper unmask mastervpn.service
+                deb-systemd-helper purge pyxis.service
+                deb-systemd-helper unmask pyxis.service
             else
-                deb-systemd-helper mask mastervpn.service
+                deb-systemd-helper mask pyxis.service
             fi
         fi
         reload_manager

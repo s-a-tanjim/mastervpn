@@ -6,9 +6,7 @@ use super::{
 };
 use crate::wireguard::{backend::trusted_program, process::run_helper_bounded};
 use ipnet::IpNet;
-use mastervpn_core::other_vpn::{
-    SESSION_LINKS, docker_interface, libvirt_interface, named_program,
-};
+use pyxis_core::other_vpn::{SESSION_LINKS, docker_interface, libvirt_interface, named_program};
 use std::{collections::HashMap, future::Future, net::IpAddr, pin::Pin, time::Duration};
 use tokio::sync::watch;
 use zbus::{OwnedObjectPath, OwnedVariant};
@@ -91,7 +89,7 @@ impl Profile {
         self.origin == Origin::Disk && self.of_this_computer()
     }
 
-    /// Of a kind MasterVPN edits, and for no interface of a program's.
+    /// Of a kind Pyxis edits, and for no interface of a program's.
     fn of_this_computer(&self) -> bool {
         self.settings.editable() && !self.settings.interface().is_some_and(belongs_to_a_program)
     }
@@ -125,7 +123,7 @@ impl Active {
     }
 }
 
-/// Interfaces that MasterVPN, another VPN, Docker or libvirt manages.
+/// Interfaces that Pyxis, another VPN, Docker or libvirt manages.
 fn belongs_to_a_program(interface: &str) -> bool {
     SESSION_LINKS.iter().any(|link| interface.starts_with(link))
         || named_program(interface).is_some()
@@ -443,8 +441,8 @@ mod tests {
     #[test]
     fn interfaces_of_other_programs_are_left_to_them() {
         for name in [
-            "mvpn0123",
-            "mvpp0123",
+            "pyxn0123",
+            "pyxp0123",
             "tailscale0",
             "sdwan0",
             "docker0",

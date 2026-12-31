@@ -13,7 +13,7 @@
 //! refuses Remote Desktop. That is policy, not a boundary against the same
 //! user, who can start a process inside their screen session from SSH.
 //!
-//! A build with `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set to a code requirement
+//! A build with `PYXIS_MACOS_CLIENT_REQUIREMENT` set to a code requirement
 //! (for a release, the one in `docs/macos.md`) also requires every caller but
 //! root to satisfy it, which keeps programs of other signers out, and to run
 //! with the hardened runtime and without a debugger's access, which keeps other
@@ -33,11 +33,11 @@ use security_framework::os::macos::code_signing::{
 use std::{ffi::c_void, future::Future, io, os::fd::AsRawFd, pin::Pin};
 
 const CONSOLE_USER: &str = "State:/Users/ConsoleUser";
-const CLIENT_REQUIREMENT: Option<&str> = match option_env!("MASTERVPN_MACOS_CLIENT_REQUIREMENT") {
+const CLIENT_REQUIREMENT: Option<&str> = match option_env!("PYXIS_MACOS_CLIENT_REQUIREMENT") {
     Some(text) => {
         assert!(
             demands_a_team(text),
-            "MASTERVPN_MACOS_CLIENT_REQUIREMENT must hold `anchor apple generic` and `certificate leaf[subject.OU] = \"<team ID>\"`, joined by `and` alone, without parentheses, `!` or comments"
+            "PYXIS_MACOS_CLIENT_REQUIREMENT must hold `anchor apple generic` and `certificate leaf[subject.OU] = \"<team ID>\"`, joined by `and` alone, without parentheses, `!` or comments"
         );
         Some(text)
     }
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn a_requirement_must_name_apples_anchor_and_a_team_and_leave_neither_open() {
         // The one in docs/macos.md.
-        let release = "anchor apple generic and identifier \"app.mastervpn.desktop\" \
+        let release = "anchor apple generic and identifier \"app.pyxis.desktop\" \
              and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
              and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
              and certificate leaf[subject.OU] = \"ABCDE12345\"";
@@ -397,7 +397,7 @@ mod tests {
         ));
         for refused in [
             String::new(),
-            "identifier \"app.mastervpn.desktop\"".into(),
+            "identifier \"app.pyxis.desktop\"".into(),
             release.replace("anchor apple generic and ", ""),
             release.replace("ABCDE12345", "<TEAMID>"),
             release.replace("ABCDE12345", ""),

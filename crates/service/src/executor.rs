@@ -2,12 +2,12 @@
 #[cfg(desktop)]
 use crate::watchdog::{STEP_TICK, StepLimit};
 use crate::{Account, sign_in::SignIn};
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, Attempt, ChallengeOffer, ConnectionManager, ControlError, CounterSample, Effect, Event,
     ProfileRef, RetryPolicy, Time,
     model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionMode, ProtectionState},
 };
-use mastervpn_core::openvpn::web_sign_in::SignInPage;
+use pyxis_core::openvpn::web_sign_in::SignInPage;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -33,9 +33,7 @@ pub(crate) const GUARD_CHECK: Duration = Duration::from_secs(1);
 
 pub(crate) trait Platform {
     type Configuration;
-    fn routing(
-        _: &Self::Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+    fn routing(_: &Self::Configuration) -> Option<pyxis_core::connection::model::SessionRouting> {
         None
     }
     fn retry_policy(_: &Self::Configuration) -> RetryPolicy {
@@ -288,7 +286,7 @@ struct State<C> {
     snapshots: watch::Sender<ConnectionSnapshot>,
     response: Option<(Attempt, Zeroizing<String>)>,
     clock: AuthenticationClock,
-    routing: fn(&C) -> Option<mastervpn_core::connection::model::SessionRouting>,
+    routing: fn(&C) -> Option<pyxis_core::connection::model::SessionRouting>,
     sign_in: fn(&C) -> Option<&SignIn>,
 }
 

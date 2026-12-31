@@ -6,12 +6,12 @@ use crate::mobile::{
     packets::udp,
     tests::{ask, *},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionPhase, ProtectionState},
     domain::message::{TYPE_A, TYPE_AAAA, address_query, address_reply, parse_query as read_query},
     model::{DnsAssignment, DnsChoice, DnsResolver},
 };
-use mastervpn_ipc::{Command, DomainSelection, ErrorCode};
+use pyxis_ipc::{Command, DomainSelection, ErrorCode};
 use std::time::Duration;
 use tokio::net::UnixDatagram;
 
@@ -833,7 +833,7 @@ async fn alone_on(
     NamesPath,
 ) {
     use crate::mobile::{Tun, TunDescriptor};
-    use mastervpn_core::{
+    use pyxis_core::{
         domain::{Carriable, DomainRules},
         policy::RoutePlan,
     };
@@ -912,7 +912,7 @@ async fn an_address_learned_but_never_applied_is_translated_by_the_next_attempt(
     state.lock().await.record(Placement::Tunnel, ip(REAL));
     state.lock().await.record(Placement::Held, ip(REAL_V6));
     restore(&state).await;
-    use mastervpn_core::domain::message::Readdressed;
+    use pyxis_core::domain::message::Readdressed;
     let told = |real| state.translation().for_apps(ip(real));
     assert_eq!(told(REAL), Readdressed::Instead(ip("198.18.0.2")));
     assert_eq!(told(REAL_V6), Readdressed::Withheld);

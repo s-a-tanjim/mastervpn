@@ -33,7 +33,7 @@ COMPRESSING, REFUSING, WEAK, PASSWORDS = 4449, 4450, 4451, 4452
 PASSWORDS_INSIDE, PASSWORDS_NETWORK = "10.207.10.1", "10.207.10.0/24"
 SWITCHED_ON, NOT_SHOWN = "The server switched on compression.", "openconnect did not show the server's terms"
 DTLS_PORT = 443
-USER, OTP_SECRET = "mastervpn-openconnect", b"lab-otp-secret-1"
+USER, OTP_SECRET = "pyxis-openconnect", b"lab-otp-secret-1"
 LOGIN = "login.lab.test"
 CALLBACK = ("::1", 29786)
 # openconnect finds a server dead 60 to 75 s after its last packet: twice its interval of 30 s, seen only at the next
@@ -72,7 +72,7 @@ def works(lab):
 
 def tunnel_address():
     addresses = json.loads(subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True, text=True, check=True).stdout)
-    return next((entry["local"] for link in addresses if link["ifname"].startswith("mvp") for entry in link["addr_info"]), None)
+    return next((entry["local"] for link in addresses if link["ifname"].startswith("pyx") for entry in link["addr_info"]), None)
 
 
 def case_one_time_code(lab, case):
@@ -133,7 +133,7 @@ def case_hostile_pushes(lab, case):
         routes = lab.sh("ip", "route", "show", "table", "all")
         lab.expect("10.99." not in routes, "the server's routes are in the routing tables")
         lab.expect(lab.status()["phase"] == "connected", "the session ended")
-    log = lab.sh("journalctl", "-u", "mastervpn", "--since", "-2min", "--no-pager")
+    log = lab.sh("journalctl", "-u", "pyxis", "--since", "-2min", "--no-pager")
     lab.expect("hostile-banner" not in log, "the server's banner is in the log")
 
 
@@ -271,13 +271,13 @@ def case_helper(lab, case):
     reported = lab.controller()
     for protocol in ("AnyConnect", "GlobalProtect", "Fortinet"):
         lab.expect(protocol in reported["supportedProtocols"], f"{protocol} is not offered: {reported['unavailableProtocols']}")
-    unit = lab.sh("systemctl", "show", "--property=MainPID", "--value", "mastervpn.service").strip()
+    unit = lab.sh("systemctl", "show", "--property=MainPID", "--value", "pyxis.service").strip()
     uid = lab.sh("id", "-u", USER).strip()
     with lab.session(case, ["10.200.0.0/24"]):
         works(lab)
         found = list(processes())
         lab.expect(len(found) == 2, f"expected openconnect and its relay, found {[name for name, *_ in found]}")
-        lab.expect(any(fields["PPid"] == [unit] for _, fields, *_ in found), f"mastervpn.service ({unit}) did not start openconnect")
+        lab.expect(any(fields["PPid"] == [unit] for _, fields, *_ in found), f"pyxis.service ({unit}) did not start openconnect")
         for name, fields, command, files in found:
             print(f"    {name}: uid {fields['Uid'][0]} caps {fields['CapEff'][0]} no_new_privs {fields['NoNewPrivs'][0]}")
             lab.expect(uid != "0" and set(fields["Uid"]) == {uid}, f"{name} runs as {fields['Uid']}, not {uid}")
@@ -436,7 +436,7 @@ def case_server_restart(lab, case):
 
 
 def service_log(lab, since):
-    return lab.sh("journalctl", "-u", "mastervpn", "--since", f"@{int(since)}", "--no-pager", "-o", "cat")
+    return lab.sh("journalctl", "-u", "pyxis", "--since", f"@{int(since)}", "--no-pager", "-o", "cat")
 
 
 def pings(lab, seconds):

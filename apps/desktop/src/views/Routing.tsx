@@ -708,7 +708,7 @@ function DomainLimits({
         ) : (
           <li>
             Apps that do their own DNS, for example browsers using
-            DNS-over-HTTPS, bypass the rules. MasterVPN answers Firefox's canary
+            DNS-over-HTTPS, bypass the rules. Pyxis answers Firefox's canary
             domain so its default DNS-over-HTTPS turns off.
           </li>
         )}
@@ -720,7 +720,7 @@ function DomainLimits({
           Names resolved before you connect follow the new rules after their
           next lookup.
           {!phone &&
-            " MasterVPN flushes the system DNS cache and looks up exact names when you connect."}
+            " Pyxis flushes the system DNS cache and looks up exact names when you connect."}
         </li>
         <li>
           Whoever answers DNS for a name you send direct decides which addresses

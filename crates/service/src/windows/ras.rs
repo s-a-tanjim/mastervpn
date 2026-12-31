@@ -1,7 +1,7 @@
 //! Remote Access Service calls for the IKEv2, L2TP, PPTP and SSTP engine
 //! ([`super::remote`]), and the hosts-file pin.
 //!
-//! The service keeps one private phonebook, `%ProgramData%\MasterVPN\ras\
+//! The service keeps one private phonebook, `%ProgramData%\Pyxis\ras\
 //! session.pbk`, with one entry, [`plan::ENTRY`]. It is written afresh for
 //! every attempt and deleted at cleanup, with the entry's pre-shared key.
 //! Connections are found again after a restart by that phonebook's path
@@ -12,7 +12,7 @@ use crate::{
     hosts_windows::{self, HostsFile, patiently},
     remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult},
 };
-use mastervpn_ipc::ras_connections;
+use pyxis_ipc::ras_connections;
 use std::{
     ffi::c_void,
     fs, io, mem,
@@ -728,7 +728,7 @@ impl HostsFile for Hosts {
     /// has the hosts file open keeps the old one; if they do not share its
     /// deletion, it cannot be replaced.
     fn replace(&self, contents: &[u8]) -> io::Result<()> {
-        let temporary = self.path.with_extension("mastervpn");
+        let temporary = self.path.with_extension("pyxis");
         let result = (|| {
             let mut file = fs::File::create(&temporary)?;
             io::Write::write_all(&mut file, contents)?;
@@ -765,7 +765,7 @@ pub fn pin_hosts(address: IpAddr, name: String) -> io::Result<()> {
     change_hosts(move |hosts| hosts_windows::pin(hosts, address, &name))
 }
 
-/// Removes MasterVPN's hosts lines, if any, within the same time.
+/// Removes Pyxis's hosts lines, if any, within the same time.
 pub fn unpin_hosts() -> io::Result<()> {
     change_hosts(hosts_windows::unpin)
 }

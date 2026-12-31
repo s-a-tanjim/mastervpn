@@ -5,11 +5,11 @@
 import PackageDescription
 
 let package = Package(
-  name: "MasterVPNShared",
+  name: "PyxisShared",
   platforms: [.macOS(.v12), .iOS(.v15)],
   targets: [
-    .target(name: "MasterVPNShared", path: "Shared"),
+    .target(name: "PyxisShared", path: "Shared"),
     .testTarget(
-      name: "MasterVPNSharedTests", dependencies: ["MasterVPNShared"], path: "SharedTests"),
+      name: "PyxisSharedTests", dependencies: ["PyxisShared"], path: "SharedTests"),
   ]
 )

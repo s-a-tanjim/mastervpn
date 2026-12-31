@@ -19,7 +19,7 @@ use crate::{
     remote_access_macos::openconnect::{self as plan, Account, AccountError, Client, Found, USER},
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     model::UnavailableReason,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
@@ -37,8 +37,8 @@ use std::{
 };
 use tokio::process::Child;
 
-const HELPER: &str = "/Library/PrivilegedHelperTools/mastervpn-openconnect/openconnect-helper";
-const LIBRARY: &str = "/Library/PrivilegedHelperTools/mastervpn-openconnect/libopenconnect.5.dylib";
+const HELPER: &str = "/Library/PrivilegedHelperTools/pyxis-openconnect/openconnect-helper";
+const LIBRARY: &str = "/Library/PrivilegedHelperTools/pyxis-openconnect/libopenconnect.5.dylib";
 /// How long killed processes may take to go.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 

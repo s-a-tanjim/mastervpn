@@ -32,7 +32,7 @@ use std::{
 };
 
 /// After [`ANCHOR`](super::ANCHOR) in name order, so the session's guard decides first.
-pub(in crate::macos) const LOCKDOWN_ANCHOR: &str = "com.apple/251.mastervpn.lockdown";
+pub(in crate::macos) const LOCKDOWN_ANCHOR: &str = "com.apple/251.pyxis.lockdown";
 const TOKEN_FILE: &str = "lockdown-pf-token";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 #pragma once
-#ifndef MVP_OVPN_TEST_TRANSPORT
+#ifndef PYXIS_OVPN_TEST_TRANSPORT
 #error "This transport is only for the lifecycle test target."
 #endif
 #include <functional>

@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use mastervpn_core::{
+use pyxis_core::{
     authentication::displayable,
     config::{ImportError, MAX_PROFILE_BYTES},
     import::{
@@ -237,7 +237,7 @@ fn check_proxy(profile: &ImportedProfile) {
     }
 }
 
-/// Input: a MasterVPN remote-access document, or a `.sswan` file.
+/// Input: a Pyxis remote-access document, or a `.sswan` file.
 pub fn remote_access_profile(data: &[u8]) -> bool {
     let Ok(source) = std::str::from_utf8(data) else {
         return false;

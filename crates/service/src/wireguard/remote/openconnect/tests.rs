@@ -1,8 +1,8 @@
 use super::*;
 use crate::remote_access::RequestError;
 use crate::wireguard::journal::tests::Directory;
-use mastervpn_core::remote_access::Platform;
-use mastervpn_ipc::RemoteAccessInput;
+use pyxis_core::remote_access::Platform;
+use pyxis_ipc::RemoteAccessInput;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
@@ -23,7 +23,7 @@ fn request(
     };
     let secret = |text: &str| Zeroizing::new(text.to_owned());
     let source = json!({
-        "format": "mastervpn-remote-access",
+        "format": "pyxis-remote-access",
         "version": 1,
         "protocol": protocol,
         "server": server,
@@ -78,7 +78,7 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         "http-auth=,",
         "local-hostname=localhost",
         "script-tun",
-        "script=exec /usr/lib/mastervpn/openconnect-report",
+        "script=exec /usr/lib/pyxis/openconnect-report",
         "resolve=vpn.example.com:192.0.2.1",
         "user=alice",
         "authgroup=Remote users",
@@ -468,7 +468,7 @@ cat > "$here/answers"
 env > "$here/environment"
 grep -E '^(NoNewPrivs|CapEff):' /proc/self/status > "$here/status"
 # One message, however many lines.
-tell() { cat > "$here/message"; cat "$here/message" >&$MASTERVPN_CHANNEL; }
+tell() { cat > "$here/message"; cat "$here/message" >&$PYXIS_CHANNEL; }
 connected() {
   echo 'Got CONNECT response: HTTP/1.1 200 CONNECTED'
   printf 'X-CSTP-%s\n' 'Address: 10.77.0.2' "$@"
@@ -535,7 +535,7 @@ async fn an_attempt_reports_the_tunnel_carries_packets_and_ends_with_its_program
         .unwrap();
     let session = Session {
         dir: &directory.path,
-        link: "mvpp0123456789a",
+        link: "pyxp0123456789a",
         server: "192.0.2.1".parse().unwrap(),
         mark: 1,
         device: Some(device.into()),
@@ -579,7 +579,7 @@ async fn compression_the_server_switches_on_ends_the_attempt_and_the_session() {
         device.set_nonblocking(true).unwrap();
         let session = Session {
             dir: &directory.path,
-            link: "mvpp0123456789a",
+            link: "pyxp0123456789a",
             server: "192.0.2.1".parse().unwrap(),
             mark: 1,
             device: Some(device.into()),
@@ -621,7 +621,7 @@ async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
     device.set_nonblocking(true).unwrap();
     let session = Session {
         dir: &directory.path,
-        link: "mvpp0123456789a",
+        link: "pyxp0123456789a",
         server: "192.0.2.1".parse().unwrap(),
         mark: 1,
         device: Some(device.into()),
@@ -689,7 +689,7 @@ async fn an_attempt_that_ends_or_lies_fails() {
         let mut engine = engine(&directory, then, password());
         let session = Session {
             dir: &directory.path,
-            link: "mvpp0123456789a",
+            link: "pyxp0123456789a",
             server: "192.0.2.1".parse().unwrap(),
             mark: 1,
             device: Some(File::open("/dev/null").unwrap().into()),
@@ -721,7 +721,7 @@ async fn a_server_that_falls_silent_is_tried_again_only_if_it_was_not_reached() 
         assert_eq!(engine.too_late(), FailureCode::PeerUnreachable);
         let session = Session {
             dir: &directory.path,
-            link: "mvpp0123456789a",
+            link: "pyxp0123456789a",
             server: "192.0.2.1".parse().unwrap(),
             mark: 1,
             device: Some(File::open("/dev/null").unwrap().into()),

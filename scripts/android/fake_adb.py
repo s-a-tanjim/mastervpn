@@ -13,7 +13,7 @@ import time
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "device.json"
 FIXTURES = Path(json.loads(STATE.read_text())["fixtures"])
-PACKAGE, NOTIFICATIONS = "app.mastervpn.mobile", "android.permission.POST_NOTIFICATIONS"
+PACKAGE, NOTIFICATIONS = "app.pyxis.mobile", "android.permission.POST_NOTIFICATIONS"
 
 
 def main(arguments):

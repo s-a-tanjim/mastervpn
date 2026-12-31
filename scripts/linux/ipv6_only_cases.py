@@ -66,7 +66,7 @@ def counted(lab, name):
     """The packets one of the guard's named counters holds."""
     for row in lab.sh("nft", "list", "tables", "inet").splitlines():
         table = row.split()[-1]
-        if table.startswith("mvpn_") and table != "mvpn_lockdown":
+        if table.startswith("pyxis_") and table != "pyxis_lockdown":
             listing = json.loads(lab.sh("nft", "-j", "list", "counters", "table", "inet", table, check=True))
             found = [entry["counter"]["packets"] for entry in listing["nftables"] if entry.get("counter", {}).get("name") == name]
             lab.expect(found, f"the guard has no counter {name}")

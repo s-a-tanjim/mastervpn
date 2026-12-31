@@ -370,7 +370,7 @@ pub(crate) fn take_over(
 fn replaced_again() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "The MasterVPN data directory keeps being replaced by an untrusted object.",
+        "The Pyxis data directory keeps being replaced by an untrusted object.",
     )
 }
 
@@ -556,7 +556,7 @@ fn move_aside(
         return Ok(None);
     }
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let folder = store.with_file_name(format!("MasterVPN.untrusted-{}", uuid::Uuid::new_v4()));
+    let folder = store.with_file_name(format!("Pyxis.untrusted-{}", uuid::Uuid::new_v4()));
     files.create(&folder)?;
     let target = folder.join(name);
     if let Err(error) = files.rename(&object, &target) {

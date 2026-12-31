@@ -22,9 +22,9 @@ final class TunnelSession {
   }
 
   /// The bundle identifier in `native/ios/extension.yml`.
-  private static let extensionIdentifier = "app.mastervpn.mobile.tunnel"
+  private static let extensionIdentifier = "app.pyxis.mobile.tunnel"
   /// `StartError` of `native/ios/Shared/StartReply.swift`.
-  private static let errorDomain = "app.mastervpn.mobile.tunnel"
+  private static let errorDomain = "app.pyxis.mobile.tunnel"
   private static let errorCodeKey = "errorCode"
 
   /// Until the extension's first answer. That can come at once, but if iOS
@@ -41,7 +41,7 @@ final class TunnelSession {
   private static let poll = DispatchTimeInterval.milliseconds(200)
 
   /// Everything below runs on it.
-  private let queue = DispatchQueue(label: "app.mastervpn.mobile.session")
+  private let queue = DispatchQueue(label: "app.pyxis.mobile.session")
   private var manager: NETunnelProviderManager?
 
   /// One start of the extension.
@@ -64,13 +64,13 @@ final class TunnelSession {
       let tunnel = NETunnelProviderProtocol()
       tunnel.providerBundleIdentifier = Self.extensionIdentifier
       // iOS wants one and shows it; the profile's server stays private.
-      tunnel.serverAddress = "MasterVPN"
+      tunnel.serverAddress = "Pyxis"
       // The session's routes win over an app that picks its own interface. The
       // controller already left out the local networks it does not want.
       tunnel.enforceRoutes = true
       tunnel.excludeLocalNetworks = false
       manager.protocolConfiguration = tunnel
-      manager.localizedDescription = "MasterVPN"
+      manager.localizedDescription = "Pyxis"
       // Another VPN app may have turned it off by turning on its own.
       manager.isEnabled = true
       if let onDemand = onDemand {

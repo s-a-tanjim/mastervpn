@@ -91,7 +91,7 @@ lab_private_up() {
   mkdir "$lab_workdir/etc-upper" "$lab_workdir/etc-work"
   # The merged /etc takes its root mode from the upper layer.
   chmod 0755 "$lab_workdir/etc-upper"
-  lab_mount_owned -t overlay -o "lowerdir=/etc,upperdir=$lab_workdir/etc-upper,workdir=$lab_workdir/etc-work" mastervpn-etc /etc
+  lab_mount_owned -t overlay -o "lowerdir=/etc,upperdir=$lab_workdir/etc-upper,workdir=$lab_workdir/etc-work" pyxis-etc /etc
   ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
   mkdir "$lab_workdir/systemd" "$lab_workdir/empty"
   chmod 0755 "$lab_workdir/systemd" "$lab_workdir/empty"

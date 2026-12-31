@@ -1,6 +1,6 @@
 use super::*;
-use mastervpn_core::remote_access::{Platform, openconnect::Report};
-use mastervpn_ipc::RemoteAccessInput;
+use pyxis_core::remote_access::{Platform, openconnect::Report};
+use pyxis_ipc::RemoteAccessInput;
 use serde_json::json;
 
 const CERTIFICATE: &str = include_str!("../../../../tests/fixtures/openvpn/p256.crt");
@@ -28,7 +28,7 @@ pub(crate) fn request(protocol: &str, section: serde_json::Value, mtu: Option<u1
     };
     let secret = |text: &str| Zeroizing::new(text.to_owned());
     let mut source = json!({
-        "format": "mastervpn-remote-access",
+        "format": "pyxis-remote-access",
         "version": 1,
         "protocol": protocol,
         "server": "vpn.example.com",

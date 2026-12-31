@@ -947,7 +947,7 @@ pub struct DirectNetwork {
 }
 
 /// This computer's own routing and DNS setup, as the desktop reads it without
-/// privileges. A session's own entries are included, owned by `masterVpn`.
+/// privileges. A session's own entries are included, owned by `pyxis`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostNetwork {
@@ -984,7 +984,7 @@ pub enum HostOwner {
     Twingate,
     Docker,
     Libvirt,
-    MasterVpn,
+    Pyxis,
     Unknown,
 }
 
@@ -1164,7 +1164,7 @@ pub enum UnavailableReason {
     /// versions do not have.
     NeedsSystemVersion { version: u32 },
     /// The device's system has no client for this protocol, or none that
-    /// MasterVPN uses.
+    /// Pyxis uses.
     NotOnThisDevice,
 }
 

@@ -66,11 +66,11 @@ export function Sidebar({
                   e.preventDefault();
                   go("overview");
                 }}
-                aria-label="MasterVPN overview"
+                aria-label="Pyxis overview"
               >
                 <img src={logo} alt="" className="size-8 shrink-0" />
                 <span className="grid flex-1 text-left text-sm leading-tight">
-                  <span className="truncate font-medium">MasterVPN</span>
+                  <span className="truncate font-medium">Pyxis</span>
                   {!phone && (
                     <span className="truncate text-xs text-muted-foreground">
                       Desktop client
@@ -114,7 +114,7 @@ export function Sidebar({
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton
-                tooltip="Quit MasterVPN…"
+                tooltip="Quit Pyxis…"
                 className="text-muted-foreground"
                 onClick={() => {
                   // A mobile sheet would trap focus away from the dialog.
@@ -123,7 +123,7 @@ export function Sidebar({
                 }}
               >
                 <LogOut />
-                <span>Quit MasterVPN…</span>
+                <span>Quit Pyxis…</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>
@@ -139,7 +139,7 @@ export function Sidebar({
           </span>
           <ProjectLink
             page="repository"
-            label="MasterVPN on GitHub"
+            label="Pyxis on GitHub"
             variant="ghost"
             size="icon-xs"
             className="text-muted-foreground"

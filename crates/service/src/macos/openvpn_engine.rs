@@ -1,4 +1,4 @@
-//! The OpenVPN 3 Core adapter (`libmastervpn_openvpn.dylib`, built from
+//! The OpenVPN 3 Core adapter (`libpyxis_openvpn.dylib`, built from
 //! `experiments/openvpn`), loaded at run time. UNVERIFIED on a real Mac: see
 //! the module root.
 //!
@@ -8,12 +8,12 @@
 use super::dylib::{self, export};
 use crate::openvpn_engine::*;
 pub use crate::openvpn_engine::{Engine, Library, Start};
-use mastervpn_core::openvpn::abi::ABI_VERSION;
+use pyxis_core::openvpn::abi::ABI_VERSION;
 use std::{io, sync::Arc};
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
 
-pub(super) const NAME: &str = "libmastervpn_openvpn.dylib";
+pub(super) const NAME: &str = "libpyxis_openvpn.dylib";
 
 impl Library {
     /// Fails when the library is absent, not root's, incomplete or built for
@@ -29,7 +29,7 @@ impl Library {
     }
 
     fn from_library(library: dylib::Library) -> io::Result<Arc<Self>> {
-        let version = export!(library, "mvp_ovpn_abi_version", AbiVersion);
+        let version = export!(library, "pyxis_ovpn_abi_version", AbiVersion);
         // SAFETY: no arguments; checked before any other call.
         let found = unsafe { version() };
         if found != ABI_VERSION {
@@ -38,43 +38,43 @@ impl Library {
             )));
         }
         Ok(Arc::new(Self {
-            create: export!(library, "mvp_ovpn_create", Create),
-            credentials: export!(library, "mvp_ovpn_credentials", Credentials),
-            pin: export!(library, "mvp_ovpn_transport_pin", PinTarget),
-            pin_resolved: export!(library, "mvp_ovpn_transport_pin_resolved", PinResolved),
-            pin_proxy: export!(library, "mvp_ovpn_transport_pin_proxy", PinProxy),
-            start: export!(library, "mvp_ovpn_start", StartEngine),
-            transport_read: export!(library, "mvp_ovpn_transport_read", TransportRead),
+            create: export!(library, "pyxis_ovpn_create", Create),
+            credentials: export!(library, "pyxis_ovpn_credentials", Credentials),
+            pin: export!(library, "pyxis_ovpn_transport_pin", PinTarget),
+            pin_resolved: export!(library, "pyxis_ovpn_transport_pin_resolved", PinResolved),
+            pin_proxy: export!(library, "pyxis_ovpn_transport_pin_proxy", PinProxy),
+            start: export!(library, "pyxis_ovpn_start", StartEngine),
+            transport_read: export!(library, "pyxis_ovpn_transport_read", TransportRead),
             transport_approve_interface: export!(
                 library,
-                "mvp_ovpn_transport_approve_interface",
+                "pyxis_ovpn_transport_approve_interface",
                 TransportApproveInterface
             ),
-            tun_read: export!(library, "mvp_ovpn_tun_read", TunRead),
-            tun_approve: export!(library, "mvp_ovpn_tun_approve", TunApprove),
+            tun_read: export!(library, "pyxis_ovpn_tun_read", TunRead),
+            tun_approve: export!(library, "pyxis_ovpn_tun_approve", TunApprove),
             #[cfg(mobile)]
-            transport_lend: export!(library, "mvp_ovpn_transport_lend", TransportLend),
+            transport_lend: export!(library, "pyxis_ovpn_transport_lend", TransportLend),
             #[cfg(mobile)]
-            transport_reject: export!(library, "mvp_ovpn_transport_reject", TransportDecide),
+            transport_reject: export!(library, "pyxis_ovpn_transport_reject", TransportDecide),
             #[cfg(mobile)]
             transport_approve_protected: export!(
                 library,
-                "mvp_ovpn_transport_approve_protected",
+                "pyxis_ovpn_transport_approve_protected",
                 TransportDecide
             ),
             #[cfg(mobile)]
             tun_approve_packets: export!(
                 library,
-                "mvp_ovpn_tun_approve_packets",
+                "pyxis_ovpn_tun_approve_packets",
                 TunApprovePackets
             ),
-            snapshot: export!(library, "mvp_ovpn_snapshot", SnapshotRead),
-            failure_reason: export!(library, "mvp_ovpn_failure_reason", FailureReason),
-            auth_read: export!(library, "mvp_ovpn_auth_read", AuthRead),
-            sign_in_read: export!(library, "mvp_ovpn_sign_in_read", SignInRead),
-            auth_join: export!(library, "mvp_ovpn_auth_join", AuthJoin),
-            auth_reply: export!(library, "mvp_ovpn_auth_reply", AuthReply),
-            destroy: export!(library, "mvp_ovpn_destroy", Destroy),
+            snapshot: export!(library, "pyxis_ovpn_snapshot", SnapshotRead),
+            failure_reason: export!(library, "pyxis_ovpn_failure_reason", FailureReason),
+            auth_read: export!(library, "pyxis_ovpn_auth_read", AuthRead),
+            sign_in_read: export!(library, "pyxis_ovpn_sign_in_read", SignInRead),
+            auth_join: export!(library, "pyxis_ovpn_auth_join", AuthJoin),
+            auth_reply: export!(library, "pyxis_ovpn_auth_reply", AuthReply),
+            destroy: export!(library, "pyxis_ovpn_destroy", Destroy),
         }))
     }
 }

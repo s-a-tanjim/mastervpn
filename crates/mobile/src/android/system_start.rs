@@ -1,7 +1,7 @@
 //! A start of the VPN service by Android, which goes on until Android lets go
 //! of it (`SystemStart` in Kotlin).
 use super::bridge;
-use mastervpn_service::mobile::TunnelHost;
+use pyxis_service::mobile::TunnelHost;
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicU32, Ordering},

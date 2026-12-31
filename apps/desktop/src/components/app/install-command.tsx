@@ -97,7 +97,7 @@ export function InstallCommand({
           {plan.services.length > 0 &&
             `Leaves the system ${plan.services.join(" and ")} ${
               plan.services.length > 1 ? "services" : "service"
-            } off; MasterVPN runs its own.`}
+            } off; Pyxis runs its own.`}
         </p>
         <CopyCommandButton command={plan.command} />
       </div>

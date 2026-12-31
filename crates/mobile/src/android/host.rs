@@ -1,10 +1,10 @@
 //! `VpnService` as the controller's [`TunnelHost`].
 use super::{bridge, ikev2::AndroidIkev2};
-use mastervpn_core::{
+use pyxis_core::{
     model::UnavailableReason,
     remote_access::{Platform, pem},
 };
-use mastervpn_service::mobile::{
+use pyxis_service::mobile::{
     HostFailure, SystemIkev2, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};

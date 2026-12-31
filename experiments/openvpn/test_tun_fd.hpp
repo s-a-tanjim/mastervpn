@@ -20,13 +20,13 @@ struct TestPipe {
 };
 
 // The build's one way to lend Core a descriptor.
-#ifdef MVP_OVPN_PHONE
-static constexpr auto approve_tun = mvp_ovpn_tun_approve_packets;
+#ifdef PYXIS_OVPN_PHONE
+static constexpr auto approve_tun = pyxis_ovpn_tun_approve_packets;
 #else
-static constexpr auto approve_tun = mvp_ovpn_tun_approve;
+static constexpr auto approve_tun = pyxis_ovpn_tun_approve;
 #endif
 
-class GatedClient : public mvp_ovpn {
+class GatedClient : public pyxis_ovpn {
     void test_before_handoff() override {
         entered.set_value();
         CHECK(resume.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -49,7 +49,7 @@ struct PacketParent : openvpn::TunClientParent {
 };
 
 static void check_core_descriptor_consumer(bool fail_setup) {
-    mvp_ovpn builder;
+    pyxis_ovpn builder;
     TestPipe pipe;
     openvpn_io::io_context context;
     PacketParent parent;
@@ -69,16 +69,16 @@ static void check_core_descriptor_consumer(bool fail_setup) {
     openvpn::CryptoDCSettings crypto;
     std::thread engine([&] { tun->tun_start(options, transport, crypto); });
     auto offer = review(&builder);
-    CHECK(mvp_ovpn_test_approve_pipe(&builder, offer.generation, pipe.reader()) == MVP_OK);
+    CHECK(pyxis_ovpn_test_approve_pipe(&builder, offer.generation, pipe.reader()) == PYXIS_OK);
     pipe.reader.reset();
     engine.join();
     if (fail_setup) {
         CHECK(parent.failed && !parent.connected && !pipe.has_reader());
-        CHECK(builder.read_offer().state == MVP_TUN_CLOSED);
+        CHECK(builder.read_offer().state == PYXIS_TUN_CLOSED);
         return;
     }
     CHECK(parent.connected && !parent.failed);
-    CHECK(builder.read_offer().state == MVP_TUN_HANDED_OFF && pipe.has_reader());
+    CHECK(builder.read_offer().state == PYXIS_TUN_HANDED_OFF && pipe.has_reader());
     // Exercise the real upstream TunBuilderClient/TunIO reader and its stop path.
     const unsigned char packet[20] = {0x45, 0, 0, 20};
     CHECK(::write(pipe.writer(), packet, sizeof(packet)) == sizeof(packet));
@@ -91,7 +91,7 @@ static void check_core_descriptor_consumer(bool fail_setup) {
     CHECK(!parent.failed);
     tun->stop();
     context.poll();
-    CHECK(!pipe.has_reader() && builder.read_offer().state == MVP_TUN_CLOSED);
+    CHECK(!pipe.has_reader() && builder.read_offer().state == PYXIS_TUN_CLOSED);
 }
 
 static void check_descriptor_handoff() {
@@ -103,24 +103,24 @@ static void check_descriptor_handoff() {
         configure_test_tun(client, test_tun_source(2));
         std::thread engine([&] { received = client.tun_builder_establish(); });
         auto offer = review(&client);
-        CHECK(approve_tun(nullptr, offer.generation, pipe.reader()) == MVP_INVALID_ARGUMENT);
-        CHECK(approve_tun(&client, 0, pipe.reader()) == MVP_INVALID_ARGUMENT);
-        CHECK(approve_tun(&client, offer.generation, -1) == MVP_INVALID_ARGUMENT);
-        CHECK(approve_tun(&client, offer.generation, std::numeric_limits<int>::max()) == MVP_INVALID_ARGUMENT);
-        CHECK(approve_tun(&client, offer.generation, pipe.reader()) == MVP_UNSUPPORTED);
+        CHECK(approve_tun(nullptr, offer.generation, pipe.reader()) == PYXIS_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, 0, pipe.reader()) == PYXIS_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, -1) == PYXIS_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, std::numeric_limits<int>::max()) == PYXIS_INVALID_ARGUMENT);
+        CHECK(approve_tun(&client, offer.generation, pipe.reader()) == PYXIS_UNSUPPORTED);
         openvpn::ScopedFD wrong_device(::open("/dev/null", O_RDWR | O_CLOEXEC));
         CHECK(wrong_device.defined());
-        CHECK(approve_tun(&client, offer.generation, wrong_device()) == MVP_UNSUPPORTED);
-        CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation, wrong_device()) == MVP_UNSUPPORTED);
+        CHECK(approve_tun(&client, offer.generation, wrong_device()) == PYXIS_UNSUPPORTED);
+        CHECK(pyxis_ovpn_test_approve_pipe(&client, offer.generation, wrong_device()) == PYXIS_UNSUPPORTED);
         CHECK(::fcntl(wrong_device(), F_GETFD) >= 0);
-        CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation + 1, pipe.reader()) == MVP_INVALID_STATE);
+        CHECK(pyxis_ovpn_test_approve_pipe(&client, offer.generation + 1, pipe.reader()) == PYXIS_INVALID_STATE);
         CHECK(::fcntl(pipe.reader(), F_GETFD) >= 0); // Failure never consumes the host descriptor.
-        CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader()) == MVP_OK);
+        CHECK(pyxis_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader()) == PYXIS_OK);
         CHECK(client.entered.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
         const auto pending = client.read_offer();
-        CHECK(pending.state == MVP_TUN_APPROVED && !pending.address_count && !pending.route_count);
-        CHECK(mvp_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader()) == MVP_INVALID_STATE);
-        CHECK(mvp_ovpn_tun_reject(&client, offer.generation) == MVP_INVALID_STATE);
+        CHECK(pending.state == PYXIS_TUN_APPROVED && !pending.address_count && !pending.route_count);
+        CHECK(pyxis_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader()) == PYXIS_INVALID_STATE);
+        CHECK(pyxis_ovpn_tun_reject(&client, offer.generation) == PYXIS_INVALID_STATE);
         pipe.reader.reset();
         CHECK(pipe.has_reader());
         if (mode == 0) client.cancel_offer();
@@ -132,7 +132,7 @@ static void check_descriptor_handoff() {
         if (mode < 3) CHECK(received == -1);
         else {
             CHECK(received >= 0 && (::fcntl(received, F_GETFD) & FD_CLOEXEC));
-            CHECK(client.read_offer().state == MVP_TUN_HANDED_OFF);
+            CHECK(client.read_offer().state == PYXIS_TUN_HANDED_OFF);
             client.cancel_offer();
             CHECK(::fcntl(received, F_GETFD) >= 0 && pipe.has_reader()); // Consumer owns it now.
             CHECK(::close(received) == 0);
@@ -141,15 +141,15 @@ static void check_descriptor_handoff() {
     }
     // Simultaneous host approval and cancellation must produce exactly one owner.
     for (int iteration = 0; iteration < 40; ++iteration) {
-        mvp_ovpn client;
+        pyxis_ovpn client;
         TestPipe pipe;
         configure_test_tun(client, test_tun_source(2));
         int received = -2;
         std::thread engine([&] { received = client.tun_builder_establish(); });
         const auto offer = review(&client);
         std::thread cancel([&] { client.cancel_offer(); });
-        const int result = mvp_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader());
-        CHECK(result == MVP_OK || result == MVP_INVALID_STATE);
+        const int result = pyxis_ovpn_test_approve_pipe(&client, offer.generation, pipe.reader());
+        CHECK(result == PYXIS_OK || result == PYXIS_INVALID_STATE);
         cancel.join(); engine.join();
         pipe.reader.reset();
         if (received >= 0) CHECK(::close(received) == 0);
@@ -159,7 +159,7 @@ static void check_descriptor_handoff() {
     TestPipe pipe;
     configure_test_tun(expired, test_tun_source(2));
     CHECK(expired.tun_builder_establish() == -1);
-    CHECK(expired.approve_offer(expired.read_offer().generation, pipe.reader(), true) == MVP_INVALID_STATE);
+    CHECK(expired.approve_offer(expired.read_offer().generation, pipe.reader(), true) == PYXIS_INVALID_STATE);
     pipe.reader.reset();
     CHECK(!pipe.has_reader());
     check_core_descriptor_consumer(false);

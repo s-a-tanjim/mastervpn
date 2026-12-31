@@ -1,7 +1,7 @@
 //! The server role, for tests: one call at a time, strict about what the
 //! client sends, with the crypto binding checked before any IP packet.
 use crate::{binding, packet};
-use mastervpn_pptp::link::{Encryption, Event, Identity, Ppp, ServerConfig};
+use pyxis_pptp::link::{Encryption, Event, Identity, Ppp, ServerConfig};
 use std::{collections::VecDeque, time::Duration};
 
 pub struct PeerConfig {

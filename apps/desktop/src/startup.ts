@@ -44,7 +44,7 @@ export function startupSteps({
     },
     signIn: { when: "At sign-in", traffic: idle, waits: !openAtLogin },
     connect: {
-      when: openAtLogin ? "Then" : "When you open MasterVPN",
+      when: openAtLogin ? "Then" : "When you open Pyxis",
       traffic: connects ? "vpn" : idle,
       tag,
     },

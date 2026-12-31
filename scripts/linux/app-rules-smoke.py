@@ -14,7 +14,7 @@ an app through the user's systemd, two of the second try as a helper to call bpf
 to write the memory of the process that started it.
 `docs/development.md` has the commands.
 
-Two exits in namespaces, a veth link ("uplink") and MasterVPN's WireGuard server
+Two exits in namespaces, a veth link ("uplink") and Pyxis's WireGuard server
 behind it ("tunnel"), hold the same documentation addresses. A server answers with
 its exit's name and the source address it saw; packet sockets show what left on
 which link. Apps are services of two users' own systemd managers. The cases `engines`
@@ -46,7 +46,7 @@ import ipc_client  # noqa: E402
 import lab_machine  # noqa: E402
 import root_directory  # noqa: E402
 
-UNIT = "mastervpn.service"
+UNIT = "pyxis.service"
 PROFILE_ID = "7c1f3f52-0c7e-4a53-9f0b-0d6a51c2ce11"
 UPLINK, UPLINK_PEER, WG_PEER = "aruplink", "aruplink1", "arwg"
 # Another VPN of this computer, over the local network.
@@ -59,13 +59,13 @@ OWNER, STRANGER = USERS = ("appsmoke1", "appsmoke2")
 WORK, PROGRAM = Path("/run/app-rules-smoke"), Path("/usr/local/lib/app-rules-smoke")
 POLKIT = Path("/etc/polkit-1/rules.d/49-app-rules-smoke.rules")
 RULE = """polkit.addRule(function (action, subject) {
-  if (action.id == "app.mastervpn.network-control" && subject.user.indexOf("appsmoke") == 0) {
+  if (action.id == "app.pyxis.network-control" && subject.user.indexOf("appsmoke") == 0) {
     return polkit.Result.YES;
   }
 });
 """
 CGROUPS = Path("/sys/fs/cgroup")
-DIRECT, TUNNEL_ONLY = "mastervpn-direct.slice", "mastervpn-tunnel.slice"
+DIRECT, TUNNEL_ONLY = "pyxis-direct.slice", "pyxis-tunnel.slice"
 # crates/core/src/app_rules.rs
 MARKS = {DIRECT: 0x6E000001, TUNNEL_ONLY: 0x6E000002}
 # What a helper keeps (wireguard/process.rs): NET_ADMIN, and an engine NET_BIND_SERVICE and NET_RAW too.
@@ -74,7 +74,7 @@ ENGINE_CAPABILITIES = 1 << 10 | 1 << 12 | 1 << 13
 # What the unit gives the controller (docs/linux-controller.md), by number.
 CONTROLLER_CAPABILITIES = {"cap_kill": 5, "cap_setgid": 6, "cap_setuid": 7, "cap_setpcap": 8, "cap_net_bind_service": 10,
                            "cap_net_admin": 12, "cap_net_raw": 13, "cap_sys_ptrace": 19, "cap_bpf": 39}
-SESSION_LINKS = ("mvpn", "mvpt", "mvpi", "mvpp")
+SESSION_LINKS = ("pyxn", "pyxt", "pyxi", "pyxp")
 
 # "The Internet": WIDE is what only a full tunnel carries, NARROW what a split one does too.
 WIDE = {4: "198.51.100.7", 6: "2001:db8:100::7"}
@@ -87,7 +87,7 @@ LOCAL, LOCAL_SOURCE = {4: "10.213.7.2"}, "10.213.7.1"
 SOURCE = {"uplink": {4: "192.0.2.1", 6: "2001:db8:5::1"}, "tunnel": {4: "10.200.0.1", 6: "fdc0:200::1"}}
 FAR = {"uplink": {4: "192.0.2.2", 6: "2001:db8:5::2"}, "tunnel": {4: "10.200.0.2", 6: "fdc0:200::2"}}
 WG_PORT = 51820
-NAME, PORTS = "app.mastervpn.test", range(7000, 7400)
+NAME, PORTS = "app.pyxis.test", range(7000, 7400)
 
 
 class Failure(RuntimeError):
@@ -272,7 +272,7 @@ def as_user(user, *command, **options):
 
 
 def slice_path(user, name):
-    return f"user.slice/user-{uid(user)}.slice/user@{uid(user)}.service/mastervpn.slice/{name}"
+    return f"user.slice/user-{uid(user)}.slice/user@{uid(user)}.service/pyxis.slice/{name}"
 
 
 def start_slices(user=OWNER):
@@ -281,7 +281,7 @@ def start_slices(user=OWNER):
 
 
 def stop_slices(user=OWNER):
-    as_user(user, "systemctl", "--user", "stop", "mastervpn.slice")
+    as_user(user, "systemctl", "--user", "stop", "pyxis.slice")
     wait(lambda: not (CGROUPS / slice_path(user, DIRECT)).exists(), 5, "The end of the slices")
 
 
@@ -394,9 +394,9 @@ def disconnect():
 def leftovers():
     """What a session with app rules made, and Disconnect must have removed."""
     found = [f"table {line}" for line in run("nft", "list", "tables").splitlines()
-             if " mvpn_" in line and not line.endswith(" mvpn_lockdown")]
+             if " pyxis_" in line and not line.endswith(" pyxis_lockdown")]
     found += [f"link {link['ifname']}" for link in json.loads(run("ip", "-j", "link", "show"))
-              if link["ifname"].startswith("mvp")]
+              if link["ifname"].startswith("pyx")]
     return found + app_leftovers.found()
 
 
@@ -731,7 +731,7 @@ def case_routing():
 
 
 def case_unknown_vpn():
-    """beside a VPN of this computer that MasterVPN does not know"""
+    """beside a VPN of this computer that Pyxis does not know"""
     keys = {name: run("wg", "genkey") for name in ("host", "peer")}
     public = {name: run("wg", "pubkey", stdin=key) for name, key in keys.items()}
     space = SPACES["uplink"]
@@ -910,7 +910,7 @@ def case_engines():
             row(f"engines.{name}.disconnect-removes-everything", not found, found or "no table, link, rule, route or program")
 
 
-SIGN_IN_PAGE = "signin.mastervpn.test"
+SIGN_IN_PAGE = "signin.pyxis.test"
 
 
 def sign_in_server():
@@ -1005,7 +1005,7 @@ def case_launchers():
             uses(f"launchers.{kind}.without-drop-in", app, "tunnel", kinds=("tcp",))
         drop_in = settings / f"{prefix}.scope.d"
         as_user(OWNER, "mkdir", "-p", drop_in)
-        as_user(OWNER, "tee", drop_in / "mastervpn.conf", stdin=f"[Scope]\nSlice={DIRECT}\n")
+        as_user(OWNER, "tee", drop_in / "pyxis.conf", stdin=f"[Scope]\nSlice={DIRECT}\n")
         as_user(OWNER, "systemctl", "--user", "daemon-reload")
         with scope() as app:
             row(f"launchers.{kind}.drop-in-names-the-slice", DIRECT in app.cgroup, app.cgroup)

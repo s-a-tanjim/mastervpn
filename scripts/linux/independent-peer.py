@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The lab of remote-access-peer.sh with servers and routers that are not ours.
 
-Run as root in the disposable VM (mvpn-lab), instead of remote-access-peer.sh:
+Run as root in the disposable VM (pyxis-lab), instead of remote-access-peer.sh:
 
     independent-peer.py up [--server chr] [--router openwrt]
     remote-access-smoke.py [--server chr] [--router openwrt] ...
@@ -47,7 +47,7 @@ import independent_servers as servers  # noqa: E402
 import lab_machine  # noqa: E402
 import root_directory  # noqa: E402
 
-PEER, CACHE = Path("/var/tmp/ra-peer"), Path("/var/tmp/mastervpn-lab")
+PEER, CACHE = Path("/var/tmp/ra-peer"), Path("/var/tmp/pyxis-lab")
 STATE = PEER / "independent"
 NAMESPACE = Path("/run/netns/rasrv")
 # ssh binds it under a name 17 characters longer first; a Unix socket's path has 107 at most.
@@ -356,7 +356,7 @@ def lab_key():
     key = CACHE / "id"
     if not key.exists():
         CACHE.mkdir(exist_ok=True)
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "mastervpn-lab", "-f", key)
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pyxis-lab", "-f", key)
     return key
 
 

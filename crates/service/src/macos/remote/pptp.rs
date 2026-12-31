@@ -1,4 +1,4 @@
-//! PPTP for the macOS controller: the sans-IO client in `mastervpn-pptp`
+//! PPTP for the macOS controller: the sans-IO client in `pyxis-pptp`
 //! driven by one thread that owns the TCP control connection to port 1723, a
 //! raw GRE socket and a utun. UNVERIFIED on a real Mac; CI's smoke runs it
 //! against the crate's own test peer on an lo0 alias only.
@@ -10,8 +10,8 @@ use crate::{
     macos::utun::Utun,
     stop_signal::{StopSignal, Stopper, poll_for, stop_signal, wait},
 };
-use mastervpn_core::connection::model::FailureCode;
-use mastervpn_pptp::{Config, Failure, Link, Output, Session, gre};
+use pyxis_core::connection::model::FailureCode;
+use pyxis_pptp::{Config, Failure, Link, Output, Session, gre};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     fs::File,

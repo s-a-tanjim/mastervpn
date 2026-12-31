@@ -1,7 +1,7 @@
 //! Remote-access connect requests, checked the same way on every
 //! platform before a platform engine sees them.
 use crate::{names::state::LookupPolicy, other_vpns::OtherVpns, sign_in::SignIn};
-use mastervpn_core::{
+use pyxis_core::{
     connection::RetryPolicy,
     domain::DomainRules,
     policy::{MAX_DESTINATIONS, RoutePlan},
@@ -10,7 +10,7 @@ use mastervpn_core::{
         openconnect::{OpenConnectSignIn, username_ok},
     },
 };
-use mastervpn_ipc::{DomainSelection, RemoteAccessInput};
+use pyxis_ipc::{DomainSelection, RemoteAccessInput};
 use std::{
     net::IpAddr,
     sync::Arc,
@@ -59,14 +59,14 @@ pub struct Request {
     /// The user's apps set apart; set by the Linux controller, which knows
     /// the user.
     #[cfg(target_os = "linux")]
-    pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
+    pub(crate) app_rules: Option<pyxis_core::app_rules::AppRules>,
     /// Name rules and how names are looked up, on a phone; present only when the
     /// session needs the DNS forwarder.
     #[cfg(mobile)]
     pub(crate) names: Option<Arc<crate::names::state::DomainState>>,
     /// Apps with their own exit, on Android; set by the phones' controller.
     #[cfg(mobile)]
-    pub(crate) packages: Option<mastervpn_core::app_rules::PackageRules>,
+    pub(crate) packages: Option<pyxis_core::app_rules::PackageRules>,
     pub allow_bootstrap_dns: bool,
     /// The server's address: the profile's, or the one lookup's answer,
     /// kept for every retry of this connection.
@@ -254,7 +254,7 @@ pub(crate) fn dns_servers(
     assigned: &[IpAddr],
     carries_v4: bool,
     carries_v6: bool,
-) -> Result<Vec<IpAddr>, mastervpn_core::connection::model::FailureCode> {
+) -> Result<Vec<IpAddr>, pyxis_core::connection::model::FailureCode> {
     let chosen = if replacements.is_empty() {
         assigned
     } else {
@@ -272,7 +272,7 @@ pub(crate) fn dns_servers(
         })
         .collect();
     if servers.is_empty() {
-        return Err(mastervpn_core::connection::model::FailureCode::DnsMissing);
+        return Err(pyxis_core::connection::model::FailureCode::DnsMissing);
     }
     Ok(servers)
 }
@@ -281,10 +281,10 @@ pub(crate) fn dns_servers(
 /// model reports it.
 #[cfg(any(target_os = "linux", target_os = "macos", mobile))]
 pub(crate) fn ppp_failure(
-    failure: mastervpn_pptp::Failure,
-) -> mastervpn_core::connection::model::FailureCode {
-    use mastervpn_core::connection::model::FailureCode;
-    use mastervpn_pptp::Failure;
+    failure: pyxis_pptp::Failure,
+) -> pyxis_core::connection::model::FailureCode {
+    use pyxis_core::connection::model::FailureCode;
+    use pyxis_pptp::Failure;
     match failure {
         // A server that cannot prove the password may be an impostor; to the
         // user it is a failed sign-in either way.
@@ -347,7 +347,7 @@ mod tests {
 
     fn document(protocol: &str, server: &str) -> serde_json::Value {
         let mut value = json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": protocol,
             "server": server,
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn ipv4_only_tunnels_refuse_ipv6_dns_replacements() {
         let mut value = input(document("L2TP", "192.0.2.1"));
-        value.dns = Some(mastervpn_core::model::DnsChoice {
+        value.dns = Some(pyxis_core::model::DnsChoice {
             servers: vec!["2001:db8::53".into()],
             ..Default::default()
         });
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn added_resolvers_are_routed_or_refused_with_the_plan() {
         use crate::names::state::resolver_choice;
-        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        use pyxis_core::domain::DomainExit::{Direct, Tunnel};
         let parse = |address: &str, exit| {
             let mut value = input(document("L2TP", "192.0.2.1"));
             value.destinations = vec!["10.8.0.0/24".into()];
@@ -528,8 +528,8 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ppp_failures_map_to_what_the_user_can_act_on() {
-        use mastervpn_core::connection::model::FailureCode;
-        use mastervpn_pptp::Failure;
+        use pyxis_core::connection::model::FailureCode;
+        use pyxis_pptp::Failure;
         assert_eq!(
             ppp_failure(Failure::ServerNotProven),
             FailureCode::AuthenticationRejected

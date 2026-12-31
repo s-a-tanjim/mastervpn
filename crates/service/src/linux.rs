@@ -1,6 +1,6 @@
 //! Authenticated Linux transport. Networking is restricted to the isolated lab.
 use crate::Controller;
-use mastervpn_ipc::frame;
+use pyxis_ipc::frame;
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -13,7 +13,7 @@ use tokio::{
     task::JoinSet,
 };
 
-const RUN_DIRECTORY: &str = "/run/mastervpn";
+const RUN_DIRECTORY: &str = "/run/pyxis";
 /// A connection's request must arrive within this, so a silent client does
 /// not hold a slot for the whole request deadline.
 const READ_DEADLINE: Duration = Duration::from_secs(1);
@@ -67,7 +67,7 @@ fn ensure_run_directory() -> io::Result<()> {
     validate_directory(Path::new(RUN_DIRECTORY))
 }
 
-/// `mastervpn-service lockdown off` without a controller: turns lockdown off,
+/// `pyxis-service lockdown off` without a controller: turns lockdown off,
 /// and refuses while one runs. It takes no startup lease, which package removal
 /// holds meanwhile.
 pub async fn turn_lockdown_off() -> Result<(), Box<dyn std::error::Error>> {
@@ -217,7 +217,7 @@ pub async fn serve_network(
         "not linked"
     } else if controller
         .networks
-        .lacks_engine(&mastervpn_core::model::Protocol::OpenVPN)
+        .lacks_engine(&pyxis_core::model::Protocol::OpenVPN)
     {
         "linked but unusable"
     } else {
@@ -227,7 +227,7 @@ pub async fn serve_network(
         "controller",
         "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}, remote access {:?}; {}.",
         env!("CARGO_PKG_VERSION"),
-        mastervpn_ipc::PROTOCOL_VERSION,
+        pyxis_ipc::PROTOCOL_VERSION,
         deployment,
         openvpn_engine,
         controller.networks.remote_protocols.current().available,
@@ -308,7 +308,7 @@ async fn serve_with_edits<S, const N: usize>(
     result
 }
 
-/// `mastervpn-service restore-host-network` while the controller is stopped:
+/// `pyxis-service restore-host-network` while the controller is stopped:
 /// puts back the connection settings from before the first edit. Returns the
 /// connections it could not restore.
 pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -318,7 +318,7 @@ pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::E
     Ok(crate::host_network::restore_directly(state).await?)
 }
 
-/// `mastervpn-service restore-host-network --unkept` while the controller is
+/// `pyxis-service restore-host-network --unkept` while the controller is
 /// stopped: reverts only the change that nobody kept.
 pub async fn revert_unkept_host_change() -> Result<(), Box<dyn std::error::Error>> {
     let _runtime = Runtime::new()?;
@@ -337,7 +337,7 @@ fn require_no_saved_session() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         if journal.join("device.json").try_exists()? {
             return Err(
-                "A saved session holds networking. Start mastervpn.service and disconnect first."
+                "A saved session holds networking. Start pyxis.service and disconnect first."
                     .into(),
             );
         }

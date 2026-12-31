@@ -2,16 +2,16 @@
 //! map before a connection. The controller reads it again for itself.
 use super::MAX_VPNS;
 #[cfg(any(windows, test))]
-use mastervpn_core::other_vpn::windows;
+use pyxis_core::other_vpn::windows;
 #[cfg(any(target_os = "macos", test))]
-use mastervpn_core::other_vpn::{Link, macos};
+use pyxis_core::other_vpn::{Link, macos};
 #[cfg(any(windows, target_os = "macos", test))]
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     model::HostOwner,
     other_vpn::{IpNet, OtherVpnProgram},
 };
-use mastervpn_core::{
+use pyxis_core::{
     model::HostVpn,
     other_vpn::{Detected, MAX_PREFIXES},
 };

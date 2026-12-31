@@ -54,10 +54,10 @@ pub(in crate::wireguard) trait TunBackend: Backend {
 }
 
 pub(in crate::wireguard) fn name(id: Uuid) -> String {
-    format!("mvpt{}", &id.simple().to_string()[..11])
+    format!("pyxt{}", &id.simple().to_string()[..11])
 }
 fn alias(id: Uuid) -> String {
-    format!("mastervpn:openvpn:{id}")
+    format!("pyxis:openvpn:{id}")
 }
 
 /// Creates the TUN `name`; it lasts as long as the descriptor.

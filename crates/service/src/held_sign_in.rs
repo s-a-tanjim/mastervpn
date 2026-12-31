@@ -6,7 +6,7 @@ use crate::{
     sign_in::{SignIn, Sites},
     web_sign_in_step::{Event, Standing, Step, step},
 };
-use mastervpn_core::{connection::model::FailureCode, openvpn::web_sign_in::SignInRequest};
+use pyxis_core::{connection::model::FailureCode, openvpn::web_sign_in::SignInRequest};
 use std::time::{Duration, Instant};
 
 /// How often the [`Gate`] is checked while the server holds an attempt.
@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     use crate::executor::Error;
     use FailureCode::*;
-    use mastervpn_core::openvpn::web_sign_in::{PageRefusal, SignInPage};
+    use pyxis_core::openvpn::web_sign_in::{PageRefusal, SignInPage};
     use tokio::sync::oneshot;
 
     const HOST: &str = "login.example.com";

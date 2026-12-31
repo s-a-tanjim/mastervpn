@@ -4,8 +4,8 @@
 Run from the repository root as an ordinary user with passwordless sudo (a
 hosted CI runner), after:
 
-    cargo build -p mastervpn-service --bins --locked
-    cargo build -p mastervpn-pptp --example pptp_peer --features test-peer --locked
+    cargo build -p pyxis-service --bins --locked
+    cargo build -p pyxis-pptp --example pptp_peer --features test-peer --locked
 
 It changes the machine's real routes, DNS and pf rules, and puts them back; do
 not run it on a Mac you use. The crate's own test peer stands in for a server:
@@ -22,10 +22,10 @@ import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-BUILT_SERVICE = TARGET / "mastervpn-service"
+BUILT_SERVICE = TARGET / "pyxis-service"
 PEER = TARGET / "examples" / "pptp_peer"
-ANCHOR = "com.apple/250.mastervpn"
-DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
+ANCHOR = "com.apple/250.pyxis"
+DNS_KEY = "State:/Network/Service/com.pyxis.tunnel/DNS"
 SERVER = "198.18.202.1"
 PEER_TUNNEL, ASSIGNED, PEER_DNS = "198.18.201.1", "198.18.201.2", "198.18.201.53"
 # A replacement server the user chose in place of the one from IPCP.
@@ -36,11 +36,11 @@ try:
     INTERNET_PROBE = socket.gethostbyname("example.com")
 except OSError:
     INTERNET_PROBE = "192.0.2.1"
-USERNAME, PASSWORD = "mastervpn-ci-user", "ephemeral-ci-password"
+USERNAME, PASSWORD = "pyxis-ci-user", "ephemeral-ci-password"
 PROFILE_ID = str(uuid.uuid4())
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-pptp-smoke-"))
-INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-pptp-smoke-{uuid.uuid4().hex[:8]}"
-SERVICE = INSTALL / "mastervpn-service"
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="pyxis-pptp-smoke-"))
+INSTALL = pathlib.Path("/private/var/tmp") / f"pyxis-pptp-smoke-{uuid.uuid4().hex[:8]}"
+SERVICE = INSTALL / "pyxis-service"
 report = []
 daemon = daemon_pid = peer = None
 aliased = False
@@ -165,7 +165,7 @@ def stop_peer():
 
 
 def connect(password=PASSWORD, dns=None):
-    source = json.dumps({"format": "mastervpn-remote-access", "version": 1, "protocol": "PPTP", "server": SERVER,
+    source = json.dumps({"format": "pyxis-remote-access", "version": 1, "protocol": "PPTP", "server": SERVER,
                          "dnsServers": [], "mtu": None, "legacyCrypto": False})
     request = {"source": source, "allowBootstrapDns": False, "allowLegacyCrypto": True, "allowLan": False,
                "destinations": ["0.0.0.0/0", "::/0"], "domains": None, "dns": dns,
@@ -250,8 +250,8 @@ def checks(cycle, local, leak_before, resolver=PEER_DNS):
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(BUILT_SERVICE.exists(), "Build with: cargo build -p mastervpn-service --bins")
-    require(PEER.exists(), "Build with: cargo build -p mastervpn-pptp --example pptp_peer --features test-peer")
+    require(BUILT_SERVICE.exists(), "Build with: cargo build -p pyxis-service --bins")
+    require(PEER.exists(), "Build with: cargo build -p pyxis-pptp --example pptp_peer --features test-peer")
     baseline_state = pf_state()
     interface, local = physical_address()
     leak_before = reachable(INTERNET_PROBE, 80, bind=local)
@@ -320,7 +320,7 @@ finally:
         log = WORK / name
         if log.exists():
             print(f"--- {name} ---\n" + log.read_text(errors="replace")[-4000:], flush=True)
-    print("--- service.log ---\n" + sudo("tail", "-n", "80", "/Library/Logs/MasterVPN/service.log", check=False), flush=True)
+    print("--- service.log ---\n" + sudo("tail", "-n", "80", "/Library/Logs/Pyxis/service.log", check=False), flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as out:

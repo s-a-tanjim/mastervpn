@@ -17,7 +17,7 @@ use crate::{
     clock::boot_time,
     lockdown::{self as setting, Pause, Published, Settings, next_check},
 };
-use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
+use pyxis_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     convert::Infallible,
     io,

@@ -14,11 +14,11 @@ void run(const std::string &input) {
     ++cases;
 }
 void accepted(const std::string &input, bool challenge) {
-    mvp_profile_info info{};
-    mvp_ovpn *client = nullptr;
-    require(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(input.data()), input.size(), 0, &info, &client) == MVP_OK);
+    pyxis_profile_info info{};
+    pyxis_ovpn *client = nullptr;
+    require(pyxis_ovpn_create(reinterpret_cast<const uint8_t *>(input.data()), input.size(), 0, &info, &client) == PYXIS_OK);
     require(client && info.requires_password && bool(info.static_challenge) == challenge);
-    require(mvp_ovpn_destroy(client) == MVP_OK);
+    require(pyxis_ovpn_destroy(client) == PYXIS_OK);
     run(input);
 }
 }
@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
     run("#auth-user-pass /must-not-reoconf\xe2\xe2\xe2\xe2" "zcC/UUZTEQxCsdNceYvmkAA==\n"
         "-----END CERroto udp\nst-key\xe2\xe2\xe2\xe2\xe2\xe2\xe2\xe2\xe2");
     for (const auto *tail : {"\xe2", "\xe2\x82", "\xf0\x9f\x98", "\xc3"})
-        run(seed + "setenv UV_MASTERVPN_TRUNCATED " + std::string(40, 'x') + tail + "\n");
+        run(seed + "setenv UV_PYXIS_TRUNCATED " + std::string(40, 'x') + tail + "\n");
     for (size_t length : {size_t{1023}, size_t{1024}, size_t{1025}, size_t{4096}, size_t{4097}})
         run("static-challenge \"" + std::string(length, 'x') + "\" 1\n" + seed);
     for (size_t length : {size_t{256 * 1024 - 1}, size_t{256 * 1024}, size_t{256 * 1024 + 1}}) {

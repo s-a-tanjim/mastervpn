@@ -20,8 +20,8 @@ import urllib.request
 from ipc_client import request
 import root_directory
 
-SOCKET = Path("/run/mastervpn/control.sock")
-JOURNAL = Path("/run/mastervpn-wireguard-lab/device.json")
+SOCKET = Path("/run/pyxis/control.sock")
+JOURNAL = Path("/run/pyxis-wireguard-lab/device.json")
 DRIVER = "http://127.0.0.1:4444"
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 PROTECTED = ("10.200.0.2", "fdc0:200::2")
@@ -37,8 +37,8 @@ class Lab:
     def __init__(self, service, desktop, driver, profile, uid):
         self.service, self.desktop, self.driver, self.uid = service, desktop, driver, uid
         self.user = pwd.getpwuid(uid)
-        self.artifacts = root_directory.claim(os.environ["MASTERVPN_DESKTOP_ARTIFACTS"]) if os.environ.get("MASTERVPN_DESKTOP_ARTIFACTS") else None
-        self.root = Path("/run/mastervpn-desktop")
+        self.artifacts = root_directory.claim(os.environ["PYXIS_DESKTOP_ARTIFACTS"]) if os.environ.get("PYXIS_DESKTOP_ARTIFACTS") else None
+        self.root = Path("/run/pyxis-desktop")
         self.profile_source = profile
         self.processes = {}
         self.session = None
@@ -46,7 +46,7 @@ class Lab:
     # Processes -------------------------------------------------------------
     def prepare(self):
         # Xvfb and WebKit use /tmp; keep them in this namespace's private tmpfs.
-        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=1777,nosuid,nodev", "mastervpn-desktop-tmp", "/tmp"], check=True)
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=1777,nosuid,nodev", "pyxis-desktop-tmp", "/tmp"], check=True)
         Path("/run/user").mkdir(mode=0o755, exist_ok=True)
         os.chmod("/run/user", 0o755)
         for path, mode in ((self.root, 0o700), (Path(f"/run/user/{self.uid}"), 0o700)):
@@ -194,19 +194,19 @@ class Lab:
 
     def owned_links(self):
         links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], timeout=5))
-        return [link for link in links if link.get("ifalias", "").startswith("mastervpn:")]
+        return [link for link in links if link.get("ifalias", "").startswith("pyxis:")]
 
     def guard_tables(self):
         rules = json.loads(subprocess.check_output(["nft", "-j", "list", "ruleset"], timeout=5))
         return sorted((item["table"]["name"], item["table"]["family"]) for item in rules["nftables"]
-                      if "table" in item and item["table"]["name"].startswith("mvpn_"))
+                      if "table" in item and item["table"]["name"].startswith("pyxis_"))
 
     def require_tunnel(self):
         snapshot = self.status()
         require(snapshot["phase"] == "connected" and snapshot["protection"] == "enforcing",
                 "The UI reported protection the controller did not confirm.")
         links = self.owned_links()
-        require(len(links) == 1 and links[0]["ifname"].startswith("mvpn"), "No single owned WireGuard link.")
+        require(len(links) == 1 and links[0]["ifname"].startswith("pyxn"), "No single owned WireGuard link.")
         names, families = zip(*self.guard_tables() or [("", "")])
         require(len(set(names)) == 1 and families == ("arp", "inet"), "No single owned traffic guard.")
         for address in PROTECTED:
@@ -282,13 +282,13 @@ class Lab:
 
 
 def main():
-    require(len(sys.argv) == 5, "Use the root VM harness: wireguard-smoke.sh with MASTERVPN_DESKTOP.")
+    require(len(sys.argv) == 5, "Use the root VM harness: wireguard-smoke.sh with PYXIS_DESKTOP.")
     service, desktop, driver, profile = (Path(value) for value in sys.argv[1:])
     require(os.geteuid() == 0, "Run only through the root VM harness.")
     for namespace in ("net", "mnt"):
         require(os.readlink(f"/proc/self/ns/{namespace}") != os.readlink(f"/proc/1/ns/{namespace}"),
                 "Refusing to test outside isolated namespaces.")
-    uid = int(os.environ.get("MASTERVPN_DESKTOP_UID", "1000"))
+    uid = int(os.environ.get("PYXIS_DESKTOP_UID", "1000"))
     require(0 < uid < 65534, "The desktop must run as an ordinary user.")
     lab = Lab(service, desktop, driver, profile, uid)
     try:

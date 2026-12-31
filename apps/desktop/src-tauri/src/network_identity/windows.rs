@@ -2,8 +2,8 @@
 //! Manager's network ID, and Wi-Fi security from the WLAN service.
 use super::{HardwareAddress, Link, Medium, Route, internet_links, wlan_profile};
 use crate::host_network::{forward_table, ip, is_vpn};
-use mastervpn_core::other_vpn::windows::{Device, Origin};
-use mastervpn_ipc::network_devices;
+use pyxis_core::other_vpn::windows::{Device, Origin};
+use pyxis_ipc::network_devices;
 use std::{cell::OnceCell, collections::HashMap, net::Ipv4Addr, ptr};
 use windows::Win32::{
     Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
@@ -115,7 +115,7 @@ struct System {
 }
 
 impl System {
-    /// Whether an adapter is MasterVPN's or that of VPN software it recognises.
+    /// Whether an adapter is Pyxis's or that of VPN software it recognises.
     /// A name proves that only with a device an administrator installed: any
     /// user can dial a connection under any name.
     fn recognises(&self, row: &MIB_IF_ROW2, name: &str, description: &str) -> bool {

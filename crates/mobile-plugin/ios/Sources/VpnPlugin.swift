@@ -91,7 +91,7 @@ final class VpnPlugin: Plugin {
   }
 }
 
-@_cdecl("init_plugin_mastervpn")
+@_cdecl("init_plugin_pyxis")
 func initPlugin() -> Plugin {
   VpnPlugin()
 }

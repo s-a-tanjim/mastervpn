@@ -2,7 +2,7 @@
 //! (`windows/openconnect.rs`) that need no Windows call: what the helper's
 //! service must be, its pipes, and the order of a start and of an end. What
 //! macOS decides alike is in [`crate::openconnect_session`].
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     remote_access::openconnect::channel::{STOP, STOP_WAIT},
 };
@@ -10,13 +10,13 @@ use std::{io, time::Duration};
 
 /// The helper's Windows service, which the installer creates
 /// (`packaging/windows/openconnect-fragment.wxs`).
-pub const SERVICE: &str = "MasterVPNOpenConnect";
-const ACCOUNT: &str = r"NT SERVICE\MasterVPNOpenConnect";
+pub const SERVICE: &str = "PyxisOpenConnect";
+const ACCOUNT: &str = r"NT SERVICE\PyxisOpenConnect";
 /// [`ACCOUNT`]'s SID: `S-1-5-80` and the SHA-1 of the service's name.
-pub const ACCOUNT_SID: &str = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865";
+pub const ACCOUNT_SID: &str = "S-1-5-80-4088233024-3433861400-3619649716-219383473-2473859619";
 /// The one privilege the service may have.
 const PRIVILEGE: &str = "SeChangeNotifyPrivilege";
-/// The helper, from the directory of `mastervpn-service.exe`.
+/// The helper, from the directory of `pyxis-service.exe`.
 pub const PROGRAM: &str = r"openconnect\openconnect-helper.exe";
 /// The library the helper loads from beside it.
 pub const LIBRARY: &str = r"openconnect\libopenconnect-5.dll";
@@ -63,7 +63,7 @@ fn program(command: &str) -> Option<&str> {
 
 /// The control and the packet pipe of the attempt `id`, 32 hex digits.
 pub fn pipe_names(id: &str) -> [String; 2] {
-    ["control", "packets"].map(|name| format!(r"\\.\pipe\MasterVPN-openconnect-{id}-{name}"))
+    ["control", "packets"].map(|name| format!(r"\\.\pipe\Pyxis-openconnect-{id}-{name}"))
 }
 
 /// LocalSystem, and the helper with `FILE_GENERIC_READ | FILE_GENERIC_WRITE`.
@@ -78,11 +78,11 @@ pub fn pipe_sddl() -> String {
 pub enum Unfit {
     #[error("This package was built without the OpenConnect helper.")]
     Missing,
-    #[error("The OpenConnect helper's service {0}. Install MasterVPN again.")]
+    #[error("The OpenConnect helper's service {0}. Install Pyxis again.")]
     Changed(&'static str),
     #[error("The OpenConnect helper's service could not be read: {0}")]
     Unread(io::Error),
-    #[error("The OpenConnect helper is not started: {0}. Install MasterVPN again.")]
+    #[error("The OpenConnect helper is not started: {0}. Install Pyxis again.")]
     Untrusted(io::Error),
 }
 

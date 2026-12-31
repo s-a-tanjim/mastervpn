@@ -1,6 +1,6 @@
 use super::*;
 use crate::peer::{Peer, PeerConfig, PeerOutput};
-use mastervpn_pptp::link::ServerConfig;
+use pyxis_pptp::link::ServerConfig;
 use std::net::Ipv4Addr;
 
 const STEP: Duration = Duration::from_millis(50);
@@ -171,9 +171,7 @@ fn a_wrong_password_sends_no_binding() {
     let (failure, ..) = pump(&mut client, &mut peer, &mut Duration::default(), 40, 4096);
     assert_eq!(
         failure,
-        Some(Failure::Ppp(
-            mastervpn_pptp::Failure::AuthenticationRejected
-        ))
+        Some(Failure::Ppp(pyxis_pptp::Failure::AuthenticationRejected))
     );
     assert!(
         said(&mut client)
@@ -293,7 +291,7 @@ fn every_phase_has_a_deadline() {
         assert!(
             matches!(
                 failure,
-                Failure::PeerUnreachable | Failure::Ppp(mastervpn_pptp::Failure::PeerUnreachable)
+                Failure::PeerUnreachable | Failure::Ppp(pyxis_pptp::Failure::PeerUnreachable)
             ),
             "{failure:?}"
         );

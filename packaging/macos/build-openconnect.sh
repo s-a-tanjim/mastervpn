@@ -11,7 +11,7 @@
 # against small servers on 127.0.0.1; they need Python's cryptography package.
 #
 # openconnect's release is pinned in helpers/openconnect/source.env. A copy in
-# target/openconnect-downloads (or MASTERVPN_OPENCONNECT_DOWNLOADS) is used if it
+# target/openconnect-downloads (or PYXIS_OPENCONNECT_DOWNLOADS) is used if it
 # has the right hash. OpenSSL is static, from vcpkg at the commit that
 # build-openvpn.sh pins. libxml2, zlib and iconv are macOS's own.
 set -eu
@@ -34,7 +34,7 @@ helper="$root/helpers/openconnect"
 payload="$root/packaging/openconnect_payload.py"
 stage="$root/target/openconnect-stage"
 work="$root/target/openconnect-macos"
-downloads="${MASTERVPN_OPENCONNECT_DOWNLOADS:-$root/target/openconnect-downloads}"
+downloads="${PYXIS_OPENCONNECT_DOWNLOADS:-$root/target/openconnect-downloads}"
 # No earlier result may stand in for a build that fails.
 rm -rf "$stage" "$work"
 mkdir -p "$work/pkgconfig" "$downloads"

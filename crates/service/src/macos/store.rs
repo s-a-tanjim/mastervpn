@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(super) fn directory_path() -> PathBuf {
-    PathBuf::from("/Library/Application Support/MasterVPN")
+    PathBuf::from("/Library/Application Support/Pyxis")
 }
 
 /// Creates the directory (root only, mode 0700) or refuses one that someone
@@ -23,7 +23,7 @@ pub(super) fn ensure_directory() -> io::Result<PathBuf> {
     if !metadata.is_dir() || metadata.uid() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "The MasterVPN data directory must be a real directory owned by root.",
+            "The Pyxis data directory must be a real directory owned by root.",
         ));
     }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
@@ -34,7 +34,7 @@ pub(super) fn ensure_directory() -> io::Result<PathBuf> {
 /// administrators only (group `admin`), like the Windows log's protected DACL.
 pub(super) fn log_directory() -> io::Result<PathBuf> {
     const ADMIN_GROUP: u32 = 80;
-    let path = PathBuf::from("/Library/Logs/MasterVPN");
+    let path = PathBuf::from("/Library/Logs/Pyxis");
     match fs::DirBuilder::new().mode(0o750).create(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -44,7 +44,7 @@ pub(super) fn log_directory() -> io::Result<PathBuf> {
     if !metadata.is_dir() || metadata.uid() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "The MasterVPN log directory must be a real directory owned by root.",
+            "The Pyxis log directory must be a real directory owned by root.",
         ));
     }
     std::os::unix::fs::chown(&path, Some(0), Some(ADMIN_GROUP))?;
@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn a_file_is_replaced_whole_and_kept_when_the_new_one_cannot_be_written() {
-        let directory = std::env::temp_dir().join(format!("mvpn-store-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-store-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&directory).unwrap();
         let path = directory.join("guard.rules");
         write_private(&path, "first").unwrap();

@@ -7,7 +7,7 @@ use crate::{
     system_bus::{self, network_manager},
 };
 use gio::{glib::Variant, prelude::*};
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::TUNNEL_ONLY_MARK,
     model::{HostOwner, HostRoute, HostRouteKind, HostRouteOrigin},
     other_vpn::{SESSION_TABLE, SESSION_TABLE_MASK},
@@ -54,7 +54,7 @@ pub(super) fn links() -> Option<Vec<Link>> {
 /// A route of the controller's session. Only root can give one this table and
 /// protocol; NetworkManager writes its own protocols, whatever the table.
 fn of_session(route: &HostRoute) -> bool {
-    route.owner == HostOwner::MasterVpn
+    route.owner == HostOwner::Pyxis
         && route.origin == HostRouteOrigin::Other
         && (route.table & SESSION_TABLE_MASK == SESSION_TABLE || route.table == TUNNEL_ONLY_MARK)
 }
@@ -320,7 +320,7 @@ IP address       HW type     Flags       HW address            Mask     Device
 
     #[test]
     fn hardware_is_found_under_virtual_devices() {
-        let root = std::env::temp_dir().join(format!("mastervpn-net-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("pyxis-net-{}", uuid::Uuid::new_v4()));
         let device = |name: &str, kind: &str, entries: &[&str]| {
             for entry in entries {
                 std::fs::create_dir_all(root.join(name).join(entry)).unwrap();
@@ -438,20 +438,15 @@ IP address       HW type     Flags       HW address            Mask     Device
 
     #[test]
     fn a_session_is_told_by_its_routes_not_by_its_interfaces_name() {
-        use HostOwner::MasterVpn;
+        use HostOwner::Pyxis;
         use HostRouteOrigin::{Other, Static};
         let table = SESSION_TABLE | 0x12;
-        assert!(of_session(&route("mvpn0", table, Other, MasterVpn)));
-        assert!(of_session(&route(
-            "mvpn0",
-            TUNNEL_ONLY_MARK,
-            Other,
-            MasterVpn
-        )));
+        assert!(of_session(&route("pyxn0", table, Other, Pyxis)));
+        assert!(of_session(&route("pyxn0", TUNNEL_ONLY_MARK, Other, Pyxis)));
         for named_alike in [
-            route("mvpn9", 254, Static, MasterVpn),
-            route("mvpn9", 254, Other, MasterVpn),
-            route("mvpn9", table, Static, MasterVpn),
+            route("pyxn9", 254, Static, Pyxis),
+            route("pyxn9", 254, Other, Pyxis),
+            route("pyxn9", table, Static, Pyxis),
         ] {
             assert!(!of_session(&named_alike));
         }

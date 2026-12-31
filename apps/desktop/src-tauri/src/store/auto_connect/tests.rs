@@ -3,7 +3,7 @@ use crate::{
     network_identity::{Identity, Medium, Uplink, address_for_tests},
     store::tests::{Vault, wireguard},
 };
-use mastervpn_core::{
+use pyxis_core::{
     import::{ImportedProfile, ProfileSource, parse_import, parse_import_with},
     openvpn::profile::Consents,
     other_vpn::OtherVpnProgram,
@@ -182,7 +182,7 @@ fn openvpn_covers_the_server_an_automatic_connection_uses() {
         ["one.example.com", "two.example.com"]
     );
     // The proxy looks the servers up, not this computer.
-    summary.proxy = Some(mastervpn_core::model::ProxySummary {
+    summary.proxy = Some(pyxis_core::model::ProxySummary {
         endpoint: "Proxy.example.com:3128".into(),
         basic_auth: false,
     });
@@ -194,7 +194,7 @@ fn openvpn_covers_the_server_an_automatic_connection_uses() {
 #[test]
 fn a_proxy_password_that_is_not_saved_keeps_a_profile_from_connecting_automatically() {
     use crate::auto_connect::block;
-    use mastervpn_core::model::AutoConnectBlock;
+    use pyxis_core::model::AutoConnectBlock;
     let mut store = store();
     let source = format!(
         "http-proxy 192.0.2.8 3128 auto-nct\n{}",
@@ -332,7 +332,7 @@ fn a_vpn_is_new_until_the_window_showed_it_and_keeps_its_choice() {
         ..vpn("wg0", true)
     };
     assert_eq!(store.note_vpns(vec![other.clone()]).unwrap(), [other]);
-    assert!(store.set_vpn(&vpn("mvpn0", true)).is_err());
+    assert!(store.set_vpn(&vpn("pyxn0", true)).is_err());
     for index in 0..MAX_KNOWN_VPNS {
         store.set_vpn(&vpn(&format!("tun{index}"), true)).unwrap();
     }
@@ -342,7 +342,7 @@ fn a_vpn_is_new_until_the_window_showed_it_and_keeps_its_choice() {
 #[test]
 fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
     use crate::auto_connect::block;
-    use mastervpn_core::model::AutoConnectBlock;
+    use pyxis_core::model::AutoConnectBlock;
     let mut store = store();
     let session = store.save("Session", &wireguard(NUMERIC), false).unwrap();
     assert_eq!(block(&store, &session), Some(AutoConnectBlock::SessionOnly));
@@ -370,7 +370,7 @@ fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
 
     // Nor can a saved login hold the one-time code of the moment.
     let code = parse_import(
-        r#"{"format":"mastervpn-remote-access","version":1,"protocol":"GlobalProtect",
+        r#"{"format":"pyxis-remote-access","version":1,"protocol":"GlobalProtect",
             "server":"vpn.example.com","openconnect":{"port":443,"signIn":"passwordAndCode"}}"#
             .to_owned()
             .into(),

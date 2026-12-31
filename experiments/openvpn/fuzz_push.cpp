@@ -26,8 +26,8 @@ const std::set<std::string> &directives() {
 void check_accepted(const std::string &message) {
     if (message.compare(0, 5, "PUSH_") != 0) return;
     require(message.compare(0, 11, "PUSH_REPLY,") == 0);
-    require(message.size() <= mastervpn::PushPolicy::message_limit);
-    openvpn::OptionList::Limits limits("", mastervpn::PushPolicy::total_limit, 64, 16, 0, 64);
+    require(message.size() <= pyxis::PushPolicy::message_limit);
+    openvpn::OptionList::Limits limits("", pyxis::PushPolicy::total_limit, 64, 16, 0, 64);
     const auto options = openvpn::OptionList::parse_from_csv_static(message.substr(11), &limits);
     require(!options.empty());
     for (const auto &option : options) {
@@ -40,7 +40,7 @@ void check_accepted(const std::string &message) {
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    mastervpn::PushPolicy policy;
+    pyxis::PushPolicy policy;
     const std::string input(reinterpret_cast<const char *>(data), size);
     bool rejected = false;
     for (size_t start = 0; start <= input.size();) {

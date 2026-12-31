@@ -1,5 +1,5 @@
 //! The C interface of the static library in the tunnel extension of iOS.
-//! `include/mastervpn_mobile.h` declares it for Swift and says what each
+//! `include/pyxis_mobile.h` declares it for Swift and says what each
 //! function promises; the two change together (`header_tests`). The Swift side
 //! is `native/ios/Tunnel/ControllerHost.swift`. UNVERIFIED on a
 //! device.
@@ -16,14 +16,14 @@ use crate::{
     lifetime::{Extension, Lifetime},
     on_demand::{NoRequest, StoreError},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionSnapshot, FailureCode},
     remote_access::Platform,
 };
-use mastervpn_service::mobile::{
+use pyxis_service::mobile::{
     HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying,
 };
-pub use mastervpn_service::mobile::{LastSession, answer_without_controller};
+pub use pyxis_service::mobile::{LastSession, answer_without_controller};
 use serde::de::DeserializeOwned;
 use std::{
     ffi::c_void,
@@ -34,7 +34,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-/// `MasterVpnHost`: what Swift does for the controller, on Rust's threads.
+/// `PyxisHost`: what Swift does for the controller, on Rust's threads.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HostCalls {
@@ -91,7 +91,7 @@ fn name(code: FailureCode) -> String {
         .unwrap_or_default()
 }
 
-/// `MasterVpnStoredRequest`: one of them is set.
+/// `PyxisStoredRequest`: one of them is set.
 #[repr(C)]
 pub struct StoredRequest {
     request: Bytes,
@@ -136,7 +136,7 @@ impl TunnelHost for IosHost {
             &mut failure,
         );
         // SAFETY: Swift leaves it alone or sets it to bytes that
-        // `mastervpn_bytes_copy` made.
+        // `pyxis_bytes_copy` made.
         let failure = unsafe { failure.take() };
         if !established {
             let words = failure.map_or_else(
@@ -182,7 +182,7 @@ impl TunnelHost for IosHost {
 
 /// What a call of Swift's said, `None` for nothing.
 fn json<T: DeserializeOwned>(answer: Bytes) -> Option<T> {
-    // SAFETY: Swift makes its answers with `mastervpn_bytes_copy` and gives
+    // SAFETY: Swift makes its answers with `pyxis_bytes_copy` and gives
     // each away once.
     serde_json::from_slice(&unsafe { answer.take() }?).ok()
 }
@@ -206,7 +206,7 @@ fn running() -> Option<(&'static PhoneController, &'static Lifetime<HostCalls>)>
 fn launch(
     calls: HostCalls,
 ) -> Result<(&'static PhoneController, &'static Lifetime<HostCalls>), StartError> {
-    mastervpn_ipc::crash::disable_dumps();
+    pyxis_ipc::crash::disable_dumps();
     let released = Arc::new(Notify::new());
     let controller = controller::start(IosHost {
         calls,
@@ -234,10 +234,10 @@ fn start(calls: HostCalls, on_demand: bool) -> Result<(), StartError> {
 }
 
 /// # Safety
-/// `host` points to a `MasterVpnHost` whose context lives as long as the
-/// process, and `failure` to a `MasterVpnBytes` that can be written.
+/// `host` points to a `PyxisHost` whose context lives as long as the
+/// process, and `failure` to a `PyxisBytes` that can be written.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mastervpn_start(
+unsafe extern "C" fn pyxis_start(
     host: *const HostCalls,
     on_demand: bool,
     failure: *mut Bytes,
@@ -255,7 +255,7 @@ unsafe extern "C" fn mastervpn_start(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mastervpn_stored_request() -> StoredRequest {
+extern "C" fn pyxis_stored_request() -> StoredRequest {
     let nothing = || StoredRequest {
         request: Bytes::NONE,
         refused: Bytes::NONE,
@@ -280,7 +280,7 @@ extern "C" fn mastervpn_stored_request() -> StoredRequest {
 /// # Safety
 /// `length` bytes at `request` can be read during the call.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mastervpn_answer(request: *const u8, length: usize) -> Bytes {
+unsafe extern "C" fn pyxis_answer(request: *const u8, length: usize) -> Bytes {
     guarded(Bytes::NONE, || {
         // SAFETY: the caller's promise.
         let request = unsafe { lent(request, length) };
@@ -294,7 +294,7 @@ unsafe extern "C" fn mastervpn_answer(request: *const u8, length: usize) -> Byte
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mastervpn_disconnect(milliseconds: u32) -> bool {
+extern "C" fn pyxis_disconnect(milliseconds: u32) -> bool {
     guarded(false, || {
         let limit = Duration::from_millis(milliseconds.into());
         running().is_none_or(|(controller, lifetime)| {
@@ -304,7 +304,7 @@ extern "C" fn mastervpn_disconnect(milliseconds: u32) -> bool {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mastervpn_network_changed() {
+extern "C" fn pyxis_network_changed() {
     guarded((), || {
         if let Some(controller) = controller::running() {
             controller.network_changed();
@@ -315,7 +315,7 @@ extern "C" fn mastervpn_network_changed() {
 /// # Safety
 /// `length` bytes at `data` can be read during the call.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mastervpn_bytes_copy(data: *const u8, length: usize) -> Bytes {
+unsafe extern "C" fn pyxis_bytes_copy(data: *const u8, length: usize) -> Bytes {
     // SAFETY: the caller's promise.
     guarded(Bytes::NONE, || Bytes::copy(unsafe { lent(data, length) }))
 }
@@ -323,7 +323,7 @@ unsafe extern "C" fn mastervpn_bytes_copy(data: *const u8, length: usize) -> Byt
 /// # Safety
 /// `bytes` came from this library and is freed once.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mastervpn_bytes_free(bytes: Bytes) {
+unsafe extern "C" fn pyxis_bytes_free(bytes: Bytes) {
     // SAFETY: the caller's promise. Dropping them wipes them.
     guarded((), || drop(unsafe { bytes.take() }));
 }

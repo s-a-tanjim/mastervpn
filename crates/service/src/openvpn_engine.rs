@@ -7,8 +7,8 @@
 //! engine's worker.
 use crate::openvpn_server::Pin;
 #[cfg(target_os = "macos")]
-use mastervpn_core::openvpn::abi::SignInOffer;
-use mastervpn_core::openvpn::abi::{
+use pyxis_core::openvpn::abi::SignInOffer;
+use pyxis_core::openvpn::abi::{
     self, AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, Snapshot, TransportOffer,
     TransportTarget, TunOffer,
 };

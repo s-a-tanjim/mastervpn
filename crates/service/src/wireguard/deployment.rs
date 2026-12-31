@@ -25,14 +25,14 @@ impl Deployment {
     pub(crate) fn wireguard_journal(self) -> &'static Path {
         Path::new(match self {
             Self::Lab => lab::JOURNAL,
-            Self::System => "/run/mastervpn/wireguard",
+            Self::System => "/run/pyxis/wireguard",
         })
     }
 
     pub(crate) fn openvpn_journal(self) -> &'static Path {
         Path::new(match self {
-            Self::Lab => "/run/mastervpn-openvpn-transport-lab",
-            Self::System => "/run/mastervpn/openvpn",
+            Self::Lab => "/run/pyxis-openvpn-transport-lab",
+            Self::System => "/run/pyxis/openvpn",
         })
     }
 
@@ -40,8 +40,8 @@ impl Deployment {
     /// only place the report hook writes.
     pub(crate) fn remote_journal(self) -> &'static Path {
         Path::new(match self {
-            Self::Lab => "/run/mastervpn-remote-access-lab",
-            Self::System => "/run/mastervpn/remote-access",
+            Self::Lab => "/run/pyxis-remote-access-lab",
+            Self::System => "/run/pyxis/remote-access",
         })
     }
 }

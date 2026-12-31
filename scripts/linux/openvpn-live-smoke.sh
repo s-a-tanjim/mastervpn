@@ -58,7 +58,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-lab_inner_up mastervpn-openvpn-live "$upstream"
+lab_inner_up pyxis-openvpn-live "$upstream"
 workdir=$lab_workdir
 python3 "$root/scripts/linux/openvpn-live-smoke.py" "$binary" "$profile" "$workdir" "$upstream" "$legacy" "$family" &
 runner_pid=$!

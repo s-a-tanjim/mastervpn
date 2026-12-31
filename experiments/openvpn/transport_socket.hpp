@@ -2,7 +2,7 @@
 #include "adapter.h"
 #include <cerrno>
 #include <cstring>
-#if defined(MVP_OVPN_PHONE)
+#if defined(PYXIS_OVPN_PHONE)
 // First: Android also defines __linux__, and iOS __APPLE__.
 #include "phone_transport_socket.hpp"
 using PlatformTransportSocket = PhoneTransportSocket;
@@ -28,11 +28,11 @@ public:
         uint64_t cookie = 0, device = 0, inode = 0;
         bool socket = false, unconnected = false, unbound = false, current_namespace = false;
     };
-    static bool matches(const Facts &facts, const mvp_transport_target &target, uint32_t mark = 0) {
+    static bool matches(const Facts &facts, const pyxis_transport_target &target, uint32_t mark = 0) {
         return facts.socket && facts.unconnected && facts.unbound && facts.current_namespace
             && !facts.listening && facts.cookie && facts.inode && facts.mark == mark
             && facts.domain == (target.remote.family == 4 ? AF_INET : AF_INET6)
-            && facts.type == (target.protocol == MVP_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM)
+            && facts.type == (target.protocol == PYXIS_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM)
             && facts.protocol == static_cast<int>(target.protocol);
     }
     static bool inspect(int fd, Facts &out) {
@@ -66,7 +66,7 @@ public:
         out.current_namespace = socket_info.st_dev == current_info.st_dev && socket_info.st_ino == current_info.st_ino;
         return true;
     }
-    bool capture(int fd, mvp_transport_offer &offer) {
+    bool capture(int fd, pyxis_transport_offer &offer) {
         int duplicate;
         do { duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (duplicate < 0 && errno == EINTR);
         if (duplicate < 0) return false;
@@ -77,7 +77,7 @@ public:
         offer.namespace_device = facts.device; offer.namespace_inode = facts.inode;
         return true;
     }
-    bool approve(const mvp_transport_offer &offer, uint32_t mark) {
+    bool approve(const pyxis_transport_offer &offer, uint32_t mark) {
         Facts facts;
         if (!mark || !inspect(fd_(), facts) || !matches(facts, offer.target)
             || facts.cookie != offer.socket_cookie || facts.device != offer.namespace_device
@@ -134,14 +134,14 @@ class WindowsTransportSocket {
         out.interface_index = value;
         return true;
     }
-    static bool matches(const Facts &facts, const mvp_transport_target &target, DWORD index = 0) {
+    static bool matches(const Facts &facts, const pyxis_transport_target &target, DWORD index = 0) {
         return facts.unconnected && facts.unbound && !facts.listening && facts.interface_index == index
             && facts.family == (target.remote.family == 4 ? AF_INET : AF_INET6)
-            && facts.type == (target.protocol == MVP_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM)
+            && facts.type == (target.protocol == PYXIS_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM)
             && facts.protocol == static_cast<int>(target.protocol);
     }
 public:
-    bool capture(SOCKET socket, mvp_transport_offer &offer) {
+    bool capture(SOCKET socket, pyxis_transport_offer &offer) {
         socket_ = socket;
         Facts facts;
         const int family = offer.target.remote.family == 4 ? AF_INET : AF_INET6;
@@ -151,7 +151,7 @@ public:
         return true;
     }
     // `index` is the physical interface the host chose; zero is refused.
-    bool approve(const mvp_transport_offer &offer, uint32_t index) {
+    bool approve(const pyxis_transport_offer &offer, uint32_t index) {
         if (!index || socket_ == INVALID_SOCKET) return false;
         const int family = offer.target.remote.family == 4 ? AF_INET : AF_INET6;
         Facts facts;
@@ -219,16 +219,16 @@ class DarwinTransportSocket {
         }
         return false;
     }
-    static bool matches(const Facts &facts, const mvp_transport_target &target, unsigned int index = 0) {
-        const bool tcp = target.protocol == MVP_TRANSPORT_TCP;
+    static bool matches(const Facts &facts, const pyxis_transport_target &target, unsigned int index = 0) {
+        const bool tcp = target.protocol == PYXIS_TRANSPORT_TCP;
         return facts.socket && facts.unconnected && facts.unbound && !facts.listening
             && facts.interface_index == index
-            && (tcp || target.protocol == MVP_TRANSPORT_UDP)
+            && (tcp || target.protocol == PYXIS_TRANSPORT_UDP)
             && facts.family == (target.remote.family == 4 ? AF_INET : AF_INET6)
             && facts.type == (tcp ? SOCK_STREAM : SOCK_DGRAM);
     }
 public:
-    bool capture(int fd, mvp_transport_offer &offer) {
+    bool capture(int fd, pyxis_transport_offer &offer) {
         int duplicate;
         do { duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (duplicate < 0 && errno == EINTR);
         if (duplicate < 0) return false;
@@ -238,7 +238,7 @@ public:
         return true;
     }
     // `index` is the physical interface the host chose; zero is refused.
-    bool approve(const mvp_transport_offer &offer, uint32_t index) {
+    bool approve(const pyxis_transport_offer &offer, uint32_t index) {
         Facts facts;
         if (!index || !fd_.defined() || !inspect(fd_(), facts) || !matches(facts, offer.target)) return false;
         const unsigned int value = index;
@@ -253,8 +253,8 @@ using PlatformTransportSocket = DarwinTransportSocket;
 #else
 class UnsupportedTransportSocket {
 public:
-    bool capture(int, mvp_transport_offer &) { return false; }
-    bool approve(const mvp_transport_offer &, uint32_t) { return false; }
+    bool capture(int, pyxis_transport_offer &) { return false; }
+    bool approve(const pyxis_transport_offer &, uint32_t) { return false; }
     void close() {}
 };
 using PlatformTransportSocket = UnsupportedTransportSocket;

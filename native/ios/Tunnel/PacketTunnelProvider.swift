@@ -27,7 +27,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // from its settings, has what the app left for it.
         request = try asked.map { $0 as Data } ?? ControllerHost.storedRequest()
       } catch {
-        NSLog("MasterVPN did not connect: %@", error.localizedDescription)
+        NSLog("Pyxis did not connect: %@", error.localizedDescription)
         completionHandler(error)
         return
       }
@@ -62,7 +62,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // Before the queue: it fails an attempt that a request may wait for.
     host.stop()
     host.requests.async {
-      _ = mastervpn_disconnect(Self.stopMilliseconds)
+      _ = pyxis_disconnect(Self.stopMilliseconds)
       // Also a start that still waited for the queue.
       self.host.stop()
       completionHandler()
@@ -75,6 +75,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   override func wake() {
     // The network may have been replaced without a word of it.
-    mastervpn_network_changed()
+    pyxis_network_changed()
   }
 }

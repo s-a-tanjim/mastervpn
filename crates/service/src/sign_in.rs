@@ -2,7 +2,7 @@
 //! and opens the window, and the executor, which shows it and passes on that
 //! the user wants it opened.
 use crate::{Account, clock::boot_time, executor::Error};
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         ControlError,
         model::{FailureCode, WebSignInStatus},

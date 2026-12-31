@@ -10,7 +10,7 @@
 //! descriptor. So it outlasts a crash of this service, which keeps a
 //! tunnel-only app from going direct meanwhile; recovery takes it off.
 use super::{EngineError, firewall::GuardPolicy};
-use mastervpn_core::app_rules::{AppMode, AppRules, AppRulesStatus};
+use pyxis_core::app_rules::{AppMode, AppRules, AppRulesStatus};
 use std::{
     ffi::CString,
     fs, io,
@@ -26,7 +26,7 @@ use std::{
 
 const CGROUPS: &str = "/sys/fs/cgroup";
 /// The slice systemd nests both kinds under.
-const PARENT: &str = "mastervpn.slice";
+const PARENT: &str = "pyxis.slice";
 
 static SUPPORTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<Active<Kernel>>> = Mutex::new(None);
@@ -410,7 +410,7 @@ impl Host for Kernel {
     fn load(&self, mark: u32) -> io::Result<(OwnedFd, u32)> {
         let code = program(mark);
         let mut name = [0; 16];
-        name[..9].copy_from_slice(b"mastervpn");
+        name[..5].copy_from_slice(b"pyxis");
         let mut load = Load {
             kind: CGROUP_SOCK,
             count: code.len() as u32,

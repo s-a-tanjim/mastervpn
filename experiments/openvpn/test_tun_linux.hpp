@@ -26,7 +26,7 @@ inline uint32_t pseudo(std::string_view packet, bool v6) {
 inline std::string echo(bool v6, bool reply) {
     const size_t ip = v6 ? 40 : 20;
     std::string bytes(ip + 8, '\0');
-    bytes += "mastervpn-kernel";
+    bytes += "pyxis-kernel";
     bytes[0] = v6 ? 0x60 : 0x45;
     if (v6) {
         word(bytes, 4, bytes.size() - 40); bytes[6] = 58; bytes[7] = 64;
@@ -125,13 +125,13 @@ inline void reject_formats() {
             ifreq reported{}; CHECK(::ioctl(fd(), TUNGETIFF, &reported) == 0);
             CHECK(reported.ifr_flags & IFF_NO_PI); // Actually NOFILTER: exercise the ioctl ambiguity.
         }
-        mvp_ovpn builder;
+        pyxis_ovpn builder;
         configure_test_tun(builder, test_tun_source(2));
         std::thread engine([&] { CHECK(builder.tun_builder_establish() == -1); });
         const auto offer = review(&builder);
-        CHECK(mvp_ovpn_tun_approve(&builder, offer.generation, fd()) == MVP_UNSUPPORTED);
-        CHECK(::fcntl(fd(), F_GETFD) >= 0 && builder.read_offer().state == MVP_TUN_REVIEW);
-        CHECK(mvp_ovpn_tun_reject(&builder, offer.generation) == MVP_OK);
+        CHECK(pyxis_ovpn_tun_approve(&builder, offer.generation, fd()) == PYXIS_UNSUPPORTED);
+        CHECK(::fcntl(fd(), F_GETFD) >= 0 && builder.read_offer().state == PYXIS_TUN_REVIEW);
+        CHECK(pyxis_ovpn_tun_reject(&builder, offer.generation) == PYXIS_OK);
         engine.join();
         if (persistent) CHECK(::ioctl(fd(), TUNSETPERSIST, 0) == 0);
         fd.reset(); absent("mvbad0");
@@ -145,7 +145,7 @@ struct EchoParent : PacketParent {
     }
 };
 inline void roundtrip() {
-    mvp_ovpn builder;
+    pyxis_ovpn builder;
     auto fd = device("mvtun0", IFF_TUN | IFF_NO_PI);
     ip({"link", "set", "lo", "up"});
     ip({"address", "add", "10.8.0.2/24", "dev", "mvtun0"});
@@ -167,7 +167,7 @@ inline void roundtrip() {
     std::thread engine([&] { tun->tun_start(options, transport, crypto); });
     const auto offer = review(&builder);
     CHECK(offer.address_count == 2 && offer.mtu == 1400);
-    CHECK(mvp_ovpn_tun_approve(&builder, offer.generation, fd()) == MVP_OK);
+    CHECK(pyxis_ovpn_tun_approve(&builder, offer.generation, fd()) == PYXIS_OK);
     fd.reset(); engine.join();
     CHECK(parent.connected && !parent.failed && ::if_nametoindex("mvtun0") != 0);
     for (bool v6 : {false, true}) {
@@ -182,7 +182,7 @@ inline void roundtrip() {
     }
     CHECK(parent.ipv4 && parent.ipv6 && !parent.failed);
     tun->stop(); context.poll(); absent("mvtun0");
-    CHECK(builder.read_offer().state == MVP_TUN_CLOSED);
+    CHECK(builder.read_offer().state == PYXIS_TUN_CLOSED);
 }
 inline int run() {
     if (!isolated()) {

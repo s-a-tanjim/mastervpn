@@ -7,7 +7,7 @@ use super::{
     tun::OpenTun,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::PackageRules,
     connection::model::{FailureCode, ProtectionState},
 };

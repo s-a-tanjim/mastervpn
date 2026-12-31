@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Spike for per-app routing on Linux; not product code. See README.md.
 
-Run as root in a disposable VM only, with no MasterVPN session and no other VPN:
+Run as root in a disposable VM only, with no Pyxis session and no other VPN:
 
     spike.py run [SECTION ...]   # all sections, or the named ones
     spike.py list                # the sections
@@ -48,7 +48,7 @@ WORK = Path("/run/app-rules-spike")
 SAVED = WORK / "sysctl.json"
 PROGRAM = Path("/usr/local/lib/app-rules-spike/spike.py")
 CGROUPS = Path("/sys/fs/cgroup")
-TABLE, LOCKDOWN, PROBE = "mvpn_appspike", "mvpn_lockdown_spike", "mvpn_appspike_probe"
+TABLE, LOCKDOWN, PROBE = "pyxis_appspike", "pyxis_lockdown_spike", "pyxis_appspike_probe"
 
 # "The Internet": WIDE is what only a full tunnel carries, NARROW what a split one does too.
 WIDE = {4: "198.51.100.0/24", 6: "2001:db8:100::/48"}
@@ -547,7 +547,7 @@ def uid(user=USERS[0]):
     return pwd.getpwnam(user).pw_uid
 
 
-DIRECT_SLICE, TUNNEL_SLICE = "mastervpn-direct.slice", "mastervpn-tunnel.slice"
+DIRECT_SLICE, TUNNEL_SLICE = "pyxis-direct.slice", "pyxis-tunnel.slice"
 
 
 def direct_path(user=USERS[0]):
@@ -878,7 +878,7 @@ def section_binding():
     path, name = direct_path(), DIRECT_SLICE
 
     def stop():
-        as_user(USERS[0], "systemctl", "--user", "stop", "mastervpn.slice")
+        as_user(USERS[0], "systemctl", "--user", "stop", "pyxis.slice")
         shutil.rmtree(CGROUPS / path, ignore_errors=True)
         wait(lambda: cgroup_id(path) is None, 5, "The end of the slice")
 
@@ -968,9 +968,9 @@ def section_levels():
     as_user(USERS[0], "mkdir", "-p", str(CGROUPS / twin))
     for how in ("nft", "bpf"):
         STAND.apply(how=how)
-        inside = {"service": {"slice": DIRECT_SLICE}, "nested-slice": {"slice": "mastervpn-direct-deeper.slice"},
+        inside = {"service": {"slice": DIRECT_SLICE}, "nested-slice": {"slice": "pyxis-direct-deeper.slice"},
                   "scope": {"wrapper": ["systemd-run", "--user", "--scope", "--quiet", f"--slice={DIRECT_SLICE}"]}}
-        outside = {"common-prefix": {"slice": "mastervpn-directory.slice"}, "parent-slice": {"slice": "mastervpn.slice"},
+        outside = {"common-prefix": {"slice": "pyxis-directory.slice"}, "parent-slice": {"slice": "pyxis.slice"},
                    "other-user": {"user": USERS[1], "slice": DIRECT_SLICE}}
         for name, options in inside.items():
             with App(**options) as app:
@@ -1227,7 +1227,7 @@ def section_lockdown():
     known = {"Tailscale bypass": (0x80000, 0xFF0000), "Tailscale subnet": (0x40000, 0xFF0000),
              "wg-quick": (0xCA6C, 0xFFFFFFFF), "Mullvad": (0x6D6F6C65, 0xFFFFFFFF),
              "kube-proxy masquerade": (0x4000, 0x4000), "kube-proxy drop": (0x8000, 0x8000),
-             "MasterVPN session": (0x6D000000, 0xFF000000)}
+             "Pyxis session": (0x6D000000, 0xFF000000)}
     hits = [f"{name} takes {mark:#x}" for name, (value, mask) in known.items() for mark in (DIRECT, TUNNELLED)
             if mark & mask == value]
     row("h.marks-do-not-collide", not hits, "; ".join(hits) or f"{DIRECT:#x}, {TUNNELLED:#x} against {', '.join(known)}")
@@ -1513,7 +1513,7 @@ def preflight():
     require(BPF_CALL, f"No bpf(2) number for {platform.machine()}")
     require(out("stat", "-fc", "%T", CGROUPS) == "cgroup2fs", "This VM does not use the unified cgroup hierarchy.")
     tables = out("nft", "list", "tables")
-    require("mvpn_" not in tables, f"A MasterVPN guard is here (disconnect, lockdown off), or `clean` is due: {tables}")
+    require("pyxis_" not in tables, f"A Pyxis guard is here (disconnect, lockdown off), or `clean` is due: {tables}")
     for family in (4, 6):
         for line in out("ip", f"-{family}", "rule", "show").splitlines():
             require(int(line.split(":")[0]) in (0, 220, 32766, 32767), f"An unknown policy rule is here: {line}")
@@ -1622,7 +1622,7 @@ def clean():
     shutil.rmtree(PROGRAM.parent, ignore_errors=True)
     leftovers = [name for name in (UPLINK, WG) if Path(f"/sys/class/net/{name}").exists()]
     leftovers += [user for user in USERS if run("id", user, check=False).returncode == 0]
-    leftovers += [line for line in run("nft", "list", "tables", check=False).stdout.splitlines() if "mvpn_appspike" in line]
+    leftovers += [line for line in run("nft", "list", "tables", check=False).stdout.splitlines() if "pyxis_appspike" in line]
     return leftovers
 
 

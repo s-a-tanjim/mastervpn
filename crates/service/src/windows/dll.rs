@@ -1,6 +1,6 @@
 //! Loading a library that ships beside the service.
 //!
-//! Only the absolute path next to `mastervpn-service.exe` and System32 are
+//! Only the absolute path next to `pyxis-service.exe` and System32 are
 //! searched, never `PATH` or the working directory. The installer build
 //! verifies the upstream signatures. There is no Authenticode check at
 //! load time: [`super::installation`] sees that only administrators can write

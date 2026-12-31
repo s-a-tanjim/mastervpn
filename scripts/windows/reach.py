@@ -1,22 +1,22 @@
 """reach.c for anyconnect_cases.py: compiles it, and reads its exit status.
 
 The compiler is the one packaging/windows/build-openconnect.ps1 unpacks, below its checkout in
-C:\\src\\mastervpn. MASTERVPN_LAB_GCC names another."""
+C:\\src\\pyxis. PYXIS_LAB_GCC names another."""
 import os
 from pathlib import Path
 import subprocess
 
 SOURCE = Path(__file__).resolve().with_name("reach.c")
-TOOLS, COMPILER = Path(r"C:\src\mastervpn\target\openconnect-windows"), "winlibs-*/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+TOOLS, COMPILER = Path(r"C:\src\pyxis\target\openconnect-windows"), "winlibs-*/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
 STARTED = 0x100
 
 
 def compiler():
-    if named := os.environ.get("MASTERVPN_LAB_GCC"):
+    if named := os.environ.get("PYXIS_LAB_GCC"):
         return Path(named)
     found = sorted(TOOLS.glob(COMPILER))
     if not found:
-        raise RuntimeError(f"reach.c needs a compiler, and there is no {TOOLS / COMPILER}: run build-openconnect.ps1 or set MASTERVPN_LAB_GCC")
+        raise RuntimeError(f"reach.c needs a compiler, and there is no {TOOLS / COMPILER}: run build-openconnect.ps1 or set PYXIS_LAB_GCC")
     return found[-1]
 
 

@@ -21,7 +21,7 @@ import openvpn_sign_in_cases as sign_in
 
 CLIENT = ['ip', 'netns', 'exec', 'mvovpn-client']
 SERVER = ['ip', 'netns', 'exec', 'mvovpn-server']
-JOURNAL = Path('/run/mastervpn-openvpn-transport-lab/device.json')
+JOURNAL = Path('/run/pyxis-openvpn-transport-lab/device.json')
 PROTECTED = ('203.0.113.9', '2001:db8:200::9')
 UNDERLAY = ('192.0.2.2', '2001:db8:0::2')
 DNS = ('10.200.0.1', 'fdc0:200::1')
@@ -50,12 +50,12 @@ def certificates(directory):
     """Ephemeral mutual-TLS credentials; no trust-store or installed-file changes."""
     for stem in ('ca', 'other-ca'):
         run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-            '-nodes', '-sha256', '-days', '2', '-subj', f'/CN=MasterVPN ephemeral {stem}',
+            '-nodes', '-sha256', '-days', '2', '-subj', f'/CN=Pyxis ephemeral {stem}',
             '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
             '-keyout', str(directory / f'{stem}.key'), '-out', str(directory / f'{stem}.crt'))
     for serial, (stem, purpose) in enumerate((('server', 'serverAuth'), ('client', 'clientAuth')), 10):
         run('openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-            '-nodes', '-sha256', '-subj', f'/CN=mastervpn-lab-{stem}',
+            '-nodes', '-sha256', '-subj', f'/CN=pyxis-lab-{stem}',
             '-keyout', str(directory / f'{stem}.key'), '-out', str(directory / f'{stem}.csr'))
         extension = directory / f'{stem}.ext'
         extension.write_text(f'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={purpose}\n')
@@ -67,7 +67,7 @@ def certificates(directory):
 def profile(directory, protocol, full, negative=None, authentication=None, hostname=False):
     client_proto, _, endpoint = protocol
     if hostname:
-        endpoint = 'endpoint.mastervpn.test'
+        endpoint = 'endpoint.pyxis.test'
     ca = 'other-ca' if negative == 'issuer' else 'ca'
     source = f'client\ndev tun\nproto {client_proto}\nremote {endpoint} 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\n'
     if authentication:
@@ -92,7 +92,7 @@ def server_config(directory, protocol, full, negative=None, authentication=None,
     ccd.mkdir(exist_ok=True)
     # The compatibility helper may push the obsolete tun-ipv6 flag. Our client
     # intentionally rejects it; remove that flag for this supported-subset case.
-    (ccd / 'mastervpn-lab-client').write_text('push-remove tun-ipv6\n')
+    (ccd / 'pyxis-lab-client').write_text('push-remove tun-ipv6\n')
     options = ['dev tun0', f'proto {server_proto}', f'local {endpoint}', 'port 1194',
                'topology subnet', 'server 10.200.0.0 255.255.255.0', 'server-ipv6 fdc0:200::/64',
                'dh none', 'disable-dco', 'data-ciphers AES-256-GCM', 'auth SHA256',
@@ -253,7 +253,7 @@ def query(server, *, blocked=False, tcp=False, port=53, record='A', check=True):
 
 def observe_plaintext():
     # Later than the guard: escaped packets would increment these counters.
-    run(*CLIENT, 'nft', '-f', '-', input='''table inet mastervpn_observer {
+    run(*CLIENT, 'nft', '-f', '-', input='''table inet lab_observer {
  counter plaintext {}
  counter dns {}
  counter underlay {}
@@ -272,7 +272,7 @@ def observe_plaintext():
 
 
 def counter(name):
-    document = capture(*CLIENT, 'nft', '-j', 'list', 'counter', 'inet', 'mastervpn_observer', name)
+    document = capture(*CLIENT, 'nft', '-j', 'list', 'counter', 'inet', 'lab_observer', name)
     records = [v['counter'] for v in document['nftables'] if 'counter' in v]
     require(len(records) == 1, 'Missing observer counter.')
     return records[0]['packets']
@@ -300,9 +300,9 @@ def recovered(service, initial, table=None, index=None):
     require(not JOURNAL.exists(), 'Recovery left its journal.')
     require(base_state() == initial, 'Cleanup changed main routes or left policy rules.')
     links = capture(*CLIENT, 'ip', '-j', 'link', 'show')
-    require(not any(link['ifname'].startswith('mvpt') for link in links), 'Cleanup left a TUN.')
+    require(not any(link['ifname'].startswith('pyxt') for link in links), 'Cleanup left a TUN.')
     tables = [v['table']['name'] for v in capture(*CLIENT, 'nft', '-j', 'list', 'ruleset')['nftables'] if 'table' in v]
-    require(tables == ['mastervpn_observer'], 'Cleanup changed unrelated firewall state or left a guard.')
+    require(tables == ['lab_observer'], 'Cleanup changed unrelated firewall state or left a guard.')
     if table is not None:
         for family in ('-4', '-6'):
             routes = capture(*CLIENT, 'ip', '-j', family, 'route', 'show', 'table', 'all')
@@ -372,7 +372,7 @@ def check_live_tunnel(client, initial, full, dns_before):
     require(not full or counter('underlay') == underlay_before, 'Full routing sent underlay traffic onto lan0.')
     query('127.0.0.53', record='A')
     query('127.0.0.53', record='AAAA')
-    run(*CLIENT, 'python3', '-c', "import socket; a={v[4][0] for v in socket.getaddrinfo('probe.mastervpn.test',None)}; assert {'10.200.0.2','fdc0:200::2'} <= a")
+    run(*CLIENT, 'python3', '-c', "import socket; a={v[4][0] for v in socket.getaddrinfo('probe.pyxis.test',None)}; assert {'10.200.0.2','fdc0:200::2'} <= a")
     no_plaintext(dns_before)
     return table, index
 
@@ -394,7 +394,7 @@ def case(binary, service, directory, protocol, full, outcome='graceful', negativ
         for host in UNDERLAY:
             query(host)
         for name in ('plaintext', 'dns'):
-            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'mastervpn_observer', name)
+            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         if outcome == 'cancel':
             run(*SERVER, 'nft', '-f', '-', input='table inet cancel_wait {\n chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; }\n}\n')
         log = directory / f'{label}-client.log'
@@ -465,7 +465,7 @@ def verify_blocked_bootstrap(initial, dns_before=0):
     require(record['version'] == 7 and record['interfaceIndex'] is None,
             'Pending or rejected authentication retained tunnel ownership.')
     require(base_state() == initial, 'Pending or rejected connection changed host routing.')
-    require(not any(link['ifname'].startswith('mvpt') for link in capture(*CLIENT, 'ip', '-j', 'link', 'show')),
+    require(not any(link['ifname'].startswith('pyxt') for link in capture(*CLIENT, 'ip', '-j', 'link', 'show')),
             'Pending or rejected connection left a TUN device.')
     for address in PROTECTED:
         ping(address, blocked=True)
@@ -536,10 +536,10 @@ def check_clean_bootstrap(initial):
     require(snapshot['protection'] == 'off' and not snapshot['cleanupRequired']
             and snapshot['statistics'] is None and not JOURNAL.exists(), 'Bootstrap left networking resources.')
     require(base_state() == initial, 'Bootstrap changed host routing.')
-    require(not any(link['ifname'].startswith('mvpt') for link in capture(*CLIENT, 'ip', '-j', 'link', 'show')),
+    require(not any(link['ifname'].startswith('pyxt') for link in capture(*CLIENT, 'ip', '-j', 'link', 'show')),
             'Bootstrap left a TUN device.')
     tables = [v['table']['name'] for v in capture(*CLIENT, 'nft', '-j', 'list', 'ruleset')['nftables'] if 'table' in v]
-    require(tables == ['mastervpn_observer'], 'Bootstrap changed firewall state.')
+    require(tables == ['lab_observer'], 'Bootstrap changed firewall state.')
 
 
 def reject_unapproved(command, initial, counts_path):
@@ -558,10 +558,10 @@ def bootstrap_preflight(client, command, initial, counts_path):
     reject_unapproved(command, initial, counts_path)
     before = dns_counts(counts_path)
     configuration = command['configuration']
-    require(configuration['source'].count('endpoint.mastervpn.test') == 1, 'Unexpected hostname fixture.')
+    require(configuration['source'].count('endpoint.pyxis.test') == 1, 'Unexpected hostname fixture.')
     time.sleep(0.55)
     ipc_accept({**command, 'configuration': {**configuration, 'allowBootstrapDns': True,
-               'source': configuration['source'].replace('endpoint.mastervpn.test', 'missing.mastervpn.test')}})
+               'source': configuration['source'].replace('endpoint.pyxis.test', 'missing.pyxis.test')}})
     wait_for(client, lambda: ipc_status()['phase'] == 'failed')
     failed = ipc_status()
     require(failed['failure'] == 'endpointResolutionFailed' and failed['retryCount'] == 0,
@@ -619,7 +619,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
         for address in (*PROTECTED, *UNDERLAY, *DNS):
             ping(address)
         for name in ('plaintext', 'dns'):
-            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'mastervpn_observer', name)
+            run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         client = start(CLIENT + [binary, '--serve', '--owner', '1000'], directory / f'{label}-controller.log')
         wait_for(client, lambda: 'Ok' in ipc_request(1000, {'type': 'status'}).get('response', {}))
         value = SOCKET.lstat()
@@ -778,7 +778,7 @@ def domain_case(binary, service, directory, crash):
     server = client = None
     initial = base_state()
     table = index = None
-    ruled = 'ruled.mastervpn.test'
+    ruled = 'ruled.pyxis.test'
     deep = ('203.0.113.10', '2001:db8:200::10')
     resolver_networks = ['10.200.0.0/24', 'fdc0:200::/64']
     try:
@@ -812,7 +812,7 @@ def domain_case(binary, service, directory, crash):
             require(route(address) == interface, f'{address} was not routed through the TUN.')
             ping(address)
             ping(address, blocked=True, interface='lan0')
-        guard = 'mvpn_' + uuid.UUID(record['deviceId']).hex
+        guard = 'pyxis_' + uuid.UUID(record['deviceId']).hex
         sets = {v['set']['name']: v['set'].get('elem', []) for v in capture(*CLIENT, 'nft', '-j', 'list', 'table', 'inet', guard)['nftables'] if 'set' in v}
         require(sorted(sets['domain_tunnel4']) == sorted([PROTECTED[0], deep[0]])
                 and sorted(sets['domain_tunnel6']) == sorted([PROTECTED[1], deep[1]]),
@@ -849,7 +849,7 @@ def domain_direct_case(binary, service, directory):
     server = client = None
     initial = base_state()
     table = index = None
-    ruled, hostile = 'ruled.mastervpn.test', 'hostile.mastervpn.test'
+    ruled, hostile = 'ruled.pyxis.test', 'hostile.pyxis.test'
     deep = ('203.0.113.10', '2001:db8:200::10')
     try:
         server = start(SERVER + ['openvpn', '--config', str(config)], directory / f'{label}-server.log')
@@ -882,7 +882,7 @@ def domain_direct_case(binary, service, directory):
         # the resolver must stay off the uplink and out of the direct sets.
         for address in ('10.200.0.2', 'fdc0:200::2', *DNS):
             require(route(address) != 'lan0', f'A hostile answer moved {address} onto the uplink.')
-        guard = 'mvpn_' + uuid.UUID(record['deviceId']).hex
+        guard = 'pyxis_' + uuid.UUID(record['deviceId']).hex
         sets = {v['set']['name']: v['set'].get('elem', []) for v in capture(*CLIENT, 'nft', '-j', 'list', 'table', 'inet', guard)['nftables'] if 'set' in v}
         require(not {'10.200.0.2', 'fdc0:200::2'} & set(sets['domain_direct4'] + sets['domain_direct6']),
                 'A hostile answer reached the direct sets.')
@@ -914,7 +914,7 @@ def main():
     require(len(sys.argv) == 4, 'Use the isolated shell harness.')
     binary, service, work = sys.argv[1:]
     directory = Path(work).resolve()
-    require(os.geteuid() == 0 and directory.parent == Path('/run') and directory.name.startswith('mastervpn-openvpn-session.'), 'Invalid lab context.')
+    require(os.geteuid() == 0 and directory.parent == Path('/run') and directory.name.startswith('pyxis-openvpn-session.'), 'Invalid lab context.')
     require(os.readlink('/proc/self/ns/mnt') != os.readlink('/proc/1/ns/mnt'), 'Private mount namespace required.')
     namespaces = [os.stat(p).st_ino for p in ['/proc/self/ns/net', '/proc/1/ns/net', '/run/netns/mvovpn-client', '/run/netns/mvovpn-server']]
     require(len(set(namespaces)) == 4, 'Distinct isolated network namespaces required.')
@@ -924,22 +924,22 @@ def main():
     certificates(directory)
     observe_plaintext()
     print(run('openvpn', '--version').stdout.splitlines()[0], flush=True)
-    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'domains':
+    if os.environ.get('PYXIS_SMOKE_ONLY') == 'domains':
         # Development shortcut; qualification runs every case.
         for crash in (False, True):
             domain_case(binary, service, directory, crash)
         domain_direct_case(binary, service, directory)
         return
-    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'advanced':
+    if os.environ.get('PYXIS_SMOKE_ONLY') == 'advanced':
         advanced.run_all(sys.modules[__name__], binary, service, directory)
         controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
         return
-    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'full':
+    if os.environ.get('PYXIS_SMOKE_ONLY') == 'full':
         for protocol in PROTOCOLS:
             case(binary, service, directory, protocol, True)
         controller_case(binary, service, directory, True, False)
         return
-    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'sign-in':
+    if os.environ.get('PYXIS_SMOKE_ONLY') == 'sign-in':
         sign_in.run_all(sys.modules[__name__], binary, service, directory)
         return
     for protocol in PROTOCOLS:

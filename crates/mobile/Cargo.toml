@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-mobile"
+name = "pyxis-mobile"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -13,18 +13,18 @@ crate-type = ["rlib", "staticlib"]
 
 [features]
 # The engine that packaging/mobile/build-openvpn.sh built for the target.
-openvpn-native = ["mastervpn-service/openvpn-native"]
+openvpn-native = ["pyxis-service/openvpn-native"]
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-mastervpn-ipc = { path = "../ipc" }
-mastervpn-service = { path = "../service" }
+pyxis-ipc = { path = "../ipc" }
+pyxis-service = { path = "../service" }
 thiserror = "2"
 tokio.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The version Tauri uses.
 jni = "0.21"
-mastervpn-core = { path = "../core" }
+pyxis-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -33,7 +33,7 @@ zeroize.workspace = true
 # Its keychain attributes, which security-framework cannot set.
 core-foundation = "0.10"
 libc = "0.2"
-mastervpn-core = { path = "../core" }
+pyxis-core = { path = "../core" }
 # The system's check of a server's certificate: iOS does not tell its roots.
 security-framework = "3"
 security-framework-sys = "2"
@@ -43,8 +43,8 @@ zeroize.workspace = true
 
 # The parts of the iOS side that need no iOS, tested on every system.
 [dev-dependencies]
-mastervpn-core = { path = "../core" }
-mastervpn-ipc = { path = "../ipc" }
+pyxis-core = { path = "../core" }
+pyxis-ipc = { path = "../ipc" }
 serde_json.workspace = true
 thiserror = "2"
 tokio = { workspace = true, features = ["test-util"] }

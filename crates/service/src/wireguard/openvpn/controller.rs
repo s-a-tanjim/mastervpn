@@ -4,7 +4,7 @@ use crate::{
     executor::{Depth, Executor, Platform},
     sign_in::SignIn,
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, ConnectionManager, CounterSample, Effect, Event,
     model::{FailureCode, ProtectionState},
 };
@@ -108,12 +108,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     for ControllerPlatform<S, B, F>
 {
     type Configuration = Configuration;
-    fn routing(
-        config: &Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+    fn routing(config: &Configuration) -> Option<pyxis_core::connection::model::SessionRouting> {
         Some(config.session_routing())
     }
-    fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
+    fn retry_policy(config: &Configuration) -> pyxis_core::connection::RetryPolicy {
         config.retry_policy()
     }
     fn sign_in(config: &Configuration) -> Option<&SignIn> {
@@ -232,7 +230,7 @@ pub(crate) async fn executor<
 ) -> Result<
     (
         crate::executor::Handle<Configuration>,
-        impl std::future::Future<Output = mastervpn_core::connection::model::ConnectionSnapshot>,
+        impl std::future::Future<Output = pyxis_core::connection::model::ConnectionSnapshot>,
     ),
     Box<dyn std::error::Error>,
 > {

@@ -22,10 +22,10 @@ The price is one more capability, `CAP_BPF`, and a small wrapper around `bpf(2)`
 
 ## Slices
 
-systemd nests slices at dashes: `mastervpn-direct.slice` is `mastervpn.slice/mastervpn-direct.slice`. The path is
+systemd nests slices at dashes: `pyxis-direct.slice` is `pyxis.slice/pyxis-direct.slice`. The path is
 
 ```
-user.slice/user-<uid>.slice/user@<uid>.service/mastervpn.slice/mastervpn-direct.slice     (level 5)
+user.slice/user-<uid>.slice/user@<uid>.service/pyxis.slice/pyxis-direct.slice     (level 5)
 ```
 
 A slice that was started stays when its last app ends. Stopping it or logging out removes it, and a new one has a new ID. What that means differs by kind:
@@ -45,7 +45,7 @@ Marks: `0x6e000001` direct, `0x6e000002` tunnel-only. Rules compare all 32 bits,
 
 | Software | Mark (mask) | Clash |
 |---|---|---|
-| MasterVPN session, lookups | `0x6d000000`–`0x6dffffff` | None: another high byte |
+| Pyxis session, lookups | `0x6d000000`–`0x6dffffff` | None: another high byte |
 | Tailscale | `0x80000`, `0x40000` (`0xff0000`) | None: those bits are 0 in ours |
 | wg-quick | `0xca6c` | None |
 | NetworkManager's WireGuard | From `0xca6c` up, chosen per connection | None in practice |
@@ -121,7 +121,7 @@ What DNS following the map means: a direct app may get an address meant for the 
 
 | Way | Verdict |
 |---|---|
-| A drop-in `<unit prefix>-.scope.d/mastervpn.conf` with `Slice=` in `~/.config/systemd/user` | Chosen. It also covers starts from the desktop's own menu |
+| A drop-in `<unit prefix>-.scope.d/pyxis.conf` with `Slice=` in `~/.config/systemd/user` | Chosen. It also covers starts from the desktop's own menu |
 | Moving the scope after start | Loses the first connections |
 | Starting in a scope of the right name | Snap only |
 | The controller matching scopes by name | No: any program of the user can take any name, and there is a race at each start |

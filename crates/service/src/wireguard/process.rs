@@ -618,8 +618,7 @@ mod tests {
     }
     impl Helper {
         fn new(body: &str) -> Self {
-            let directory =
-                std::env::temp_dir().join(format!("mastervpn-helper-{}", Uuid::new_v4()));
+            let directory = std::env::temp_dir().join(format!("pyxis-helper-{}", Uuid::new_v4()));
             fs::create_dir(&directory).unwrap();
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
             let path = directory.join("helper");
@@ -667,7 +666,7 @@ mod tests {
         let (_sender, receiver) = watch::channel(false);
         let output = helper
             .run(
-                &["setconf", "mvpn-test", "/dev/stdin"],
+                &["setconf", "pyxn-test", "/dev/stdin"],
                 Some(b"public-test-payload"),
                 receiver,
                 Duration::from_secs(2),
@@ -898,7 +897,7 @@ tried(socket.getaddrinfo, '192.0.2.1', '443')
     impl Watched {
         /// Started by the unit, whose set has what is listed.
         fn new(root: bool) -> Self {
-            let unit = include_str!("../../../../packaging/linux/mastervpn-network.service");
+            let unit = include_str!("../../../../packaging/linux/pyxis-network.service");
             let held = unit
                 .lines()
                 .find_map(|line| line.strip_prefix("CapabilityBoundingSet="))

@@ -1,4 +1,4 @@
-# Builds mastervpn_openvpn.dll, the OpenVPN 3 Core adapter in experiments\openvpn,
+# Builds pyxis_openvpn.dll, the OpenVPN 3 Core adapter in experiments\openvpn,
 # with MSVC, a static C runtime and static OpenSSL/LZ4 from a pinned vcpkg, then
 # runs its portable ABI test. Prints the DLL's path as the last line.
 #
@@ -31,7 +31,7 @@ $vcpkg = $env:VCPKG_ROOT
 if (-not $vcpkg) { $vcpkg = Join-Path $root 'target\vcpkg' }
 # Only a repository of its own: the Rust cache can restore target\vcpkg
 # without a working .git, and git would then act on this checkout instead,
-# asking MasterVPN's own remote for the vcpkg commit.
+# asking Pyxis's own remote for the vcpkg commit.
 $top = $null
 if (Test-Path $vcpkg) {
     $top = git -C $vcpkg rev-parse --show-toplevel 2>$null
@@ -62,7 +62,7 @@ if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed.' }
 # The Visual Studio generator finds MSVC without a developer prompt.
 cmake -S (Join-Path $root 'experiments\openvpn') -B $BuildDir -A x64 `
     "-DCMAKE_TOOLCHAIN_FILE=$vcpkg\scripts\buildsystems\vcpkg.cmake" `
-    "-DVCPKG_TARGET_TRIPLET=$Triplet" -DMVP_OVPN_RUST_TEST=OFF
+    "-DVCPKG_TARGET_TRIPLET=$Triplet" -DPYXIS_OVPN_RUST_TEST=OFF
 if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed.' }
 cmake --build $BuildDir --config Release --parallel
 if ($LASTEXITCODE -ne 0) { throw 'cmake build failed.' }
@@ -71,6 +71,6 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw 'ctest failed.' }
 }
 
-$dll = Join-Path $BuildDir 'Release\mastervpn_openvpn.dll'
+$dll = Join-Path $BuildDir 'Release\pyxis_openvpn.dll'
 if (-not (Test-Path $dll)) { throw "$dll was not built." }
 $dll

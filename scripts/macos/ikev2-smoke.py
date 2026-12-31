@@ -4,7 +4,7 @@
 Run from the repository root as an ordinary user with passwordless sudo (a
 hosted CI runner), after:
 
-    cargo build -p mastervpn-service --bins --locked
+    cargo build -p pyxis-service --bins --locked
     packaging/macos/build-strongswan.sh <payload>   # then installed root-owned
     brew install strongswan                          # the test server
 
@@ -25,10 +25,10 @@ import json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, u
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-BUILT_SERVICE = TARGET / "mastervpn-service"
-CHARON = pathlib.Path("/Library/PrivilegedHelperTools/mastervpn-charon")
-ANCHOR = "com.apple/250.mastervpn"
-DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
+BUILT_SERVICE = TARGET / "pyxis-service"
+CHARON = pathlib.Path("/Library/PrivilegedHelperTools/pyxis-charon")
+ANCHOR = "com.apple/250.pyxis"
+DNS_KEY = "State:/Network/Service/com.pyxis.tunnel/DNS"
 SERVER = "198.18.204.1"
 # What the server's selectors cover, its pool, and the DNS server it pushes.
 SELECTED, PROBE = "198.18.210.0/24", "198.18.210.7"
@@ -37,11 +37,11 @@ REPLACEMENT_DNS = "198.18.210.54"
 # A reserved documentation domain that really serves pages; looked up before
 # any guard exists.
 INTERNET_PROBE_NAME = "example.com"
-USERNAME, PASSWORD = "mastervpn-ci-user", "ephemeral-ci-password"
+USERNAME, PASSWORD = "pyxis-ci-user", "ephemeral-ci-password"
 PROFILE_ID = str(uuid.uuid4())
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-ikev2-smoke-"))
-INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-ikev2-smoke-{uuid.uuid4().hex[:8]}"
-SERVICE = INSTALL / "mastervpn-service"
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="pyxis-ikev2-smoke-"))
+INSTALL = pathlib.Path("/private/var/tmp") / f"pyxis-ikev2-smoke-{uuid.uuid4().hex[:8]}"
+SERVICE = INSTALL / "pyxis-service"
 VICI = WORK / "server.vici"
 report = []
 daemon = daemon_pid = server = None
@@ -172,7 +172,7 @@ def certificates():
         (WORK / f"{name}.key").write_bytes(key)
         (WORK / f"{name}.pem").write_bytes(make(
             "--self", "--ca", "--lifetime", "2", "--in", str(WORK / f"{name}.key"), "--type", "rsa",
-            "--dn", f"CN=MasterVPN CI {name}", "--outform", "pem"))
+            "--dn", f"CN=Pyxis CI {name}", "--outform", "pem"))
     (WORK / "server.key").write_bytes(make("--gen", "--type", "rsa", "--size", "2048", "--outform", "pem"))
     public = make("--pub", "--in", str(WORK / "server.key"), "--type", "rsa")
     (WORK / "server.pem").write_bytes(make(
@@ -283,7 +283,7 @@ def server_packets_in():
 
 
 def connect(password=PASSWORD, dns=None, ca=None):
-    document = {"format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2", "server": SERVER,
+    document = {"format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2", "server": SERVER,
                 "dnsServers": [], "mtu": None, "legacyCrypto": False,
                 "ikev2": {"auth": "eapMschapv2",
                           "caCertificates": [(WORK / (ca or "ca.pem")).read_text()]}}
@@ -339,7 +339,7 @@ def disconnect(session, baseline_state, cycle):
     require(pf_state() == baseline_state, f"{cycle}: pf is {pf_state()}, was {baseline_state}.")
     require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), f"{cycle}: the DNS entry remains.")
     require(not (interface_for(PROBE) or "").startswith("utun"), f"{cycle}: a tunnel route remains.")
-    require("mastervpn-charon" not in sh("ps", "-axo", "comm"), f"{cycle}: the controller's charon still runs.")
+    require("pyxis-charon" not in sh("ps", "-axo", "comm"), f"{cycle}: the controller's charon still runs.")
     note(f"{cycle}: disconnect", "protection off, charon gone, rules, DNS and routes removed, pf restored")
 
 
@@ -368,7 +368,7 @@ def checks(cycle, local, probe_address, resolver=PUSHED_DNS):
     before, before_in = packets_out(tunnel), server_packets_in()[0]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         for _ in range(5):
-            probe.sendto(b"mastervpn-ci", (PROBE, 9))
+            probe.sendto(b"pyxis-ci", (PROBE, 9))
     deadline = time.time() + 10
     while ((sent := packets_out(tunnel) - before) < 5 or server_packets_in()[0] - before_in < 5) \
             and time.time() < deadline:
@@ -393,7 +393,7 @@ def refused(cycle, expected, baseline_state, **kw):
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(BUILT_SERVICE.exists(), "Build with: cargo build -p mastervpn-service --bins")
+    require(BUILT_SERVICE.exists(), "Build with: cargo build -p pyxis-service --bins")
     require(CHARON.exists(), "Install the bundled charon: packaging/macos/build-strongswan.sh")
     baseline_state = pf_state()
     interface, local = physical_address()
@@ -463,7 +463,7 @@ finally:
         if subprocess.run(["sudo", "-n", "test", "-f", str(log)]).returncode == 0:
             text = sudo("cat", str(log), check=False)
             print(f"--- {name} ---\n" + text[-6000:], flush=True)
-    print("--- service.log ---\n" + sudo("tail", "-n", "120", "/Library/Logs/MasterVPN/service.log", check=False), flush=True)
+    print("--- service.log ---\n" + sudo("tail", "-n", "120", "/Library/Logs/Pyxis/service.log", check=False), flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as out:

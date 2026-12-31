@@ -12,7 +12,7 @@
 //! - Once the server has held the attempt, the engine's latest event can still
 //!   be the request for this sign-in, which is then no failure.
 use crate::sign_in::{PAGE_WAIT, SignIn, late};
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInRequest},
 };
@@ -136,7 +136,7 @@ pub(crate) fn step(at: Standing, event: Event<'_>) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::openvpn::{abi::SignInOffer, web_sign_in::SignInPage};
+    use pyxis_core::openvpn::{abi::SignInOffer, web_sign_in::SignInPage};
     use tokio::sync::oneshot;
 
     const URL: &str = "https://login.example.com/start?code=synthetic";

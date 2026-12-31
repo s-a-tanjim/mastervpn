@@ -9,7 +9,7 @@ const generated = spawnSync(
     "--locked",
     "--quiet",
     "-p",
-    "mastervpn-core",
+    "pyxis-core",
     "--example",
     "export_types",
   ],

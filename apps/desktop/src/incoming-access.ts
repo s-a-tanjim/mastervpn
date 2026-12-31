@@ -6,8 +6,8 @@ import { saveSettings } from "./saved-settings";
  * the switch in Settings and the profile's own choice both on. Neither comes
  * from a profile's file.
  */
-const ENABLED_KEY = "mastervpn.allowIncoming";
-const PROFILES_KEY = "mastervpn.incomingProfiles";
+const ENABLED_KEY = "pyxis.allowIncoming";
+const PROFILES_KEY = "pyxis.incomingProfiles";
 
 function chosenProfiles(): string[] {
   try {

@@ -1,26 +1,26 @@
 case "${1:-}" in
     configure)
-        deb-systemd-helper unmask mastervpn.service
+        deb-systemd-helper unmask pyxis.service
         # was-enabled is true on first installation, so new installs are enabled;
         # an administrator's later disable survives upgrades.
-        if deb-systemd-helper --quiet was-enabled mastervpn.service; then
-            deb-systemd-helper enable mastervpn.service
+        if deb-systemd-helper --quiet was-enabled pyxis.service; then
+            deb-systemd-helper enable pyxis.service
         else
-            deb-systemd-helper update-state mastervpn.service
+            deb-systemd-helper update-state pyxis.service
         fi
         # Restores lockdown at boot; does nothing while it is off.
-        deb-systemd-helper unmask mastervpn-lockdown.service
-        if deb-systemd-helper --quiet was-enabled mastervpn-lockdown.service; then
-            deb-systemd-helper enable mastervpn-lockdown.service
+        deb-systemd-helper unmask pyxis-lockdown.service
+        if deb-systemd-helper --quiet was-enabled pyxis-lockdown.service; then
+            deb-systemd-helper enable pyxis-lockdown.service
         else
-            deb-systemd-helper update-state mastervpn-lockdown.service
+            deb-systemd-helper update-state pyxis-lockdown.service
         fi
-        take_over_lockdown /var/lib/mastervpn
-        systemd-sysusers mastervpn.conf
+        take_over_lockdown /var/lib/pyxis
+        systemd-sysusers pyxis.conf
         reload_manager
         finish_maintenance /run
         start_service
-        printf '%s\n' 'MasterVPN controller installed. Users signed in at this computer can connect from the MasterVPN app.'
+        printf '%s\n' 'Pyxis controller installed. Users signed in at this computer can connect from the Pyxis app.'
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         finish_maintenance /run

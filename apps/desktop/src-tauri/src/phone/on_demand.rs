@@ -7,8 +7,8 @@ use crate::{
     SharedState, access,
     network::automatic::{self, NotConnected},
 };
-use mastervpn_ipc::{Command, client::ClientError};
-use mastervpn_mobile::ios::{
+use pyxis_ipc::{Command, client::ClientError};
+use pyxis_mobile::ios::{
     answer_without_controller,
     on_demand::{self as shared, Setting},
 };
@@ -26,10 +26,10 @@ struct OnDemand;
 
 impl Setting for OnDemand {
     async fn is_on(&self) -> bool {
-        tauri_plugin_mastervpn::is_on_demand().await
+        tauri_plugin_pyxis::is_on_demand().await
     }
     async fn set(&self, on: bool) -> Result<(), String> {
-        tauri_plugin_mastervpn::set_on_demand(on)
+        tauri_plugin_pyxis::set_on_demand(on)
             .await
             .map_err(|error| format!("\"Connect On Demand\" did not change: {error}"))
     }

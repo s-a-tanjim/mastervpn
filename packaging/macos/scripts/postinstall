@@ -1,28 +1,28 @@
 #!/bin/sh
 # Runs as root after the payload is copied: start the controller.
 set -eu
-LABEL=com.mastervpn.controller
+LABEL=com.pyxis.controller
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 
-chown root:wheel "$PLIST" /Library/PrivilegedHelperTools/mastervpn-service
+chown root:wheel "$PLIST" /Library/PrivilegedHelperTools/pyxis-service
 chmod 644 "$PLIST"
-chmod 755 /Library/PrivilegedHelperTools/mastervpn-service
+chmod 755 /Library/PrivilegedHelperTools/pyxis-service
 # The optional strongSwan component: the controller runs charon and its hook
 # only when root owns them and no one else can write them.
-for helper in mastervpn-charon mastervpn-remote-hook; do
+for helper in pyxis-charon pyxis-remote-hook; do
   if [ -f "/Library/PrivilegedHelperTools/$helper" ]; then
     chown root:wheel "/Library/PrivilegedHelperTools/$helper"
     chmod 755 "/Library/PrivilegedHelperTools/$helper"
   fi
 done
-if [ -d /Library/PrivilegedHelperTools/mastervpn-strongswan ]; then
-  chown -R root:wheel /Library/PrivilegedHelperTools/mastervpn-strongswan
-  chmod -R go-w /Library/PrivilegedHelperTools/mastervpn-strongswan
+if [ -d /Library/PrivilegedHelperTools/pyxis-strongswan ]; then
+  chown -R root:wheel /Library/PrivilegedHelperTools/pyxis-strongswan
+  chmod -R go-w /Library/PrivilegedHelperTools/pyxis-strongswan
 fi
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 # launchd wrote this for older versions, and nothing rotates it. Only a file and
 # a directory of root's own, neither a link.
-logs=/Library/Logs/MasterVPN
+logs=/Library/Logs/Pyxis
 stale="$logs/service.stderr.log"
 if [ ! -L "$logs" ] && [ -d "$logs" ] && [ -O "$logs" ] &&
   [ ! -L "$stale" ] && [ -f "$stale" ] && [ -O "$stale" ]; then
@@ -38,7 +38,7 @@ attempt=1
 until launchctl bootstrap system "$PLIST"; do
   if [ "$attempt" -ge 3 ]; then
     # macOS 13 and later let users turn background items off.
-    echo "The MasterVPN controller did not start. If MasterVPN is switched off in System Settings > General > Login Items, switch it on and install again." >&2
+    echo "The Pyxis controller did not start. If Pyxis is switched off in System Settings > General > Login Items, switch it on and install again." >&2
     exit 1
   fi
   attempt=$((attempt + 1))

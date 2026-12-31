@@ -1,5 +1,5 @@
 #pragma once
-#ifndef MVP_OVPN_TEST_TRANSPORT
+#ifndef PYXIS_OVPN_TEST_TRANSPORT
 #error "Synthetic negotiation is only for test targets."
 #endif
 

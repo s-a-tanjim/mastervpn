@@ -1,9 +1,9 @@
-use mastervpn_core::connection::model::ConnectionSnapshot;
+use pyxis_core::connection::model::ConnectionSnapshot;
 #[cfg(desktop)]
-use mastervpn_core::readiness::host_checks;
-use mastervpn_ipc::{Command, ErrorCode};
+use pyxis_core::readiness::host_checks;
+use pyxis_ipc::{Command, ErrorCode};
 #[cfg(desktop)]
-use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, Reply, Request, Response};
+use pyxis_ipc::{ControllerStatus, PROTOCOL_VERSION, Reply, Request, Response};
 
 pub mod logging;
 
@@ -355,7 +355,7 @@ struct Networks<W, O, R> {
     remote_protocols: RemoteProtocols,
     /// Protocols whose bundled engine did not load or was refused. An executor
     /// they still have only recovers a saved session.
-    unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
+    unavailable: Vec<pyxis_core::model::UnavailableProtocol>,
     /// Absent in tests and on the read-only controller.
     changes: Option<changes::NetworkCounter>,
     // Serializes the idle check of one engine with the other's connect acceptance.
@@ -388,8 +388,8 @@ impl<W, O, R> Default for Networks<W, O, R> {
 /// Which protocols a host can run, and why each of the others is not.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Availability {
-    pub(crate) available: Vec<mastervpn_core::model::Protocol>,
-    pub(crate) unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
+    pub(crate) available: Vec<pyxis_core::model::Protocol>,
+    pub(crate) unavailable: Vec<pyxis_core::model::UnavailableProtocol>,
 }
 
 /// The remote-access protocols: fixed when the controller starts (Windows,
@@ -431,7 +431,7 @@ enum Engine {
 
 #[cfg(networked)]
 fn engaged(snapshot: &ConnectionSnapshot) -> bool {
-    use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
+    use pyxis_core::connection::model::{ConnectionPhase, ProtectionState};
     snapshot.cleanup_required
         || snapshot.protection != ProtectionState::Off
         || !matches!(
@@ -485,14 +485,14 @@ impl<W, O, R> Networks<W, O, R> {
     }
 
     /// Whether the bundled engine of `protocol` did not load or was refused.
-    fn lacks_engine(&self, protocol: &mastervpn_core::model::Protocol) -> bool {
+    fn lacks_engine(&self, protocol: &pyxis_core::model::Protocol) -> bool {
         self.unavailable
             .iter()
             .any(|unavailable| unavailable.protocol == *protocol)
     }
 
     fn protocols(&self) -> Availability {
-        use mastervpn_core::model::Protocol;
+        use pyxis_core::model::Protocol;
         let mut result = Availability {
             unavailable: self.unavailable.clone(),
             ..Availability::default()
@@ -592,7 +592,7 @@ impl<W, O, R> Networks<W, O, R> {
         &self,
         owner: u32,
         session_id: String,
-    ) -> Result<mastervpn_core::model::AuthenticationPrompt, ErrorCode> {
+    ) -> Result<pyxis_core::model::AuthenticationPrompt, ErrorCode> {
         let handle = self
             .openvpn
             .as_ref()
@@ -601,7 +601,7 @@ impl<W, O, R> Networks<W, O, R> {
             .authentication(owner, session_id.clone())
             .await
             .map_err(control_error)?;
-        Ok(mastervpn_core::model::AuthenticationPrompt {
+        Ok(pyxis_core::model::AuthenticationPrompt {
             session_id,
             challenge_id: offer.id.to_string(),
             prompt: offer.challenge.prompt().to_owned().into(),
@@ -623,7 +623,7 @@ impl<W, O, R> Networks<W, O, R> {
         session: String,
         host: String,
         approve: bool,
-    ) -> Result<mastervpn_core::openvpn::web_sign_in::SignInPage, executor::Error> {
+    ) -> Result<pyxis_core::openvpn::web_sign_in::SignInPage, executor::Error> {
         if let Some(handle) = &self.remote
             && holds(&handle.snapshots, &session)
         {
@@ -801,7 +801,7 @@ impl Controller {
     async fn host_network(
         &self,
         peer: Peer,
-        request: mastervpn_ipc::HostNetworkRequest,
+        request: pyxis_ipc::HostNetworkRequest,
     ) -> Result<Reply, ErrorCode> {
         match &self.networks.host {
             Some(host) => host.handle(peer, request).await,
@@ -813,7 +813,7 @@ impl Controller {
     async fn host_network(
         &self,
         _peer: Peer,
-        _request: mastervpn_ipc::HostNetworkRequest,
+        _request: pyxis_ipc::HostNetworkRequest,
     ) -> Result<Reply, ErrorCode> {
         Err(ErrorCode::NetworkingUnavailable)
     }
@@ -838,7 +838,7 @@ impl Controller {
             return Ok(Reply::Logs(logging::read(after)));
         }
         if self.networks.any() {
-            use mastervpn_core::connection::{ProfileRef, model::ProtectionMode};
+            use pyxis_core::connection::{ProfileRef, model::ProtectionMode};
             let networks = &self.networks;
             let snapshot = match command {
                 Command::Status {} => networks.current()?,
@@ -924,7 +924,7 @@ impl Controller {
                     let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
-                    if networks.lacks_engine(&mastervpn_core::model::Protocol::OpenVPN) {
+                    if networks.lacks_engine(&pyxis_core::model::Protocol::OpenVPN) {
                         self.log_refusal(
                             caller,
                             format_args!("Refused OpenVPN: this controller cannot run it."),
@@ -1084,7 +1084,7 @@ impl Controller {
                         .open_sign_in(owner, caller.account(), session_id, host, approve)
                         .await
                         .map_err(control_error)?;
-                    return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
+                    return Ok(Reply::SignIn(pyxis_ipc::SignInUrl {
                         url: page.url().to_owned().into(),
                     }));
                 }
@@ -1127,9 +1127,9 @@ impl Controller {
 
     fn request_limit(&self) -> usize {
         if self.networks.any() {
-            mastervpn_ipc::frame::MAX_MESSAGE_BYTES
+            pyxis_ipc::frame::MAX_MESSAGE_BYTES
         } else {
-            mastervpn_ipc::frame::MAX_STATUS_BYTES
+            pyxis_ipc::frame::MAX_STATUS_BYTES
         }
     }
 }
@@ -1187,7 +1187,7 @@ async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
 }
 
 #[cfg(target_os = "linux")]
-fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+fn lockdown_status() -> Option<pyxis_ipc::LockdownStatus> {
     wireguard::lockdown::status()
 }
 
@@ -1220,7 +1220,7 @@ async fn change_lockdown(
 }
 
 #[cfg(windows)]
-fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+fn lockdown_status() -> Option<pyxis_ipc::LockdownStatus> {
     windows::lockdown::status()
 }
 
@@ -1242,20 +1242,20 @@ async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
 }
 
 #[cfg(target_os = "macos")]
-fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+fn lockdown_status() -> Option<pyxis_ipc::LockdownStatus> {
     macos::lockdown::status()
 }
 
 /// What each platform's engine takes for the apps of a connection.
 #[cfg(target_os = "linux")]
-type SessionApps = mastervpn_core::app_rules::AppRules;
+type SessionApps = pyxis_core::app_rules::AppRules;
 #[cfg(any(windows, target_os = "macos"))]
 enum SessionApps {}
 
 /// The apps `mode` sets apart for `user`, whose slice is looked up here.
 #[cfg(target_os = "linux")]
 fn request_app_rules(
-    mode: mastervpn_ipc::AppMode,
+    mode: pyxis_ipc::AppMode,
     user: u32,
     local: &[ipnet::IpNet],
 ) -> Result<SessionApps, ErrorCode> {
@@ -1278,7 +1278,7 @@ fn app_rules_error(refused: wireguard::app_rules::Refused) -> ErrorCode {
 }
 
 #[cfg(target_os = "linux")]
-fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+fn app_rules_status() -> Option<pyxis_ipc::AppRulesStatus> {
     wireguard::app_rules::status()
 }
 
@@ -1289,7 +1289,7 @@ fn sets_apps_apart() -> bool {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn request_app_rules(
-    _: mastervpn_ipc::AppMode,
+    _: pyxis_ipc::AppMode,
     _: u32,
     _: &[ipnet::IpNet],
 ) -> Result<SessionApps, ErrorCode> {
@@ -1302,7 +1302,7 @@ fn ensure_app_rules(_: u32) -> Result<(), ErrorCode> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+fn app_rules_status() -> Option<pyxis_ipc::AppRulesStatus> {
     None
 }
 
@@ -1314,10 +1314,9 @@ fn sets_apps_apart() -> bool {
 /// Linux builds every feature; the Windows and macOS controllers report and
 /// enforce the lists in `session_config`.
 #[cfg(target_os = "linux")]
-const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
-    mastervpn_ipc::ControllerFeature::ALL;
+const SUPPORTED_FEATURES: &[pyxis_ipc::ControllerFeature] = pyxis_ipc::ControllerFeature::ALL;
 #[cfg(any(windows, target_os = "macos"))]
-const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
+const SUPPORTED_FEATURES: &[pyxis_ipc::ControllerFeature] = session_config::FEATURES;
 
 #[cfg(desktop)]
 fn status(
@@ -1339,9 +1338,9 @@ fn status(
             .iter()
             .copied()
             .filter(|feature| match feature {
-                mastervpn_ipc::ControllerFeature::Lockdown => lockdown.is_some(),
-                mastervpn_ipc::ControllerFeature::HostNetwork => edits_host_network,
-                mastervpn_ipc::ControllerFeature::AppRules => sets_apps_apart(),
+                pyxis_ipc::ControllerFeature::Lockdown => lockdown.is_some(),
+                pyxis_ipc::ControllerFeature::HostNetwork => edits_host_network,
+                pyxis_ipc::ControllerFeature::AppRules => sets_apps_apart(),
                 _ => true,
             })
             .collect(),
@@ -1355,17 +1354,17 @@ fn status(
 
 #[cfg(target_os = "linux")]
 fn local_networks() -> Vec<ipnet::IpNet> {
-    mastervpn_core::policy::local_networks(&linux::interface_addresses())
+    pyxis_core::policy::local_networks(&linux::interface_addresses())
 }
 
 #[cfg(windows)]
 fn local_networks() -> Vec<ipnet::IpNet> {
-    mastervpn_core::policy::local_networks(&windows::interface_addresses())
+    pyxis_core::policy::local_networks(&windows::interface_addresses())
 }
 
 #[cfg(target_os = "macos")]
 fn local_networks() -> Vec<ipnet::IpNet> {
-    mastervpn_core::policy::local_networks(&macos::interface_addresses())
+    pyxis_core::policy::local_networks(&macos::interface_addresses())
 }
 
 /// For the log's line about a connect request.
@@ -1376,7 +1375,7 @@ fn incoming_word(allowed: bool) -> &'static str {
 
 #[cfg(target_os = "linux")]
 fn parse_openvpn(
-    input: mastervpn_ipc::OpenVpnInput,
+    input: pyxis_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
     caller: Account,
     app_rules: Option<SessionApps>,
@@ -1391,7 +1390,7 @@ fn parse_openvpn(
 
 #[cfg(any(windows, target_os = "macos"))]
 fn parse_openvpn(
-    input: mastervpn_ipc::OpenVpnInput,
+    input: pyxis_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
     caller: Account,
     app_rules: Option<SessionApps>,
@@ -1410,8 +1409,8 @@ fn parse_wireguard(
     allow_bootstrap_dns: bool,
     destinations: Option<Vec<String>>,
     local: &[ipnet::IpNet],
-    domains: Option<mastervpn_ipc::DomainSelection>,
-    dns: Option<mastervpn_core::model::DnsChoice>,
+    domains: Option<pyxis_ipc::DomainSelection>,
+    dns: Option<pyxis_core::model::DnsChoice>,
     other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
     wireguard::Configuration::parse_excluding(
@@ -1431,8 +1430,8 @@ fn parse_wireguard(
     allow_bootstrap_dns: bool,
     destinations: Option<Vec<String>>,
     local: &[ipnet::IpNet],
-    domains: Option<mastervpn_ipc::DomainSelection>,
-    dns: Option<mastervpn_core::model::DnsChoice>,
+    domains: Option<pyxis_ipc::DomainSelection>,
+    dns: Option<pyxis_core::model::DnsChoice>,
     other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
     WireGuardConfiguration::parse_excluding(
@@ -1448,7 +1447,7 @@ fn parse_wireguard(
 
 #[cfg(desktop)]
 fn parse_remote_access(
-    input: mastervpn_ipc::RemoteAccessInput,
+    input: pyxis_ipc::RemoteAccessInput,
     local: &[ipnet::IpNet],
     caller: Account,
     app_rules: Option<SessionApps>,
@@ -1456,7 +1455,7 @@ fn parse_remote_access(
     let request = remote_access::Request::parse(
         input,
         local,
-        mastervpn_core::remote_access::Platform::current(),
+        pyxis_core::remote_access::Platform::current(),
     )?;
     if let Some(sign_in) = &request.sign_in {
         sign_in.started_by(caller);
@@ -1473,7 +1472,7 @@ fn parse_remote_access(
 
 #[cfg(networked)]
 fn control_error(error: executor::Error) -> ErrorCode {
-    use mastervpn_core::connection::ControlError;
+    use pyxis_core::connection::ControlError;
     match error {
         executor::Error::Unavailable => ErrorCode::NetworkingUnavailable,
         executor::Error::Control(error) => match error {
@@ -1535,7 +1534,7 @@ mod tests {
             panic!("expected log records");
         };
         assert!(batch.records.iter().any(|record| record.source == "request"
-            && record.level == mastervpn_core::logs::LogLevel::Warn
+            && record.level == pyxis_core::logs::LogLevel::Warn
             && record.message.contains(&format!("{} 1001", CALLERS.label))));
         let next: u64 = batch.next.parse().unwrap();
         let Ok(Reply::Logs(later)) = controller.handle(1000, logs(Some(next))).await.result else {

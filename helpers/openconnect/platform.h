@@ -1,6 +1,6 @@
 /* What Windows and Unix do differently. */
-#ifndef MASTERVPN_OPENCONNECT_PLATFORM_H
-#define MASTERVPN_OPENCONNECT_PLATFORM_H
+#ifndef PYXIS_OPENCONNECT_PLATFORM_H
+#define PYXIS_OPENCONNECT_PLATFORM_H
 
 #include <stdbool.h>
 #include <stddef.h>

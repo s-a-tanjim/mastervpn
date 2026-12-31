@@ -3,7 +3,7 @@
 // Windows: built by CI, not yet run against a server (docs/windows.md).
 //
 // Core negotiates through the same TunBuilder callbacks as on Linux, so the
-// host reviews one sealed mvp_tun_offer. The host creates and configures the
+// host reviews one sealed pyxis_tun_offer. The host creates and configures the
 // Wintun adapter (addresses, MTU, routes, DNS, WFP permit) and approves a
 // started session; this client only moves packets. It never loads wintun.dll,
 // never ends the session and never touches routing, DNS or the firewall.
@@ -15,7 +15,7 @@
 #include <openvpn/tun/extern/config.hpp>
 #include <cstring>
 
-namespace mastervpn {
+namespace pyxis {
 
 class WintunClient : public openvpn::TunClient {
     openvpn_io::io_context &io_context_;
@@ -23,7 +23,7 @@ class WintunClient : public openvpn::TunClient {
     NegotiatingClient &builder_;
     const openvpn::ExternalTun::Config config_;
     openvpn::TunProp::State::Ptr state_{new openvpn::TunProp::State()};
-    mvp_wintun_io io_{};
+    pyxis_wintun_io io_{};
     std::unique_ptr<openvpn_io::windows::object_handle> wait_;
     bool halt_ = false;
     // Packets per reactor turn, so a busy tunnel cannot starve the transport.
@@ -91,7 +91,7 @@ public:
             parent_.tun_pre_tun_config();
             openvpn::TunProp::configure_builder(&builder_, state_.get(), config_.stats.get(),
                 transport.server_endpoint_addr(), config_.tun_prop, options, nullptr, false);
-            mvp_wintun_io io{};
+            pyxis_wintun_io io{};
             if (!builder_.establish_wintun(io)) {
                 parent_.tun_error(openvpn::Error::TUN_IFACE_CREATE, "Tunnel settings not approved");
                 return;
@@ -165,5 +165,5 @@ public:
     bool supports_epoch_data() override { return true; }
 };
 
-} // namespace mastervpn
+} // namespace pyxis
 #endif

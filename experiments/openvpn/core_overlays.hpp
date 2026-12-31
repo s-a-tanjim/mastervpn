@@ -9,27 +9,27 @@
 #include <openvpn/ssl/proto.hpp>
 #include <openvpn/transport/client/httpcli.hpp>
 
-#ifndef MASTERVPN_OVERLAYS
+#ifndef PYXIS_OVERLAYS
 #error "The target does not use the OpenVPN Core overlays (use_core_overlay)"
 #endif
-#if !defined(MASTERVPN_OVERLAY_CLIPROTO) || MASTERVPN_OVERLAY_CLIPROTO != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_CLIPROTO) || PYXIS_OVERLAY_CLIPROTO != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: client/cliproto.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_CLICREDS) || MASTERVPN_OVERLAY_CLICREDS != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_CLICREDS) || PYXIS_OVERLAY_CLICREDS != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: client/clicreds.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_UNICODE) || MASTERVPN_OVERLAY_UNICODE != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_UNICODE) || PYXIS_OVERLAY_UNICODE != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: common/unicode.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_HTTPCLI) || MASTERVPN_OVERLAY_HTTPCLI != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_HTTPCLI) || PYXIS_OVERLAY_HTTPCLI != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: transport/client/httpcli.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_REPLY) || MASTERVPN_OVERLAY_REPLY != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_REPLY) || PYXIS_OVERLAY_REPLY != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: http/reply.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_HWADDR) || MASTERVPN_OVERLAY_HWADDR != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_HWADDR) || PYXIS_OVERLAY_HWADDR != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: netconf/hwaddr.hpp"
 #endif
-#if !defined(MASTERVPN_OVERLAY_PROTO) || MASTERVPN_OVERLAY_PROTO != MASTERVPN_OVERLAYS
+#if !defined(PYXIS_OVERLAY_PROTO) || PYXIS_OVERLAY_PROTO != PYXIS_OVERLAYS
 #error "Stale or unpatched OpenVPN Core header: ssl/proto.hpp"
 #endif

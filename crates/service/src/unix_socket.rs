@@ -1,6 +1,6 @@
 //! What the Linux and macOS controllers share about serving on a Unix socket:
 //! running as root, a root-owned runtime directory, and the socket file itself.
-use mastervpn_ipc::SOCKET_PATH;
+use pyxis_ipc::SOCKET_PATH;
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},

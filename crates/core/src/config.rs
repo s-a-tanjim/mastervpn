@@ -282,7 +282,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
     }
     if routing == RoutingMode::Ipv4Only {
         warnings.push(
-            "Only IPv4 has a default route. MasterVPN blocks IPv6 while connected so it cannot bypass the tunnel."
+            "Only IPv4 has a default route. Pyxis blocks IPv6 while connected so it cannot bypass the tunnel."
                 .into(),
         );
     }

@@ -185,7 +185,7 @@ export function AppsNode({
   };
   const names = apps.map(({ id, name }) => known.get(id)?.name ?? name);
   const tags = [
-    ...(starts && supported && native ? ["Open from MasterVPN"] : []),
+    ...(starts && supported && native ? ["Open from Pyxis"] : []),
     ...(starts && supported && open ? ["DNS follows the map"] : []),
   ];
   const restart = outside.length > 0 && !open;

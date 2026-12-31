@@ -4,7 +4,7 @@
 // The server's request for a web sign-in: what AUTH_PENDING and the INFO
 // message after it say. Access is serialized by the owning handle's mutex.
 class SignIn {
-    mvp_sign_in offer{};
+    pyxis_sign_in offer{};
 
     static bool starts_with(const std::string &text, const char *prefix) {
         return text.compare(0, std::strlen(prefix), prefix) == 0;
@@ -39,21 +39,21 @@ public:
     void clear() { OPENSSL_cleanse(&offer, sizeof(offer)); }
     void begin(const std::string &keywords) {
         clear();
-        offer.state = MVP_SIGN_IN_PENDING;
+        offer.state = PYXIS_SIGN_IN_PENDING;
         offer.timeout_seconds = timeout(keywords);
     }
     // The first request stands: a later one cannot replace the page the user
     // is looking at. Other INFO messages are none.
     void request(const std::string &text) {
-        if (offer.state != MVP_SIGN_IN_PENDING
+        if (offer.state != PYXIS_SIGN_IN_PENDING
             || !(starts_with(text, "WEB_AUTH:") || starts_with(text, "OPEN_URL:") || starts_with(text, "CR_TEXT:"))) return;
-        if (!AuthExchange::safe_text(text, MVP_SIGN_IN_MAX_TEXT)) {
-            offer.state = MVP_SIGN_IN_REFUSED;
+        if (!AuthExchange::safe_text(text, PYXIS_SIGN_IN_MAX_TEXT)) {
+            offer.state = PYXIS_SIGN_IN_REFUSED;
             return;
         }
-        offer.state = MVP_SIGN_IN_REQUESTED;
+        offer.state = PYXIS_SIGN_IN_REQUESTED;
         offer.length = static_cast<uint32_t>(text.size());
         std::memcpy(offer.text, text.data(), text.size());
     }
-    mvp_sign_in read() const { return offer; }
+    pyxis_sign_in read() const { return offer; }
 };

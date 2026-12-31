@@ -317,7 +317,7 @@ it("never sends a rejected login again, also after a restart", async () => {
   const first = connectingRunner(store);
   await first.runner.wake();
   expect(first.connect).toHaveBeenCalledTimes(1);
-  expect(store.get("mastervpn.autoSession")).toBe("s1");
+  expect(store.get("pyxis.autoSession")).toBe("s1");
   first.show(rejectedNow);
   await first.runner.wake();
   expect(first.runner.getSnapshot().rejected).toBe("authenticationRejected");
@@ -349,7 +349,7 @@ it("leaves a session alone that its own Connect did not make", async () => {
   const { runner, connect } = connectingRunner(store, there);
   await runner.wake();
   expect(connect).toHaveBeenCalledTimes(1);
-  expect(store.has("mastervpn.autoSession")).toBe(false);
+  expect(store.has("pyxis.autoSession")).toBe(false);
 });
 
 it("leaves the session to the user who pressed Connect meanwhile", async () => {
@@ -363,7 +363,7 @@ it("leaves the session to the user who pressed Connect meanwhile", async () => {
   release();
   await waking;
   expect(connect).toHaveBeenCalledTimes(1);
-  expect(store.has("mastervpn.autoSession")).toBe(false);
+  expect(store.has("pyxis.autoSession")).toBe(false);
   // Its refusal still is one of the login saved here.
   show(rejectedNow);
   await runner.wake();

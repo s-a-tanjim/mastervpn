@@ -20,15 +20,15 @@ class SignInTransport final : public WaitingTransport {
     bool stopped = false;
 public:
     SignInTransport(SignInServer &server, openvpn_io::io_context &context, openvpn::TransportClientParent *parent, openvpn::Protocol protocol)
-        : WaitingTransport(parent, protocol, context, {}), server(server), context(context), session(mastervpn::ControlPolicyTest::of(parent)) {}
+        : WaitingTransport(parent, protocol, context, {}), server(server), context(context), session(pyxis::ControlPolicyTest::of(parent)) {}
     void transport_start() override {
         openvpn_io::post(context, [self = openvpn::RCPtr<SignInTransport>(this)] {
             if (self->stopped) return;
             const openvpn::ClientProto::Session::Ptr session(self->session);
-            auto &credentials = mastervpn::ControlPolicyTest::credentials(*session);
+            auto &credentials = pyxis::ControlPolicyTest::credentials(*session);
             self->server.before_sign_in(*session);
             ++(credentials.session_id_defined() ? self->server.tokens : self->server.passwords);
-            mastervpn::ControlPolicyTest::authenticate(*session, &credentials);
+            pyxis::ControlPolicyTest::authenticate(*session, &credentials);
             self->server.answer(++self->server.connections, *session);
         });
     }
@@ -48,32 +48,32 @@ public:
 // when Core's reactor has nothing left to run, so a finished attempt has no
 // reconnect scheduled either; one that is still due shows as another connection.
 static std::pair<uint32_t, std::string> sign_in_attempt(const std::string &profile, SignInServer &server) {
-    mvp_ovpn *client = nullptr;
-    mvp_profile_info info;
-    CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(profile.data()), profile.size(), 0, &info, &client) == MVP_OK);
+    pyxis_ovpn *client = nullptr;
+    pyxis_profile_info info;
+    CHECK(pyxis_ovpn_create(reinterpret_cast<const uint8_t *>(profile.data()), profile.size(), 0, &info, &client) == PYXIS_OK);
     client->test_server = [&server](const openvpn::ExternalTransport::Config &config) {
         return new SignInTransportFactory(server, config.protocol);
     };
     const uint8_t username[] = "test", password[] = "synthetic";
-    CHECK(mvp_ovpn_credentials(client, username, sizeof(username)-1, password, sizeof(password)-1, nullptr, 0) == MVP_OK);
-    CHECK(mvp_ovpn_start(client) == MVP_OK);
-    mvp_snapshot snapshot;
+    CHECK(pyxis_ovpn_credentials(client, username, sizeof(username)-1, password, sizeof(password)-1, nullptr, 0) == PYXIS_OK);
+    CHECK(pyxis_ovpn_start(client) == PYXIS_OK);
+    pyxis_snapshot snapshot;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     do {
-        CHECK(mvp_ovpn_snapshot(client, &snapshot) == MVP_OK);
-        if (snapshot.phase != MVP_RUNNING) break;
+        CHECK(pyxis_ovpn_snapshot(client, &snapshot) == PYXIS_OK);
+        if (snapshot.phase != PYXIS_RUNNING) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
-    CHECK(snapshot.phase == MVP_FAILED && !snapshot.connected);
-    char reason[MVP_FAILURE_REASON_SIZE];
-    CHECK(mvp_ovpn_failure_reason(client, reason, sizeof(reason)) == MVP_OK);
-    CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+    CHECK(snapshot.phase == PYXIS_FAILED && !snapshot.connected);
+    char reason[PYXIS_FAILURE_REASON_SIZE];
+    CHECK(pyxis_ovpn_failure_reason(client, reason, sizeof(reason)) == PYXIS_OK);
+    CHECK(pyxis_ovpn_destroy(client) == PYXIS_OK);
     return {snapshot.failure, reason};
 }
 
 static void check_refused_sign_in(const char *fixture) {
     using openvpn::ClientProto::Session;
-    using Test = mastervpn::ControlPolicyTest;
+    using Test = pyxis::ControlPolicyTest;
     std::ifstream file(fixture);
     CHECK(file.good());
     const std::string profile{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
@@ -85,7 +85,7 @@ static void check_refused_sign_in(const char *fixture) {
         SignInServer server;
         server.answer = [&](unsigned, Session &session) { Test::deliver(session, refusal); };
         const auto [failure, reason] = sign_in_attempt(profile, server);
-        CHECK(failure == MVP_FAILURE_AUTHENTICATION && reason == "AUTH_FAILED");
+        CHECK(failure == PYXIS_FAILURE_AUTHENTICATION && reason == "AUTH_FAILED");
         CHECK(server.connections == 1 && server.passwords == 1);
     }
 
@@ -94,7 +94,7 @@ static void check_refused_sign_in(const char *fixture) {
     SignInServer silent;
     silent.answer = [](unsigned, Session &session) { Test::lose_connection(session); };
     const auto [lost, why] = sign_in_attempt(profile, silent);
-    CHECK(lost == MVP_FAILURE_TRANSPORT && why == "RECONNECTING after an unanswered sign-in");
+    CHECK(lost == PYXIS_FAILURE_TRANSPORT && why == "RECONNECTING after an unanswered sign-in");
     CHECK(silent.connections == 1 && silent.passwords == 1);
 
     // The same while the server holds the attempt for a sign-in elsewhere, which
@@ -104,7 +104,7 @@ static void check_refused_sign_in(const char *fixture) {
         Test::deliver(session, "AUTH_PENDING,timeout 60");
         Test::lose_connection(session);
     };
-    CHECK(sign_in_attempt(profile, held).first == MVP_FAILURE_SIGN_IN_ENDED);
+    CHECK(sign_in_attempt(profile, held).first == PYXIS_FAILURE_SIGN_IN_ENDED);
     CHECK(held.connections == 1 && held.passwords == 1);
 
     // The exception: a refused session token is dropped and the password sent
@@ -116,7 +116,7 @@ static void check_refused_sign_in(const char *fixture) {
     expired.answer = [](unsigned connection, Session &session) {
         Test::deliver(session, connection == 1 ? "AUTH_FAILED,SESSION: token expired" : "AUTH_FAILED,TEMP[backoff 1]:try later");
     };
-    CHECK(sign_in_attempt(profile, expired).first == MVP_FAILURE_AUTHENTICATION);
+    CHECK(sign_in_attempt(profile, expired).first == PYXIS_FAILURE_AUTHENTICATION);
     CHECK(expired.connections == 2 && expired.tokens == 1 && expired.passwords == 1);
     std::puts("OpenVPN refused sign-in: every refusal, temporary or not, ends the attempt after one password.");
 }

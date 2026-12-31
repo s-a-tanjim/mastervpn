@@ -1,5 +1,5 @@
 # Link the MSVC C runtime statically: a clean Windows has no Visual C++
-# Redistributable, and without it mastervpn-service.exe cannot load, so the
+# Redistributable, and without it pyxis-service.exe cannot load, so the
 # MSI fails to start the service (error 1920, then 1603). Control Flow Guard as
 # in the engine; packaging/binary_hardening.py checks it.
 [target.x86_64-pc-windows-msvc]

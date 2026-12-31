@@ -3,7 +3,7 @@
 //!
 //! [`MacOpenVpn`] implements the executor's `Platform` trait like the
 //! WireGuard [`super::tunnel::MacTunnel`], with the OpenVPN 3 Core engine
-//! (`libmastervpn_openvpn.dylib`, see [`super::openvpn_engine`]) in place of
+//! (`libpyxis_openvpn.dylib`, see [`super::openvpn_engine`]) in place of
 //! gotatun, on a utun the controller creates ([`super::utun`]). The engine
 //! never configures macOS; this module does, through the same [`super::net`]
 //! and [`super::guard`] code as WireGuard.
@@ -68,7 +68,7 @@ use crate::{
     sign_in::SignIn,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
@@ -968,7 +968,7 @@ impl crate::executor::Platform for MacOpenVpn {
         config.sign_in().map(AsRef::as_ref)
     }
 
-    fn retry_policy(config: &OpenVpnConfiguration) -> mastervpn_core::connection::RetryPolicy {
+    fn retry_policy(config: &OpenVpnConfiguration) -> pyxis_core::connection::RetryPolicy {
         config.retry_policy()
     }
 
@@ -1121,7 +1121,7 @@ pub(super) fn owner_of(protocol: &Protocol, openvpn_available: bool) -> Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_ipc::OpenVpnInput;
+    use pyxis_ipc::OpenVpnInput;
     use zeroize::Zeroizing;
 
     fn input(source: String, destinations: &[&str], allow_lan: bool) -> OpenVpnInput {
@@ -1220,11 +1220,11 @@ mod tests {
     }
 
     /// The CI job runs this against the library it just built:
-    /// MASTERVPN_OPENVPN_DYLIB=<path> cargo test -p mastervpn-service --lib -- --ignored engine_dylib
+    /// PYXIS_OPENVPN_DYLIB=<path> cargo test -p pyxis-service --lib -- --ignored engine_dylib
     #[test]
-    #[ignore = "needs a built libmastervpn_openvpn.dylib"]
+    #[ignore = "needs a built libpyxis_openvpn.dylib"]
     fn engine_dylib_creates_pins_and_joins_a_handle() {
-        let path = std::env::var_os("MASTERVPN_OPENVPN_DYLIB").expect("MASTERVPN_OPENVPN_DYLIB");
+        let path = std::env::var_os("PYXIS_OPENVPN_DYLIB").expect("PYXIS_OPENVPN_DYLIB");
         let library = Library::load(std::path::Path::new(&path)).unwrap();
         let session = config(&["0.0.0.0/0", "::/0"], false);
         let response = session.take_response().unwrap();

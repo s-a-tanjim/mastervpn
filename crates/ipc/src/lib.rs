@@ -8,29 +8,29 @@ pub mod network_devices;
 #[cfg(windows)]
 pub mod ras_connections;
 
-pub use mastervpn_core::app_rules::{AppMode, AppRulesStatus};
-use mastervpn_core::connection::model::ConnectionSnapshot;
-use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
-pub use mastervpn_core::model::ControllerFeature;
-pub use mastervpn_core::model::DnsChoice;
-pub use mastervpn_core::model::LockdownStatus;
-use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
+pub use pyxis_core::app_rules::{AppMode, AppRulesStatus};
+use pyxis_core::connection::model::ConnectionSnapshot;
+use pyxis_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
+pub use pyxis_core::model::ControllerFeature;
+pub use pyxis_core::model::DnsChoice;
+pub use pyxis_core::model::LockdownStatus;
+use pyxis_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u16 = 43;
 #[cfg(not(target_os = "macos"))]
-pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
+pub const SOCKET_PATH: &str = "/run/pyxis/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
 #[cfg(target_os = "macos")]
-pub const SOCKET_PATH: &str = "/var/run/mastervpn/control.sock";
+pub const SOCKET_PATH: &str = "/var/run/pyxis/control.sock";
 /// The macOS LaunchDaemon label (`packaging/macos`).
-pub const LAUNCHD_LABEL: &str = "com.mastervpn.controller";
+pub const LAUNCHD_LABEL: &str = "com.pyxis.controller";
 /// The Windows controller's pipe and service name (`crates/service/src/windows`).
 /// Only Administrators and LocalSystem can create a pipe under
 /// `ProtectedPrefix\Administrators`, so no ordinary user can take the name.
-pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control";
-pub const SERVICE_NAME: &str = "MasterVPN";
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\pyxis-control";
+pub const SERVICE_NAME: &str = "Pyxis";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,7 +77,7 @@ pub enum Command {
         /// Interfaces of other VPN software to keep reachable.
         #[serde(default)]
         other_vpns: Vec<String>,
-        /// Set the caller's apps apart (`mastervpn_core::app_rules`). Whose
+        /// Set the caller's apps apart (`pyxis_core::app_rules`). Whose
         /// apps, and where they run, is the controller's to find out.
         #[serde(default)]
         app_rules: Option<AppMode>,
@@ -190,7 +190,7 @@ pub enum HostNetworkRequest {
 }
 
 /// Domain rules for one connection. The controller validates them again
-/// (`mastervpn_core::domain::DomainRules::compile`) and enforces them with its
+/// (`pyxis_core::domain::DomainRules::compile`) and enforces them with its
 /// DNS forwarder.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -267,7 +267,7 @@ pub struct OpenVpnInput {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteAccessInput {
-    /// The stored `mastervpn-remote-access` document.
+    /// The stored `pyxis-remote-access` document.
     pub source: Zeroizing<String>,
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
@@ -322,10 +322,10 @@ pub struct Response {
 )]
 pub enum Reply {
     Status(Box<ControllerStatus>),
-    Authentication(mastervpn_core::model::AuthenticationPrompt),
+    Authentication(pyxis_core::model::AuthenticationPrompt),
     /// The web sign-in page, which can carry a one-time code.
     SignIn(SignInUrl),
-    Logs(mastervpn_core::logs::LogBatch),
+    Logs(pyxis_core::logs::LogBatch),
     HostNetwork(Box<HostEditState>),
     HostPreview(Box<HostEditPreview>),
 }
@@ -354,10 +354,10 @@ impl Reply {
 pub struct ControllerStatus {
     pub version: String,
     pub tunnel_available: bool,
-    pub supported_protocols: Vec<mastervpn_core::model::Protocol>,
+    pub supported_protocols: Vec<pyxis_core::model::Protocol>,
     /// Why each protocol missing from `supported_protocols` is missing.
     #[serde(default)]
-    pub unavailable_protocols: Vec<mastervpn_core::model::UnavailableProtocol>,
+    pub unavailable_protocols: Vec<pyxis_core::model::UnavailableProtocol>,
     /// What connections may ask for beyond routing; fixed per platform.
     pub supported_features: Vec<ControllerFeature>,
     pub checks: Vec<ReadinessCheck>,
@@ -512,12 +512,12 @@ mod tests {
             ),
             [ControllerFeature::DnsServers]
         );
-        let resolver = mastervpn_core::model::DnsResolver {
+        let resolver = pyxis_core::model::DnsResolver {
             id: "office".into(),
             addresses: vec!["192.0.2.53".into()],
-            exit: mastervpn_core::domain::DomainExit::Tunnel,
+            exit: pyxis_core::domain::DomainExit::Tunnel,
         };
-        let assignment = mastervpn_core::model::DnsAssignment {
+        let assignment = pyxis_core::model::DnsAssignment {
             resolver: "blocked".into(),
             patterns: vec!["example.com".into()],
         };

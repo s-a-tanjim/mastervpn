@@ -23,7 +23,7 @@ fn inspect(
 ) -> ReadinessCheck {
     let result =
         |state, detail| super::check("controller-startup", "Controller startup", state, detail);
-    let directory = run.join("mastervpn");
+    let directory = run.join("pyxis");
     for path in [run, directory.as_path()] {
         match metadata(path) {
             Ok(m)

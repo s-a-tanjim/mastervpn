@@ -1,12 +1,12 @@
 use super::{runner::*, *};
 use crate::{DesktopState, store::SystemKeychain, store::memory_keychain};
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::HOURLY_ATTEMPTS,
     connection::model::{ConnectionPhase, ProtectionState, SessionIdentity},
     import::parse_import,
     model::{AutoConnectInput, AutoConnectTraffic},
 };
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use pyxis_ipc::{Command, ControllerStatus, client::ClientError};
 use std::{
     collections::VecDeque,
     sync::{
@@ -26,7 +26,7 @@ fn wireguard(server: &str) -> String {
 
 fn sstp(server: &str) -> String {
     serde_json::json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "SSTP", "server": server,
+        "format": "pyxis-remote-access", "version": 1, "protocol": "SSTP", "server": server,
     })
     .to_string()
 }
@@ -520,7 +520,7 @@ async fn a_start_whose_process_ends_at_a_question_is_the_last_until_the_user_con
 
 #[tokio::test]
 async fn the_request_left_for_an_extension_is_the_one_the_app_would_send() {
-    use mastervpn_ipc::{PROTOCOL_VERSION, Request, frame};
+    use pyxis_ipc::{PROTOCOL_VERSION, Request, frame};
     let state = state();
     let id = signed_in(&state);
     let kept = request(&state, || Ok(status(ConnectionSnapshot::default())))
@@ -1028,8 +1028,8 @@ async fn the_start_ends_with_the_systems_hold_and_for_a_session_of_the_users() {
 #[cfg(all(target_os = "linux", feature = "phone-controller"))]
 mod controller {
     use super::*;
-    use mastervpn_core::remote_access::Platform;
-    use mastervpn_service::{
+    use pyxis_core::remote_access::Platform;
+    use pyxis_service::{
         Controller,
         mobile::{HostFailure, Trust, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying},
     };

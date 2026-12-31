@@ -1,6 +1,6 @@
 //! Other VPN software on macOS, read when a session connects and in every
 //! full check. What the readings mean is decided in
-//! [`mastervpn_core::other_vpn::macos`], tested on any platform. UNVERIFIED
+//! [`pyxis_core::other_vpn::macos`], tested on any platform. UNVERIFIED
 //! on a real Mac: see the module root.
 use super::{
     commands::{self, NETSTAT, run},
@@ -9,7 +9,7 @@ use super::{
     net,
 };
 use crate::other_vpns::{LinkNames, OtherVpn, OtherVpns, Tunnel, changed, lost_tunnels, pin};
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     other_vpn::{
         Detected, Link,

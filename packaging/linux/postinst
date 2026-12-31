@@ -1,10 +1,10 @@
 case "${1:-}" in
     configure)
-        deb-systemd-helper unmask mastervpn.service
-        deb-systemd-helper update-state mastervpn.service
+        deb-systemd-helper unmask pyxis.service
+        deb-systemd-helper update-state pyxis.service
         reload_manager
         finish_maintenance /run
-        printf '%s\n' 'MasterVPN controller installed. Set MASTERVPN_ALLOWED_UID in /etc/mastervpn/controller.env, then start mastervpn.service.'
+        printf '%s\n' 'Pyxis controller installed. Set PYXIS_ALLOWED_UID in /etc/pyxis/controller.env, then start pyxis.service.'
         ;;
     abort-upgrade|abort-remove|abort-deconfigure) ;;
     *) exit 1 ;;

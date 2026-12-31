@@ -7,7 +7,7 @@ and parameters below 112 bits of security (RSA and DH below 2048 bits) are
 refused, whatever OpenSSL's own default level is. It also
 initialises OpenSSL without its configuration file, whose built-in path may be
 one that users can write, and which can name a module to load. The GnuTLS
-build, which MasterVPN does not use here, refuses the call.
+build, which Pyxis does not use here, refuses the call.
 Why: the library offers TLS 1.0 and CBC ciphers, and only the openconnect
 program can change that, through a field of its own.
 Without the call nothing changes. DTLS is not covered.
@@ -43,7 +43,7 @@ index f036c07..c8aed2b 100644
  	openconnect_set_sni;
  } OPENCONNECT_5_8;
  
-+OPENCONNECT_MASTERVPN {
++OPENCONNECT_PYXIS {
 + global:
 +	openconnect_require_modern_tls;
 +} OPENCONNECT_5_9;
@@ -71,7 +71,7 @@ index 136f181..814adb6 100644
  void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
  int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
  
-+/* MasterVPN: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
++/* Pyxis: TLS 1.2 or newer, AEAD ciphers with forward secrecy, and no
 +   signature over SHA-1. Also keeps OpenSSL from reading its configuration file,
 +   so call this before anything else that uses OpenSSL. OpenSSL builds only. */
 +int openconnect_require_modern_tls(struct openconnect_info *vpninfo);

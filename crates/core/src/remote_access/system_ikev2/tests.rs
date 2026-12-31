@@ -9,7 +9,7 @@ const KEY: &str = include_str!("../../../../../tests/fixtures/openvpn/p256.key")
 
 fn document(ikev2: Value) -> Value {
     json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
         "server": "vpn.example.com", "ikev2": ikev2,
     })
 }

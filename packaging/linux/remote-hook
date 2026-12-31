@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reports an IKEv2, L2TP or PPTP link's settings to the MasterVPN controller.
+# Reports an IKEv2, L2TP or PPTP link's settings to the Pyxis controller.
 #
 # charon runs it as a CHILD_SA updown script with the session directory as
 # its argument. pppd runs it as remote-ip-up and remote-ip-down, links to
@@ -32,7 +32,7 @@ esac
 
 # Only a session directory the controller made, by its plain name.
 case "$dir" in
-/run/mastervpn/remote-access/s* | /run/mastervpn-remote-access-lab/s*) ;;
+/run/pyxis/remote-access/s* | /run/pyxis-remote-access-lab/s*) ;;
 *) exit 1 ;;
 esac
 case "$dir" in
@@ -51,7 +51,7 @@ temporary="$dir/.report-$verb.$$"
 {
     printf 'verb=%s\n' "$verb"
     case "$link" in
-    mvpp[0-9a-f]*) printf 'link=%s\n' "$link" ;;
+    pyxp[0-9a-f]*) printf 'link=%s\n' "$link" ;;
     esac
     if valid "$address"; then
         printf 'address=%s\n' "$address"

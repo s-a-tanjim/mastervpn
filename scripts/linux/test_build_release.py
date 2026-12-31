@@ -16,26 +16,26 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_release  # noqa: E402
 
-CONTROLLER_CONTROL = """Package: mastervpn-controller
+CONTROLLER_CONTROL = """Package: pyxis-controller
 Version: 0.1.0~net9
 Section: net
 Priority: optional
 Architecture: amd64
-Maintainer: Local MasterVPN build <root@localhost>
+Maintainer: Local Pyxis build <root@localhost>
 Depends: libc6 (>= 2.39), wireguard-tools, polkitd
 Suggests: charon-systemd, xl2tpd
 Pre-Depends: util-linux
-Conflicts: mastervpn, mastervpn-controller-dev
-Replaces: mastervpn, mastervpn-controller-dev
+Conflicts: pyxis, pyxis-controller-dev
+Replaces: pyxis, pyxis-controller-dev
 Installed-Size: 100
-Description: MasterVPN connection controller
+Description: Pyxis connection controller
  Runs the controller.
 """
-DESKTOP_CONTROL = """Package: master-vpn
+DESKTOP_CONTROL = """Package: pyxis
 Version: 0.1.0
 Architecture: amd64
 Installed-Size: 200
-Maintainer: mastervpn
+Maintainer: pyxis
 Priority: optional
 Depends: libgtk-3-0, libwebkit2gtk-4.1-0
 Description: A private workspace for your VPN connections
@@ -70,13 +70,13 @@ def package(directory, name, control, files, scripts=()):
 
 class MergeTest(unittest.TestCase):
     CONTROLLER_FILES = {
-        'usr/lib/mastervpn/mastervpn-service': ('service', 0o755),
-        'usr/share/doc/mastervpn-controller/README': ('readme', 0o644),
-        'usr/share/polkit-1/actions/app.mastervpn.network-control.policy': ('policy', 0o644),
+        'usr/lib/pyxis/pyxis-service': ('service', 0o755),
+        'usr/share/doc/pyxis-controller/README': ('readme', 0o644),
+        'usr/share/polkit-1/actions/app.pyxis.network-control.policy': ('policy', 0o644),
     }
     DESKTOP_FILES = {
-        'usr/bin/mastervpn-desktop': ('desktop', 0o755),
-        'usr/share/applications/MasterVPN.desktop': ('entry', 0o644),
+        'usr/bin/pyxis-desktop': ('desktop', 0o755),
+        'usr/share/applications/Pyxis.desktop': ('entry', 0o644),
     }
 
     def merged(self, directory, desktop_files=None, desktop_scripts=(), desktop_control=DESKTOP_CONTROL):
@@ -91,32 +91,32 @@ class MergeTest(unittest.TestCase):
     def test_one_package_carries_both_with_the_controller_scripts(self):
         with tempfile.TemporaryDirectory() as temporary:
             deb, fields = self.merged(Path(temporary))
-            self.assertEqual(deb.name, 'mastervpn_0.1.0~net9_amd64.deb')
-            self.assertEqual(fields['Package'], 'mastervpn')
+            self.assertEqual(deb.name, 'pyxis_0.1.0~net9_amd64.deb')
+            self.assertEqual(fields['Package'], 'pyxis')
             self.assertEqual(field(deb, 'Depends'),
                              'libc6 (>= 2.39), wireguard-tools, polkitd, libgtk-3-0, libwebkit2gtk-4.1-0')
             self.assertEqual(field(deb, 'Pre-Depends'), 'util-linux')
             self.assertEqual(field(deb, 'Suggests'), 'charon-systemd, xl2tpd')
             self.assertEqual(field(deb, 'Recommends'), '')
-            self.assertEqual(field(deb, 'Conflicts'), 'mastervpn-controller, master-vpn, mastervpn-controller-dev')
+            self.assertEqual(field(deb, 'Conflicts'), 'pyxis-controller, pyxis-controller-dev')
             # dpkg replaces the controller-only package itself only with both.
-            self.assertEqual(field(deb, 'Replaces'), 'mastervpn-controller, mastervpn-controller-dev')
+            self.assertEqual(field(deb, 'Replaces'), 'pyxis-controller, pyxis-controller-dev')
             self.assertEqual(field(deb, 'Installed-Size'), '300')
             listing = subprocess.run(['dpkg-deb', '--contents', deb], check=True, text=True,
                                      capture_output=True).stdout
             entries = {line.split()[-1]: line for line in listing.splitlines()}
-            self.assertTrue(entries['./usr/bin/mastervpn-desktop'].startswith('-rwxr-xr-x root/root'))
-            self.assertIn('./usr/lib/mastervpn/mastervpn-service', entries)
-            self.assertIn('./usr/share/doc/mastervpn/README', entries)
-            self.assertNotIn('./usr/share/doc/mastervpn-controller/README', entries)
+            self.assertTrue(entries['./usr/bin/pyxis-desktop'].startswith('-rwxr-xr-x root/root'))
+            self.assertIn('./usr/lib/pyxis/pyxis-service', entries)
+            self.assertIn('./usr/share/doc/pyxis/README', entries)
+            self.assertNotIn('./usr/share/doc/pyxis-controller/README', entries)
             control = subprocess.run(['dpkg-deb', '--ctrl-tarfile', deb], check=True, capture_output=True).stdout
             with tarfile.open(fileobj=io.BytesIO(control)) as archive:
                 names = {member.name: member for member in archive.getmembers()}
                 for script in ('preinst', 'postinst', 'prerm', 'postrm'):
                     self.assertEqual(names[f'./{script}'].mode, 0o755)
                 sums = archive.extractfile('./md5sums').read().decode()
-            self.assertIn(f"{hashlib.md5(b'desktop').hexdigest()}  usr/bin/mastervpn-desktop", sums)
-            self.assertIn(f"{hashlib.md5(b'readme').hexdigest()}  usr/share/doc/mastervpn/README", sums)
+            self.assertIn(f"{hashlib.md5(b'desktop').hexdigest()}  usr/bin/pyxis-desktop", sums)
+            self.assertIn(f"{hashlib.md5(b'readme').hexdigest()}  usr/share/doc/pyxis/README", sums)
             self.assertEqual(len(sums.splitlines()), 5)
 
     def test_the_merge_is_reproducible(self):
@@ -125,7 +125,7 @@ class MergeTest(unittest.TestCase):
 
     def test_conflicting_files_scripts_and_versions_are_refused(self):
         cases = [
-            {'desktop_files': {**self.DESKTOP_FILES, 'usr/lib/mastervpn/mastervpn-service': ('other', 0o755)}},
+            {'desktop_files': {**self.DESKTOP_FILES, 'usr/lib/pyxis/pyxis-service': ('other', 0o755)}},
             {'desktop_scripts': ('postinst',)},
             {'desktop_control': DESKTOP_CONTROL.replace('Version: 0.1.0', 'Version: 0.2.0')},
         ]
@@ -165,7 +165,7 @@ class PreflightTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which('gpg') and shutil.which('gpgv'), 'Needs gpg and gpgv.')
 class SignExistingTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='mastervpn-sign-')
+        temporary = tempfile.TemporaryDirectory(prefix='pyxis-sign-')
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         home = self.directory / 'gnupg'
@@ -174,7 +174,7 @@ class SignExistingTest(unittest.TestCase):
         self.addCleanup(subprocess.run, ['gpgconf', '--kill', 'gpg-agent'], env={**os.environ, **self.env},
                         capture_output=True)
         gpg = ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '']
-        subprocess.run([*gpg, '--quick-gen-key', 'MasterVPN test <test@example.invalid>', 'ed25519', 'sign', '1d'],
+        subprocess.run([*gpg, '--quick-gen-key', 'Pyxis test <test@example.invalid>', 'ed25519', 'sign', '1d'],
                        env={**os.environ, **self.env}, check=True, capture_output=True)
         listing = subprocess.run(['gpg', '--batch', '--with-colons', '--list-secret-keys'], env={**os.environ, **self.env},
                                  check=True, capture_output=True, text=True).stdout
@@ -182,14 +182,14 @@ class SignExistingTest(unittest.TestCase):
         self.release = self.directory / 'artifact' / 'noble'
         dists = self.release / 'apt/dists/noble'
         dists.mkdir(parents=True)
-        (dists / 'Release').write_text('Origin: MasterVPN\nCodename: noble\n')
-        (self.release / 'mastervpn_0.1.0~net9_amd64.deb').write_bytes(b'package')
+        (dists / 'Release').write_text('Origin: Pyxis\nCodename: noble\n')
+        (self.release / 'pyxis_0.1.0~net9_amd64.deb').write_bytes(b'package')
         (self.release / 'release.json').write_text(json.dumps({'codename': 'noble', 'signed': False}) + '\n')
         build_release.checksums(self.release)
 
     def sign(self, *extra, key=None):
         argv = ['build_release.py', '--sign-existing', str(self.release), *extra]
-        env = {**self.env, 'MASTERVPN_SIGNING_KEY': self.key if key is None else key}
+        env = {**self.env, 'PYXIS_SIGNING_KEY': self.key if key is None else key}
         with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env), \
                 mock.patch('sys.stdout', io.StringIO()):
             build_release.main()
@@ -198,16 +198,16 @@ class SignExistingTest(unittest.TestCase):
         with mock.patch.object(build_release, 'build', side_effect=AssertionError('built')):
             self.sign()
         repository = self.release / 'apt'
-        for path in ('dists/noble/InRelease', 'dists/noble/Release.gpg', 'mastervpn-archive-keyring.gpg'):
+        for path in ('dists/noble/InRelease', 'dists/noble/Release.gpg', 'pyxis-archive-keyring.gpg'):
             self.assertTrue((repository / path).is_file(), path)
         with tempfile.TemporaryDirectory() as home:
-            subprocess.run(['gpgv', '--keyring', repository / 'mastervpn-archive-keyring.gpg',
+            subprocess.run(['gpgv', '--keyring', repository / 'pyxis-archive-keyring.gpg',
                             repository / 'dists/noble/InRelease'], env={**os.environ, 'GNUPGHOME': home},
                            check=True, capture_output=True)
         self.assertIs(json.loads((self.release / 'release.json').read_text())['signed'], True)
         sums = (self.release / 'SHA256SUMS').read_text()
         self.assertIn('  apt/dists/noble/InRelease\n', sums)
-        self.assertIn('  apt/mastervpn-archive-keyring.gpg\n', sums)
+        self.assertIn('  apt/pyxis-archive-keyring.gpg\n', sums)
         info = hashlib.sha256((self.release / 'release.json').read_bytes()).hexdigest()
         self.assertIn(f'{info}  release.json\n', sums)
         with self.assertRaises(SystemExit) as raised:

@@ -31,7 +31,7 @@ use crate::names::{
     state::{DomainState, GuardSets, guard_sets},
 };
 use crate::other_vpns::OtherVpn;
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     collections::BTreeSet,
     io,
@@ -46,7 +46,7 @@ use std::{
 pub(super) mod standing;
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
-pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
+pub(super) const ANCHOR: &str = "com.apple/250.pyxis";
 /// The session's ordinary anchor, also while a web sign-in's is loaded. pf
 /// never reads it: it tells the next daemon what a killed one had loaded. It
 /// may let through more than pf does, never less ([`Change`]).

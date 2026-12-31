@@ -48,7 +48,7 @@ fn hostname_answers_require_bounded_dns_results_and_well_formed_addresses() {
         assert!(decode_lookup(answers, &canonical, flags).is_err());
     }
 }
-use mastervpn_core::{
+use pyxis_core::{
     config::parse_profile,
     policy::{RoutePlan, RouteSelection},
 };
@@ -103,7 +103,7 @@ pub(super) fn set(state: &mut LinkDns, change: Change) {
 
 #[tokio::test]
 async fn a_missing_bus_is_told_from_one_that_cannot_be_trusted() {
-    let directory = std::env::temp_dir().join(format!("mvpn-bus-{}", uuid::Uuid::new_v4()));
+    let directory = std::env::temp_dir().join(format!("pyxis-bus-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&directory).unwrap();
     let socket = directory.join("bus");
     assert!(matches!(open_bus(&socket).await, Ok(None)));

@@ -36,7 +36,7 @@ impl SystemKeychain {
 
     #[cfg(test)]
     pub fn for_tests() -> Self {
-        Self::new(&std::env::temp_dir().join("mastervpn-test-data"))
+        Self::new(&std::env::temp_dir().join("pyxis-test-data"))
     }
 
     fn delete_keyring_profile(id: &str) -> Result<(), String> {

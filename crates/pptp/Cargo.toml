@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-pptp"
+name = "pyxis-pptp"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -1,4 +1,4 @@
-use mastervpn_core::remote_access::vici::{Message, Value, decode, encode};
+use pyxis_core::remote_access::vici::{Message, Value, decode, encode};
 
 fn named(message: &Message) -> bool {
     message.entries.iter().all(|(name, value)| {

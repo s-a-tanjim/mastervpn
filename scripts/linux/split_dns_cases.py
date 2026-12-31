@@ -12,11 +12,11 @@ import time
 
 import lab_capture
 
-RULED, RULED_PATTERN = "deep.ruled.mastervpn.test", "*.ruled.mastervpn.test"  # The "internet" page's address.
-OTHER = "other.mastervpn.test"
-PROBE = "probe.mastervpn.test"
-HOME = "home.mastervpn.test"  # The network's search domain.
-CORP = "corp.mastervpn.test"  # The VPN's, where it can announce one.
+RULED, RULED_PATTERN = "deep.ruled.pyxis.test", "*.ruled.pyxis.test"  # The "internet" page's address.
+OTHER = "other.pyxis.test"
+PROBE = "probe.pyxis.test"
+HOME = "home.pyxis.test"  # The network's search domain.
+CORP = "corp.pyxis.test"  # The VPN's, where it can announce one.
 ANNOUNCES = {"wireguard", "openvpn", "anyconnect", "anyconnect-dtls", "anyconnect-cert"}
 NETWORK, NETWORK6 = "172.31.3.2", "2001:db8:3::2"
 HERE = "172.31.3.1"  # This computer on that network.
@@ -45,7 +45,7 @@ def network_dns(lab, *servers):
         file = json.loads(lab.sh("networkctl", "status", card, "--json=short", check=True))["NetworkFile"]
     except (RuntimeError, ValueError, KeyError) as error:
         raise lab.Skip(f"systemd-networkd does not manage {card}: {error}") from error
-    drop_in = Path("/run/systemd/network", f"{Path(file).name}.d", "90-mastervpn-lab.conf")
+    drop_in = Path("/run/systemd/network", f"{Path(file).name}.d", "90-pyxis-lab.conf")
 
     def reload(expected):
         lab.sh("networkctl", "reload", check=True)
@@ -110,7 +110,7 @@ def expect_programs_blocked(lab, *servers):
     whose address the tunnel carries is reached through it, so there the program insists on the link."""
     for server in servers:
         route = json.loads(lab.sh("ip", "-j", "route", "get", server, check=True))[0]
-        outside = ["--interface", LINK] if route.get("dev", "").startswith("mvp") else []
+        outside = ["--interface", LINK] if route.get("dev", "").startswith("pyx") else []
         for port in lab_capture.NAME_PORTS:
             for extra in (outside, [*outside, "--tcp"]):
                 result = lab.sh(sys.executable, str(FIXTURE), "query", server, "--port", str(port), "--blocked", *extra)
@@ -226,7 +226,7 @@ def case_split_dns_map(lab, case):
                                                 domains={"tunnel": [RULED_PATTERN], "direct": [OTHER], "fixed": []}):
         for resolver in (INSIDE, *([INSIDE6] if v6 else [])):
             route = json.loads(lab.sh("ip", "-j", "route", "get", resolver, check=True))[0]
-            lab.expect(route.get("dev", "").startswith("mvp"), f"{resolver} is reached by {route}")
+            lab.expect(route.get("dev", "").startswith("pyx"), f"{resolver} is reached by {route}")
         with watched(lab, {NETWORK, INTERNET_DNS}, {RULED, PROBE, f"ads.{HOME}", f"six.{HOME}"}) as resolvers:
             resolvers.expect(RULED, {"inside"}, "203.0.113.10")
             resolvers.expect(OTHER, {"internet"}, "198.51.100.9")
@@ -270,7 +270,7 @@ def case_network_resolver(lab, case):
     known, unknown = f"nas.{HOME}", f"printer.{HOME}"
     with network_dns(lab, HERE, *servers), known_host(lab, "198.51.100.77", known), lab.session(case, lab.everything()):
         routes = [json.loads(lab.sh("ip", "-j", "route", "get", server, check=True))[0].get("dev", "") for server in servers]
-        lab.expect(routes[0].startswith("mvp"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {routes}")
+        lab.expect(routes[0].startswith("pyx"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {routes}")
         tunnel, resolvers = routes[0], Resolvers(lab)
         with lab_capture.Uplinks([tunnel, "lo", "ra0", LINK, lab.VM_CARD]) as wire:
             resolvers.expect(known, {"vpn"}, "198.51.100.77")
@@ -363,7 +363,7 @@ def case_resolver_restart(lab, case):
     with network_dns(lab, NETWORK), known_host(lab, "198.51.100.77", known):
         with lab.session(case, lab.everything()):
             tunnel = json.loads(lab.sh("ip", "-j", "route", "get", NETWORK, check=True))[0].get("dev", "")
-            lab.expect(tunnel.startswith("mvp"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {tunnel}")
+            lab.expect(tunnel.startswith("pyx"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {tunnel}")
             with lab_capture.Uplinks([tunnel, "ra0", LINK, lab.VM_CARD]) as wire:
                 for _ in range(2):
                     restart_resolver(lab, Resolvers(lab), known, "vpn", "198.51.100.77")
@@ -393,7 +393,7 @@ def case_resolver_restart(lab, case):
 
             connected(lab, case, lab.everything())
             Resolvers(lab).expect(known, {"vpn"}, "198.51.100.77")
-            controller = lab.sh("systemctl", "show", "-p", "MainPID", "--value", "mastervpn").strip()
+            controller = lab.sh("systemctl", "show", "-p", "MainPID", "--value", "pyxis").strip()
             lab.sh("kill", "-9", controller, check=True)
             lab.sh("systemctl", "restart", RESOLVED, check=True, timeout=60)
             announce(lab, NETWORK)

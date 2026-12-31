@@ -1,4 +1,4 @@
-use mastervpn_core::domain::{message::*, normalize_query_name};
+use pyxis_core::domain::{message::*, normalize_query_name};
 use std::collections::BTreeSet;
 
 fn assert_hostname(name: &str) {

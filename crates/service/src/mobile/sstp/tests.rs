@@ -11,7 +11,7 @@ use crate::{
     sstp::tests::{CA, HONEST, Server, der},
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::PackageRules,
     connection::{
         ProfileRef,
@@ -20,7 +20,7 @@ use mastervpn_core::{
     model::{DnsChoice, Protocol},
     remote_access::Platform,
 };
-use mastervpn_ipc::{AppMode, Command, DomainSelection, ErrorCode, RemoteAccessInput};
+use pyxis_ipc::{AppMode, Command, DomainSelection, ErrorCode, RemoteAccessInput};
 use serde_json::{Value, json};
 use std::net::TcpListener;
 use tokio::sync::mpsc;
@@ -57,7 +57,7 @@ fn office(servers: Vec<Server>) -> (u16, mpsc::UnboundedReceiver<Vec<u8>>) {
 
 fn document(sstp: Value) -> Value {
     json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "SSTP",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "SSTP",
         "server": "vpn.example.com", "sstp": sstp,
     })
 }

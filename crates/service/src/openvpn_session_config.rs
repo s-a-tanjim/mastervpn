@@ -17,8 +17,8 @@ use crate::{
 };
 use ipnet::IpNet;
 #[cfg(mobile)]
-use mastervpn_core::app_rules::PackageRules;
-use mastervpn_core::{
+use pyxis_core::app_rules::PackageRules;
+use pyxis_core::{
     connection::{RetryPolicy, model::FailureCode},
     domain::DomainRules,
     openvpn::{
@@ -27,7 +27,7 @@ use mastervpn_core::{
     },
     policy::{MAX_DESTINATIONS, RoutePlan},
 };
-use mastervpn_ipc::{DomainSelection, OpenVpnInput};
+use pyxis_ipc::{DomainSelection, OpenVpnInput};
 use std::{
     error::Error,
     sync::{Arc, Mutex},
@@ -89,7 +89,7 @@ impl OpenVpnSession {
     /// [`Self::parse_excluding`] for a given feature list, so each platform's
     /// is tested on any host.
     pub(crate) fn parse_supported(
-        supported: &[mastervpn_ipc::ControllerFeature],
+        supported: &[pyxis_ipc::ControllerFeature],
         input: OpenVpnInput,
         local: &[IpNet],
     ) -> Result<Self, Box<dyn Error>> {
@@ -347,7 +347,7 @@ mod tests {
             crate::session_config::refuse_unsupported(
                 crate::session_config::MACOS_FEATURES,
                 None,
-                Some(&mastervpn_core::model::DnsChoice {
+                Some(&pyxis_core::model::DnsChoice {
                     servers: vec!["192.0.2.53".into()],
                     ..Default::default()
                 }),
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn a_web_sign_in_is_carried_where_it_is_built() {
         use crate::session_config::FEATURES;
-        use mastervpn_core::{
+        use pyxis_core::{
             model::OpenVpnWebSignIn,
             openvpn::web_sign_in::{MAX_WINDOW, SignInPage},
         };
@@ -430,8 +430,8 @@ mod tests {
 
     #[test]
     fn name_rules_and_split_dns_build_the_forwarders_state() {
-        use mastervpn_core::model::DnsChoice;
-        use mastervpn_ipc::ControllerFeature;
+        use pyxis_core::model::DnsChoice;
+        use pyxis_ipc::ControllerFeature;
         let parse = |request| OpenVpnSession::parse_supported(ControllerFeature::ALL, request, &[]);
         assert!(parse(input(fixture())).unwrap().domains.is_none());
 
@@ -473,14 +473,14 @@ mod tests {
     #[test]
     fn added_resolvers_are_routed_or_refused_with_the_plan() {
         use crate::names::state::resolver_choice;
-        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        use pyxis_core::domain::DomainExit::{Direct, Tunnel};
         let parse = |address: &str, exit, servers: &[&str]| {
             let mut request = input(fixture());
             let mut choice = resolver_choice(address, exit);
             choice.servers = servers.iter().map(|value| value.to_string()).collect();
             request.destinations = vec!["10.8.0.0/24".into()];
             request.dns = Some(choice);
-            OpenVpnSession::parse_supported(mastervpn_ipc::ControllerFeature::ALL, request, &[])
+            OpenVpnSession::parse_supported(pyxis_ipc::ControllerFeature::ALL, request, &[])
         };
         let host: IpNet = "192.0.2.53/32".parse().unwrap();
         let tunnel = parse("192.0.2.53", Tunnel, &[]).unwrap();

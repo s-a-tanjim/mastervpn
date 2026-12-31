@@ -12,10 +12,10 @@ import re
 ADDRESS = '198.51.100.8'
 PORT = 3128
 # Known to the proxy alone: a client that looks it up itself gets no answer.
-SERVER_NAME = 'behind-proxy.mastervpn.test'
+SERVER_NAME = 'behind-proxy.pyxis.test'
 USERNAME = 'lab-proxy-user'
 PASSWORD = 'lab-proxy-password'
-REALM = 'mastervpn-lab'
+REALM = 'pyxis-lab'
 MODES = ('none', 'digest', 'basic')
 MAX_REQUEST = 8192
 

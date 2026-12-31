@@ -6,7 +6,7 @@ use crate::{
     network_identity::{self, Tracker},
     store::{CredentialStore, LoadError, ProfileStore},
 };
-use mastervpn_core::{
+use pyxis_core::{
     import::ImportedProfile,
     model::{
         AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings, KnownVpn,

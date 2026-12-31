@@ -41,7 +41,7 @@ class Machine(unittest.TestCase):
             with self.subTest(answer=answer, status=status):
                 done = self.guard(answer, status)
                 self.assertEqual(done.returncode, 1)
-                self.assertRegex(done.stderr, "^some-smoke.sh .*sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes")
+                self.assertRegex(done.stderr, "^some-smoke.sh .*sudo env PYXIS_LAB_ON_THIS_MACHINE=yes")
 
     def test_the_override_is_one_word(self):
         self.assertEqual(self.guard("none", 1, override="yes").returncode, 0)

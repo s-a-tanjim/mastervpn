@@ -441,80 +441,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "mastervpn-core"
-version = "0.3.1"
-dependencies = [
- "base64",
- "idna",
- "ipnet",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "ts-rs",
- "uuid",
- "x509-cert",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "mastervpn-fuzz-targets",
-]
-
-[[package]]
-name = "mastervpn-fuzz-targets"
-version = "0.3.1"
-dependencies = [
- "base64",
- "ipnet",
- "mastervpn-core",
- "mastervpn-ipc",
- "mastervpn-pptp",
- "mastervpn-sstp",
- "serde_json",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-ipc"
-version = "0.3.1"
-dependencies = [
- "libc",
- "mastervpn-core",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-pptp"
-version = "0.3.1"
-dependencies = [
- "des",
- "md4",
- "rc4",
- "sha1",
- "zeroize",
-]
-
-[[package]]
-name = "mastervpn-sstp"
-version = "0.3.1"
-dependencies = [
- "aws-lc-rs",
- "mastervpn-pptp",
- "rustls",
- "zeroize",
-]
-
-[[package]]
 name = "md4"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -574,6 +500,80 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pyxis-core"
+version = "0.3.1"
+dependencies = [
+ "base64",
+ "idna",
+ "ipnet",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ts-rs",
+ "uuid",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "pyxis-fuzz-targets",
+]
+
+[[package]]
+name = "pyxis-fuzz-targets"
+version = "0.3.1"
+dependencies = [
+ "base64",
+ "ipnet",
+ "pyxis-core",
+ "pyxis-ipc",
+ "pyxis-pptp",
+ "pyxis-sstp",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-ipc"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "pyxis-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-pptp"
+version = "0.3.1"
+dependencies = [
+ "des",
+ "md4",
+ "rc4",
+ "sha1",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-sstp"
+version = "0.3.1"
+dependencies = [
+ "aws-lc-rs",
+ "pyxis-pptp",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]

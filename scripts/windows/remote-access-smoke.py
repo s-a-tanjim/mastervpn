@@ -63,7 +63,7 @@ import sign_in_cases  # noqa: E402
 import tokens  # noqa: E402
 import wfp  # noqa: E402
 
-PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
+PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\pyxis-control"
 SERVER = "172.31.1.2"
 NAME = "vpn.lab.test"
 USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
@@ -76,19 +76,19 @@ INSIDE = INSIDE_FILES + "index.txt"
 RESOLVER = "10.200.0.2"
 INTERNET = "http://203.0.113.10/"
 # The lab's DNS (dns-fixture.py) answers this name with the "internet" page's address.
-RULED, RULED_PATTERN, RULED_ADDRESS = "deep.ruled.mastervpn.test", "*.ruled.mastervpn.test", "203.0.113.10"
+RULED, RULED_PATTERN, RULED_ADDRESS = "deep.ruled.pyxis.test", "*.ruled.pyxis.test", "203.0.113.10"
 FORWARDER = "127.77.77.53"
 # Split DNS: this computer's own resolvers are the lab server's addresses on the lab card, where
 # dns-fixture.py answers too; the second stands in for a network that changes its resolver.
 LAB_CARD = "Ethernet 2"
-OWN_DNS, OWN_DNS_LATER, OWN_SUFFIX = "172.31.1.3", "172.31.1.2", "home.mastervpn.test"
-OTHER, OTHER_ADDRESS = "other.mastervpn.test", "198.51.100.9"
+OWN_DNS, OWN_DNS_LATER, OWN_SUFFIX = "172.31.1.3", "172.31.1.2", "home.pyxis.test"
+OTHER, OTHER_ADDRESS = "other.pyxis.test", "198.51.100.9"
 # The servers also answer behind the lab gateway, where a full tunnel's own routes cover them.
 LAB_GATEWAY, LAB_GATEWAY6 = "172.31.1.3", "2001:db8:97::1"
 # The gateway the lab network changes to while connected.
 LAB_GATEWAY_LATER, LAB_NETWORK = "172.31.1.4", "172.31.1.0/24"
 GUARD_PROVIDER, LOCKDOWN_PROVIDER = wfp.GUARD, wfp.LOCKDOWN
-DNS_CLIENT_BLOCK = "MasterVPN block Windows' lookups outside the tunnel"
+DNS_CLIENT_BLOCK = "Pyxis block Windows' lookups outside the tunnel"
 WFP_DUMP = Path(r"C:\py\wfp.xml")
 FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 CLIENT = "172.31.1.1"
@@ -113,7 +113,7 @@ CAPTURE = r"C:\py\names.etl"
 UPLINK_CAPTURE = Path(r"C:\py\uplinks.etl")
 HOSTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/drivers/etc/hosts"
 HOSTS_BASELINE = ""
-LAB_USER = "mvpn-lab"
+LAB_USER = "pyxis-lab"
 
 
 def pem(name):
@@ -121,7 +121,7 @@ def pem(name):
 
 
 def profile(protocol, server=SERVER, **extra):
-    document = {"format": "mastervpn-remote-access", "version": 1, "protocol": protocol, "server": server,
+    document = {"format": "pyxis-remote-access", "version": 1, "protocol": protocol, "server": server,
                 "dnsServers": [], "mtu": None, "legacyCrypto": False}
     document.update(extra)
     return json.dumps(document)
@@ -214,7 +214,7 @@ def lab_user():
 
 
 def service_pid():
-    pid = re.search(r"PID\s*:\s*(\d+)", run("sc", "queryex", "MasterVPN"))
+    pid = re.search(r"PID\s*:\s*(\d+)", run("sc", "queryex", "Pyxis"))
     expect(pid and pid.group(1) != "0", "the service is not running")
     return int(pid.group(1))
 
@@ -352,7 +352,7 @@ def filters(dump=WFP_DUMP):
 
 
 def own_filters():
-    """{provider: [persistent, other]} counts of MasterVPN's filters."""
+    """{provider: [persistent, other]} counts of Pyxis's filters."""
     return wfp.counts(filters())
 
 
@@ -365,7 +365,7 @@ def recovered(connection):
 
 
 def unblock():
-    """Deletes MasterVPN's filters from the filtering engine itself. Neither the service nor its data
+    """Deletes Pyxis's filters from the filtering engine itself. Neither the service nor its data
     directory takes part, so this opens the network whatever became of them."""
     numbers = [one.number for one in filters() if one.provider in (GUARD_PROVIDER, LOCKDOWN_PROVIDER)]
     if not numbers:
@@ -386,16 +386,16 @@ def release():
 
 
 def halt():
-    run("sc", "stop", "MasterVPN")
+    run("sc", "stop", "Pyxis")
     deadline = time.time() + 60
-    while "STOPPED" not in (state := run("sc", "query", "MasterVPN")) and "1060" not in state:
+    while "STOPPED" not in (state := run("sc", "query", "Pyxis")) and "1060" not in state:
         expect(time.time() < deadline, "the service did not stop")
         time.sleep(0.5)
 
 
 def restore_networking():
     """What an administrator runs. It ends the setting too, which would bring lockdown's filters back."""
-    program = re.search(r'BINARY_PATH_NAME\s*:\s*"([^"]+)"', run("sc", "qc", "MasterVPN"))
+    program = re.search(r'BINARY_PATH_NAME\s*:\s*"([^"]+)"', run("sc", "qc", "Pyxis"))
     if program:
         code, text = run_status(program[1], "windows-restore-networking", timeout=120)
         expect(code == 0, f"windows-restore-networking: exit {code}: {text.strip()[:200]}")
@@ -410,7 +410,7 @@ def open_network():
     except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
         print(f"    the service does not open the network ({error}): opening it without", flush=True)
     problems = []
-    for step in (halt, restore_networking, unblock, lambda: run("sc", "start", "MasterVPN")):
+    for step in (halt, restore_networking, unblock, lambda: run("sc", "start", "Pyxis")):
         try:
             step()
         except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
@@ -436,14 +436,14 @@ def leftovers():
     learned = powershell(f"Get-NetRoute -DestinationPrefix {RULED_ADDRESS}/32 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.InterfaceAlias }}").split()
     if learned:
         problems.append(f"learned route to {RULED_ADDRESS} on {learned}")
-    if Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "learned-routes").exists():
+    if Path(os.environ.get("ProgramData", r"C:\ProgramData"), "Pyxis", "learned-routes").exists():
         problems.append("learned-routes record")
-    adapter = powershell(f"Get-NetAdapter -IncludeHidden -Name 'MasterVPN OpenVPN','{anyconnect_cases.ADAPTER}' -ErrorAction SilentlyContinue "
+    adapter = powershell(f"Get-NetAdapter -IncludeHidden -Name 'Pyxis OpenVPN','{anyconnect_cases.ADAPTER}' -ErrorAction SilentlyContinue "
                          "| ForEach-Object { $_.Name }").strip()
     if adapter:
         problems.append(f"adapter: {adapter}")
     problems += anyconnect_cases.leftovers(names())
-    pbk = powershell(r"Get-ChildItem -Recurse -Include *.pbk,*.psk -Path $env:ProgramData\MasterVPN -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }").split()
+    pbk = powershell(r"Get-ChildItem -Recurse -Include *.pbk,*.psk -Path $env:ProgramData\Pyxis -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }").split()
     if pbk:
         problems.append(f"phonebook files: {pbk}")
     return problems
@@ -612,12 +612,12 @@ def check_dns(published=RESOLVER):
     """System DNS answers from the tunnel's resolver (through `published`, the forwarder with name
     rules), and no name lookup of any kind leaves outside the tunnel."""
     name_capture("start")
-    answer = powershell("Clear-DnsClientCache; Resolve-DnsName probe.mastervpn.test -Type A -DnsOnly -ErrorAction Stop | Out-String", 40)
+    answer = powershell("Clear-DnsClientCache; Resolve-DnsName probe.pyxis.test -Type A -DnsOnly -ErrorAction Stop | Out-String", 40)
     # A name nobody knows, by every means Windows has: DNS on every adapter, then LLMNR and mDNS.
-    powershell("Resolve-DnsName leak-probe.mastervpn.test -ErrorAction SilentlyContinue | Out-Null", 40)
+    powershell("Resolve-DnsName leak-probe.pyxis.test -ErrorAction SilentlyContinue | Out-Null", 40)
     time.sleep(2)
     tunnel, _, outside = name_capture("stop")
-    expect("probe.mastervpn.test" in answer and "Type" in answer and "ERR" not in answer.upper().split("RESOLVE")[0],
+    expect("probe.pyxis.test" in answer and "Type" in answer and "ERR" not in answer.upper().split("RESOLVE")[0],
            f"system DNS did not answer: {answer.strip()[:200]}")
     servers = powershell("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.InterfaceAlias + ' ' + ($_.ServerAddresses -join ',') }")
     expect(published in servers, f"{published} is not a configured DNS server: {servers.strip()[:300]}")
@@ -804,7 +804,7 @@ def case_names_reconnect(case):
 
 # The lab server's second address: a host of the lab network that no session talks to.
 NEIGHBOUR = "172.31.1.3"
-NEIGHBOUR_RULE = "mastervpn-lab-neighbour"
+NEIGHBOUR_RULE = "pyxis-lab-neighbour"
 # Run on the server: connects from the neighbour's address to a port of each address, through the
 # client's address on the lab network whatever route the server itself has.
 KNOCK = """import errno, json, socket, subprocess, sys
@@ -969,8 +969,8 @@ def asks_over_https(address):
     """Whether system lookups send anything to `address` on port 443 outside the tunnel, over TCP or
     as HTTP/3 over UDP."""
     with Capture() as capture:
-        timed_lookup(f"doh-{int(time.time())}.mastervpn.test")
-        timed_lookup("probe.mastervpn.test")
+        timed_lookup(f"doh-{int(time.time())}.pyxis.test")
+        timed_lookup("probe.pyxis.test")
         time.sleep(2)
         return bool(capture.stop() & {(address, "tcp", 443), (address, "udp", 443)})
 
@@ -995,7 +995,7 @@ def os_doh(case, destinations, **options):
             connected(case, destinations, **options)
             dns_client_blocked()
             expect(not asks_over_https(address), f"system lookups left for {address} over HTTPS, outside the tunnel")
-            answer = timed_lookup("probe.mastervpn.test")
+            answer = timed_lookup("probe.pyxis.test")
             expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
             print(f"    {address}: asked over HTTPS without the session, not with it")
             names_done()
@@ -1032,7 +1032,7 @@ def case_os_doh_tunnel(case):
         server("sudo systemctl stop ra-doh 2>/dev/null; sudo systemd-run --quiet --unit=ra-doh sh -c "
                f"\"timeout 60 tcpdump -nn -l -i any 'dst host {RESOLVER} and tcp dst port 443' > /run/ra-doh.txt 2>/dev/null\"")
         time.sleep(2)
-        answer = lookup("probe.mastervpn.test")
+        answer = lookup("probe.pyxis.test")
         time.sleep(2)
         seen = server("sudo systemctl stop ra-doh 2>/dev/null; cat /run/ra-doh.txt; true")
         expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
@@ -1120,13 +1120,13 @@ def case_split_dns(case):
         own_dns(OWN_DNS_LATER)
         deadline, switched = time.time() + 45, False
         while not switched and time.time() < deadline:
-            probe = f"change-{int(time.time())}.mastervpn.test"
+            probe = f"change-{int(time.time())}.pyxis.test"
             _, own = split_lookups([OWN_DNS, OWN_DNS_LATER], {probe: None})
             switched = (OWN_DNS_LATER, probe) in own
             time.sleep(0 if switched else 5)
         expect(switched, "the service kept asking the old resolver")
         # The capture that saw the switch also holds lookups sent before it; a fresh one may not.
-        probe = f"after-{int(time.time())}.mastervpn.test"
+        probe = f"after-{int(time.time())}.pyxis.test"
         _, own = split_lookups([OWN_DNS, OWN_DNS_LATER], {probe: None})
         expect((OWN_DNS_LATER, probe) in own and all(server == OWN_DNS_LATER for server, _ in own),
                f"lookups after the change went to {own}")
@@ -1162,13 +1162,13 @@ def case_block_app_dns(case):
     blocked = ["dns.google", "chrome.cloudflare-dns.com"]
     name_capture("start")
     answers = {name: lookup(name) for name in blocked}
-    probe = lookup("probe.mastervpn.test")
+    probe = lookup("probe.pyxis.test")
     time.sleep(2)
     tunnel, _, outside = name_capture("stop")
     for name, answer in answers.items():
         expect(answer.startswith("ERR") and "not exist" in answer, f"{name} was not refused as no such name: {answer[:200]}")
-    expect("10.200.0.2" in probe, f"probe.mastervpn.test did not resolve: {probe[:200]}")
-    expect("probe.mastervpn.test" in tunnel, "the probe did not go to the tunnel's resolver")
+    expect("10.200.0.2" in probe, f"probe.pyxis.test did not resolve: {probe[:200]}")
+    expect("probe.pyxis.test" in tunnel, "the probe did not go to the tunnel's resolver")
     asked = [name for name in tunnel if any(name == host or name.endswith("." + host) for host in blocked)]
     expect(not asked, f"the tunnel's resolver was asked for {asked}")
     expect(not outside, f"name lookups left outside the tunnel: {outside[:4]}")
@@ -1501,7 +1501,7 @@ def case_attached_server(case):
         expect(page == "hello through remote access", f"inside page: {page}")
         page = fetch(INTERNET)
         expect(page.startswith(TUNNEL_PREFIX[case]), f"internet page {page!r}, expected {TUNNEL_PREFIX[case]}*")
-        answer = lookup("probe.mastervpn.test")
+        answer = lookup("probe.pyxis.test")
         expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
         # Only IPv4 is selected.
         seen = {packet for packet in capture.stop() if ":" not in packet[0]}
@@ -1634,7 +1634,7 @@ def require_vm(script):
     """Ends the program unless this computer's BIOS names a hypervisor, as `Win32_ComputerSystem` would.
     (`HypervisorPresent` is no use: Windows' own protections make it true on real hardware.)"""
     import winreg
-    if os.environ.get("MASTERVPN_LAB_ON_THIS_MACHINE") == "yes":
+    if os.environ.get("PYXIS_LAB_ON_THIS_MACHINE") == "yes":
         return
     names = []
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
@@ -1644,7 +1644,7 @@ def require_vm(script):
     if not re.search(r"VirtualBox|VMware|QEMU|KVM|Xen|Parallels|Virtual Machine", " ".join(names), re.IGNORECASE):
         sys.exit(f"{Path(script).name} changes the network, services and trusted certificates of the whole computer, so it runs in a "
                  f"disposable virtual machine only. This is none ({' '.join(names) or 'no BIOS name'}). "
-                 "To run it here all the same, set MASTERVPN_LAB_ON_THIS_MACHINE=yes.")
+                 "To run it here all the same, set PYXIS_LAB_ON_THIS_MACHINE=yes.")
 
 
 def lab_arguments(parser):

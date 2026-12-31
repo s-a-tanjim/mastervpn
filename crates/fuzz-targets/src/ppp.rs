@@ -1,5 +1,5 @@
 use crate::input::Input;
-use mastervpn_pptp::{
+use pyxis_pptp::{
     link::{Encryption, Event, Identity, Link, Ppp},
     mppe::{self, Mppe},
     mschapv2,

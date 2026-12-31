@@ -14,10 +14,10 @@ from ipc_client import SOCKET, request as ipc_request, request_connect
 
 OWNER, STRANGER = 1000, 1001
 USERNAME, PASSWORD = 'lab-user', 'ephemeral-lab-password'
-HOST, SITE = 'deep.ruled.mastervpn.test', ('203.0.113.10', '2001:db8:200::10')
+HOST, SITE = 'deep.ruled.pyxis.test', ('203.0.113.10', '2001:db8:200::10')
 URL = f'https://{HOST}/start?code=synthetic'
 # Has an address on the same server, and is not the page's host.
-UNLISTED, UNLISTED_ADDRESS = 'ruled.mastervpn.test', '203.0.113.9'
+UNLISTED, UNLISTED_ADDRESS = 'ruled.pyxis.test', '203.0.113.9'
 # OpenVPN's own server drops control characters and caps the message at 256 bytes.
 PAGE_REFUSED = {
     'http': f'WEB_AUTH::http://{HOST}/',
@@ -159,7 +159,7 @@ def leftovers(lab):
     sets = [item['set'] for item in lab.capture(*lab.CLIENT, 'nft', '-j', 'list', 'ruleset')['nftables'] if 'set' in item]
     links = lab.capture(*lab.CLIENT, 'ip', '-j', 'link', 'show')
     return ([item['name'] for item in sets if item['name'].startswith('sign_in')]
-            + [link['ifname'] for link in links if link['ifname'].startswith('mvpw')])
+            + [link['ifname'] for link in links if link['ifname'].startswith('pyxw')])
 
 
 class SignIn:
@@ -204,7 +204,7 @@ class SignIn:
         lab.require(loads(lab), 'The provider is unreachable without a session.')
         self.recount()
         for name in ('plaintext', 'dns'):
-            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'mastervpn_observer', name)
+            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         self.serve()
 
     def recount(self):
@@ -337,7 +337,7 @@ class Lockdown(SignIn):
 
     def __init__(self, *arguments):
         super().__init__(*arguments)
-        self.journal = Path('/run/mastervpn/openvpn/device.json')
+        self.journal = Path('/run/pyxis/openvpn/device.json')
 
     def controller(self):
         return [self.service, 'serve-network', '--allow-uid', str(OWNER)]

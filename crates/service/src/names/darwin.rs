@@ -5,18 +5,18 @@
 //! their network's resolvers with [`ordinary`] too.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use super::state::DirectServer;
-use mastervpn_core::domain::Placement;
+use pyxis_core::domain::Placement;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
 };
 
 /// Tunnel-ruled addresses (routed or held): blocked off the tunnel.
-pub(crate) const TUNNEL_TABLE: &str = "mvpn_tunnel";
+pub(crate) const TUNNEL_TABLE: &str = "pyxis_tunnel";
 /// Direct-ruled addresses: passed outside the tunnel.
-pub(crate) const DIRECT_TABLE: &str = "mvpn_direct";
+pub(crate) const DIRECT_TABLE: &str = "pyxis_direct";
 /// This computer's own DNS servers under split DNS.
-pub(crate) const DNS_TABLE: &str = "mvpn_dns";
+pub(crate) const DNS_TABLE: &str = "pyxis_dns";
 
 /// The forwarder's address: a fixed lo0 alias, so a restarted controller or
 /// "restore networking" removes exactly this one. Inside
@@ -189,7 +189,7 @@ mod tests {
     fn table_commands_name_the_anchor_and_stay_bounded() {
         assert!(table_commands("a", TUNNEL_TABLE, TableVerb::Add, &[]).is_empty());
         let one = table_commands(
-            "com.apple/250.mastervpn",
+            "com.apple/250.pyxis",
             DIRECT_TABLE,
             TableVerb::Delete,
             &[ip("192.0.2.7"), ip("2001:db8::7")],
@@ -198,9 +198,9 @@ mod tests {
             one,
             [[
                 "-a",
-                "com.apple/250.mastervpn",
+                "com.apple/250.pyxis",
                 "-t",
-                "mvpn_direct",
+                "pyxis_direct",
                 "-T",
                 "delete",
                 "192.0.2.7",

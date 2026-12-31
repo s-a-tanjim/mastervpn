@@ -1,13 +1,13 @@
 use super::{SharedState, access, controller_status};
 #[cfg(any(target_os = "android", test))]
-use mastervpn_core::model::{ProfileRecord, Protocol};
-use mastervpn_core::{
+use pyxis_core::model::{ProfileRecord, Protocol};
+use pyxis_core::{
     connection::{ProfileRef, model::ConnectionPhase},
     domain::{DomainPattern, DomainRules},
     model::{DomainRulesInput, RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
     policy::{RoutePlan, RouteSelection},
 };
-use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
+use pyxis_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
 #[cfg(any(target_os = "android", test))]
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub(super) trait ControllerClient: Sync {
     fn authentication(
         &self,
         _: String,
-    ) -> impl Future<Output = Result<mastervpn_core::model::AuthenticationPrompt, ClientError>> + Send
+    ) -> impl Future<Output = Result<pyxis_core::model::AuthenticationPrompt, ClientError>> + Send
     {
         async { Err(ClientError::NetworkingUnavailable) }
     }
@@ -55,29 +55,29 @@ struct SystemController;
 impl ControllerClient for SystemController {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
         #[cfg(mobile)]
-        if needs_consent(&command) && !tauri_plugin_mastervpn::ask_to_connect().await {
+        if needs_consent(&command) && !tauri_plugin_pyxis::ask_to_connect().await {
             return Err(ClientError::PermissionDenied);
         }
         #[cfg(mobile)]
         let connects = needs_consent(&command);
         #[cfg(target_os = "android")]
         if let Command::Disconnect { session_id } = &command {
-            mastervpn_mobile::android::system_start::user_disconnects(session_id);
+            pyxis_mobile::android::system_start::user_disconnects(session_id);
         }
-        let answer = mastervpn_ipc::client::request(command).await;
+        let answer = pyxis_ipc::client::request(command).await;
         #[cfg(mobile)]
         if connects {
             crate::controller_watch::wake();
             #[cfg(target_os = "android")]
-            mastervpn_mobile::android::system_start::wake();
+            pyxis_mobile::android::system_start::wake();
         }
         answer
     }
     async fn authentication(
         &self,
         session: String,
-    ) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
-        mastervpn_ipc::client::authentication(session).await
+    ) -> Result<pyxis_core::model::AuthenticationPrompt, ClientError> {
+        pyxis_ipc::client::authentication(session).await
     }
     async fn open_sign_in(
         &self,
@@ -85,7 +85,7 @@ impl ControllerClient for SystemController {
         host: String,
         approve: bool,
     ) -> Result<zeroize::Zeroizing<String>, ClientError> {
-        mastervpn_ipc::client::open_sign_in(session, host, approve).await
+        pyxis_ipc::client::open_sign_in(session, host, approve).await
     }
 }
 
@@ -136,7 +136,7 @@ async fn options_using(
     if status.connection.session.is_some()
         || !status
             .supported_protocols
-            .contains(&mastervpn_core::model::Protocol::WireGuard)
+            .contains(&pyxis_core::model::Protocol::WireGuard)
     {
         return Err(
             "Use an available WireGuard controller and finish the current session first.".into(),
@@ -177,7 +177,7 @@ async fn connect_with_input(
     let status = available(client).await?;
     if !status
         .supported_protocols
-        .contains(&mastervpn_core::model::Protocol::WireGuard)
+        .contains(&pyxis_core::model::Protocol::WireGuard)
     {
         return Err("This connection requires a WireGuard controller. The active controller supports another protocol.".into());
     }

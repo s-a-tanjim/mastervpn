@@ -3,7 +3,7 @@ use crate::{
     DesktopState,
     store::{ProfileStore, SystemKeychain},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionSnapshot, SessionIdentity},
     import::parse_import,
 };
@@ -378,7 +378,7 @@ mod lab {
             let (state, id) = profile(FIXTURE);
             let client = Fake::new();
             let rules = |tunnel: &str, direct: &str| {
-                Some(mastervpn_core::model::DomainRulesInput {
+                Some(pyxis_core::model::DomainRulesInput {
                     tunnel: vec![tunnel.into()],
                     direct: vec![direct.into()],
                     fixed: vec!["192.0.2.7/24".into()],
@@ -404,7 +404,7 @@ mod lab {
             connect_using(state, id, value, &client).await.unwrap();
             assert_eq!(
                 client.received.lock().unwrap()[0].domains,
-                Some(mastervpn_ipc::DomainSelection {
+                Some(pyxis_ipc::DomainSelection {
                     tunnel: vec!["*.example.com".into()],
                     direct: vec!["video.test".into()],
                     fixed: vec!["192.0.2.0/24".into()],

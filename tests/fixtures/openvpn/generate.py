@@ -17,7 +17,7 @@ ROOT = Path(__file__).parent
 START = datetime(2020, 1, 1, tzinfo=timezone.utc)
 END = datetime(2050, 1, 1, tzinfo=timezone.utc)
 issuer_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'MasterVPN public test issuer')])
+issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Pyxis public test issuer')])
 
 
 def certificate(name, key, *, ca=False, eku=EKU.CLIENT_AUTH, digital=True,

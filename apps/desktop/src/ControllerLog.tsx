@@ -31,7 +31,7 @@ import {
 import { saveSettings } from "./saved-settings";
 
 const POLL_MILLIS = 1000;
-const LEVEL_KEY = "mastervpn-log-level";
+const LEVEL_KEY = "pyxis-log-level";
 
 function savedLevel(): LogLevel {
   try {

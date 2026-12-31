@@ -1,6 +1,6 @@
 //! Authentication handoff through the real ABI; fixture events use Core's reactor.
-use super::{Session, mvp_ovpn_create};
-use mastervpn_core::openvpn::{
+use super::{Session, pyxis_ovpn_create};
+use pyxis_core::openvpn::{
     abi::AuthOffer,
     auth::{AuthState, AuthStatus},
 };
@@ -12,24 +12,24 @@ use std::{
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
-    fn mvp_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
-    fn mvp_ovpn_auth_reply(
+    fn pyxis_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
+    fn pyxis_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
+    fn pyxis_ovpn_auth_reply(
         source: *mut c_void,
         generation: u64,
         target: *mut c_void,
         response: *const u8,
         length: usize,
     ) -> i32;
-    fn mvp_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
-    fn mvp_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;
-    fn mvp_ovpn_cancel(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_test_prepare_auth(handle: *mut c_void, fixture: u32) -> i32;
+    fn pyxis_ovpn_test_auth_credentials(handle: *mut c_void, fixture: u32) -> i32;
+    fn pyxis_ovpn_cancel(handle: *mut c_void) -> i32;
 }
 
 fn read(session: &Session) -> AuthStatus {
     let mut raw = AuthOffer::default();
     assert_eq!(
-        unsafe { mvp_ovpn_auth_read(session.handle.as_ptr(), &mut raw) },
+        unsafe { pyxis_ovpn_auth_read(session.handle.as_ptr(), &mut raw) },
         0
     );
     AuthStatus::read(&raw).unwrap() // Raw prompt storage is wiped on drop.
@@ -37,7 +37,7 @@ fn read(session: &Session) -> AuthStatus {
 fn begin(fixture: u32) -> Session {
     let mut session = Session::new();
     assert_eq!(
-        unsafe { mvp_ovpn_test_prepare_auth(session.handle.as_ptr(), fixture) },
+        unsafe { pyxis_ovpn_test_prepare_auth(session.handle.as_ptr(), fixture) },
         0
     );
     session.start();
@@ -55,7 +55,7 @@ fn begin(fixture: u32) -> Session {
 
 fn reply(source: &Session, generation: u64, target: &Session, answer: &[u8]) -> i32 {
     unsafe {
-        mvp_ovpn_auth_reply(
+        pyxis_ovpn_auth_reply(
             source.handle.as_ptr(),
             generation,
             target.handle.as_ptr(),
@@ -76,7 +76,7 @@ impl<'session> PendingChallenge<'session> {
         let metadata = read(source);
         assert_eq!(metadata.state(), AuthState::Dynamic);
         assert_eq!(
-            unsafe { mvp_ovpn_auth_join(source.handle.as_ptr(), metadata.generation()) },
+            unsafe { pyxis_ovpn_auth_join(source.handle.as_ptr(), metadata.generation()) },
             0
         );
         Self { source, metadata }
@@ -103,11 +103,11 @@ pub(super) fn check() {
     let target = Session::new();
     assert_eq!(reply(&source, generation, &target, b"123456"), 4);
     assert_eq!(
-        unsafe { mvp_ovpn_auth_join(source.handle.as_ptr(), generation + 1) },
+        unsafe { pyxis_ovpn_auth_join(source.handle.as_ptr(), generation + 1) },
         4
     );
     assert_eq!(
-        unsafe { mvp_ovpn_auth_join(source.handle.as_ptr(), generation) },
+        unsafe { pyxis_ovpn_auth_join(source.handle.as_ptr(), generation) },
         0
     );
     assert_eq!(reply(&source, 0, &target, b"123456"), 1);
@@ -122,7 +122,7 @@ pub(super) fn check() {
     let mut raw_target = std::ptr::null_mut();
     assert_eq!(
         unsafe {
-            mvp_ovpn_create(
+            pyxis_ovpn_create(
                 different.as_ptr(),
                 different.len(),
                 0,
@@ -145,21 +145,24 @@ pub(super) fn check() {
     drop(busy);
     let cancelled_target = Session::new();
     assert_eq!(
-        unsafe { mvp_ovpn_cancel(cancelled_target.handle.as_ptr()) },
+        unsafe { pyxis_ovpn_cancel(cancelled_target.handle.as_ptr()) },
         0
     );
     assert_eq!(reply(&source, generation, &cancelled_target, b"123456"), 4);
     let pending = PendingChallenge::read(&source);
     assert!(pending.reply(&target, b"123456").is_ok());
     assert_eq!(
-        unsafe { mvp_ovpn_test_auth_credentials(target.handle.as_ptr(), 1) },
+        unsafe { pyxis_ovpn_test_auth_credentials(target.handle.as_ptr(), 1) },
         0
     );
     assert_eq!(read(&source).state(), AuthState::Consumed);
     assert_eq!(read(&target).state(), AuthState::Consumed);
     assert_eq!(reply(&source, generation, &target, b"123456"), 4);
     drop(source); // Join the completed engine before starting the next attempt.
-    assert_eq!(unsafe { super::mvp_ovpn_start(target.handle.as_ptr()) }, 0);
+    assert_eq!(
+        unsafe { super::pyxis_ovpn_start(target.handle.as_ptr()) },
+        0
+    );
     assert_eq!(target.snapshot().phase, 1);
     drop(target);
 
@@ -169,7 +172,7 @@ pub(super) fn check() {
     let target = Session::new();
     assert!(PendingChallenge::read(&source).reply(&target, b"").is_ok());
     assert_eq!(
-        unsafe { mvp_ovpn_test_auth_credentials(target.handle.as_ptr(), 2) },
+        unsafe { pyxis_ovpn_test_auth_credentials(target.handle.as_ptr(), 2) },
         0
     );
     drop(source);
@@ -188,7 +191,7 @@ pub(super) fn check() {
     let source = begin(1);
     let generation = read(&source).generation();
     let target = Session::new();
-    assert_eq!(unsafe { mvp_ovpn_cancel(source.handle.as_ptr()) }, 0);
+    assert_eq!(unsafe { pyxis_ovpn_cancel(source.handle.as_ptr()) }, 0);
     assert_eq!(read(&source).state(), AuthState::Cancelled);
     assert_eq!(reply(&source, generation, &target, b"123456"), 4);
     println!(

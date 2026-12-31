@@ -2,7 +2,7 @@
 //! Configuration's dynamic store. UNVERIFIED on a real Mac.
 use super::{network_text, owner};
 use crate::routing_socket::{AF_INET, AF_LINK, Message, RTF_GATEWAY, RTF_IFSCOPE};
-use mastervpn_core::{
+use pyxis_core::{
     model::{HostRoute, HostRouteKind, HostRouteOrigin},
     other_vpn::{IpNet, macos::Uplinks},
 };
@@ -170,7 +170,7 @@ mod store {
         propertylist::CFPropertyList,
         string::CFString,
     };
-    use mastervpn_core::{
+    use pyxis_core::{
         model::{HostNetwork, HostOwner, HostResolver},
         other_vpn::macos::{self, Resolver, resolver_files, service_resolver},
     };
@@ -178,13 +178,13 @@ mod store {
 
     /// The key the controller publishes a session's servers under
     /// (`DNS_SERVICE` in crates/service/src/macos/net.rs).
-    const SESSION_SERVICE: &str = "com.mastervpn.tunnel";
+    const SESSION_SERVICE: &str = "com.pyxis.tunnel";
     /// The session's own links in that entry (`LINKS_KEY` there).
-    const SESSION_LINKS: &str = "MasterVPNInterfaces";
+    const SESSION_LINKS: &str = "PyxisInterfaces";
     const MAX_SERVICES: usize = 64;
 
     pub(crate) fn read() -> Option<HostNetwork> {
-        let store = SCDynamicStoreBuilder::new("mastervpn").build();
+        let store = SCDynamicStoreBuilder::new("pyxis").build();
         // As the controller reads them (`uplinks` in
         // crates/service/src/macos/net.rs).
         let uplinks = store.as_ref().map(uplinks).unwrap_or_default();
@@ -339,7 +339,7 @@ mod store {
             .flatten()
             .find_map(|entry| interface_text(&text(entry, "InterfaceName")?));
         let owner = if name == SESSION_SERVICE {
-            HostOwner::MasterVpn
+            HostOwner::Pyxis
         } else {
             HostOwner::Unknown
         };
@@ -428,7 +428,7 @@ mod tests {
         fixture::{inet, link, message},
         messages,
     };
-    use mastervpn_core::{model::HostOwner, other_vpn::macos};
+    use pyxis_core::{model::HostOwner, other_vpn::macos};
     use std::net::Ipv4Addr;
 
     fn inet6(address: &str) -> Vec<u8> {

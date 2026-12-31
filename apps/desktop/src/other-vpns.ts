@@ -10,7 +10,7 @@ import {
 import { saveSettings } from "./saved-settings";
 
 /** Other VPN software the user blocks while connected: programs, or interfaces of unknown ones. */
-const KEY = "mastervpn.blockedVpns";
+const KEY = "pyxis.blockedVpns";
 
 const PROGRAMS: Record<OtherVpnProgram, string | null> = {
   tailscale: "Tailscale",

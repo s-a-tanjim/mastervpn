@@ -1,5 +1,5 @@
 use crate::text::printable;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionPhase as Phase, ProtectionState as Protection},
     model::{MAX_LOCKDOWN_PAUSE_SECONDS, ProfileRecord, Protocol, RuntimeStatus, TrayAction},
 };
@@ -92,10 +92,10 @@ impl Model {
         let mut pause_entry = None;
         if let Some(lockdown) = lockdown {
             let (id, label, seconds) = if lockdown.paused_seconds.is_some() {
-                ("mastervpn-lockdown-block", "Block traffic again", 0)
+                ("pyxis-lockdown-block", "Block traffic again", 0)
             } else {
                 (
-                    "mastervpn-lockdown-pause",
+                    "pyxis-lockdown-pause",
                     "Allow traffic for 5 minutes…",
                     MAX_LOCKDOWN_PAUSE_SECONDS,
                 )
@@ -111,7 +111,7 @@ impl Model {
         {
             if s.phase == Phase::AwaitingAuthentication {
                 entries.push(Entry {
-                    id: format!("mastervpn-auth-{}", session.id),
+                    id: format!("pyxis-auth-{}", session.id),
                     label: "Answer authentication…".into(),
                     action: (available
                         && s.protection == Protection::Blocking
@@ -138,7 +138,7 @@ impl Model {
                 _ => "Restore networking",
             };
             entries.push(Entry {
-                id: format!("mastervpn-disconnect-{}", session.id),
+                id: format!("pyxis-disconnect-{}", session.id),
                 label: label.into(),
                 action: (available && s.phase != Phase::Disconnecting).then(|| {
                     TrayAction::Disconnect {
@@ -161,7 +161,7 @@ impl Model {
             entries.push(Entry {
                 // Revision and identity are part of the menu ID. A late click
                 // on a removed row cannot target whichever profile replaced it.
-                id: format!("mastervpn-profile-{}-{}", profile.id, profile.revision),
+                id: format!("pyxis-profile-{}-{}", profile.id, profile.revision),
                 label: format!(
                     "{}{}…",
                     if recent {

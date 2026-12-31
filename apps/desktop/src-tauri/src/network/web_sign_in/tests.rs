@@ -3,7 +3,7 @@ use crate::{
     DesktopState,
     store::{ProfileStore, SystemKeychain},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionSnapshot, SessionIdentity},
     import::parse_import_with,
     model::{OpenVpnWebSignIn, Protocol},

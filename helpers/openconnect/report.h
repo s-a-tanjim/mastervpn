@@ -1,6 +1,6 @@
 /* The text of a REPORT (channel.h, section 4). */
-#ifndef MASTERVPN_OPENCONNECT_REPORT_H
-#define MASTERVPN_OPENCONNECT_REPORT_H
+#ifndef PYXIS_OPENCONNECT_REPORT_H
+#define PYXIS_OPENCONNECT_REPORT_H
 
 #include "channel.h"
 

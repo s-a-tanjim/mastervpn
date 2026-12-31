@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::model::{OpenVpnRemoteSettings, OpenVpnSettings};
+use pyxis_core::model::{OpenVpnRemoteSettings, OpenVpnSettings};
 
 fn source(cert: &str) -> Zeroizing<String> {
     format!(

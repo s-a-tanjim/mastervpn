@@ -5,7 +5,7 @@ use super::{
     Bus, DEADLINE, EngineError, LinkDomains, Resolver, apply, apply_names, clear, removed, restore,
     verify,
 };
-use mastervpn_core::policy::DnsPlan;
+use pyxis_core::policy::DnsPlan;
 use std::{net::IpAddr, time::Duration};
 use tokio::{sync::watch, time::Instant};
 

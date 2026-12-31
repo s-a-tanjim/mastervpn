@@ -68,7 +68,7 @@ pub enum FailureCode {
     TailscaleDns,
     /// Another interface's DNS servers answer every name.
     OtherDns,
-    /// Another VPN that MasterVPN cannot run beside carries the Internet.
+    /// Another VPN that Pyxis cannot run beside carries the Internet.
     OtherVpnInternet,
     /// A VPN the request keeps reachable is not there, or not as a tunnel
     /// beside ours.

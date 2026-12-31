@@ -10,8 +10,8 @@ use jni::{
     objects::{JClass, JString},
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jint},
 };
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
-use mastervpn_mobile::android::system_start;
+use pyxis_ipc::{Command, ControllerStatus, client::ClientError};
+use pyxis_mobile::android::system_start;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -37,7 +37,7 @@ impl Phone for Held {
         system_start::user_disconnected(session_id)
     }
     fn show(&self, notice: Notice) {
-        let _ = mastervpn_mobile::android::show(notice as i32);
+        let _ = pyxis_mobile::android::show(notice as i32);
     }
     async fn changed(&self) {
         system_start::changed().await;
@@ -50,7 +50,7 @@ struct InProcess;
 
 impl ControllerClient for InProcess {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
-        mastervpn_ipc::client::request(command).await
+        pyxis_ipc::client::request(command).await
     }
 }
 
@@ -74,7 +74,7 @@ fn connect(directory: &Path, start: i32) -> End {
 /// `NativeBridge.systemStarted`: returns when it is over, on a thread that can
 /// wait. Says whether the user has to act.
 #[unsafe(no_mangle)]
-extern "system" fn Java_app_mastervpn_vpn_NativeBridge_systemStarted(
+extern "system" fn Java_app_pyxis_vpn_NativeBridge_systemStarted(
     mut env: JNIEnv,
     _: JClass,
     directory: JString,

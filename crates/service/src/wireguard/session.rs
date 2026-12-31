@@ -9,7 +9,7 @@ use crate::{
     executor::{Depth, Executor, Platform},
     other_vpns::OtherVpns,
 };
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::AppRules,
     config::{MAX_PROFILE_BYTES, parse_profile},
     connection::{
@@ -20,7 +20,7 @@ use mastervpn_core::{
     policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
-use mastervpn_ipc::DomainSelection;
+use pyxis_ipc::DomainSelection;
 use std::{
     error::Error,
     io::Read,
@@ -125,7 +125,7 @@ impl Configuration {
     /// can send each lookup to its exit's DNS servers.
     pub(crate) fn with_dns_choice(
         mut self,
-        choice: Option<mastervpn_core::model::DnsChoice>,
+        choice: Option<pyxis_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
         let Some(choice) = choice else {
             if let Some(state) = &self.domains {
@@ -240,7 +240,7 @@ struct LinuxPlatform {
     emit_ready: bool,
     liveness: super::stats::Liveness,
     /// Handshake details from the last full check, shown between full checks.
-    handshake: Option<mastervpn_core::connection::HandshakeSample>,
+    handshake: Option<pyxis_core::connection::HandshakeSample>,
 }
 
 impl LinuxPlatform {
@@ -424,7 +424,7 @@ pub(crate) fn controller(
 ) -> Result<
     (
         crate::executor::Handle<Configuration>,
-        tokio::task::JoinHandle<mastervpn_core::connection::model::ConnectionSnapshot>,
+        tokio::task::JoinHandle<pyxis_core::connection::model::ConnectionSnapshot>,
     ),
     EngineError,
 > {
@@ -597,7 +597,7 @@ mod tests {
         );
         assert_eq!(
             LinuxPlatform::routing(&config).unwrap().mode,
-            mastervpn_core::model::RoutingMode::Split
+            pyxis_core::model::RoutingMode::Split
         );
         for values in [
             vec![],
@@ -723,7 +723,7 @@ mod tests {
             )
             .unwrap()
         };
-        let choice = |split, block_app_dns| mastervpn_core::model::DnsChoice {
+        let choice = |split, block_app_dns| pyxis_core::model::DnsChoice {
             split,
             block_app_dns,
             ..Default::default()
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn added_resolvers_are_routed_or_guarded_and_must_suit_the_tunnel() {
         use crate::names::state::resolver_choice;
-        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        use pyxis_core::domain::DomainExit::{Direct, Tunnel};
         let parse = |address: &str, exit, fixed: &[&str]| {
             Configuration::parse_excluding(
                 include_str!("../../../../tests/fixtures/wireguard-test.conf")

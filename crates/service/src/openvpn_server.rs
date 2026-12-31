@@ -1,13 +1,13 @@
 //! The server one OpenVPN session uses and the one endpoint this computer
 //! contacts for it: that server, or the profile's HTTP proxy. Chosen when the
 //! request is admitted and pinned once for the session, on every platform.
-use mastervpn_core::openvpn::{
+use pyxis_core::openvpn::{
     abi,
     profile::OpenVpnProfile,
     remote::{Remote, TransportTarget},
     selection,
 };
-use mastervpn_ipc::OpenVpnInput;
+use pyxis_ipc::OpenVpnInput;
 use std::{sync::OnceLock, time::Duration};
 use zeroize::Zeroizing;
 
@@ -123,7 +123,7 @@ pub fn attempt_limit(profile: &OpenVpnProfile) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::openvpn::profile::Consents;
+    use pyxis_core::openvpn::profile::Consents;
 
     const FIXTURE: &str = include_str!("../../../experiments/openvpn/fixture.ovpn");
 

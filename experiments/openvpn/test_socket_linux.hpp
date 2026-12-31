@@ -9,9 +9,9 @@ static void check_linux_sockets() {
             const int family = ipv6 ? AF_INET6 : AF_INET;
             const int type = tcp ? SOCK_STREAM : SOCK_DGRAM;
             const std::string remote = ipv6 ? "2001:db8::1" : "198.51.100.1";
-            mvp_transport_target target{};
+            pyxis_transport_target target{};
             target.remote.family = ipv6 ? 6 : 4; target.port = 1194;
-            target.protocol = tcp ? MVP_TRANSPORT_TCP : MVP_TRANSPORT_UDP;
+            target.protocol = tcp ? PYXIS_TRANSPORT_TCP : PYXIS_TRANSPORT_UDP;
             openvpn::IP::Addr::from_string(remote).to_byte_string_variable(target.remote.bytes);
             openvpn::ScopedFD fd(::socket(family, type | SOCK_CLOEXEC, target.protocol));
             CHECK(fd.defined());
@@ -22,13 +22,13 @@ static void check_linux_sockets() {
             std::thread worker([&] { allowed = gate.protect(fd(), target, remote, ipv6); });
             const auto offer = socket_review(gate);
             CHECK(offer.socket_cookie == facts.cookie && offer.namespace_device == facts.device && offer.namespace_inode == facts.inode);
-            CHECK(gate.approve(offer.generation, 42) == MVP_OK);
+            CHECK(gate.approve(offer.generation, 42) == PYXIS_OK);
             worker.join();
-            CHECK(allowed && gate.read().state == MVP_TRANSPORT_RELEASED);
+            CHECK(allowed && gate.read().state == PYXIS_TRANSPORT_RELEASED);
             CHECK(LinuxTransportSocket::inspect(fd(), facts) && LinuxTransportSocket::matches(facts, target, 42));
             CHECK(::fcntl(fd(), F_GETFD) >= 0); // Core/host retains the original.
             CHECK(!gate.protect(fd(), target, remote, ipv6)); // Never adopt a premarked socket.
-            CHECK(gate.read().error == MVP_TRANSPORT_BAD_SOCKET);
+            CHECK(gate.read().error == PYXIS_TRANSPORT_BAD_SOCKET);
 
             fd.reset(::socket(family, type | SOCK_CLOEXEC, target.protocol));
             CHECK(fd.defined());
@@ -37,7 +37,7 @@ static void check_linux_sockets() {
             const auto pending = socket_review(changed);
             uint32_t foreign = 99;
             CHECK(::setsockopt(fd(), SOL_SOCKET, SO_MARK, &foreign, sizeof(foreign)) == 0);
-            CHECK(changed.approve(pending.generation, 42) == MVP_UNSUPPORTED);
+            CHECK(changed.approve(pending.generation, 42) == PYXIS_UNSUPPORTED);
             worker.join(); CHECK(!allowed);
             CHECK(LinuxTransportSocket::inspect(fd(), facts) && facts.mark == 99);
 
@@ -48,14 +48,14 @@ static void check_linux_sockets() {
             const auto isolated_offer = socket_review(wrong_namespace);
             std::thread outsider([&] {
                 CHECK(::unshare(CLONE_NEWNET) == 0);
-                CHECK(wrong_namespace.approve(isolated_offer.generation, 42) == MVP_UNSUPPORTED);
+                CHECK(wrong_namespace.approve(isolated_offer.generation, 42) == PYXIS_UNSUPPORTED);
             });
             outsider.join(); worker.join(); CHECK(!allowed);
             CHECK(LinuxTransportSocket::inspect(fd(), facts) && facts.mark == 0);
 
             // A different cookie cannot authorize this socket, even in its namespace.
             LinuxTransportSocket direct;
-            mvp_transport_offer captured{}; captured.target = target;
+            pyxis_transport_offer captured{}; captured.target = target;
             CHECK(direct.capture(fd(), captured));
             captured.socket_cookie += 1;
             CHECK(!direct.approve(captured, 42));

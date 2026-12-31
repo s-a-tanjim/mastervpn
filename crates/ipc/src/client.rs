@@ -1,7 +1,7 @@
 use crate::{
     Command, ControllerStatus, ErrorCode, HostNetworkRequest, PROTOCOL_VERSION, Reply, Response,
 };
-use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
+use pyxis_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -147,7 +147,7 @@ pub async fn request(command: Command) -> Result<ControllerStatus, ClientError> 
 
 pub async fn authentication(
     session_id: String,
-) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
+) -> Result<pyxis_core::model::AuthenticationPrompt, ClientError> {
     let reply = exchange(Command::Authentication {
         session_id: session_id.clone(),
     })
@@ -174,7 +174,7 @@ pub async fn open_sign_in(
 }
 
 /// The controller's log records after `after`.
-pub async fn logs(after: Option<u64>) -> Result<mastervpn_core::logs::LogBatch, ClientError> {
+pub async fn logs(after: Option<u64>) -> Result<pyxis_core::logs::LogBatch, ClientError> {
     match exchange(Command::Logs { after }).await? {
         Reply::Logs(batch) => Ok(batch),
         _ => Err(ClientError::InvalidResponse),
@@ -202,7 +202,7 @@ pub async fn preview_host_network(
 fn validate_authentication(
     reply: Reply,
     session_id: &str,
-) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
+) -> Result<pyxis_core::model::AuthenticationPrompt, ClientError> {
     match reply {
         Reply::Authentication(prompt) => {
             prompt
@@ -296,7 +296,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
 
 /// Opens the controller's named pipe at identification level (the server may
 /// learn who we are but cannot act as us), then checks that the server end is
-/// the process the Service Control Manager reports for the `MasterVPN` service
+/// the process the Service Control Manager reports for the `Pyxis` service
 /// before sending anything, as the Linux client checks for a root peer.
 #[cfg(windows)]
 mod windows {
@@ -434,8 +434,8 @@ mod windows {
 mod tests {
     use super::*;
 
-    fn prompt() -> mastervpn_core::model::AuthenticationPrompt {
-        mastervpn_core::model::AuthenticationPrompt {
+    fn prompt() -> pyxis_core::model::AuthenticationPrompt {
+        pyxis_core::model::AuthenticationPrompt {
             session_id: "5be67ac8-94ea-4adf-ade0-86165d7a0c2e".into(),
             challenge_id: "b770e411-ef81-4768-9108-c76a1a16232c".into(),
             prompt: "Private server prompt · 確認".to_owned().into(),
@@ -452,22 +452,16 @@ mod tests {
         assert_eq!(accepted.expires_in_millis, 120_000);
         assert!(Reply::Authentication(prompt()).into_status().is_none());
         for change in [
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| {
-                p.session_id = p.challenge_id.clone()
-            },
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| {
-                p.challenge_id = "malformed".into()
-            },
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| {
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.session_id = p.challenge_id.clone(),
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.challenge_id = "malformed".into(),
+            |p: &mut pyxis_core::model::AuthenticationPrompt| {
                 p.challenge_id = "00000000-0000-0000-0000-000000000000".into()
             },
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| p.prompt.clear(),
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| {
-                p.prompt = "x".repeat(1025).into()
-            },
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| p.prompt.push('\u{202e}'),
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| p.expires_in_millis = 0,
-            |p: &mut mastervpn_core::model::AuthenticationPrompt| p.expires_in_millis = 120_001,
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.prompt.clear(),
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.prompt = "x".repeat(1025).into(),
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.prompt.push('\u{202e}'),
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.expires_in_millis = 0,
+            |p: &mut pyxis_core::model::AuthenticationPrompt| p.expires_in_millis = 120_001,
         ] {
             let mut value = prompt();
             change(&mut value);
@@ -541,7 +535,7 @@ mod tests {
                     network_changes: 0,
                     version: "test".into(),
                     tunnel_available: true,
-                    supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+                    supported_protocols: vec![pyxis_core::model::Protocol::WireGuard],
                     unavailable_protocols: Vec::new(),
                     supported_features: Vec::new(),
                     checks: vec![],

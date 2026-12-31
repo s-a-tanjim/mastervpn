@@ -19,7 +19,7 @@ pub const SESSION_PROTOCOL: u8 = 253;
 pub const SESSION_PRIORITY: u32 = 10_000;
 /// How a session's links begin: WireGuard, OpenVPN, IKEv2, PPP and the one
 /// that carries the lookups of a web sign-in.
-pub const SESSION_LINKS: [&str; 5] = ["mvpn", "mvpt", "mvpi", "mvpp", "mvpw"];
+pub const SESSION_LINKS: [&str; 5] = ["pyxn", "pyxt", "pyxi", "pyxp", "pyxw"];
 /// The network a session's DNS forwarder listens in (127.77.0.0/16).
 pub const FORWARDER_RANGE: [u8; 2] = [127, 77];
 
@@ -451,8 +451,8 @@ mod tests {
             "a/b",
             "wg\"",
             "a-name-too-long0",
-            "mvpn0123456789a",
-            "mvpt0",
+            "pyxn0123456789a",
+            "pyxt0",
         ] {
             assert!(!valid_link(bad), "{bad}");
         }
@@ -524,7 +524,7 @@ mod tests {
         let links = [
             link(7, "wg-lab"),
             link(8, "sdwan0"),
-            link(9, "mvpn0123456789a"),
+            link(9, "pyxn0123456789a"),
             Link {
                 tunnel: false,
                 ..link(2, "eth0")

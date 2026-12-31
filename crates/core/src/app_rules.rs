@@ -51,8 +51,8 @@ impl AppMode {
     /// systemd nests a slice under the part of its name before the dash.
     pub const fn slice(self) -> &'static str {
         match self {
-            Self::Direct => "mastervpn-direct.slice",
-            Self::TunnelOnly => "mastervpn-tunnel.slice",
+            Self::Direct => "pyxis-direct.slice",
+            Self::TunnelOnly => "pyxis-tunnel.slice",
         }
     }
 

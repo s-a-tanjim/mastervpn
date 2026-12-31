@@ -1,5 +1,8 @@
 import { test, type Locator, type Page } from "@playwright/test";
-import type { ConnectionSnapshot } from "../../apps/desktop/src/bindings/models";
+import type {
+  AppRulesStatus,
+  ConnectionSnapshot,
+} from "../../apps/desktop/src/bindings/models";
 import { quitFixture } from "../ui/quit-fixture";
 
 // Synthetic profile and documentation addresses only (RFC 5737 / RFC 1918 examples).
@@ -44,6 +47,7 @@ async function demoFixture(page: Page) {
         },
       },
     ];
+    let appRules: AppRulesStatus | null = null;
     let samples = 0;
     let connectedAt = 0;
     const status = () => {
@@ -87,9 +91,11 @@ async function demoFixture(page: Page) {
           "splitDns",
           "blockAppDns",
           "dnsServers",
+          "appRules",
         ],
         checks: [],
         connection: structuredClone(snapshot),
+        appRules,
         message: "",
       };
     };
@@ -113,7 +119,20 @@ async function demoFixture(page: Page) {
                 gateway: "192.0.2.1",
               };
             case "host_network":
+            case "app_icon":
               return null;
+            case "list_apps":
+              return ["Browser", "Mail", "Music", "Photos"].map((name) => ({
+                id: `org.example.${name}`,
+                name,
+                kind: "native",
+                refusal: null,
+              }));
+            case "place_apps":
+            case "open_app":
+              return;
+            case "apps_outside":
+              return [];
             case "direct_statistics":
               return {
                 interface: "wlan0",
@@ -144,6 +163,7 @@ async function demoFixture(page: Page) {
               };
               await new Promise((done) => setTimeout(done, 1100));
               connectedAt = Date.now();
+              appRules = { mode: "tunnelOnly", attached: true };
               snapshot = {
                 ...snapshot,
                 phase: "connected",
@@ -154,6 +174,7 @@ async function demoFixture(page: Page) {
               return status();
             }
             case "disconnect_session":
+              appRules = null;
               snapshot = { ...snapshot, phase: "disconnecting", sequence: "3" };
               setTimeout(() => {
                 snapshot = { ...idle, sequence: "4" };
@@ -240,17 +261,32 @@ test("README demo", async ({ page }) => {
   await map.getByLabel("Name", { exact: true }).fill("");
   await map
     .getByLabel("Name", { exact: true })
-    .pressSequentially("Office network", { delay: 60 });
+    .pressSequentially("Work", { delay: 80 });
   const entries = map.getByLabel("Networks, names and groups");
-  await entries.pressSequentially("10.20.0.0/16", { delay: 70 });
-  await entries.press("Enter");
+  for (const entry of ["*.example.com", "10.20.0.0/16"]) {
+    await entries.pressSequentially(entry, { delay: 70 });
+    await entries.press("Enter");
+    await pause(page, 400);
+  }
   await pause(page, 600);
 
-  const rule = map.getByRole("listitem").filter({ hasText: "Office network" });
+  const rule = map.getByRole("listitem").filter({ hasText: "Work" });
   await drag(page, rule, map.locator('.routing-exit[data-exit="tunnel"]'));
-  const rest = map.getByRole("listitem").filter({ hasText: "Everything else" });
+  // Closed, so that the row below it is in view.
+  await press(page, rule.locator(".routing-node-face"));
+  await pause(page, 500);
+  const rest = map.locator(".routing-fallback");
   await drag(page, rest, map.locator('.routing-exit[data-exit="direct"]'));
   await pause(page, 800);
+
+  // Everything else goes direct, so the chosen app uses the tunnel.
+  await press(page, map.getByRole("button", { name: "Add app" }));
+  await pause(page, 900);
+  const search = map.getByLabel("Add app", { exact: true });
+  await search.pressSequentially("Mail", { delay: 90 });
+  await pause(page, 500);
+  await search.press("Enter");
+  await pause(page, 1500);
 
   await press(page, map.getByRole("button", { name: "Save routing" }));
   await pause(page, 1000);
@@ -273,6 +309,11 @@ test("README demo", async ({ page }) => {
   await pause(page, 4500);
 
   await press(page, page.getByRole("button", { name: "Routing", exact: true }));
-  await pause(page, 3500);
+  await pause(page, 1500);
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  await press(page, apps.locator(".routing-node-face"));
+  await pause(page, 700);
+  await press(page, map.getByRole("button", { name: "Open Mail" }));
+  await pause(page, 3000);
   await page.close();
 });

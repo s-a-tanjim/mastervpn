@@ -3,7 +3,7 @@
 //! operating system calls its network and its gateway's hardware address.
 //! Read from local state; at most one empty datagram goes to each gateway, to
 //! make this computer look its hardware address up.
-use mastervpn_core::{
+use pyxis_core::{
     model::{NetworkState, TrustBlock, TrustedNetwork},
     policy::RoutePlan,
 };
@@ -254,7 +254,7 @@ fn links() -> (Option<Vec<Link>>, bool) {
 fn links() -> (Option<Vec<Link>>, bool) {
     use own_session::{OwnSession, links_beside};
     let session = || {
-        let status = tauri::async_runtime::block_on(mastervpn_ipc::client::status());
+        let status = tauri::async_runtime::block_on(pyxis_ipc::client::status());
         status.map_or(OwnSession::Absent, |status| {
             OwnSession::of(&status.connection)
         })

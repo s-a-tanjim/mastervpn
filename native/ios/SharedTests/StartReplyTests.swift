@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import MasterVPNShared
+@testable import PyxisShared
 
 final class StartReplyTests: XCTestCase {
   /// A Rust test reads the same files.

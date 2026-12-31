@@ -6,19 +6,19 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 if [[ ${1:-} == --help ]] || { [[ ${1:-} != --root && ${1:-} != --inner ]] && (( $# < 1 || $# > 2 )); }; then
-  printf '%s\n' 'Usage: bash scripts/linux/desktop-lab.sh path/to/controller [path/to/mastervpn-desktop]' \
+  printf '%s\n' 'Usage: bash scripts/linux/desktop-lab.sh path/to/controller [path/to/pyxis-desktop]' \
     'Run as your ordinary desktop user inside a disposable VM; it asks for sudo.' \
-    'The controller is target/openvpn/openvpn_guard_lab (OpenVPN) or target/debug/mastervpn-service (WireGuard).' \
-    'The desktop must be built with --features linux-lab; the default is mastervpn-desktop on PATH.' \
+    'The controller is target/openvpn/openvpn_guard_lab (OpenVPN) or target/debug/pyxis-service (WireGuard).' \
+    'The desktop must be built with --features linux-lab; the default is pyxis-desktop on PATH.' \
     'Both run in a new network namespace that reaches the internet only through a NAT veth, so connections' \
     'change that namespace, never the VM'"'"'s own routes, firewall or resolver. Close the app to stop and clean up.' \
-    'Logs: /var/tmp/mastervpn-desktop-lab/'
+    'Logs: /var/tmp/pyxis-desktop-lab/'
   [[ ${1:-} == --help ]] && exit 0 || exit 2
 fi
 
 root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
 script=$(readlink -f -- "${BASH_SOURCE[0]}")
-logs=/var/tmp/mastervpn-desktop-lab
+logs=/var/tmp/pyxis-desktop-lab
 
 python3 "$root/scripts/linux/lab_machine.py" "$script"
 
@@ -26,15 +26,15 @@ python3 "$root/scripts/linux/lab_machine.py" "$script"
 if [[ $1 != --root && $1 != --inner ]]; then
   [[ $(id -u) != 0 ]] || fail 'Run this as your ordinary desktop user, not with sudo; it asks for sudo itself.'
   controller=$(readlink -f -- "$1")
-  desktop=$(command -v -- "${2:-mastervpn-desktop}" || true)
-  [[ -n $desktop ]] || fail 'mastervpn-desktop is not on PATH; pass the path of a linux-lab desktop build.'
+  desktop=$(command -v -- "${2:-pyxis-desktop}" || true)
+  [[ -n $desktop ]] || fail 'pyxis-desktop is not on PATH; pass the path of a linux-lab desktop build.'
   desktop=$(readlink -f -- "$desktop")
   [[ -x $controller ]] || fail "The controller is not executable: $controller"
   [[ -x $desktop ]] || fail "The desktop is not executable: $desktop"
   [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail 'No DISPLAY or WAYLAND_DISPLAY; run this from a terminal in the VM'"'"'s graphical session.'
   [[ ${DBUS_SESSION_BUS_ADDRESS:-unix:path=} == unix:path=* ]] \
     || fail 'The session bus must be a filesystem socket (unix:path=...); abstract sockets are not reachable from the lab namespace.'
-  exec sudo env MASTERVPN_LAB_ON_THIS_MACHINE="${MASTERVPN_LAB_ON_THIS_MACHINE:-}" /bin/bash "$script" --root "$(id -u)" "$controller" "$desktop" \
+  exec sudo env PYXIS_LAB_ON_THIS_MACHINE="${PYXIS_LAB_ON_THIS_MACHINE:-}" /bin/bash "$script" --root "$(id -u)" "$controller" "$desktop" \
     "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${XAUTHORITY:-}" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}"
 fi
 
@@ -53,7 +53,7 @@ if [[ $1 == --root ]]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   lab_outer_up mvdesk mvdesk0 100.64.79.1 100.64.79.2
-  printf '%s\n' "Lab namespace ready; logs in $logs. Close MasterVPN (Quit) to stop."
+  printf '%s\n' "Lab namespace ready; logs in $logs. Close Pyxis (Quit) to stop."
   status=0
   lab_enter "$script" --inner "$upstream" "${@:2}" || status=$?
   exit "$status"
@@ -89,10 +89,10 @@ trap 'exit 143' TERM
 held=
 if [[ -n $runtime ]]; then
   [[ $runtime == /run/user/$uid && -d $runtime ]] || fail "XDG_RUNTIME_DIR must be /run/user/$uid."
-  held=$(mktemp -d /tmp/mastervpn-desktop-runtime.XXXXXX)
+  held=$(mktemp -d /tmp/pyxis-desktop-runtime.XXXXXX)
   mount --bind "$runtime" "$held"
 fi
-lab_inner_up mastervpn-desktop-lab "$upstream"
+lab_inner_up pyxis-desktop-lab "$upstream"
 if [[ -n $held ]]; then
   install -d -m 0755 /run/user
   install -d -m 0700 -o "$uid" "$runtime"
@@ -103,17 +103,17 @@ fi
 
 case $(basename -- "$controller") in
   openvpn_guard_lab*) command=("$controller" --serve --owner "$uid") ;;
-  mastervpn-service*) command=("$controller" serve-lab --allow-uid "$uid") ;;
-  *) fail 'The controller must be openvpn_guard_lab or mastervpn-service.' ;;
+  pyxis-service*) command=("$controller" serve-lab --allow-uid "$uid") ;;
+  *) fail 'The controller must be openvpn_guard_lab or pyxis-service.' ;;
 esac
 "${command[@]}" < /dev/null > "$logs/controller.log" 2>&1 &
 controller_pid=$!
 for _ in {1..100}; do
-  [[ -S /run/mastervpn/control.sock ]] && break
+  [[ -S /run/pyxis/control.sock ]] && break
   kill -0 "$controller_pid" 2>/dev/null || fail "The controller exited; see $logs/controller.log"
   sleep 0.1
 done
-[[ -S /run/mastervpn/control.sock ]] || fail "The controller did not listen; see $logs/controller.log"
+[[ -S /run/pyxis/control.sock ]] || fail "The controller did not listen; see $logs/controller.log"
 
 home=$(getent passwd "$uid" | cut -d: -f6)
 user=$(getent passwd "$uid" | cut -d: -f1)

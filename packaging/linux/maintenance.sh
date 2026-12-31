@@ -47,63 +47,63 @@ used_password_entries() {
 require_idle() {
     # No session owns networking. The argument is an internal test seam;
     # installed scripts always pass /run.
-    for name in mastervpn-wireguard-lab mastervpn-openvpn-transport-lab mastervpn-remote-access-lab; do
+    for name in pyxis-wireguard-lab pyxis-openvpn-transport-lab pyxis-remote-access-lab; do
         if present "$1/$name"; then
-            printf '%s\n' 'MasterVPN runtime state remains. Disconnect, finish owned recovery, and stop the controller before changing this package.' >&2
+            printf '%s\n' 'Pyxis runtime state remains. Disconnect, finish owned recovery, and stop the controller before changing this package.' >&2
             return 1
         fi
     done
-    if present "$1/mastervpn"; then
-        if [ ! -d "$1/mastervpn" ] || [ -L "$1/mastervpn" ]; then
-            printf '%s\n' 'MasterVPN runtime state remains in an unsafe path.' >&2
+    if present "$1/pyxis"; then
+        if [ ! -d "$1/pyxis" ] || [ -L "$1/pyxis" ]; then
+            printf '%s\n' 'Pyxis runtime state remains in an unsafe path.' >&2
             return 1
         fi
-        for entry in "$1/mastervpn"/* "$1/mastervpn"/.[!.]* "$1/mastervpn"/..?*; do
+        for entry in "$1/pyxis"/* "$1/pyxis"/.[!.]* "$1/pyxis"/..?*; do
             present "$entry" || continue
             case "${entry##*/}" in
                 startup.lock|control.lock|control.sock|package-maintenance) ;;
                 wireguard|openvpn)
                     idle_journal "$entry" || {
-                        printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
+                        printf '%s\n' 'A Pyxis connection still owns networking. Disconnect it in Pyxis, then retry.' >&2
                         return 1
                     } ;;
                 remote-access)
                     idle_remote_journal "$entry" || {
-                        printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
+                        printf '%s\n' 'A Pyxis connection still owns networking. Disconnect it in Pyxis, then retry.' >&2
                         return 1
                     } ;;
                 host-network)
                     used_password_entries "$entry" || {
-                        printf '%s\n' 'MasterVPN runtime state remains in an unsafe path.' >&2
+                        printf '%s\n' 'Pyxis runtime state remains in an unsafe path.' >&2
                         return 1
                     } ;;
-                *) printf '%s\n' 'MasterVPN runtime state remains. Stop the controller and finish recovery first.' >&2; return 1 ;;
+                *) printf '%s\n' 'Pyxis runtime state remains. Stop the controller and finish recovery first.' >&2; return 1 ;;
             esac
         done
     fi
 }
 
 service_state() {
-    timeout 10 systemctl show --property=ActiveState --value mastervpn.service
+    timeout 10 systemctl show --property=ActiveState --value pyxis.service
 }
 
 require_stopped() {
     require_idle "$1" || return
-    if present "$1/mastervpn/control.sock"; then
+    if present "$1/pyxis/control.sock"; then
         # A live socket means a running controller; a stale one is replaced on start.
         if [ ! -d "$1/systemd/system" ]; then
-            printf '%s\n' 'Stop the MasterVPN controller before changing this package.' >&2
+            printf '%s\n' 'Stop the Pyxis controller before changing this package.' >&2
             return 1
         fi
     fi
     if [ -d "$1/systemd/system" ]; then
         state=$(service_state) || {
-            printf '%s\n' 'Cannot establish that the MasterVPN service is stopped.' >&2
+            printf '%s\n' 'Cannot establish that the Pyxis service is stopped.' >&2
             return 1
         }
         case "$state" in
             inactive|failed) ;;
-            *) printf '%s\n' 'Stop mastervpn.service before changing this package.' >&2; return 1 ;;
+            *) printf '%s\n' 'Stop pyxis.service before changing this package.' >&2; return 1 ;;
         esac
     fi
 }
@@ -113,18 +113,18 @@ stop_idle_service() {
     # blocking the Internet until a user disconnects through a running one.
     require_idle "$1" || return
     [ -d "$1/systemd/system" ] || return 0
-    timeout 60 systemctl stop mastervpn.service || return
+    timeout 60 systemctl stop pyxis.service || return
     # A connection may have started between the check and the stop.
     if ! require_idle "$1"; then
-        timeout 30 systemctl start mastervpn.service || :
+        timeout 30 systemctl start pyxis.service || :
         return 1
     fi
 }
 
 start_service() {
-    if [ -d /run/systemd/system ] && [ "$(timeout 10 systemctl is-enabled mastervpn.service 2>/dev/null || :)" = enabled ]; then
-        timeout 60 systemctl start mastervpn.service || {
-            printf '%s\n' 'mastervpn.service did not start. See: journalctl -u mastervpn.service' >&2
+    if [ -d /run/systemd/system ] && [ "$(timeout 10 systemctl is-enabled pyxis.service 2>/dev/null || :)" = enabled ]; then
+        timeout 60 systemctl start pyxis.service || {
+            printf '%s\n' 'pyxis.service did not start. See: journalctl -u pyxis.service' >&2
             return 0
         }
     fi
@@ -132,7 +132,7 @@ start_service() {
 
 maintenance_lock() {
     # The optional UID is an internal rootless-test seam; installed callers use 0.
-    directory=$1/mastervpn
+    directory=$1/pyxis
     owner=${2:-0}
     if ! present "$directory"; then
         mkdir -m 0755 -- "$directory" 2>/dev/null || :
@@ -176,7 +176,7 @@ validate_marker() {
 begin_maintenance() {
     maintenance_lock "$1" "${2:-0}" || return
     require_stopped "$1" || return
-    marker=$1/mastervpn/package-maintenance
+    marker=$1/pyxis/package-maintenance
     if ! present "$marker"; then
         mkdir -m 0700 -- "$marker" || return
     fi
@@ -185,7 +185,7 @@ begin_maintenance() {
 }
 
 finish_maintenance() {
-    marker=$1/mastervpn/package-maintenance
+    marker=$1/pyxis/package-maintenance
     present "$marker" || return 0
     maintenance_lock "$1" "${2:-0}" || return
     require_stopped "$1" || return
@@ -195,13 +195,13 @@ finish_maintenance() {
 }
 
 packaged_controller() {
-    # The controller at its installed path belongs to a MasterVPN package. While
+    # The controller at its installed path belongs to a Pyxis package. While
     # one package replaces another, dpkg runs scripts of the package being
     # installed before it deletes the other's files, and the other way round.
-    present "$1/usr/lib/mastervpn/mastervpn-service" || return 1
-    owner=$(dpkg-query --search /usr/lib/mastervpn/mastervpn-service 2>/dev/null) || return 1
+    present "$1/usr/lib/pyxis/pyxis-service" || return 1
+    owner=$(dpkg-query --search /usr/lib/pyxis/pyxis-service 2>/dev/null) || return 1
     case ${owner%%: *} in
-        mastervpn|mastervpn-controller|mastervpn-controller-dev) ;;
+        pyxis|pyxis-controller|pyxis-controller-dev) ;;
         *) return 1 ;;
     esac
 }
@@ -209,19 +209,19 @@ packaged_controller() {
 removal_mask() {
     # The mask a removed package leaves until its purge. deb-systemd-helper
     # records its own masks, so an administrator's is told apart and kept.
-    [ -L "$1/etc/systemd/system/mastervpn.service" ] &&
-        [ "$(readlink "$1/etc/systemd/system/mastervpn.service")" = /dev/null ] &&
-        [ -f "$1/var/lib/systemd/deb-systemd-helper-masked/mastervpn.service" ]
+    [ -L "$1/etc/systemd/system/pyxis.service" ] &&
+        [ "$(readlink "$1/etc/systemd/system/pyxis.service")" = /dev/null ] &&
+        [ -f "$1/var/lib/systemd/deb-systemd-helper-masked/pyxis.service" ]
 }
 
 require_no_manual_install() {
-    for name in usr/lib/mastervpn/mastervpn-service etc/systemd/system/mastervpn.service etc/systemd/system/mastervpn.service.d; do
+    for name in usr/lib/pyxis/pyxis-service etc/systemd/system/pyxis.service etc/systemd/system/pyxis.service.d; do
         if present "$1/$name"; then
             case $name in
-                */mastervpn-service) ! packaged_controller "$1" || continue ;;
-                */mastervpn.service) ! removal_mask "$1" || continue ;;
+                */pyxis-service) ! packaged_controller "$1" || continue ;;
+                */pyxis.service) ! removal_mask "$1" || continue ;;
             esac
-            printf '%s\n' 'An unmanaged MasterVPN installation exists. Migrate it explicitly before installing this package.' >&2
+            printf '%s\n' 'An unmanaged Pyxis installation exists. Migrate it explicitly before installing this package.' >&2
             return 1
         fi
     done
@@ -235,10 +235,10 @@ require_upgrade_coordination() {
     # Older units delete their runtime directory on exit and older binaries do
     # not participate in the lock. Their systemd startup must first be masked.
     if [ -d "$1/systemd/system" ]; then
-        state=$(timeout 10 systemctl show --property=LoadState --value mastervpn.service) || return 1
+        state=$(timeout 10 systemctl show --property=LoadState --value pyxis.service) || return 1
         case "$state" in
             masked|not-found) ;;
-            *) printf '%s\n' 'The old controller lacks startup coordination. Stop and runtime-mask mastervpn.service before upgrading; unmask it explicitly after successful configuration.' >&2; return 1 ;;
+            *) printf '%s\n' 'The old controller lacks startup coordination. Stop and runtime-mask pyxis.service before upgrading; unmask it explicitly after successful configuration.' >&2; return 1 ;;
         esac
     fi
 }
@@ -247,7 +247,7 @@ replaced_by_other_package() {
     # prerm's arguments: dpkg itself replaces this package with the other one
     # that carries lockdown.
     [ "$1" = remove ] && [ "${2:-}" = in-favour ] || return 1
-    case ${3:-} in mastervpn|mastervpn-controller) ;; *) return 1 ;; esac
+    case ${3:-} in pyxis|pyxis-controller) ;; *) return 1 ;; esac
 }
 
 package_run() {
@@ -274,8 +274,8 @@ take_over_lockdown() {
     if ! present "$1/lockdown.json" && present "$1/switch/lockdown.json" &&
         run=$(package_run) && [ "$run" = "$(cat "$1/switch/run")" ]; then
         mv -- "$1/switch/lockdown.json" "$1/lockdown.json"
-        /usr/lib/mastervpn/mastervpn-service lockdown restore ||
-            printf '%s\n' 'Blocking traffic without VPN could not start yet; mastervpn.service tries again.' >&2
+        /usr/lib/pyxis/pyxis-service lockdown restore ||
+            printf '%s\n' 'Blocking traffic without VPN could not start yet; pyxis.service tries again.' >&2
     fi
     rm -rf -- "$1/switch"
 }
@@ -289,7 +289,7 @@ revert_unkept_network_change() {
     # The stopping controller reverts it. This is for one that was not running,
     # or could not: nothing would revert it after the removal.
     present "$1/host-network/pending.json" || return 0
-    timeout 60 "$2/mastervpn-service" restore-host-network --unkept 2>/dev/null ||
+    timeout 60 "$2/pyxis-service" restore-host-network --unkept 2>/dev/null ||
         printf '%s\n' "A network change that was not kept could not be reverted. Its previous settings are in $1/host-network/pending.json" >&2
 }
 
@@ -302,7 +302,7 @@ forget_state() {
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         [ "${entry##*/}" = host-network ] || rm -rf -- "$entry"
     done
-    printf '%s\n' "The original settings of this computer's edited connections stay in $1/host-network. To undo the edits, install MasterVPN again and run: sudo /usr/lib/mastervpn/mastervpn-service restore-host-network"
+    printf '%s\n' "The original settings of this computer's edited connections stay in $1/host-network. To undo the edits, install Pyxis again and run: sudo /usr/lib/pyxis/pyxis-service restore-host-network"
 }
 
 reload_manager() {

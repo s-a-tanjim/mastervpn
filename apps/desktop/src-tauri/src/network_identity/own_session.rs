@@ -1,7 +1,7 @@
 //! Which interface is that of the controller's own session. Only the
 //! controller's Status says so: any user can dial a connection with the name
 //! and GUID of ours, and RAS does not list the service's to other users.
-use mastervpn_core::connection::model::{ConnectionPhase, ConnectionSnapshot};
+use pyxis_core::connection::model::{ConnectionPhase, ConnectionSnapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OwnSession {
@@ -68,7 +68,7 @@ pub(super) fn links_beside<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::connection::model::{
+    use pyxis_core::connection::model::{
         ConnectionHistory, ConnectionTransition, ProtectionState, SessionIdentity,
     };
     use std::cell::RefCell;
@@ -154,7 +154,7 @@ mod tests {
             assert_eq!(session, OwnSession::Unnamed, "{phase:?}");
             assert_eq!(left(&[1, OURS], &[session]), (vec![1, OURS], false));
         }
-        for luid in [None, Some(""), Some("-7"), Some("mvpn")] {
+        for luid in [None, Some(""), Some("-7"), Some("pyxn")] {
             let session = OwnSession::of(&connection(Connected, "4", luid));
             assert_eq!(session, OwnSession::Unnamed, "{luid:?}");
         }

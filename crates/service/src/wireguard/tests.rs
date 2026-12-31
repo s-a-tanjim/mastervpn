@@ -4,7 +4,7 @@ use crate::wireguard::{
     dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine},
     routing::HelperRoute,
 };
-use mastervpn_core::config::parse_profile;
+use pyxis_core::config::parse_profile;
 use std::{fs, path::PathBuf};
 
 mod retry;
@@ -103,12 +103,10 @@ pub(super) struct FakeBackend {
 /// Follows a session until its controller has stopped. Once Status says that
 /// an attempt is over, or connected, no sign-in window is open.
 pub(super) async fn no_window_outlives_its_attempt(
-    mut snapshots: tokio::sync::watch::Receiver<
-        mastervpn_core::connection::model::ConnectionSnapshot,
-    >,
+    mut snapshots: tokio::sync::watch::Receiver<pyxis_core::connection::model::ConnectionSnapshot>,
     window: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
 ) {
-    use mastervpn_core::connection::model::ConnectionPhase;
+    use pyxis_core::connection::model::ConnectionPhase;
     loop {
         let phase = snapshots.borrow_and_update().phase;
         if matches!(
@@ -296,7 +294,7 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
             counters: Some((0, 0)),
             index: 42,
             name: super::openvpn::tun_name(id),
-            alias: format!("mastervpn:openvpn:{id}"),
+            alias: format!("pyxis:openvpn:{id}"),
             wireguard: false,
             up: false,
         });
@@ -315,7 +313,7 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
         if let Some(link) = &self.link {
             if link.wireguard
                 || link.name != super::openvpn::tun_name(id)
-                || link.alias != format!("mastervpn:openvpn:{id}")
+                || link.alias != format!("pyxis:openvpn:{id}")
                 || index.is_some_and(|index| index != link.index)
                 || (active.is_some() && !link.up)
             {
@@ -613,7 +611,7 @@ async fn routing_is_journaled_applied_after_activation_and_removed_before_the_de
     let directory = Directory::new();
     let mut device = Device::new(FakeBackend::default(), directory.open());
     let config = config();
-    let plan = RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Full).unwrap();
+    let plan = RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Full).unwrap();
     device
         .start(&config, &endpoints(), Some(&plan))
         .await
@@ -666,7 +664,7 @@ async fn route_failure_reconciles_partial_objects_and_conflicts_prevent_creation
         );
         let config = config();
         let plan =
-            RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Profile).unwrap();
+            RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Profile).unwrap();
         assert_eq!(
             device.start(&config, &endpoints(), Some(&plan)).await,
             Err(EngineError::Netlink)
@@ -706,8 +704,7 @@ async fn failed_route_cleanup_retains_the_journal_and_recovery_resumes_it() {
     let directory = Directory::new();
     let mut device = Device::new(FakeBackend::default(), directory.open());
     let config = config();
-    let plan =
-        RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Profile).unwrap();
+    let plan = RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Profile).unwrap();
     device
         .start(&config, &endpoints(), Some(&plan))
         .await
@@ -771,8 +768,7 @@ async fn guard_failures_retain_blocking_policy_until_explicit_release() {
             directory.open(),
         );
         let config = config();
-        let routes =
-            RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Full).unwrap();
+        let routes = RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Full).unwrap();
         assert!(
             device
                 .start(&config, &endpoints(), Some(&routes))
@@ -805,7 +801,7 @@ async fn failed_guard_commit_cannot_create_unjournaled_protection_during_cleanup
     let mut device = Device::new(FakeBackend::default(), directory.open());
     fs::create_dir(directory.path.join("device.pending")).unwrap();
     let config = config();
-    let routes = RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Full).unwrap();
+    let routes = RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Full).unwrap();
     assert!(
         device
             .start(&config, &endpoints(), Some(&routes))
@@ -826,7 +822,7 @@ async fn failed_guard_block_or_release_prevents_false_cleanup_success() {
     let directory = Directory::new();
     let mut device = Device::new(FakeBackend::default(), directory.open());
     let config = config();
-    let routes = RoutePlan::compile(&config, mastervpn_core::policy::RouteSelection::Full).unwrap();
+    let routes = RoutePlan::compile(&config, pyxis_core::policy::RouteSelection::Full).unwrap();
     device
         .start(&config, &endpoints(), Some(&routes))
         .await
@@ -1055,7 +1051,7 @@ async fn invalid_device_input_is_rejected_before_any_network_mutation() {
         Err(EngineError::InvalidConfiguration)
     );
     assert!(device.backend.history.is_empty());
-    let plan = RoutePlan::compile(&config(), mastervpn_core::policy::RouteSelection::Full).unwrap();
+    let plan = RoutePlan::compile(&config(), pyxis_core::policy::RouteSelection::Full).unwrap();
     let narrower = parse_profile(Zeroizing::new(
         include_str!("../../../../tests/fixtures/wireguard-test.conf")
             .replace("0.0.0.0/0, ::/0", "10.0.0.0/8"),

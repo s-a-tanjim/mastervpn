@@ -7,7 +7,7 @@ use super::{
     journal::{Journal, SessionOwner},
     lab, routing,
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::ProfileRef,
     openvpn::{
         TunPlan,
@@ -40,11 +40,11 @@ use uuid::Uuid;
 /// says why it may not.
 #[cfg(any(feature = "openvpn-native", test))]
 fn engine_fits(found: u32) -> bool {
-    use mastervpn_core::openvpn::abi::ABI_VERSION;
+    use pyxis_core::openvpn::abi::ABI_VERSION;
     if found != ABI_VERSION {
         crate::log_error!(
             "service",
-            "OpenVPN is unavailable: libmastervpn_openvpn.so has ABI {found}, expected {ABI_VERSION}"
+            "OpenVPN is unavailable: libpyxis_openvpn.so has ABI {found}, expected {ABI_VERSION}"
         );
     }
     found == ABI_VERSION
@@ -52,8 +52,8 @@ fn engine_fits(found: u32) -> bool {
 
 /// What Status reports for a linked engine of ABI version `found`.
 #[cfg(any(feature = "openvpn-native", test))]
-pub(crate) fn unavailable(found: u32) -> Option<mastervpn_core::model::UnavailableProtocol> {
-    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+pub(crate) fn unavailable(found: u32) -> Option<pyxis_core::model::UnavailableProtocol> {
+    use pyxis_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
     (!engine_fits(found)).then_some(UnavailableProtocol {
         protocol: Protocol::OpenVPN,
         reason: UnavailableReason::EngineNotLoaded,
@@ -79,7 +79,7 @@ pub trait TransportEngine {
     /// Read the persistent cause on this same owner, including after an offer closes.
     fn failure(
         &mut self,
-    ) -> Result<Option<mastervpn_core::connection::model::FailureCode>, EngineError>;
+    ) -> Result<Option<pyxis_core::connection::model::FailureCode>, EngineError>;
     fn stop_join(&mut self);
 }
 
@@ -364,7 +364,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         {
             Some(cause) => Err(EngineError::OpenVpnFailure(cause)),
             None => {
-                use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
+                use pyxis_core::openvpn::auth::{AuthState, AuthStatus};
                 let auth = self.engine.as_mut().unwrap().auth_offer()?;
                 let auth = AuthStatus::read(&auth).map_err(|_| EngineError::OpenVpn)?;
                 if auth.state() == AuthState::Dynamic {
@@ -623,16 +623,14 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         .map_err(|error| match error {
             // Without a DNS server the tunnel carries, no name could be
             // looked up; the profile needs servers of its own.
-            mastervpn_core::openvpn::TunPolicyError::Policy(
-                mastervpn_core::policy::PolicyError::DnsRequired,
+            pyxis_core::openvpn::TunPolicyError::Policy(
+                pyxis_core::policy::PolicyError::DnsRequired,
             ) => {
                 crate::log_error!(
                     "engine",
                     "The server assigned no DNS server the tunnel carries."
                 );
-                EngineError::OpenVpnFailure(
-                    mastervpn_core::connection::model::FailureCode::DnsMissing,
-                )
+                EngineError::OpenVpnFailure(pyxis_core::connection::model::FailureCode::DnsMissing)
             }
             error => refused(error),
         })?;

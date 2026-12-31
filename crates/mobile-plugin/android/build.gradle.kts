@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "app.mastervpn.vpn"
+    namespace = "app.pyxis.vpn"
     compileSdk = 37
 
     defaultConfig {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::saved_settings::SavedSettings;
-use mastervpn_core::{
+use pyxis_core::{
     config::{ValidatedProfile, parse_profile},
     import::parse_import,
 };
@@ -113,7 +113,7 @@ fn edited() -> ValidatedProfile {
 struct Directory(std::path::PathBuf);
 impl Directory {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("mastervpn-profile-test-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("pyxis-profile-test-{}", Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -172,11 +172,11 @@ fn migration_backs_up_metadata_preserves_legacy_credentials_and_locks_the_store(
         ProfileStore::open(&directory.0, vault.clone())
             .err()
             .unwrap()
-            .contains("Another MasterVPN")
+            .contains("Another Pyxis")
     );
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "store::tests::profile_store_lock_child"])
-        .env("MASTERVPN_PROFILE_LOCK_TEST", &directory.0)
+        .env("PYXIS_PROFILE_LOCK_TEST", &directory.0)
         .output()
         .unwrap();
     assert!(
@@ -223,7 +223,7 @@ fn migration_backs_up_metadata_preserves_legacy_credentials_and_locks_the_store(
 
 #[test]
 fn profile_store_lock_child() {
-    let Some(directory) = std::env::var_os("MASTERVPN_PROFILE_LOCK_TEST") else {
+    let Some(directory) = std::env::var_os("PYXIS_PROFILE_LOCK_TEST") else {
         return;
     };
     assert!(ProfileStore::open(std::path::Path::new(&directory), Vault::default()).is_err());
@@ -453,7 +453,7 @@ fn a_shared_key_is_tagged_also_in_records_older_than_the_tag() {
         ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
     let ipsec = |protocol: &str, section: &str, settings: serde_json::Value| {
         let mut document = serde_json::json!({
-            "format": "mastervpn-remote-access", "version": 1,
+            "format": "pyxis-remote-access", "version": 1,
             "protocol": protocol, "server": "192.0.2.1",
         });
         document[section] = settings;
@@ -580,7 +580,7 @@ fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
 
 #[test]
 fn openvpn_round_trips_through_both_storage_modes_without_public_material_or_protocol_changes() {
-    use mastervpn_core::{import::parse_import, model::Protocol};
+    use pyxis_core::{import::parse_import, model::Protocol};
     let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
     for remember in [false, true] {
         let vault = Vault::default();
@@ -625,12 +625,12 @@ fn openvpn_round_trips_through_both_storage_modes_without_public_material_or_pro
 
 #[test]
 fn openvpn_edits_upgrade_legacy_capability_warnings_and_replace_owned_credentials() {
-    use mastervpn_core::model::EditableSettings;
+    use pyxis_core::model::EditableSettings;
     let vault = Vault::default();
     let mut store =
         ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
     let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
-    let original = mastervpn_core::import::parse_import(source.to_owned().into()).unwrap();
+    let original = pyxis_core::import::parse_import(source.to_owned().into()).unwrap();
     let saved = store.save("Legacy", &original, true).unwrap();
     let mut legacy = saved.summary.clone();
     legacy.warnings.insert(0, "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.".into());
@@ -681,7 +681,7 @@ fn expired_openvpn_profiles_can_still_be_loaded_renamed_and_deleted() {
         let vault = Vault::default();
         let mut store =
             ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
-        let profile = mastervpn_core::import::parse_import(source.clone().into()).unwrap();
+        let profile = pyxis_core::import::parse_import(source.clone().into()).unwrap();
         // Seed an existing record independently of today's import-date gate.
         let record = store.save("Previously valid", &profile, remember).unwrap();
         let loaded = store.load(&record.id).unwrap();
@@ -701,7 +701,7 @@ fn expired_openvpn_profiles_can_still_be_loaded_renamed_and_deleted() {
 
 #[test]
 fn stored_legacy_source_loads_only_with_the_records_consent() {
-    use mastervpn_core::import::parse_import_with;
+    use pyxis_core::import::parse_import_with;
     const LEGACY: Consents = Consents {
         legacy_crypto: true,
         proxy_basic_auth: false,
@@ -862,11 +862,11 @@ fn logins_stored_as_plain_json_still_load_and_take_the_one_line_form() {
         ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
     let id = store.save("Kept", &fixture(), true).unwrap().id;
     let stored = || vault.logins.lock().unwrap()[&id].clone();
-    let old = r#"{"username":"mvpn1:","password":"synthetic pass"}"#;
+    let old = r#"{"username":"pyxis1:","password":"synthetic pass"}"#;
     vault.logins.lock().unwrap().insert(id.clone(), old.into());
     for _ in 0..2 {
         let login = store.saved_login(&id).unwrap().unwrap();
-        assert_eq!(login.username.as_str(), "mvpn1:");
+        assert_eq!(login.username.as_str(), "pyxis1:");
         assert_eq!(login.password.as_str(), "synthetic pass");
     }
     assert_eq!(
@@ -934,7 +934,7 @@ fn windows_logins_of_any_script_fit_wherever_they_fitted_as_utf16() {
 
 #[test]
 fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
-    use mastervpn_core::{
+    use pyxis_core::{
         import::parse_import_with, model::OpenVpnWebSignIn, openvpn::web_sign_in::covers,
     };
     let mut store =
@@ -956,7 +956,7 @@ fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
     let sites = loaded.summary.web_sign_in.unwrap().sites;
     assert_eq!(sites, ["a.example.com", "login.example.com"]);
     // An approval, also one stored before, is for that host alone.
-    let sites = mastervpn_core::openvpn::web_sign_in::providers(&sites).unwrap();
+    let sites = pyxis_core::openvpn::web_sign_in::providers(&sites).unwrap();
     let covered = |name| sites.iter().any(|site| covers(site, name));
     assert!(covered("login.example.com") && !covered("evil.login.example.com"));
     assert!(store.approve_sign_in(&on.id, "192.0.2.1").is_err());
@@ -985,16 +985,13 @@ fn the_copy_of_the_settings_survives_a_restart_and_is_replaced_whole() {
     let directory = Directory::new();
     let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
     assert_eq!(store.saved_settings().unwrap(), None);
-    let first = settings(
-        1,
-        &[("mastervpn-theme", "dark"), ("mastervpn.allowLan", "{}")],
-    );
+    let first = settings(1, &[("pyxis-theme", "dark"), ("pyxis.allowLan", "{}")]);
     store.save_settings(&first).unwrap();
     drop(store);
 
     let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
     assert_eq!(store.saved_settings().unwrap(), Some(first));
-    let second = settings(2, &[("mastervpn-theme", "light")]);
+    let second = settings(2, &[("pyxis-theme", "light")]);
     store.save_settings(&second).unwrap();
     assert_eq!(store.saved_settings().unwrap(), Some(second));
 }
@@ -1003,13 +1000,13 @@ fn the_copy_of_the_settings_survives_a_restart_and_is_replaced_whole() {
 fn only_the_windows_own_settings_are_kept_and_within_a_limit() {
     let directory = Directory::new();
     let mut store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
-    let kept = settings(1, &[("mastervpn-theme", "dark")]);
+    let kept = settings(1, &[("pyxis-theme", "dark")]);
     store.save_settings(&kept).unwrap();
     let long = "x".repeat(saved_settings::MAX_BYTES + 1);
     for refused in [
         settings(0, &[]),
-        settings(2, &[("mastervpn.autoSignIns", "{}")]),
-        settings(2, &[("mastervpn-routing-map", &long)]),
+        settings(2, &[("pyxis.autoSignIns", "{}")]),
+        settings(2, &[("pyxis-routing-map", &long)]),
     ] {
         assert!(store.save_settings(&refused).is_err());
     }

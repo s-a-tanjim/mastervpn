@@ -229,8 +229,7 @@ async fn retry_keeps_the_domain_forwarder_address_of_the_retained_guard() {
     let mut device = Device::new(FakeBackend::default(), directory.open());
     let config = config();
     let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
-    let rules =
-        mastervpn_core::domain::DomainRules::compile(&[], &["video.test".into()], &[]).unwrap();
+    let rules = pyxis_core::domain::DomainRules::compile(&[], &["video.test".into()], &[]).unwrap();
     device.set_domains(Some(super::super::domains::DomainState::new(
         rules,
         routes.clone(),

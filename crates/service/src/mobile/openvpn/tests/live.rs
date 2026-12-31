@@ -14,7 +14,7 @@ const EVERYTHING: &[&str] = &["0.0.0.0/0"];
 
 /// `udp` and `tcp` in the directory hold `server.conf` and `client.ovpn` each.
 fn prepared(transport: &str) -> PathBuf {
-    let directory = std::env::var_os("MASTERVPN_LIVE_OPENVPN");
+    let directory = std::env::var_os("PYXIS_LIVE_OPENVPN");
     PathBuf::from(directory.expect("run scripts/linux/openvpn-phone-smoke.sh")).join(transport)
 }
 

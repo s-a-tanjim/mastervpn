@@ -223,7 +223,7 @@ fn is_wireguard(source: &str) -> bool {
     first.is_some_and(|line| line.starts_with('['))
 }
 
-/// A MasterVPN remote-access document, or a strongSwan `.sswan` file turned into one.
+/// A Pyxis remote-access document, or a strongSwan `.sswan` file turned into one.
 fn remote_access_import(
     source: &str,
     allow_legacy: bool,

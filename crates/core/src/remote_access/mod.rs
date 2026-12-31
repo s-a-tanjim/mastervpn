@@ -1,7 +1,7 @@
 //! IKEv2/IPsec, L2TP/IPsec, PPTP, SSTP, AnyConnect, GlobalProtect and Fortinet
 //! profiles ("remote access").
 //!
-//! A profile is one JSON document (`format: mastervpn-remote-access`). The
+//! A profile is one JSON document (`format: pyxis-remote-access`). The
 //! desktop's manual form and the `.sswan` importer both produce it, so every
 //! profile, however it arrived, is checked by the same parser. Usernames and
 //! passwords are never part of it: they are entered at connect time.
@@ -29,7 +29,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub const FORMAT: &str = "mastervpn-remote-access";
+pub const FORMAT: &str = "pyxis-remote-access";
 pub const VERSION: u32 = 1;
 /// The longest username or password accepted for PPP or EAP sign-in.
 pub const MAX_CREDENTIAL_BYTES: usize = 255;
@@ -323,18 +323,18 @@ impl RemoteAccessProfile {
         }
         let text = source.trim_start_matches('\u{feff}');
         let document: Document = serde_json::from_str(text)
-            .map_err(|_| error("This is not a MasterVPN remote-access profile."))?;
+            .map_err(|_| error("This is not a Pyxis remote-access profile."))?;
         Self::from_document(document, allow_legacy)
     }
 
     /// Check a document and store it in its canonical form.
     pub fn from_document(mut document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
         if document.format != FORMAT {
-            return Err(error("This is not a MasterVPN remote-access profile."));
+            return Err(error("This is not a Pyxis remote-access profile."));
         }
         if document.version != VERSION {
             return Err(error(
-                "This profile was written by a newer MasterVPN. Update MasterVPN to use it.",
+                "This profile was written by a newer Pyxis. Update Pyxis to use it.",
             ));
         }
         let protocol = document.protocol;
@@ -767,7 +767,7 @@ impl RemoteAccessProfile {
             (Platform::Android, RemoteProtocol::Ikev2) => system_ikev2::refusal(self),
             // Nothing iOS documents says that its client refuses a server
             // without a certificate, or which routes and DNS are in force.
-            (Platform::Ios, RemoteProtocol::Ikev2) => Some("MasterVPN has no IKEv2 on iOS."),
+            (Platform::Ios, RemoteProtocol::Ikev2) => Some("Pyxis has no IKEv2 on iOS."),
             _ => None,
         }
     }

@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-OVERRIDE = "MASTERVPN_LAB_ON_THIS_MACHINE"
+OVERRIDE = "PYXIS_LAB_ON_THIS_MACHINE"
 
 
 def require_vm(script):

@@ -24,7 +24,7 @@ use crate::{
         self as setting, AtStart, Held, Pause, Publish, Published, Settings, Shared, next_check,
     },
 };
-use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
+use pyxis_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     convert::Infallible,
     io,
@@ -95,7 +95,7 @@ fn saved_settings(directory: &Path) -> (Option<Settings>, bool) {
         AtStart::Lost => {
             crate::log_warn!(
                 "lockdown",
-                "Lockdown is on, but its saved setting was replaced or removed; blocking traffic without VPN, local networks too. To clear this, turn it off or on anew (\"mastervpn-service lockdown off\"), or run \"mastervpn-service windows-restore-networking\" as an administrator with the service stopped."
+                "Lockdown is on, but its saved setting was replaced or removed; blocking traffic without VPN, local networks too. To clear this, turn it off or on anew (\"pyxis-service lockdown off\"), or run \"pyxis-service windows-restore-networking\" as an administrator with the service stopped."
             );
             (Some(Settings::FAIL_CLOSED), true)
         }

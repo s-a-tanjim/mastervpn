@@ -1,14 +1,14 @@
 //! Routes and adapters from the IP Helper, name rules from the registry.
 //! UNVERIFIED on Windows.
 use super::{interface_text, network_text, owner, resolver, vpns, without_repeats};
-use mastervpn_core::{
+use pyxis_core::{
     model::{HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin},
     other_vpn::{
         IpNet,
         windows::{self as other_vpn, NameRules, Origin, StoredRule},
     },
 };
-use mastervpn_ipc::{network_devices, ras_connections};
+use pyxis_ipc::{network_devices, ras_connections};
 use std::{collections::HashMap, net::IpAddr, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR},
@@ -71,7 +71,7 @@ pub(super) fn read() -> Option<HostNetwork> {
 }
 
 /// What the controller's detection needs of the adapters that are up and not
-/// MasterVPN's.
+/// Pyxis's.
 fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
     // Without the devices no VPN is listed: the controller would keep none.
     let devices = network_devices::read().unwrap_or_default();
@@ -90,7 +90,7 @@ fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
         .filter(|(_, adapter)| {
             adapter.up
                 && owner::windows::interface(&adapter.name, &adapter.description)
-                    != Some(HostOwner::MasterVpn)
+                    != Some(HostOwner::Pyxis)
         })
         .map(|(luid, adapter)| other_vpn::Adapter {
             origin: Origin::of(

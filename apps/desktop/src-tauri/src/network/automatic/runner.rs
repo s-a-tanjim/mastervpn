@@ -4,11 +4,11 @@ use super::{
     NotConnected, change_sign_ins, connect, hold, needs_answer, observe, prepare, with_profiles,
 };
 use crate::{SharedState, network::ControllerClient};
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::{Hold, Round, SignIns, is_guarded},
     connection::model::{ConnectionPhase, ConnectionSnapshot, ProtectionState},
 };
-use mastervpn_ipc::Command;
+use pyxis_ipc::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 

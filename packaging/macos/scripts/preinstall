@@ -3,8 +3,8 @@
 # controller down while a session holds the Mac's routes, DNS and firewall.
 # Fails closed: if the installed controller cannot say, the update stops.
 set -u
-BIN=/Library/PrivilegedHelperTools/mastervpn-service
-LABEL=com.mastervpn.controller
+BIN=/Library/PrivilegedHelperTools/pyxis-service
+LABEL=com.pyxis.controller
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 RESTORE="sudo $BIN macos-restore-networking"
 
@@ -13,8 +13,8 @@ check() {
   "$BIN" macos-session-active
   case $? in
     0) return 0 ;;
-    1) echo "MasterVPN is connected, or still holds traffic protection. Disconnect, then install again." >&2 ;;
-    *) echo "Could not tell whether MasterVPN holds this Mac's networking. To release it: $RESTORE" >&2 ;;
+    1) echo "Pyxis is connected, or still holds traffic protection. Disconnect, then install again." >&2 ;;
+    *) echo "Could not tell whether Pyxis holds this Mac's networking. To release it: $RESTORE" >&2 ;;
   esac
   return 1
 }

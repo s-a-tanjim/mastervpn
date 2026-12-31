@@ -15,7 +15,7 @@ use crate::{
     executor::{Depth, Executor, Platform},
     sign_in::{SignIn, Sites, late},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, RetryPolicy,
         Verification,
@@ -132,8 +132,8 @@ pub(super) trait LinkBackend: Backend {
 
 pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
     let prefix = match protocol {
-        RemoteProtocol::Ikev2 => "mvpi",
-        _ => "mvpp",
+        RemoteProtocol::Ikev2 => "pyxi",
+        _ => "pyxp",
     };
     format!("{prefix}{}", &id.simple().to_string()[..11])
 }
@@ -1055,15 +1055,13 @@ fn failure(error: EngineError) -> FailureCode {
 impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
     type Configuration = Configuration;
 
-    fn routing(
-        config: &Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+    fn routing(config: &Configuration) -> Option<pyxis_core::connection::model::SessionRouting> {
         let servers = if config.dns_servers.is_empty() {
             config.profile.dns_servers()
         } else {
             &config.dns_servers
         };
-        Some(mastervpn_core::connection::model::SessionRouting {
+        Some(pyxis_core::connection::model::SessionRouting {
             other_vpns: config.other_vpns.summary(),
             ..DomainState::session_routing(&config.routes, None, servers)
         })
@@ -1340,14 +1338,14 @@ fn root_owned(candidates: &[&str]) -> bool {
 
 /// What a protocol with an engine here needs.
 struct Needs {
-    protocol: mastervpn_core::model::Protocol,
+    protocol: pyxis_core::model::Protocol,
     /// Of the controller, beyond what every connection takes.
     capabilities: u64,
     helpers: &'static [&'static Need],
 }
 
 const fn needs(
-    protocol: mastervpn_core::model::Protocol,
+    protocol: pyxis_core::model::Protocol,
     capabilities: u64,
     helpers: &'static [&'static Need],
 ) -> Needs {
@@ -1361,7 +1359,7 @@ const fn needs(
 /// In the order the UI lists them.
 const NEEDS: [Needs; 7] = {
     use super::process::{CHANGE_USER, capability::NET_RAW};
-    use mastervpn_core::model::Protocol;
+    use pyxis_core::model::Protocol;
     [
         needs(Protocol::IKEv2, 0, &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY]),
         needs(Protocol::L2TP, 0, &[&CHARON, &PPPD, &XL2TPD]),
@@ -1411,7 +1409,7 @@ fn assess(
     state: impl Fn(&Need) -> Installed,
     exists: impl Fn(&str) -> bool,
 ) -> crate::Availability {
-    use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
+    use pyxis_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
     for Needs {
         protocol,
@@ -1492,7 +1490,7 @@ pub(crate) async fn controller(
 ) -> Result<
     (
         crate::executor::Handle<Configuration>,
-        tokio::task::JoinHandle<mastervpn_core::connection::model::ConnectionSnapshot>,
+        tokio::task::JoinHandle<pyxis_core::connection::model::ConnectionSnapshot>,
     ),
     EngineError,
 > {

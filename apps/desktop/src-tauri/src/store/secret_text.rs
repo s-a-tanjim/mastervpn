@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 /// The number is the version of the form. No older value can be taken for
 /// one: those are whole profiles, which need more than one line, and JSON.
-pub(super) const PREFIX: &str = "mvpn1:";
+pub(super) const PREFIX: &str = "pyxis1:";
 
 pub(super) fn encode(secret: &str) -> Zeroizing<String> {
     let length = PREFIX.len() + secret.len().div_ceil(3) * 4;
@@ -42,7 +42,7 @@ mod tests {
             "client\r\ndev tun\r\n<ca>\r\n",
             " \t\0\u{1b}[0m\u{7f}\\n trailing ",
             "пароль 密码 🔑 \u{202e}",
-            "mvpn1:bXZwbjE6",
+            "pyxis1:cHl4aXMxOg==",
         ] {
             let stored = encode(secret);
             assert!(stored.bytes().all(|byte| byte.is_ascii_graphic()));
@@ -60,14 +60,14 @@ mod tests {
         for old in [
             "",
             "[Interface]\nPrivateKey = a=\n",
-            "# mvpn1:\nclient\n",
-            r#"{"username":"mvpn1:","password":"mvpn1:AAAA"}"#,
+            "# pyxis1:\nclient\n",
+            r#"{"username":"pyxis1:","password":"pyxis1:AAAA"}"#,
             // Starting like the new form is not enough.
-            "mvpn1:AAAA\n[Interface]\n",
-            "mvpn1:not base64",
-            "mvpn1:AAA",
-            "mvpn1:/w==",
-            "mvpn2:AAAA",
+            "pyxis1:AAAA\n[Interface]\n",
+            "pyxis1:not base64",
+            "pyxis1:AAA",
+            "pyxis1:/w==",
+            "pyxis2:AAAA",
         ] {
             assert!(decode(old).is_none(), "{old}");
         }

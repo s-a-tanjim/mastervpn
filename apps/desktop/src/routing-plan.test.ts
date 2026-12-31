@@ -707,7 +707,7 @@ describe("stored routing map", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
   const plans = (value: unknown) =>
-    items.set("mastervpn-routing", JSON.stringify(value));
+    items.set("pyxis-routing", JSON.stringify(value));
 
   it("remembers what a session was started with", () => {
     expect(loadApplied()).toBeNull();
@@ -730,7 +730,7 @@ describe("stored routing map", () => {
       JSON.stringify({ session: "s", destinations: [1], domains: null }),
       JSON.stringify({ session: "s", destinations: [], domains: {} }),
     ]) {
-      items.set("mastervpn-routing-applied", value);
+      items.set("pyxis-routing-applied", value);
       expect(loadApplied(), value).toBeNull();
     }
   });
@@ -743,7 +743,7 @@ describe("stored routing map", () => {
       rules: [{ id: "r", name: "R", networks: "10.0.0.0/8", exit: TUNNEL }],
     };
     expect(storeMap(map)).toBe(true);
-    expect(items.has("mastervpn-routing")).toBe(false);
+    expect(items.has("pyxis-routing")).toBe(false);
     expect(loadMap()).toEqual(map);
     plans({ a: { fallback: "tunnel", rules: [] } });
     expect(storeMap(null)).toBe(true);
@@ -765,7 +765,7 @@ describe("stored routing map", () => {
         rules: [{ ...rule("a", "", null), exit: 3 }],
       }),
     ]) {
-      items.set("mastervpn-routing-map", value);
+      items.set("pyxis-routing-map", value);
       plans({ a: { fallback: "tunnel", rules: [] } });
       expect(loadMap(), value).toBeNull();
     }
@@ -1467,9 +1467,9 @@ describe("routing groups", () => {
       expect(loadMap()).toEqual(map);
       const plain = { fallback: DIRECT, rules: [rule("a", "", null)] };
       storeMap(plain);
-      expect(items.get("mastervpn-routing-map")).toBe(JSON.stringify(plain));
+      expect(items.get("pyxis-routing-map")).toBe(JSON.stringify(plain));
       items.set(
-        "mastervpn-routing-map",
+        "pyxis-routing-map",
         JSON.stringify({
           ...plain,
           groups: [],
@@ -1517,7 +1517,7 @@ describe("routing groups", () => {
         { ...fits, rules: [grouped("w", "", TUNNEL, ["a", "a"])] },
         { ...fits, rules: [{ ...rule("w", "", TUNNEL), groups: [1] }] },
       ]) {
-        items.set("mastervpn-routing-map", JSON.stringify(value));
+        items.set("pyxis-routing-map", JSON.stringify(value));
         expect(loadMap()).toBeNull();
       }
     });
@@ -1758,13 +1758,13 @@ describe("resolver wires", () => {
       { ...home, name: "x".repeat(41) },
     ]) {
       items.set(
-        "mastervpn-routing-map",
+        "pyxis-routing-map",
         JSON.stringify({ ...map, resolvers: [bad] }),
       );
       expect(loadMap(), JSON.stringify(bad)).toBeNull();
     }
     items.set(
-      "mastervpn-routing-map",
+      "pyxis-routing-map",
       JSON.stringify({
         ...map,
         resolvers: Array.from({ length: 9 }, (_, n) => ({
@@ -2006,7 +2006,7 @@ describe("apps set apart", () => {
       })),
     ]) {
       localStorage.setItem(
-        "mastervpn-routing-map",
+        "pyxis-routing-map",
         JSON.stringify({ ...full, apps }),
       );
       expect(loadMap(), JSON.stringify(apps).slice(0, 60)).toBeNull();

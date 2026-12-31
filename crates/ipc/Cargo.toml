@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-ipc"
+name = "pyxis-ipc"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -11,7 +11,7 @@ license.workspace = true
 in-process = []
 
 [dependencies]
-mastervpn-core = { path = "../core" }
+pyxis-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

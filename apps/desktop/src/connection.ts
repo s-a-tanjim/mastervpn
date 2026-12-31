@@ -90,7 +90,7 @@ const failures: Record<FailureCode, string> = {
   otherVpnTooWide:
     "The other VPN is too wide to stay reachable. Connect again to block it.",
   alwaysOnVpn:
-    "Android's always-on VPN is on for MasterVPN. Turn it off to connect.",
+    "Android's always-on VPN is on for Pyxis. Turn it off to connect.",
   privateDns: "Private DNS is on. Turn it off to route names.",
   serverAuthorityNeeded:
     "This device has added CA certificates. Add the server's CA to the profile.",
@@ -353,7 +353,7 @@ export function unavailableText(
     case "notInBuild":
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
-      return `The ${protocol} engine did not load. Reinstall MasterVPN.`;
+      return `The ${protocol} engine did not load. Reinstall Pyxis.`;
     case "needsSystemVersion":
       return `${protocol} needs Android ${reason.version}.`;
     case "notOnThisDevice":
@@ -382,14 +382,14 @@ export function unavailableRemedy(
     case "missingCapabilities":
       return reason.capabilities.join(", ");
     case "engineNotLoaded":
-      return "Reinstall MasterVPN.";
+      return "Reinstall Pyxis.";
     default:
       return undefined;
   }
 }
 
 /**
- * The system services these packages start on install; MasterVPN runs its
+ * The system services these packages start on install; Pyxis runs its
  * own. Unit names without `.service`, which systemctl assumes.
  */
 const packageServices: Record<string, string> = {
@@ -409,7 +409,7 @@ export type InstallPlan = {
 
 /**
  * Installs the missing packages, then stops and disables the system services
- * they start, since MasterVPN runs private copies. Only services of packages
+ * they start, since Pyxis runs private copies. Only services of packages
  * it installs, so an existing strongSwan setup is left alone.
  */
 export function installPlan(

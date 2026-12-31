@@ -1,5 +1,5 @@
 use super::*;
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionSnapshot, SessionIdentity},
     model::Protocol,
 };

@@ -1,6 +1,6 @@
 use super::*;
 use crate::executor::Executor;
-use mastervpn_core::connection::model::{
+use pyxis_core::connection::model::{
     ConnectionPhase, FailureCode, ProtectionMode, ProtectionState,
 };
 use session::phase;

@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-fuzz"
+name = "pyxis-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-mastervpn-fuzz-targets = { path = "../crates/fuzz-targets" }
+pyxis-fuzz-targets = { path = "../crates/fuzz-targets" }
 
 # libFuzzer needs nightly Rust: not part of the main workspace.
 [workspace]

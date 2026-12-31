@@ -1,7 +1,7 @@
 //! Opens the page of an OpenVPN web sign-in in the user's browser, once the
 //! controller lets the browser reach it. Only a press of the button gets here.
 use super::*;
-use mastervpn_core::openvpn::web_sign_in::SignInPage;
+use pyxis_core::openvpn::web_sign_in::SignInPage;
 
 pub(crate) async fn open(
     state: SharedState,

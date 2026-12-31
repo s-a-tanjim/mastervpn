@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import MasterVPNShared
+@testable import PyxisShared
 
 final class StoredRequestTests: XCTestCase {
   func testARequestIsTakenAsItIs() throws {

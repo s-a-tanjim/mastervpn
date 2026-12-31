@@ -2,7 +2,7 @@
 """End-to-end smoke test of the Android app on an emulator, or a phone over USB, that is already running.
 
     scripts/android/build.sh --debug --apk --target x86_64
-    cargo build -p mastervpn-service --features mobile --example smoke_peer --locked
+    cargo build -p pyxis-service --features mobile --example smoke_peer --locked
     python3 scripts/android/smoke.py
 
 It installs the debug APK, starts the app, imports a WireGuard profile through its window and connects
@@ -206,7 +206,7 @@ class Smoke:
     # This computer.
 
     def serve(self):
-        folder = tempfile.TemporaryDirectory(prefix="mastervpn-smoke-peer-")
+        folder = tempfile.TemporaryDirectory(prefix="pyxis-smoke-peer-")
         self.undo.add("delete the server's keys", folder.cleanup)
         port = free_udp_port()
         self.peer = WireGuardPeer(self.arguments.peer, folder.name, port, f"{self.host}:{port}")
@@ -369,7 +369,7 @@ class Smoke:
         """By its place on the screen, which uiautomator tells only of a dialog that holds still, and this one
         counts seconds; after that by keys. A wrong key closes the dialog or opens the app, and ends no VPN."""
         if attempt == 0:
-            file = "/data/local/tmp/mastervpn-smoke.xml"
+            file = "/data/local/tmp/pyxis-smoke.xml"
             told = self.adb.shell(f"uiautomator dump {file} >/dev/null 2>&1 && cat {file}; rm -f {file}", check=False)
             # The neutral one of an AlertDialog's three buttons.
             place = device.button_centre(told, "android:id/button3", device.VPN_DIALOGS)
@@ -477,7 +477,7 @@ def parse(arguments):
 def prepare(arguments):
     """Everything that can be refused before anything is changed."""
     for path, what in ((arguments.apk, "Build the APK with scripts/android/build.sh --debug --apk --target x86_64, or name one with --apk."),
-                       (arguments.peer, "Build it with cargo build -p mastervpn-service --features mobile --example smoke_peer --locked.")):
+                       (arguments.peer, "Build it with cargo build -p pyxis-service --features mobile --example smoke_peer --locked.")):
         if not path.is_file():
             raise Refused(f"There is no {path}. {what}")
     program = device.find_adb(arguments.adb, os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
@@ -531,7 +531,7 @@ def main(arguments=None):
         smoke.say(f"[FAIL] {str(error) or type(error).__name__}")
         if not isinstance(error, (Failed, DeviceError, PageError, PeerError, OSError, KeyboardInterrupt)):
             traceback.print_exc()
-        folder = arguments.output or Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
+        folder = arguments.output or Path(tempfile.mkdtemp(prefix="pyxis-smoke-"))
         # A second Ctrl+C gives the evidence up, not the cleanup.
         with contextlib.suppress(KeyboardInterrupt):
             smoke.save_evidence(folder)

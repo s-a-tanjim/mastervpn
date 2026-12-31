@@ -19,7 +19,7 @@ MTUS = {'mtu': (1400, 1400), 'mtu-lowered': (9000, 1600), 'mtu-refused': (9001, 
 # Whether the server is revoked, and the list's X.509 version.
 REVOCATION_LISTS = {'crl': (False, 1), 'crl-v2': (False, 2), 'crl-revoked': (True, 1), 'crl-revoked-v2': (True, 2)}
 # A server's reason for ending a session, in the words this app once used for its own refusals.
-HALT = 'MasterVPN rejected server push: unsupported PUSH_UPDATE'
+HALT = 'Pyxis rejected server push: unsupported PUSH_UPDATE'
 OPTIONS = (*RENEWALS, 'tls-crypt-v2', *MTUS, 'stub-compression', *REVOCATION_LISTS)
 
 
@@ -32,7 +32,7 @@ def revocation_list(lab, directory, revoked, version=1):
     openssl write version 2."""
     stamp = lambda days: (datetime.now(timezone.utc) + timedelta(days=days)).strftime('%y%m%d%H%M%SZ')
     index = directory / 'crl-index.txt'
-    index.write_text(f'R\t{stamp(2)}\t{stamp(0)}\t0A\tunknown\t/CN=mastervpn-lab-server\n' if revoked else '')
+    index.write_text(f'R\t{stamp(2)}\t{stamp(0)}\t0A\tunknown\t/CN=pyxis-lab-server\n' if revoked else '')
     config = directory / 'crl.cnf'
     options = f'[ca]\ndefault_ca=lab\n[lab]\ndatabase={index}\ndefault_md=sha256\ndefault_crl_days=2\n'
     if version == 2:
@@ -136,7 +136,7 @@ class Session:
             lab.wait_for(self.proxy, self.proxy_state.exists, seconds=10)
             time.sleep(0.3)  # The state file appears just before the socket listens.
         for name in ('plaintext', 'dns', 'beyond_proxy'):
-            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'mastervpn_observer', name)
+            lab.run(*lab.CLIENT, 'nft', 'reset', 'counter', 'inet', 'lab_observer', name)
         self.client = lab.start(lab.CLIENT + [self.binary, '--session', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
                                 self.log, self.request)
 

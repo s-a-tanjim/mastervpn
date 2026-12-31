@@ -1,8 +1,8 @@
 //! "Block traffic without VPN": the setting and its pause, which the
 //! controller keeps and enforces.
 use super::{ControllerClient, SystemController, available, controller_status};
-use mastervpn_core::model::{ControllerFeature, MAX_LOCKDOWN_PAUSE_SECONDS, RuntimeStatus};
-use mastervpn_ipc::{Command, ControllerStatus};
+use pyxis_core::model::{ControllerFeature, MAX_LOCKDOWN_PAUSE_SECONDS, RuntimeStatus};
+use pyxis_ipc::{Command, ControllerStatus};
 
 pub(crate) async fn set(enabled: bool, allow_lan: bool) -> Result<RuntimeStatus, String> {
     set_using(enabled, allow_lan, &SystemController).await
@@ -59,8 +59,8 @@ async fn pause_using(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::model::{LockdownStatus, Protocol};
-    use mastervpn_ipc::client::ClientError;
+    use pyxis_core::model::{LockdownStatus, Protocol};
+    use pyxis_ipc::client::ClientError;
     use std::sync::Mutex;
 
     struct Fake {

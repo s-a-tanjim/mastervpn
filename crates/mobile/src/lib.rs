@@ -1,4 +1,4 @@
-//! What a phone's system does for MasterVPN, without Tauri: a tunnel outlives
+//! What a phone's system does for Pyxis, without Tauri: a tunnel outlives
 //! the window, and on Android the window can come back to a running one.
 //! UNVERIFIED on a device.
 //!

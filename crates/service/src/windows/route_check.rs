@@ -8,7 +8,7 @@ use crate::{
     routes_windows::{foreign_address, foreign_route, probe},
 };
 use ipnet::IpNet;
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     io,
     net::IpAddr,

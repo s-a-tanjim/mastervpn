@@ -28,6 +28,6 @@ trap 'rm -rf "$GRADLE_USER_HOME"' EXIT
 rm -f gradle/verification-metadata.xml
 ./gradlew --no-daemon --no-configuration-cache --write-verification-metadata sha256 \
   :app:assembleUniversalDebug :app:assembleUniversalRelease \
-  :tauri-plugin-mastervpn:testDebugUnitTest :tauri-plugin-mastervpn:lintDebug \
+  :tauri-plugin-pyxis:testDebugUnitTest :tauri-plugin-pyxis:lintDebug \
   -x :app:rustBuildUniversalDebug -x :app:rustBuildUniversalRelease
 cp gradle/verification-metadata.xml "$pinned"

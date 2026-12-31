@@ -6,12 +6,12 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>MasterVPN Tunnel</string>
+	<string>Pyxis Tunnel</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<!-- Must be the containing app's identifier plus a suffix. -->
 	<key>CFBundleIdentifier</key>
-	<string>app.mastervpn.desktop.tunnel</string>
+	<string>app.pyxis.desktop.tunnel</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -27,12 +27,12 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>PLACEHOLDER copyright</string>
 	<key>NSSystemExtensionUsageDescription</key>
-	<string>MasterVPN installs a network extension so it can create the VPN tunnel and keep traffic blocked when the tunnel fails.</string>
+	<string>Pyxis installs a network extension so it can create the VPN tunnel and keep traffic blocked when the tunnel fails.</string>
 	<key>NetworkExtension</key>
 	<dict>
 		<!-- Must start with the team ID or an app group the extension belongs to. -->
 		<key>NEMachServiceName</key>
-		<string>$(TeamIdentifierPrefix)app.mastervpn.desktop.tunnel</string>
+		<string>$(TeamIdentifierPrefix)app.pyxis.desktop.tunnel</string>
 		<key>NEProviderClasses</key>
 		<dict>
 			<key>com.apple.networkextension.packet-tunnel</key>

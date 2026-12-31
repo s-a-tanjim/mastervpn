@@ -1,4 +1,4 @@
-//! The OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`, built from
+//! The OpenVPN 3 Core adapter (`pyxis_openvpn.dll`, built from
 //! `experiments/openvpn` with MSVC), loaded at run time.
 //!
 //! Loading at run time keeps the default build and WireGuard independent of
@@ -10,7 +10,7 @@ use super::{
     wintun,
 };
 use crate::openvpn_server::Pin;
-use mastervpn_core::openvpn::abi::{
+use pyxis_core::openvpn::abi::{
     self, ABI_VERSION, AuthOffer, CREATE_WEB_SIGN_IN, FAILURE_REASON_SIZE, SignInOffer, Snapshot,
     TransportOffer, TransportTarget, TunOffer,
 };
@@ -18,7 +18,7 @@ use std::{ffi::c_void, io, ptr::NonNull, sync::Arc};
 
 type Handle = *mut c_void;
 
-const NAME: &str = "mastervpn_openvpn.dll";
+const NAME: &str = "pyxis_openvpn.dll";
 
 #[repr(C)]
 #[derive(Default)]
@@ -82,40 +82,40 @@ impl Library {
     }
 
     fn from_module(module: Module) -> io::Result<Arc<Self>> {
-        let version = dll::export!(module, "mvp_ovpn_abi_version", AbiVersion);
+        let version = dll::export!(module, "pyxis_ovpn_abi_version", AbiVersion);
         // SAFETY: no arguments; checked before any other call.
         let found = unsafe { version() };
         if found != ABI_VERSION {
             return Err(io::Error::other(format!(
-                "mastervpn_openvpn.dll has ABI {found}, expected {ABI_VERSION}"
+                "pyxis_openvpn.dll has ABI {found}, expected {ABI_VERSION}"
             )));
         }
         Ok(Arc::new(Self {
-            create: dll::export!(module, "mvp_ovpn_create", Create),
-            credentials: dll::export!(module, "mvp_ovpn_credentials", Credentials),
-            pin: dll::export!(module, "mvp_ovpn_transport_pin", PinTarget),
-            pin_resolved: dll::export!(module, "mvp_ovpn_transport_pin_resolved", PinResolved),
-            pin_proxy: dll::export!(module, "mvp_ovpn_transport_pin_proxy", PinProxy),
-            start: dll::export!(module, "mvp_ovpn_start", StartEngine),
-            transport_read: dll::export!(module, "mvp_ovpn_transport_read", TransportRead),
+            create: dll::export!(module, "pyxis_ovpn_create", Create),
+            credentials: dll::export!(module, "pyxis_ovpn_credentials", Credentials),
+            pin: dll::export!(module, "pyxis_ovpn_transport_pin", PinTarget),
+            pin_resolved: dll::export!(module, "pyxis_ovpn_transport_pin_resolved", PinResolved),
+            pin_proxy: dll::export!(module, "pyxis_ovpn_transport_pin_proxy", PinProxy),
+            start: dll::export!(module, "pyxis_ovpn_start", StartEngine),
+            transport_read: dll::export!(module, "pyxis_ovpn_transport_read", TransportRead),
             transport_approve_interface: dll::export!(
                 module,
-                "mvp_ovpn_transport_approve_interface",
+                "pyxis_ovpn_transport_approve_interface",
                 TransportApproveInterface
             ),
-            tun_read: dll::export!(module, "mvp_ovpn_tun_read", TunRead),
+            tun_read: dll::export!(module, "pyxis_ovpn_tun_read", TunRead),
             tun_approve_wintun: dll::export!(
                 module,
-                "mvp_ovpn_tun_approve_wintun",
+                "pyxis_ovpn_tun_approve_wintun",
                 TunApproveWintun
             ),
-            snapshot: dll::export!(module, "mvp_ovpn_snapshot", SnapshotRead),
-            failure_reason: dll::export!(module, "mvp_ovpn_failure_reason", FailureReason),
-            auth_read: dll::export!(module, "mvp_ovpn_auth_read", AuthRead),
-            sign_in_read: dll::export!(module, "mvp_ovpn_sign_in_read", SignInRead),
-            auth_join: dll::export!(module, "mvp_ovpn_auth_join", AuthJoin),
-            auth_reply: dll::export!(module, "mvp_ovpn_auth_reply", AuthReply),
-            destroy: dll::export!(module, "mvp_ovpn_destroy", Destroy),
+            snapshot: dll::export!(module, "pyxis_ovpn_snapshot", SnapshotRead),
+            failure_reason: dll::export!(module, "pyxis_ovpn_failure_reason", FailureReason),
+            auth_read: dll::export!(module, "pyxis_ovpn_auth_read", AuthRead),
+            sign_in_read: dll::export!(module, "pyxis_ovpn_sign_in_read", SignInRead),
+            auth_join: dll::export!(module, "pyxis_ovpn_auth_join", AuthJoin),
+            auth_reply: dll::export!(module, "pyxis_ovpn_auth_reply", AuthReply),
+            destroy: dll::export!(module, "pyxis_ovpn_destroy", Destroy),
             _module: module,
         }))
     }

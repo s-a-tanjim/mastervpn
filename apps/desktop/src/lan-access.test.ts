@@ -21,7 +21,7 @@ describe("local network access choice", () => {
 
   it("treats damaged storage as off", () => {
     for (const value of ["not json", "[true]", '{"a":"yes"}', "null"]) {
-      localStorage.setItem("mastervpn.allowLan", value);
+      localStorage.setItem("pyxis.allowLan", value);
       expect(loadAllowLan("a"), value).toBe(false);
     }
   });

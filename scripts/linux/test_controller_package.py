@@ -34,16 +34,16 @@ class Version(unittest.TestCase):
                 package.package_version('1.2.3', 'net2', bad)
 
 
-@unittest.skipUnless('MASTERVPN_NETWORK_CONTROLLER_BINARY' in os.environ
-                     and 'MASTERVPN_OPENVPN_LIBRARY' in os.environ,
-                     'Set MASTERVPN_NETWORK_CONTROLLER_BINARY and MASTERVPN_OPENVPN_LIBRARY.')
+@unittest.skipUnless('PYXIS_NETWORK_CONTROLLER_BINARY' in os.environ
+                     and 'PYXIS_OPENVPN_LIBRARY' in os.environ,
+                     'Set PYXIS_NETWORK_CONTROLLER_BINARY and PYXIS_OPENVPN_LIBRARY.')
 class NetworkArchive(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory(prefix='mastervpn-network-package-tests-')
+        cls.temporary = tempfile.TemporaryDirectory(prefix='pyxis-network-package-tests-')
         cls.directory = Path(cls.temporary.name)
-        cls.binary = Path(os.environ['MASTERVPN_NETWORK_CONTROLLER_BINARY']).resolve(strict=True)
-        cls.library = Path(os.environ['MASTERVPN_OPENVPN_LIBRARY']).resolve(strict=True)
+        cls.binary = Path(os.environ['PYXIS_NETWORK_CONTROLLER_BINARY']).resolve(strict=True)
+        cls.library = Path(os.environ['PYXIS_OPENVPN_LIBRARY']).resolve(strict=True)
         cls.output = cls.directory / 'network.deb'
         cls.info = package.build(cls.binary, cls.output, 1795046400, cls.library)
         cls.control = archive(cls.output, '--ctrl-tarfile')
@@ -55,11 +55,11 @@ class NetworkArchive(unittest.TestCase):
 
     def test_controller_library_and_networking_unit_are_installed_together(self):
         self.assertEqual(self.info['networkProtocols'], ['WireGuard', 'OpenVPN'])
-        library, contents = self.files['usr/lib/mastervpn/libmastervpn_openvpn.so']
+        library, contents = self.files['usr/lib/pyxis/libpyxis_openvpn.so']
         self.assertEqual((library.mode, library.uid, library.gid), (0o644, 0, 0))
         self.assertEqual(hashlib.sha256(contents).hexdigest(), self.info['openvpnLibrarySha256'])
-        unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
-        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
+        unit = self.files['usr/lib/systemd/system/pyxis.service'][1].decode()
+        self.assertIn('ExecStart=/usr/lib/pyxis/pyxis-service serve-network\n', unit)
         # After every crash, however many.
         for setting in ('StartLimitIntervalSec=0', 'Restart=on-failure', 'RestartSec=2'):
             self.assertIn(f'\n{setting}\n', unit)
@@ -74,35 +74,35 @@ class NetworkArchive(unittest.TestCase):
         self.assertIn('SystemCallErrorNumber=EPERM\n', unit)
         self.assertIn('SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap\n',
                       unit)
-        self.assertIn('StateDirectory=mastervpn\nStateDirectoryMode=0700\n', unit)
-        lockdown = self.files['usr/lib/systemd/system/mastervpn-lockdown.service']
+        self.assertIn('StateDirectory=pyxis\nStateDirectoryMode=0700\n', unit)
+        lockdown = self.files['usr/lib/systemd/system/pyxis-lockdown.service']
         self.assertEqual((lockdown[0].mode, lockdown[0].uid, lockdown[0].gid), (0o644, 0, 0))
         boot = lockdown[1].decode()
-        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore\n', boot)
+        self.assertIn('ExecStart=/usr/lib/pyxis/pyxis-service lockdown restore\n', boot)
         self.assertIn('DefaultDependencies=no\n', boot)
         self.assertIn('Before=network-pre.target', boot)
         self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN\n', boot)
         self.assertNotIn('\nUser=', boot)
-        hook =self.files['usr/lib/mastervpn/remote-hook'][0]
+        hook =self.files['usr/lib/pyxis/remote-hook'][0]
         self.assertEqual((hook.mode, hook.uid, hook.gid), (0o755, 0, 0))
         for name in package.REMOTE_HOOK_LINKS:
-            link = self.files[f'usr/lib/mastervpn/{name}'][0]
+            link = self.files[f'usr/lib/pyxis/{name}'][0]
             self.assertTrue(link.issym())
             self.assertEqual(link.linkname, 'remote-hook')
-        report = self.files[f'usr/lib/mastervpn/{package.OPENCONNECT_REPORT}'][0]
+        report = self.files[f'usr/lib/pyxis/{package.OPENCONNECT_REPORT}'][0]
         self.assertTrue(report.issym())
-        self.assertEqual(report.linkname, 'mastervpn-service')
+        self.assertEqual(report.linkname, 'pyxis-service')
         # The user openconnect runs as exists before the controller starts.
-        users = self.files['usr/lib/sysusers.d/mastervpn.conf'][1].decode()
+        users = self.files['usr/lib/sysusers.d/pyxis.conf'][1].decode()
         engine = (package.ROOT / 'crates/service/src/wireguard/remote/openconnect.rs').read_text()
-        self.assertIn('\nu mastervpn-openconnect - ', users)
-        self.assertIn('const USER: &str = "mastervpn-openconnect";', engine)
+        self.assertIn('\nu pyxis-openconnect - ', users)
+        self.assertIn('const USER: &str = "pyxis-openconnect";', engine)
         postinst = self.control['postinst'][1].decode()
-        self.assertLess(postinst.index('systemd-sysusers mastervpn.conf'), postinst.index('\n        start_service\n'))
+        self.assertLess(postinst.index('systemd-sysusers pyxis.conf'), postinst.index('\n        start_service\n'))
         control = self.control['control'][1].decode()
-        self.assertIn('Package: mastervpn-controller\n', control)
+        self.assertIn('Package: pyxis-controller\n', control)
         for relation in ('Conflicts', 'Replaces'):
-            self.assertIn(f'{relation}: mastervpn, mastervpn-controller-dev\n', control)
+            self.assertIn(f'{relation}: pyxis, pyxis-controller-dev\n', control)
         self.assertIn('Suggests: charon-systemd, ', control)
         self.assertIn('xl2tpd, ppp, pptp-linux, openconnect\n', control)
         self.assertNotIn('Recommends:', control)
@@ -113,28 +113,28 @@ class NetworkArchive(unittest.TestCase):
         policy = self.files[f'usr/share/polkit-1/actions/{package.POLICY}']
         self.assertEqual(policy[0].mode, 0o644)
         text = policy[1].decode()
-        self.assertIn('<action id="app.mastervpn.network-control">', text)
+        self.assertIn('<action id="app.pyxis.network-control">', text)
         self.assertIn('<allow_active>yes</allow_active>', text)
         self.assertIn('<allow_any>auth_admin_keep</allow_any>', text)
         # The policy id must be the one the controller asks polkit about.
         source = (package.ROOT / 'crates/service/src/linux/polkit.rs').read_text()
-        self.assertIn('pub const ACTION: &str = "app.mastervpn.network-control";', source)
-        self.assertNotIn('etc/mastervpn/controller.env', self.files)
+        self.assertIn('pub const ACTION: &str = "app.pyxis.network-control";', source)
+        self.assertNotIn('etc/pyxis/controller.env', self.files)
         self.assertNotIn('conffiles', self.control)
         # Editing this computer's connections always takes an administrator
         # at the active local session.
-        edit = text[text.index('<action id="app.mastervpn.host-network">'):]
+        edit = text[text.index('<action id="app.pyxis.host-network">'):]
         for default in ('<allow_any>no<', '<allow_inactive>no<', '<allow_active>auth_admin_keep<'):
             self.assertIn(default, edit)
-        self.assertIn('const HOST_ACTION: &str = "app.mastervpn.host-network";', source)
+        self.assertIn('const HOST_ACTION: &str = "app.pyxis.host-network";', source)
         desktop = (package.ROOT / 'apps/desktop/src-tauri/src/host_edit.rs').read_text()
-        self.assertIn('const ACTION: &str = "app.mastervpn.host-network";', desktop)
+        self.assertIn('const ACTION: &str = "app.pyxis.host-network";', desktop)
 
     def test_maintainer_scripts_start_the_service_and_stop_it_only_when_idle(self):
         for name in package.SCRIPTS:
             subprocess.run(['sh', '-n'], input=self.control[name][1], check=True, timeout=3)
         postinst = self.control['postinst'][1].decode()
-        self.assertIn('deb-systemd-helper --quiet was-enabled mastervpn.service', postinst)
+        self.assertIn('deb-systemd-helper --quiet was-enabled pyxis.service', postinst)
         self.assertIn('\n        start_service\n', postinst)
         prerm = self.control['prerm'][1].decode()
         body = prerm[prerm.index('case "${1:-}" in'):]
@@ -144,8 +144,8 @@ class NetworkArchive(unittest.TestCase):
         self.assertLess(body.index('revert_unkept_network_change '), body.index('begin_maintenance /run'))
         # Removal turns lockdown off once nothing can start the controller again.
         self.assertLess(body.index('begin_maintenance /run'),
-                        body.index('/usr/lib/mastervpn/mastervpn-service lockdown off --offline'))
-        self.assertIn('deb-systemd-helper enable mastervpn-lockdown.service', postinst)
+                        body.index('/usr/lib/pyxis/pyxis-service lockdown off --offline'))
+        self.assertIn('deb-systemd-helper enable pyxis-lockdown.service', postinst)
 
     def test_library_with_another_abi_version_is_refused(self):
         with mock.patch.object(package, 'expected_engine_abi', return_value=package.expected_engine_abi() + 1), \
@@ -158,7 +158,7 @@ class NetworkArchive(unittest.TestCase):
         shutil.copyfile(self.binary, copied)
         copied.chmod(0o755)
         subprocess.run(['patchelf', '--set-rpath', '/opt/elsewhere', str(copied)], check=True)
-        with self.assertRaisesRegex(ValueError, 'MASTERVPN_OPENVPN_RPATH'):
+        with self.assertRaisesRegex(ValueError, 'PYXIS_OPENVPN_RPATH'):
             package.build(copied, self.directory / 'refused.deb', 1795046400, self.library)
         self.assertFalse((self.directory / 'refused.deb').exists())
 
@@ -166,9 +166,9 @@ class NetworkArchive(unittest.TestCase):
 class Archive(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory(prefix='mastervpn-package-tests-')
+        cls.temporary = tempfile.TemporaryDirectory(prefix='pyxis-package-tests-')
         cls.directory = Path(cls.temporary.name)
-        cls.binary = Path(os.environ['MASTERVPN_CONTROLLER_BINARY']).resolve(strict=True)
+        cls.binary = Path(os.environ['PYXIS_CONTROLLER_BINARY']).resolve(strict=True)
         cls.output = cls.directory / 'first.deb'
         cls.info = package.build(cls.binary, cls.output, 1795046400)
         cls.control = archive(cls.output, '--ctrl-tarfile')
@@ -180,41 +180,41 @@ class Archive(unittest.TestCase):
 
     def test_archive_contents_ownership_permissions_and_library_dependencies(self):
         files = {name for name, (entry, _) in self.files.items() if entry.isfile()}
-        self.assertEqual(files, {'usr/lib/mastervpn/mastervpn-service', 'usr/lib/systemd/system/mastervpn.service',
-                                'etc/mastervpn/controller.env', 'usr/share/doc/mastervpn-controller-dev/README',
-                                'usr/share/doc/mastervpn-controller-dev/build-info.json'})
+        self.assertEqual(files, {'usr/lib/pyxis/pyxis-service', 'usr/lib/systemd/system/pyxis.service',
+                                'etc/pyxis/controller.env', 'usr/share/doc/pyxis-controller-dev/README',
+                                'usr/share/doc/pyxis-controller-dev/build-info.json'})
         for entry, _ in self.files.values():
             self.assertEqual((entry.uid, entry.gid), (0, 0))
             self.assertFalse(entry.issym() or entry.islnk())
             self.assertEqual(entry.mtime, 1795046400)
-        self.assertEqual(self.files['etc/mastervpn/controller.env'][0].mode, 0o600)
-        self.assertEqual(self.files['usr/lib/mastervpn/mastervpn-service'][0].mode, 0o755)
+        self.assertEqual(self.files['etc/pyxis/controller.env'][0].mode, 0o600)
+        self.assertEqual(self.files['usr/lib/pyxis/pyxis-service'][0].mode, 0o755)
         for name in package.SCRIPTS:
             entry, script = self.control[name]
             self.assertEqual(entry.mode, 0o755)
             self.assertTrue(script.startswith(b'#!/bin/sh\nset -eu\n'))
             subprocess.run(['sh', '-n'], input=script, check=True, timeout=3)
         control = self.control['control'][1].decode()
-        self.assertIn('Package: mastervpn-controller-dev\n', control)
+        self.assertIn('Package: pyxis-controller-dev\n', control)
         self.assertIn('Version: ' + self.info['version'] + '~' + package.REVISION + '\n', control)
         self.assertRegex(control, r'Depends: .*libc6 \(>= [0-9.]+\)')
         self.assertIn('systemd, init-system-helpers (>= 1.54)', control)
         self.assertIn('Pre-Depends: util-linux\n', control)
-        self.assertEqual(self.control['conffiles'][1], b'/etc/mastervpn/controller.env\n')
-        unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
-        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve --allow-uid ${MASTERVPN_ALLOWED_UID}\n', unit)
+        self.assertEqual(self.control['conffiles'][1], b'/etc/pyxis/controller.env\n')
+        unit = self.files['usr/lib/systemd/system/pyxis.service'][1].decode()
+        self.assertIn('ExecStart=/usr/lib/pyxis/pyxis-service serve --allow-uid ${PYXIS_ALLOWED_UID}\n', unit)
         self.assertIn('CapabilityBoundingSet=\n', unit)
         self.assertNotIn('\nUser=', unit)
         self.assertIn('PrivateDevices=yes\n', unit)
         self.assertIn('RuntimeDirectoryPreserve=yes\n', unit)
         self.assertNotIn('serve-lab', unit)
-        self.assertTrue(self.files['etc/mastervpn/controller.env'][1].endswith(b'MASTERVPN_ALLOWED_UID=\n'))
+        self.assertTrue(self.files['etc/pyxis/controller.env'][1].endswith(b'PYXIS_ALLOWED_UID=\n'))
 
     def test_payload_identity_checksums_and_build_info_match_input(self):
-        payload = self.files['usr/lib/mastervpn/mastervpn-service'][1]
+        payload = self.files['usr/lib/pyxis/pyxis-service'][1]
         self.assertEqual(hashlib.sha256(payload).hexdigest(), self.info['binarySha256'])
         self.assertEqual(payload, self.binary.read_bytes())
-        info = json.loads(self.files['usr/share/doc/mastervpn-controller-dev/build-info.json'][1])
+        info = json.loads(self.files['usr/share/doc/pyxis-controller-dev/build-info.json'][1])
         actual = json.loads(package.run(str(self.binary), '--build-info'))
         for key, value in actual.items():
             self.assertEqual(info[key], value)
@@ -277,7 +277,7 @@ class Archive(unittest.TestCase):
 
 class Maintenance(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='mastervpn-maintenance-tests-')
+        temporary = tempfile.TemporaryDirectory(prefix='pyxis-maintenance-tests-')
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.root = self.directory / 'root'
@@ -304,8 +304,8 @@ class Maintenance(unittest.TestCase):
 
     def test_stopped_policy_refuses_runtime_state_even_dangling_links(self):
         self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
-        for name in ('mastervpn', 'mastervpn-wireguard-lab', 'mastervpn-openvpn-transport-lab',
-                     'mastervpn-remote-access-lab'):
+        for name in ('pyxis', 'pyxis-wireguard-lab', 'pyxis-openvpn-transport-lab',
+                     'pyxis-remote-access-lab'):
             path = self.root / name
             for symlink in (False, True):
                 with self.subTest(name=name, symlink=symlink):
@@ -327,7 +327,7 @@ class Maintenance(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def test_idle_system_journals_pass_but_owned_networking_refuses(self):
-        runtime = self.root / 'mastervpn'
+        runtime = self.root / 'pyxis'
         runtime.mkdir()
         for journal in ('wireguard', 'openvpn', 'remote-access'):
             path = runtime / journal
@@ -353,9 +353,9 @@ class Maintenance(unittest.TestCase):
     def test_used_password_entries_stop_no_package_change(self):
         # The names the controller uses (host_network/mod.rs, grants.rs).
         source = package.ROOT / 'crates/service/src/host_network'
-        self.assertIn('"/run/mastervpn/host-network"', (source / 'mod.rs').read_text())
+        self.assertIn('"/run/pyxis/host-network"', (source / 'mod.rs').read_text())
         self.assertIn('const SPENT: &str = "spent.json";', (source / 'grants.rs').read_text())
-        entries = self.root / 'mastervpn/host-network'
+        entries = self.root / 'pyxis/host-network'
         entries.mkdir(parents=True, mode=0o700)
         for name in (None, 'spent.json', 'spent.json.new'):
             with self.subTest(name=name):
@@ -375,9 +375,9 @@ class Maintenance(unittest.TestCase):
     def test_remote_access_journal_may_keep_session_directories_only(self):
         # The names the controller uses (deployment.rs, remote.rs).
         source = package.ROOT / 'crates/service/src/wireguard'
-        self.assertIn('Self::System => "/run/mastervpn/remote-access",', (source / 'deployment.rs').read_text())
+        self.assertIn('Self::System => "/run/pyxis/remote-access",', (source / 'deployment.rs').read_text())
         self.assertIn('root.join(format!("s{}", id.simple()))', (source / 'remote.rs').read_text())
-        journal = self.root / 'mastervpn/remote-access'
+        journal = self.root / 'pyxis/remote-access'
         journal.mkdir(parents=True, mode=0o700)
         (journal / 'device.lock').write_text('')
         session = journal / ('s' + '0123456789abcdef' * 2)
@@ -413,12 +413,12 @@ class Maintenance(unittest.TestCase):
 
     def test_upgrades_stop_only_an_idle_controller_and_restart_it_if_a_connection_raced(self):
         (self.root / 'systemd/system').mkdir(parents=True)
-        journal = self.root / 'mastervpn/openvpn'
+        journal = self.root / 'pyxis/openvpn'
         journal.mkdir(parents=True, mode=0o700)
         (journal / 'device.lock').write_text('')
         calls = lambda: self.log.read_text().splitlines() if self.log.exists() else []
         self.assertEqual(self.shell('stop_idle_service "$1"', self.root).returncode, 0)
-        self.assertEqual(calls(), ['systemctl stop mastervpn.service'])
+        self.assertEqual(calls(), ['systemctl stop pyxis.service'])
         self.log.unlink()
         # Connected: refuse without stopping, which would leave the Internet blocked.
         (journal / 'device.json').write_text('owned')
@@ -431,7 +431,7 @@ class Maintenance(unittest.TestCase):
         self.env['TEST_ON_STOP'] = str(journal / 'device.json')
         result = self.shell('stop_idle_service "$1"', self.root)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls(), ['systemctl stop mastervpn.service', 'systemctl start mastervpn.service'])
+        self.assertEqual(calls(), ['systemctl stop pyxis.service', 'systemctl start pyxis.service'])
 
     def test_live_manager_must_confirm_stopped_including_failed_queries(self):
         (self.root / 'systemd/system').mkdir(parents=True)
@@ -442,13 +442,13 @@ class Maintenance(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, state in ('inactive', 'failed'))
         self.env.update(TEST_STATE='inactive', TEST_RESULT='1')
         self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
-        self.assertTrue(all(line == 'systemctl show --property=ActiveState --value mastervpn.service'
+        self.assertTrue(all(line == 'systemctl show --property=ActiveState --value pyxis.service'
                             for line in self.log.read_text().splitlines()))
 
     def test_first_install_refuses_manual_files_without_removing_them(self):
         self.assertEqual(self.shell('require_no_manual_install "$1"', self.root).returncode, 0)
-        for name in ('usr/lib/mastervpn/mastervpn-service', 'etc/systemd/system/mastervpn.service',
-                     'etc/systemd/system/mastervpn.service.d'):
+        for name in ('usr/lib/pyxis/pyxis-service', 'etc/systemd/system/pyxis.service',
+                     'etc/systemd/system/pyxis.service.d'):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.symlink_to('missing-manual-install')
@@ -464,36 +464,36 @@ class Maintenance(unittest.TestCase):
 
     def test_a_package_switch_passes_files_and_masks_the_packages_left(self):
         check = 'require_no_manual_install "$1"'
-        binary = self.root / 'usr/lib/mastervpn/mastervpn-service'
+        binary = self.root / 'usr/lib/pyxis/pyxis-service'
         binary.parent.mkdir(parents=True)
         binary.write_text('controller')
-        for owner, accepted in (('mastervpn', True), ('mastervpn-controller', True),
-                                ('mastervpn-controller-dev', True), ('', False), ('another-package', False),
-                                ('mastervpn-controller, another-package', False)):
+        for owner, accepted in (('pyxis', True), ('pyxis-controller', True),
+                                ('pyxis-controller-dev', True), ('', False), ('another-package', False),
+                                ('pyxis-controller, another-package', False)):
             with self.subTest(owner=owner):
                 self.owned_by(owner)
                 self.assertEqual(self.shell(check, self.root).returncode == 0, accepted)
         binary.unlink()
         # The mask deb-systemd-helper records, never an administrator's or a real unit.
-        unit = self.root / 'etc/systemd/system/mastervpn.service'
+        unit = self.root / 'etc/systemd/system/pyxis.service'
         unit.parent.mkdir(parents=True)
         unit.symlink_to('/dev/null')
         self.assertNotEqual(self.shell(check, self.root).returncode, 0)
-        record = self.root / 'var/lib/systemd/deb-systemd-helper-masked/mastervpn.service'
+        record = self.root / 'var/lib/systemd/deb-systemd-helper-masked/pyxis.service'
         record.parent.mkdir(parents=True)
         record.write_text('')
         self.assertEqual(self.shell(check, self.root).returncode, 0)
         unit.unlink()
-        unit.symlink_to('/opt/mastervpn.service')
+        unit.symlink_to('/opt/pyxis.service')
         self.assertNotEqual(self.shell(check, self.root).returncode, 0)
         unit.unlink()
         unit.write_text('[Service]')
         self.assertNotEqual(self.shell(check, self.root).returncode, 0)
 
     def test_only_a_replacement_by_a_networking_package_keeps_lockdown_untouched(self):
-        for arguments, expected in ((('remove', 'in-favour', 'mastervpn', '1'), True),
-                                    (('remove', 'in-favour', 'mastervpn-controller', '1'), True),
-                                    (('remove', 'in-favour', 'mastervpn-controller-dev', '1'), False),
+        for arguments, expected in ((('remove', 'in-favour', 'pyxis', '1'), True),
+                                    (('remove', 'in-favour', 'pyxis-controller', '1'), True),
+                                    (('remove', 'in-favour', 'pyxis-controller-dev', '1'), False),
                                     (('remove', 'in-favour', 'another-package', '1'), False),
                                     (('remove',), False), (('upgrade', '1'), False)):
             with self.subTest(arguments=arguments):
@@ -513,7 +513,7 @@ class Maintenance(unittest.TestCase):
             (network / name).write_text(content)
             (network / name).chmod(0o600)
         # The controller is not installed here: a stand-in records the call.
-        source = self.source.replace('/usr/lib/mastervpn/mastervpn-service lockdown restore', 'systemctl restore')
+        source = self.source.replace('/usr/lib/pyxis/pyxis-service lockdown restore', 'systemctl restore')
         self.assertNotEqual(source, self.source)
         script = self.directory / 'script'
         script.write_text(source + '\n"$1" "$2"\n')
@@ -574,11 +574,11 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.log.read_text(), ('manual /\n' if mode == 'install' else '') + 'guard /run\n')
         self.env['TEST_RESULT'] = '0'
-        cases = [('postinst', 'configure', ['deb-systemd-helper unmask mastervpn.service',
-                                          'deb-systemd-helper update-state mastervpn.service', 'reload', 'finish /run']),
-                 ('postrm', 'remove', ['deb-systemd-helper mask mastervpn.service', 'reload', 'finish /run']),
-                 ('postrm', 'purge', ['deb-systemd-helper purge mastervpn.service',
-                                     'deb-systemd-helper unmask mastervpn.service', 'reload', 'finish /run'])]
+        cases = [('postinst', 'configure', ['deb-systemd-helper unmask pyxis.service',
+                                          'deb-systemd-helper update-state pyxis.service', 'reload', 'finish /run']),
+                 ('postrm', 'remove', ['deb-systemd-helper mask pyxis.service', 'reload', 'finish /run']),
+                 ('postrm', 'purge', ['deb-systemd-helper purge pyxis.service',
+                                     'deb-systemd-helper unmask pyxis.service', 'reload', 'finish /run'])]
         for name, mode, expected in cases:
             self.log.write_text('')
             result = self.shell(mock_functions + (package.ROOT / 'packaging/linux' / name).read_text(), mode)
@@ -600,20 +600,20 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         functions += "forget_state() { printf 'forget %s\\n' \"$*\" >> \"$TEST_LOG\"; }\n"
         source = functions + (package.ROOT / 'packaging/linux/network-postrm').read_text()
         self.env['TEST_RESULT'] = '1'
-        cases = {'remove': ['deb-systemd-helper mask mastervpn.service',
-                            'deb-systemd-helper mask mastervpn-lockdown.service', 'reload', 'finish /run'],
-                 'purge': ['deb-systemd-helper purge mastervpn.service',
-                           'deb-systemd-helper unmask mastervpn.service',
-                           'deb-systemd-helper purge mastervpn-lockdown.service',
-                           'deb-systemd-helper unmask mastervpn-lockdown.service',
-                           'forget /var/lib/mastervpn', 'reload', 'finish /run']}
+        cases = {'remove': ['deb-systemd-helper mask pyxis.service',
+                            'deb-systemd-helper mask pyxis-lockdown.service', 'reload', 'finish /run'],
+                 'purge': ['deb-systemd-helper purge pyxis.service',
+                           'deb-systemd-helper unmask pyxis.service',
+                           'deb-systemd-helper purge pyxis-lockdown.service',
+                           'deb-systemd-helper unmask pyxis-lockdown.service',
+                           'forget /var/lib/pyxis', 'reload', 'finish /run']}
         for mode, expected in cases.items():
             with self.subTest(mode=mode):
                 self.log.write_text('')
                 result = self.shell(source, mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.log.read_text().splitlines(), expected)
-        # Another MasterVPN package installed the controller since: its units,
+        # Another Pyxis package installed the controller since: its units,
         # lockdown setting and maintenance marker stay.
         self.env['TEST_RESULT'] = '0'
         for name in ('postrm', 'network-postrm'):
@@ -623,7 +623,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.log.read_text(), '')
         # The controller's state directory is the one purge removes.
-        self.assertIn('pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";',
+        self.assertIn('pub const STATE_DIRECTORY: &str = "/var/lib/pyxis";',
                       (package.ROOT / 'crates/service/src/lockdown.rs').read_text())
 
     def test_purge_keeps_the_way_back_from_network_edits_and_removal_reverts_unkept_ones(self):
@@ -631,7 +631,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         network = state / 'host-network'
         library = self.root / 'library'
         library.mkdir()
-        controller = library / 'mastervpn-service'
+        controller = library / 'pyxis-service'
         controller.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_LOG"\n'
                               '[ "$TEST_RESULT" = 0 ] || { echo "Error: no NetworkManager" >&2; exit 1; }\n')
         controller.chmod(0o755)
@@ -672,7 +672,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 said = do(purge).stdout
                 self.assertEqual(said.count('\n'), 1)
                 self.assertIn(f'{network}. ', said)
-                self.assertIn('install MasterVPN again', said)
+                self.assertIn('install Pyxis again', said)
                 self.assertEqual(list(state.iterdir()), [network])
                 self.assertEqual(network.stat().st_mode & 0o7777, 0o700)
                 self.assertEqual({path.name: path.read_text() for path in network.iterdir()},
@@ -689,8 +689,8 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
             result = self.shell(action + ' "$1" "$2"', self.root, os.getuid())
             self.assertEqual(result.returncode, 0, result.stderr)
         invoke('begin_maintenance')
-        lock = self.root / 'mastervpn/startup.lock'
-        marker = self.root / 'mastervpn/package-maintenance'
+        lock = self.root / 'pyxis/startup.lock'
+        marker = self.root / 'pyxis/package-maintenance'
         inode = lock.stat().st_ino
         self.assertEqual(lock.stat().st_mode & 0o7777, 0o600)
         self.assertEqual(marker.stat().st_mode & 0o7777, 0o700)
@@ -703,7 +703,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         self.assertEqual(lock.stat().st_ino, inode)
 
     def test_unsafe_coordination_paths_are_refused_without_changing_them(self):
-        runtime = self.root / 'mastervpn'
+        runtime = self.root / 'pyxis'
         unrelated = self.directory / 'unrelated'
         unrelated.mkdir()
         runtime.symlink_to(unrelated, target_is_directory=True)
@@ -734,7 +734,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
     def test_unknown_marker_contents_or_failed_service_query_keep_startup_closed(self):
         begin = self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid())
         self.assertEqual(begin.returncode, 0, begin.stderr)
-        marker = self.root / 'mastervpn/package-maintenance'
+        marker = self.root / 'pyxis/package-maintenance'
         evidence = marker / 'unexpected-state'
         evidence.write_text('do not discard')
         for action in ('begin_maintenance', 'finish_maintenance'):
@@ -762,23 +762,23 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         self.assertEqual(self.log.read_text(), '')
 
     def test_actual_debian_helper_preserves_enablement_and_manual_masks(self):
-        unit = self.root / 'usr/lib/systemd/system/mastervpn.service'
+        unit = self.root / 'usr/lib/systemd/system/pyxis.service'
         unit.parent.mkdir(parents=True)
-        contents = (package.ROOT / 'packaging/linux/mastervpn.service').read_text()
+        contents = (package.ROOT / 'packaging/linux/pyxis.service').read_text()
         unit.write_text(contents)
         env = {**os.environ, 'DPKG_ROOT': str(self.root), 'DPKG_MAINTSCRIPT_PACKAGE': package.PACKAGE}
         def helper(action):
-            subprocess.run(['/usr/bin/deb-systemd-helper', action, 'mastervpn.service'],
+            subprocess.run(['/usr/bin/deb-systemd-helper', action, 'pyxis.service'],
                            env=env, check=True, capture_output=True, timeout=5)
         helper('unmask')
         helper('update-state')
-        enabled = self.root / 'etc/systemd/system/multi-user.target.wants/mastervpn.service'
+        enabled = self.root / 'etc/systemd/system/multi-user.target.wants/pyxis.service'
         self.assertFalse(enabled.is_symlink())
         enabled.parent.mkdir(parents=True, exist_ok=True)
-        enabled.symlink_to('/usr/lib/systemd/system/mastervpn.service')
+        enabled.symlink_to('/usr/lib/systemd/system/pyxis.service')
         unit.unlink()
         helper('mask')
-        mask = self.root / 'etc/systemd/system/mastervpn.service'
+        mask = self.root / 'etc/systemd/system/pyxis.service'
         self.assertEqual(os.readlink(mask), '/dev/null')
         unit.write_text(contents)
         helper('unmask')
@@ -798,6 +798,6 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
 
 if __name__ == '__main__':
     if len(sys.argv) != 2:
-        raise SystemExit('Usage: test_controller_package.py <locally built mastervpn-service>')
-    os.environ['MASTERVPN_CONTROLLER_BINARY'] = str(Path(sys.argv.pop()).resolve(strict=True))
+        raise SystemExit('Usage: test_controller_package.py <locally built pyxis-service>')
+    os.environ['PYXIS_CONTROLLER_BINARY'] = str(Path(sys.argv.pop()).resolve(strict=True))
     unittest.main()

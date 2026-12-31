@@ -14,11 +14,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("mastervpn-readiness-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("pyxis-readiness-{}", uuid::Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let run = root.join("run");
-        let directory = run.join("mastervpn");
+        let directory = run.join("pyxis");
         fs::create_dir(&run).unwrap();
         fs::create_dir(&directory).unwrap();
         mode(&run, 0o755);

@@ -1,6 +1,6 @@
 //! Real ABI and owning-handle proof; test-only pipes stand in for socket syscalls.
 use super::Session;
-use mastervpn_core::openvpn::{
+use pyxis_core::openvpn::{
     abi::{TransportOffer, TransportTarget as RawTarget},
     profile::OpenVpnProfile,
     remote::TransportTarget,
@@ -15,17 +15,17 @@ use std::{
 // SAFETY, of every call here: the handle is live and owned by the test, or null
 // where that is the case tested; buffers outlive the call; records are the ABI's.
 unsafe extern "C" {
-    fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const RawTarget) -> i32;
-    fn mvp_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
-    fn mvp_ovpn_transport_reject(handle: *mut c_void, generation: u64) -> i32;
-    fn mvp_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
-    fn mvp_ovpn_test_prepare_transport(handle: *mut c_void) -> i32;
-    fn mvp_ovpn_cancel(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_transport_pin(handle: *mut c_void, target: *const RawTarget) -> i32;
+    fn pyxis_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
+    fn pyxis_ovpn_transport_reject(handle: *mut c_void, generation: u64) -> i32;
+    fn pyxis_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
+    fn pyxis_ovpn_test_prepare_transport(handle: *mut c_void) -> i32;
+    fn pyxis_ovpn_cancel(handle: *mut c_void) -> i32;
 }
 fn read(session: &Session) -> TransportOffer {
     let mut out = TransportOffer::default();
     assert_eq!(
-        unsafe { mvp_ovpn_transport_read(session.handle.as_ptr(), &mut out) },
+        unsafe { pyxis_ovpn_transport_read(session.handle.as_ptr(), &mut out) },
         0
     );
     out
@@ -53,7 +53,7 @@ impl<'a> ReviewedTransport<'a> {
         // Test-only fixture has no real socket/guard. A production caller must
         // verify the selected policy's owned OS protection before this call.
         unsafe {
-            mvp_ovpn_transport_approve(
+            pyxis_ovpn_transport_approve(
                 self.session.handle.as_ptr(),
                 self.review.generation(),
                 self.review.mark().get(),
@@ -73,7 +73,7 @@ pub(super) fn check() {
         ..Default::default()
     };
     assert_eq!(
-        unsafe { mvp_ovpn_transport_read(std::ptr::null_mut(), &mut invalid) },
+        unsafe { pyxis_ovpn_transport_read(std::ptr::null_mut(), &mut invalid) },
         1
     );
     assert_eq!((invalid.generation, invalid.state), (0, 0));
@@ -82,15 +82,15 @@ pub(super) fn check() {
     for mode in 0..4 {
         let mut session = Session::new();
         assert_eq!(
-            unsafe { mvp_ovpn_test_prepare_transport(session.handle.as_ptr()) },
+            unsafe { pyxis_ovpn_test_prepare_transport(session.handle.as_ptr()) },
             4
         );
         assert_eq!(
-            unsafe { mvp_ovpn_transport_pin(session.handle.as_ptr(), &target.to_abi()) },
+            unsafe { pyxis_ovpn_transport_pin(session.handle.as_ptr(), &target.to_abi()) },
             0
         );
         assert_eq!(
-            unsafe { mvp_ovpn_test_prepare_transport(session.handle.as_ptr()) },
+            unsafe { pyxis_ovpn_test_prepare_transport(session.handle.as_ptr()) },
             0
         );
         session.start();
@@ -121,23 +121,25 @@ pub(super) fn check() {
         ));
         assert_eq!(
             unsafe {
-                mvp_ovpn_transport_approve(session.handle.as_ptr(), offer.generation + 1, 42)
+                pyxis_ovpn_transport_approve(session.handle.as_ptr(), offer.generation + 1, 42)
             },
             4
         );
         let unrelated = Session::new();
         assert_eq!(
-            unsafe { mvp_ovpn_transport_approve(unrelated.handle.as_ptr(), offer.generation, 42) },
+            unsafe {
+                pyxis_ovpn_transport_approve(unrelated.handle.as_ptr(), offer.generation, 42)
+            },
             4
         );
         match mode {
             0 => assert_eq!(review.approve(), 0),
             1 => assert_eq!(
-                unsafe { mvp_ovpn_transport_reject(session.handle.as_ptr(), offer.generation) },
+                unsafe { pyxis_ovpn_transport_reject(session.handle.as_ptr(), offer.generation) },
                 0
             ),
             2 => {
-                assert_eq!(unsafe { mvp_ovpn_cancel(session.handle.as_ptr()) }, 0);
+                assert_eq!(unsafe { pyxis_ovpn_cancel(session.handle.as_ptr()) }, 0);
                 assert_eq!(review.approve(), 4);
             }
             _ => {
@@ -165,7 +167,7 @@ pub(super) fn check() {
             (0, 0, 0)
         );
         assert_eq!(
-            unsafe { mvp_ovpn_transport_approve(session.handle.as_ptr(), offer.generation, 42) },
+            unsafe { pyxis_ovpn_transport_approve(session.handle.as_ptr(), offer.generation, 42) },
             4
         );
         assert_eq!(session.snapshot().transport_bytes_out, 0);

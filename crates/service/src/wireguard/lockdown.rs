@@ -19,7 +19,7 @@ use crate::{
     clock::boot_time,
     lockdown::{self as setting, Pause, Published, Settings, next_check},
 };
-use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
+use pyxis_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     collections::BTreeSet,
     convert::Infallible,
@@ -140,7 +140,7 @@ async fn read_lan_links(handle: rtnetlink::Handle) -> Option<Vec<u32>> {
 }
 
 fn local_networks() -> Vec<ipnet::IpNet> {
-    mastervpn_core::policy::local_networks(&crate::linux::interface_addresses())
+    pyxis_core::policy::local_networks(&crate::linux::interface_addresses())
 }
 
 impl State {
@@ -392,7 +392,7 @@ fn forget(directory: &Path, owner: u32) -> Result<(), String> {
 fn remedy(directory: &Path) -> String {
     let directory = directory.display();
     format!(
-        "Make {directory} a directory of root's with mode 0700, then run as root: mastervpn-service lockdown off"
+        "Make {directory} a directory of root's with mode 0700, then run as root: pyxis-service lockdown off"
     )
 }
 
@@ -464,7 +464,7 @@ pub async fn restore(directory: &Path) -> Result<bool, Box<dyn std::error::Error
         .await
         .map_err(|error| {
             format!(
-                "Traffic without VPN is NOT blocked: {error} mastervpn.service tries again when it starts."
+                "Traffic without VPN is NOT blocked: {error} pyxis.service tries again when it starts."
             )
         })?;
     Ok(true)
@@ -565,8 +565,7 @@ mod tests {
 
         async fn new() -> Self {
             use std::os::unix::fs::DirBuilderExt;
-            let directory =
-                std::env::temp_dir().join(format!("mastervpn-lockdown-{}", Uuid::new_v4()));
+            let directory = std::env::temp_dir().join(format!("pyxis-lockdown-{}", Uuid::new_v4()));
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&directory)
@@ -689,7 +688,7 @@ mod tests {
 
     #[test]
     fn only_a_missing_setting_means_off_and_anything_unreadable_blocks() {
-        let missing = std::env::temp_dir().join(format!("mastervpn-lockdown-{}", Uuid::new_v4()));
+        let missing = std::env::temp_dir().join(format!("pyxis-lockdown-{}", Uuid::new_v4()));
         // A boot before the controller ever ran: never locked out.
         assert_eq!(saved_settings(&missing), None);
         // A directory others can read, or root does not own, cannot be trusted.
@@ -737,7 +736,7 @@ mod tests {
     #[test]
     fn a_setting_that_cannot_be_removed_is_reported_with_the_way_out() {
         use std::os::unix::fs::PermissionsExt;
-        let directory = std::env::temp_dir().join(format!("mastervpn-lockdown-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("pyxis-lockdown-{}", Uuid::new_v4()));
         // Nothing was ever saved.
         assert_eq!(forget(&directory, ROOT), Ok(()));
         std::fs::create_dir(&directory).unwrap();

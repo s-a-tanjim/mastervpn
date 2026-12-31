@@ -2,7 +2,7 @@
 //! "Connect On Demand". Neither has a window, so the window leaves what they
 //! connect with. A desktop's window connects by itself.
 use crate::SharedState;
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use tauri::State;
 
 /// Why the system does not connect the chosen profile, besides what the

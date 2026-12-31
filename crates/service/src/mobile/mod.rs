@@ -41,13 +41,13 @@ pub(crate) use controller::Phone;
 pub use controller::{answer_without_controller, idle_status};
 pub use host::{HostFailure, Tun, TunDescriptor, TunnelHost, TunnelSettings, Underlying};
 pub use last_session::LastSession;
-pub use mastervpn_sstp::tls::{SystemTrust, Trust};
+pub use pyxis_sstp::tls::{SystemTrust, Trust};
 pub use system_ikev2::{
     Ikev2Settings, SystemIkev2, SystemSession, SystemVpn, SystemVpnEvent, SystemVpnState,
     VpnNetwork, VpnRoute,
 };
 
-use mastervpn_ipc::ControllerFeature;
+use pyxis_ipc::ControllerFeature;
 
 /// What a connection on a phone may ask for beyond routing, reported in Status
 /// and enforced when a request is read. The rest of the desktop's list needs a

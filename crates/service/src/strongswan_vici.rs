@@ -1,6 +1,6 @@
 //! A VICI client for a private strongSwan charon, and the reading of its
 //! `control-log` messages into a failure. Shared by the Linux and macOS engines.
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::FailureCode,
     remote_access::vici::{self, Message, PacketType},
 };
@@ -319,7 +319,7 @@ mod tests {
         for (messages, errmsg, expected) in [
             (
                 vec!["EAP-MS-CHAPv2 failed with error ERROR_AUTHENTICATION_FAILURE: 'no route'"],
-                "establishing CHILD_SA 'mvpn' failed".to_owned(),
+                "establishing CHILD_SA 'pyxis' failed".to_owned(),
                 FailureCode::AuthenticationRejected,
             ),
             // A flood of messages does not hide the one that counts.
@@ -329,13 +329,13 @@ mod tests {
                     vec!["received AUTHENTICATION_FAILED notify error"],
                 ]
                 .concat(),
-                "establishing CHILD_SA 'mvpn' failed".to_owned(),
+                "establishing CHILD_SA 'pyxis' failed".to_owned(),
                 FailureCode::AuthenticationRejected,
             ),
-            (vec![], late("mvpn"), FailureCode::PeerUnreachable),
+            (vec![], late("pyxis"), FailureCode::PeerUnreachable),
             (
                 vec![],
-                "establishing CHILD_SA 'mvpn' failed".to_owned(),
+                "establishing CHILD_SA 'pyxis' failed".to_owned(),
                 FailureCode::EngineFailed,
             ),
         ] {
@@ -355,7 +355,8 @@ mod tests {
                 charons.write_all(&packet).await.unwrap();
                 charons
             };
-            let (result, _charons) = tokio::join!(initiate(Vici { stream: ours }, "mvpn"), replies);
+            let (result, _charons) =
+                tokio::join!(initiate(Vici { stream: ours }, "pyxis"), replies);
             assert_eq!(result, Err(expected));
         }
     }

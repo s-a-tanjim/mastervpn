@@ -19,8 +19,8 @@ pub(super) enum AlwaysOnVpn {
 pub(super) async fn always_on_vpn() -> Option<AlwaysOnVpn> {
     #[cfg(target_os = "android")]
     {
-        use tauri_plugin_mastervpn::AlwaysOn;
-        Some(match tauri_plugin_mastervpn::always_on().await {
+        use tauri_plugin_pyxis::AlwaysOn;
+        Some(match tauri_plugin_pyxis::always_on().await {
             None => AlwaysOnVpn::Unknown,
             Some(AlwaysOn { enabled: false, .. }) => AlwaysOnVpn::Off,
             Some(AlwaysOn { lockdown, .. }) if lockdown => AlwaysOnVpn::Blocking,
@@ -36,7 +36,7 @@ pub(super) async fn always_on_vpn() -> Option<AlwaysOnVpn> {
 pub(super) async fn open_vpn_settings() -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        tauri_plugin_mastervpn::open_vpn_settings()
+        tauri_plugin_pyxis::open_vpn_settings()
             .await
             .map_err(|_| "The VPN settings could not be opened.".to_string())
     }

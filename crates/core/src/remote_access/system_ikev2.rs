@@ -99,7 +99,7 @@ const ALGORITHMS_REFUSED: &str = "Android cannot use an algorithm this IKEv2 pro
 pub(super) fn refusal(profile: &RemoteAccessProfile) -> Option<&'static str> {
     let ikev2 = profile.ikev2()?;
     if ikev2.auth == Ikev2Auth::Certificate {
-        return Some("MasterVPN has no certificate sign-in for IKEv2 on Android.");
+        return Some("Pyxis has no certificate sign-in for IKEv2 on Android.");
     }
     match profile.ca_certificates() {
         [] => {}

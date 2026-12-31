@@ -4,11 +4,11 @@
 Run from the repository root as an ordinary user with passwordless sudo (a
 hosted CI runner), after:
 
-    cargo build -p mastervpn-service --bins --locked
+    cargo build -p pyxis-service --bins --locked
     ./packaging/macos/build-openconnect.sh        # target/openconnect-stage
 
 It changes the machine's real routes, DNS and pf rules, adds the user
-_mastervpnoc with the package's own postinstall script, and puts everything
+_pyxisoc with the package's own postinstall script, and puts everything
 back; do not run it on a Mac you use. scripts/linux/anyconnect-sso-peer.py
 stands in for a server, as an ordinary program on an lo0 alias (profiles refuse
 loopback servers). It takes a password and answers pings to its tunnel address
@@ -27,21 +27,21 @@ That another user's program does not reach a real server's port shows only in
 the rule, which names the user.
 
 Without a built helper, or in a build without the feature, this is a SKIP,
-unless MASTERVPN_EXPECT_PROTOCOLS names AnyConnect.
+unless PYXIS_EXPECT_PROTOCOLS names AnyConnect.
 """
 import json, os, pathlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-BUILT_SERVICE = TARGET / "mastervpn-service"
+BUILT_SERVICE = TARGET / "pyxis-service"
 STAGE = ROOT / "target/openconnect-stage"
 POSTINSTALL = ROOT / "packaging/macos/openconnect-scripts/postinstall"
 PEER = ROOT / "scripts/linux/anyconnect-sso-peer.py"
-HELPER = pathlib.Path("/Library/PrivilegedHelperTools/mastervpn-openconnect")
-HELPER_USER = "_mastervpnoc"
-ANCHOR = "com.apple/250.mastervpn"
-DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
-SERVICE_LOG = "/Library/Logs/MasterVPN/service.log"
+HELPER = pathlib.Path("/Library/PrivilegedHelperTools/pyxis-openconnect")
+HELPER_USER = "_pyxisoc"
+ANCHOR = "com.apple/250.pyxis"
+DNS_KEY = "State:/Network/Service/com.pyxis.tunnel/DNS"
+SERVICE_LOG = "/Library/Logs/Pyxis/service.log"
 SERVER, PORT = "198.18.204.1", 4452
 ASSIGNED, PEER_TUNNEL, TUNNEL_NETWORK = "198.18.205.2", "198.18.205.1", "198.18.205.0/24"
 # The helper finds a server dead 60 to 75 s after its last packet; with some room.
@@ -56,9 +56,9 @@ except OSError:
 # As in the peer.
 USERNAME, PASSWORD = "alice", "lab-password-1"
 PROFILE_ID = str(uuid.uuid4())
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-openconnect-smoke-"))
-INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-openconnect-smoke-{uuid.uuid4().hex[:8]}"
-SERVICE = INSTALL / "mastervpn-service"
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="pyxis-openconnect-smoke-"))
+INSTALL = pathlib.Path("/private/var/tmp") / f"pyxis-openconnect-smoke-{uuid.uuid4().hex[:8]}"
+SERVICE = INSTALL / "pyxis-service"
 # Ends with 0 if a TCP connection is made, or the system takes a UDP datagram,
 # which it also does with one that pf then drops. Perl comes with macOS where
 # every user can run it, unlike the runner's Python.
@@ -219,9 +219,9 @@ def certificates():
     def openssl(*args):
         sh("openssl", *args, timeout=60)
     key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-sha256")
-    openssl("req", "-x509", *key, "-days", "2", "-subj", "/CN=MasterVPN ephemeral CI CA", "-addext", "basicConstraints=critical,CA:TRUE",
+    openssl("req", "-x509", *key, "-days", "2", "-subj", "/CN=Pyxis ephemeral CI CA", "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(WORK / "ca.key"), "-out", str(WORK / "ca.pem"))
-    openssl("req", "-new", *key, "-subj", "/CN=mastervpn-ci-server", "-keyout", str(WORK / "server.key"), "-out", str(WORK / "server.csr"))
+    openssl("req", "-new", *key, "-subj", "/CN=pyxis-ci-server", "-keyout", str(WORK / "server.key"), "-out", str(WORK / "server.csr"))
     (WORK / "server.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                                      f"extendedKeyUsage=serverAuth\nsubjectAltName=IP:{SERVER}\n")
     openssl("x509", "-req", "-in", str(WORK / "server.csr"), "-CA", str(WORK / "ca.pem"), "-CAkey", str(WORK / "ca.key"),
@@ -268,7 +268,7 @@ def sign_ins():
 # The controller.
 
 def connect(destinations, password=PASSWORD):
-    source = json.dumps({"format": "mastervpn-remote-access", "version": 1, "protocol": "AnyConnect", "server": SERVER,
+    source = json.dumps({"format": "pyxis-remote-access", "version": 1, "protocol": "AnyConnect", "server": SERVER,
                          "dnsServers": [], "mtu": None, "legacyCrypto": False,
                          "openconnect": {"port": PORT, "signIn": "password", "caCertificates": [(WORK / "ca.pem").read_text()]}})
     request = {"source": source, "allowBootstrapDns": False, "allowLegacyCrypto": False, "allowLan": False,
@@ -512,7 +512,7 @@ def refused(cycle, failure, password, baseline_state, uid):
 
 def missing(what):
     """Skips, or fails where AnyConnect is expected."""
-    require("AnyConnect" not in os.environ.get("MASTERVPN_EXPECT_PROTOCOLS", "").split(), f"AnyConnect is expected, but {what}.")
+    require("AnyConnect" not in os.environ.get("PYXIS_EXPECT_PROTOCOLS", "").split(), f"AnyConnect is expected, but {what}.")
     raise Skip(what)
 
 
@@ -528,7 +528,7 @@ def offered(status):
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(BUILT_SERVICE.exists(), "Build with: cargo build -p mastervpn-service --bins")
+    require(BUILT_SERVICE.exists(), "Build with: cargo build -p pyxis-service --bins")
     if not (STAGE / "openconnect-helper").exists():
         missing("the helper is not built (./packaging/macos/build-openconnect.sh)")
     baseline_state = pf_state()

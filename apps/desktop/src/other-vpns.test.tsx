@@ -81,7 +81,7 @@ describe("other VPNs", () => {
   it("are all blocked by a damaged list, until each is allowed again", () => {
     const network = host([vpn("tailscale0", "tailscale"), vpn("wg0")]);
     for (const damaged of ["{", '"wg0"', "null", "[1]", '["wg0", null]']) {
-      localStorage.setItem("mastervpn.blockedVpns", damaged);
+      localStorage.setItem("pyxis.blockedVpns", damaged);
       expect(loadBlockedVpns()).toBeNull();
       expect(wantedVpns(otherVpns(network, null, true))).toEqual([]);
     }

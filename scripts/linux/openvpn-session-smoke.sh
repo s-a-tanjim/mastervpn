@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Live OpenVPN server and MasterVPN host-policy qualification in private namespaces.
+# Live OpenVPN server and Pyxis host-policy qualification in private namespaces.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 if [[ ${1:-} == --help ]]; then
-  printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-session-smoke.sh [openvpn_guard_lab] [mastervpn-service]' \
+  printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-session-smoke.sh [openvpn_guard_lab] [pyxis-service]' \
     'Run on a disposable Linux VM with OpenVPN 2.6+, OpenSSL, TUN, nftables, iproute2, util-linux, iputils-ping, procps, dbus, systemd-resolved and Python 3.' \
     'Creates fresh network/mount namespaces and private /run and resolver configuration before any mutation.' \
     'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, web sign-in, DNS blocking, cancellation and recovery.'
@@ -20,7 +20,7 @@ done
 if [[ ${1:-} != --isolated ]]; then
   [[ $# -le 2 ]] || fail 'Unexpected arguments. See --help.'
   binary=$(readlink -f -- "${1:-target/openvpn/openvpn_guard_lab}")
-  service=$(readlink -f -- "${2:-target/debug/mastervpn-service}")
+  service=$(readlink -f -- "${2:-target/debug/pyxis-service}")
   [[ -x $binary && -x $service ]] || fail 'Build the OpenVPN lab and ordinary service first.'
   # A packaged build finds its engine only beside itself.
   problem=$("$service" --build-info 2>&1 >/dev/null) || fail "$service does not start here: ${problem:-no reason given}. See docs/development.md for the build to pass."
@@ -34,8 +34,8 @@ fi
 binary=$4 service=$5
 scripts=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 mount --make-rprivate /
-mount -t tmpfs -o mode=0755,nosuid,nodev,noexec mastervpn-openvpn-session /run
-workdir=$(mktemp -d /run/mastervpn-openvpn-session.XXXXXX)
+mount -t tmpfs -o mode=0755,nosuid,nodev,noexec pyxis-openvpn-session /run
+workdir=$(mktemp -d /run/pyxis-openvpn-session.XXXXXX)
 lab_mounts=()
 mount_owned() { mount "$@"; lab_mounts+=("${!#}"); }
 cleanup() {
@@ -69,7 +69,7 @@ done
 ip netns exec mvovpn-client sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lan0.rp_filter=0
 ip -n mvovpn-server address add 203.0.113.9/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
-# Learned only by looking up deep.ruled.mastervpn.test (domain-rule cases).
+# Learned only by looking up deep.ruled.pyxis.test (domain-rule cases).
 ip -n mvovpn-server address add 203.0.113.10/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # The HTTP proxy, beside the VPN server it reaches.
@@ -94,14 +94,14 @@ mkdir "$workdir/etc-upper" "$workdir/etc-work"
 # The merged /etc takes its root mode from the upper layer; umask 077 would
 # otherwise hide /etc from systemd-resolved after it drops to its own user.
 chmod 0755 "$workdir/etc-upper"
-mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
+mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" pyxis-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
 # The controller's own mode saves its lockdown setting here.
 mkdir "$workdir/lib-upper" "$workdir/lib-work"
 chmod 0755 "$workdir/lib-upper"
-mount_owned -t overlay -o "lowerdir=/var/lib,upperdir=$workdir/lib-upper,workdir=$workdir/lib-work" mastervpn-lib /var/lib
-mkdir -p /var/lib/mastervpn
-mount_owned -t tmpfs -o mode=0700,nosuid,nodev,noexec mastervpn-state /var/lib/mastervpn
+mount_owned -t overlay -o "lowerdir=/var/lib,upperdir=$workdir/lib-upper,workdir=$workdir/lib-work" pyxis-lib /var/lib
+mkdir -p /var/lib/pyxis
+mount_owned -t tmpfs -o mode=0700,nosuid,nodev,noexec pyxis-state /var/lib/pyxis
 mkdir "$workdir/systemd" "$workdir/empty"
 chmod 0755 "$workdir/systemd" "$workdir/empty"
 cat > "$workdir/systemd/resolved.conf" <<'RESOLVED'

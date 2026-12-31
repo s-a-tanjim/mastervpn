@@ -7,14 +7,14 @@
 // Parse remotes with Core's own defaults and per-remote overrides. No resolver.
 class RemoteSelection {
     struct Candidate {
-        mvp_transport_target target;
+        pyxis_transport_target target;
         openvpn::ClientAPI::RemoteOverride override;
         uint32_t family;
     };
     std::vector<Candidate> candidates_;
     std::optional<size_t> selected_;
     bool has_names_ = false;
-    std::optional<mvp_transport_target> proxy_;
+    std::optional<pyxis_transport_target> proxy_;
 
     static bool hostname(const std::string &host) {
         if (host.empty() || host.size() > 253) return false;
@@ -32,11 +32,11 @@ class RemoteSelection {
         }
         return true;
     }
-    static bool equal(const mvp_transport_target &a, const mvp_transport_target &b) {
+    static bool equal(const pyxis_transport_target &a, const pyxis_transport_target &b) {
         return a.remote.family == b.remote.family && a.port == b.port && a.protocol == b.protocol
             && std::equal(a.remote.bytes, a.remote.bytes + 16, b.remote.bytes);
     }
-    bool select(size_t index, const mvp_transport_target &target) {
+    bool select(size_t index, const pyxis_transport_target &target) {
         auto &candidate = candidates_.at(index);
         auto chosen = candidate.override;
         if (target.remote.family == 4) {
@@ -48,7 +48,7 @@ class RemoteSelection {
             std::copy_n(target.remote.bytes, bytes.size(), bytes.begin());
             chosen.ip = openvpn_io::ip::address_v6(bytes).to_string();
         }
-        chosen.proto = target.protocol == MVP_TRANSPORT_UDP
+        chosen.proto = target.protocol == PYXIS_TRANSPORT_UDP
             ? (target.remote.family == 6 ? "udp6" : "udp4")
             : (target.remote.family == 6 ? "tcp6-client" : "tcp4-client");
         candidate.override = std::move(chosen);
@@ -57,11 +57,11 @@ class RemoteSelection {
         return true;
     }
 public:
-    static bool valid(const mvp_transport_target &target) {
+    static bool valid(const pyxis_transport_target &target) {
         const auto &ip = target.remote;
         const auto *b = ip.bytes;
         if (!target.port || target.port > 65535
-            || (target.protocol != MVP_TRANSPORT_TCP && target.protocol != MVP_TRANSPORT_UDP)) return false;
+            || (target.protocol != PYXIS_TRANSPORT_TCP && target.protocol != PYXIS_TRANSPORT_UDP)) return false;
         if (ip.family == 4) {
             return std::all_of(b + 4, b + 16, [](uint8_t v) { return !v; })
                 && std::any_of(b, b + 4, [](uint8_t v) { return v; })
@@ -86,7 +86,7 @@ public:
             candidate.family = protocol.is_ipv4() ? 4 : protocol.is_ipv6() ? 6 : 0;
             auto &target = candidate.target;
             target.port = openvpn::parse_number_throw<unsigned short>(item->server_port, "remote_port");
-            target.protocol = protocol.is_udp() ? MVP_TRANSPORT_UDP : MVP_TRANSPORT_TCP;
+            target.protocol = protocol.is_udp() ? PYXIS_TRANSPORT_UDP : PYXIS_TRANSPORT_TCP;
             if (!target.port) return false;
             if (openvpn::IP::Addr::is_valid(item->server_host)) {
                 const auto address = openvpn::IP::Addr::from_string(item->server_host);
@@ -105,14 +105,14 @@ public:
     }
     bool pinned() const { return selected_.has_value(); }
     bool requires_pin() const { return has_names_; }
-    bool pin(const mvp_transport_target &target) {
+    bool pin(const pyxis_transport_target &target) {
         if (pinned()) return false;
         for (size_t i = 0; i < candidates_.size(); ++i) {
             if (equal(target, candidates_[i].target)) return select(i, target);
         }
         return false;
     }
-    bool pin_resolved(uint32_t index, const mvp_transport_target &target) {
+    bool pin_resolved(uint32_t index, const pyxis_transport_target &target) {
         if (pinned() || index >= candidates_.size()) return false;
         const auto &candidate = candidates_[index];
         if (candidate.target.remote.family || target.port != candidate.target.port
@@ -122,9 +122,9 @@ public:
     }
     // Every connection goes to `proxy`, which looks the server's name up. The
     // override carries no address, so Core keeps the name for the CONNECT line.
-    bool pin_proxy(uint32_t index, const mvp_transport_target &proxy) {
-        if (pinned() || index >= candidates_.size() || proxy.protocol != MVP_TRANSPORT_TCP
-            || candidates_[index].target.protocol != MVP_TRANSPORT_TCP) return false;
+    bool pin_proxy(uint32_t index, const pyxis_transport_target &proxy) {
+        if (pinned() || index >= candidates_.size() || proxy.protocol != PYXIS_TRANSPORT_TCP
+            || candidates_[index].target.protocol != PYXIS_TRANSPORT_TCP) return false;
         candidates_[index].override.proto = "tcp-client";
         proxy_ = proxy;
         selected_ = index;
@@ -139,5 +139,5 @@ public:
         return candidates_.at(*selected_).override;
     }
     // The one endpoint this computer contacts.
-    mvp_transport_target target() const { if (proxy_) return *proxy_; return candidates_.at(selected_.value()).target; }
+    pyxis_transport_target target() const { if (proxy_) return *proxy_; return candidates_.at(selected_.value()).target; }
 };

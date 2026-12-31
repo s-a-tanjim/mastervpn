@@ -26,7 +26,7 @@ use windows_sys::{
 };
 
 /// The service's directory below Program Files.
-const DIRECTORY: &str = r"MasterVPN\service";
+const DIRECTORY: &str = r"Pyxis\service";
 /// More than the attempts of [`patiently`] need.
 const OPEN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -110,7 +110,7 @@ mod tests {
         };
         // The tests run from a build directory.
         denied(check_service());
-        let file = std::env::temp_dir().join(format!("mastervpn-place-{}", uuid::Uuid::new_v4()));
+        let file = std::env::temp_dir().join(format!("pyxis-place-{}", uuid::Uuid::new_v4()));
         std::fs::write(&file, "").unwrap();
         denied(judge(&file, false));
         std::fs::remove_file(&file).unwrap();

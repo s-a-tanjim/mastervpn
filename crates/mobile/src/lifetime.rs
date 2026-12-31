@@ -12,13 +12,13 @@
 //! stay by the rules of automatic connections: it worked, or was refused. How
 //! soon iOS's next start may connect is [`crate::on_demand`]'s to say.
 use crate::envelope;
-use mastervpn_core::{
+use pyxis_core::{
     auto_connect::{Reach, is_guarded, reach, refusal},
     connection::model::{
         ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
     },
 };
-use mastervpn_ipc::{Command, ControllerStatus, ErrorCode, Reply, Request, Response};
+use pyxis_ipc::{Command, ControllerStatus, ErrorCode, Reply, Request, Response};
 use std::{
     sync::{Arc, Mutex as StdMutex, PoisonError},
     time::Duration,
@@ -374,8 +374,8 @@ mod tests {
     use super::*;
     use ConnectionPhase::*;
     use ProtectionState::*;
-    use mastervpn_core::connection::model::{ConnectionHistory, ConnectionTransition};
-    use mastervpn_ipc::{PROTOCOL_VERSION, frame};
+    use pyxis_core::connection::model::{ConnectionHistory, ConnectionTransition};
+    use pyxis_ipc::{PROTOCOL_VERSION, frame};
     use std::sync::{
         MutexGuard,
         atomic::{AtomicBool, Ordering},

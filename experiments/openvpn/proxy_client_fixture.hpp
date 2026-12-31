@@ -27,14 +27,14 @@ struct Parent : openvpn::TransportClientParent {
     void disable_keepalive(unsigned int &, unsigned int &) override {}
 };
 
-// `sign_in` is an MVP_PROXY_ value; the options are those of
-// mvp_ovpn_transport_pin_proxy.
+// `sign_in` is an PYXIS_PROXY_ value; the options are those of
+// pyxis_ovpn_transport_pin_proxy.
 static openvpn::TransportClient::Ptr proxy_client(openvpn_io::io_context &context, Parent &parent, const std::string &port,
     uint32_t sign_in, openvpn::SocketProtect *protect = nullptr, const char *password = "proxy-secret") {
     http::Options::Ptr options(new http::Options());
     options->set_proxy_server("127.0.0.1", port);
-    options->auth_method = sign_in == MVP_PROXY_NONE ? http::None : sign_in == MVP_PROXY_DIGEST ? http::Digest : http::Any;
-    options->allow_cleartext_auth = sign_in == MVP_PROXY_BASIC;
+    options->auth_method = sign_in == PYXIS_PROXY_NONE ? http::None : sign_in == PYXIS_PROXY_DIGEST ? http::Digest : http::Any;
+    options->allow_cleartext_auth = sign_in == PYXIS_PROXY_BASIC;
     if (sign_in) { options->username = "proxy-user"; options->password = password; }
     auto config = http::ClientConfig::new_obj();
     config->remote_list.reset(new openvpn::RemoteList("vpn.example.com", "443", openvpn::Protocol(openvpn::Protocol::TCPv4), "port"));

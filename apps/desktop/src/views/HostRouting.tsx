@@ -41,7 +41,7 @@ export const OWNERS: Record<HostOwner, string> = {
   twingate: "Twingate",
   docker: "Docker",
   libvirt: "libvirt",
-  masterVpn: "MasterVPN",
+  pyxis: "Pyxis",
   unknown: "Unknown",
 };
 
@@ -95,7 +95,7 @@ function useFold<T>(rows: T[], always = SHOWN_ROWS) {
   };
 }
 
-const OPEN_KEY = "mastervpn.thisComputerOpen";
+const OPEN_KEY = "pyxis.thisComputerOpen";
 
 /** Whether the Direct exit is opened into "This computer"; remembered. */
 export function useHostRoutesOpen(): [boolean, () => void] {

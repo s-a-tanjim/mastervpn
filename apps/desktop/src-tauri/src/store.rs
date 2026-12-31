@@ -1,5 +1,5 @@
 use crate::text::printable;
-use mastervpn_core::{
+use pyxis_core::{
     authentication::displayable,
     import::{ImportedProfile, ProfileSource, parse_import_with},
     model::{ProfileRecord, ProfileSummary, Protocol, ProxySummary, StorageMode},
@@ -47,8 +47,8 @@ pub trait CredentialStore: Send {
 }
 
 // The two places of a keychain.
-const PROFILES: &str = "app.mastervpn.profiles";
-const LOGINS: &str = "app.mastervpn.logins";
+const PROFILES: &str = "app.pyxis.profiles";
+const LOGINS: &str = "app.pyxis.logins";
 #[cfg(desktop)]
 mod words {
     pub const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
@@ -258,7 +258,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         {
             return Err("The profile-store lock must be a regular file.".into());
         }
-        lock.try_lock().map_err(|_| "Another MasterVPN instance may be using these profiles, or file locking is unavailable. Close the other instance and retry.")?;
+        lock.try_lock().map_err(|_| "Another Pyxis instance may be using these profiles, or file locking is unavailable. Close the other instance and retry.")?;
         let lock = ProfileLock(lock);
         let db = Connection::open(directory.join("profiles.db")).map_err(database_error)?;
         let version: u32 = db
@@ -325,7 +325,7 @@ impl<V: CredentialStore> ProfileStore<V> {
                 tx.commit().map_err(database_error)?;
             }
             5 => {},
-            _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
+            _ => return Err("This profile database belongs to a newer version of Pyxis. Update the app to open it.".into()),
         }
         #[cfg(any(mobile, test))]
         {

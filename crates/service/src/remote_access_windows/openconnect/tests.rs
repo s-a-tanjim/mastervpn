@@ -73,7 +73,7 @@ fn accounts_are_the_services_own() {
 
 #[test]
 fn a_service_with_more_rights_than_the_installer_gives_is_not_started() {
-    let path = r"C:\Program Files\MasterVPN\service\openconnect\openconnect-helper.exe";
+    let path = r"C:\Program Files\Pyxis\service\openconnect\openconnect-helper.exe";
     let sound = || Installed {
         own_process: true,
         account: ACCOUNT.to_ascii_lowercase(),
@@ -142,8 +142,8 @@ fn the_pipes_are_the_attempts_and_open_to_the_helper_alone() {
     assert_eq!(
         pipe_names("00112233445566778899aabbccddeeff"),
         [
-            r"\\.\pipe\MasterVPN-openconnect-00112233445566778899aabbccddeeff-control",
-            r"\\.\pipe\MasterVPN-openconnect-00112233445566778899aabbccddeeff-packets",
+            r"\\.\pipe\Pyxis-openconnect-00112233445566778899aabbccddeeff-control",
+            r"\\.\pipe\Pyxis-openconnect-00112233445566778899aabbccddeeff-packets",
         ]
     );
     // Protected, and nobody but LocalSystem and the account is named.

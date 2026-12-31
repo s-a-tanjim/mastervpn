@@ -7,7 +7,7 @@ final class UnderlyingNetwork {
   private static let firstAnswerSeconds = 1
 
   private let monitor = NWPathMonitor()
-  private let queue = DispatchQueue(label: "app.mastervpn.mobile.tunnel.network")
+  private let queue = DispatchQueue(label: "app.pyxis.mobile.tunnel.network")
   private let known = DispatchGroup()
   // Used on `queue` only.
   private var watching = false
@@ -41,7 +41,7 @@ final class UnderlyingNetwork {
     interface = name
     underlying = now
     if isFirst { known.leave() }
-    if moved { mastervpn_network_changed() }
+    if moved { pyxis_network_changed() }
   }
 }
 

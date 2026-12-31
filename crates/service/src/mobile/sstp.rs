@@ -32,7 +32,7 @@ use crate::{
     remote_access::{Request, dns_servers},
     sstp::{Client, Device, Framing, Settings, socket},
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, SessionRouting},
@@ -41,7 +41,7 @@ use mastervpn_core::{
     policy::RoutePlan,
     remote_access::{RemoteProtocol, ipv4_server},
 };
-use mastervpn_sstp::Link;
+use pyxis_sstp::Link;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},

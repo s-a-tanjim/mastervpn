@@ -1,6 +1,6 @@
 use super::*;
 use crate::executor::{Executor, Platform};
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionState},
 };
@@ -140,7 +140,7 @@ async fn authenticates_parses_and_limits_connect_without_throttling_disconnect()
     let (controller, worker) = start(ConnectionManager::default());
     assert_eq!(
         controller.request_limit(),
-        mastervpn_ipc::frame::MAX_MESSAGE_BYTES
+        pyxis_ipc::frame::MAX_MESSAGE_BYTES
     );
     for uid in [0, 1001] {
         assert!(matches!(
@@ -235,7 +235,7 @@ async fn rejects_invalid_and_unsupported_profiles_before_creating_sessions() {
     for source in [
         "PrivateKey = secret".to_string(),
         include_str!("../../../tests/fixtures/wireguard-test.conf").into(),
-        "x".repeat(mastervpn_core::config::MAX_PROFILE_BYTES + 1),
+        "x".repeat(pyxis_core::config::MAX_PROFILE_BYTES + 1),
     ] {
         let (controller, worker) = start(ConnectionManager::default());
         let mut request = connect();
@@ -309,7 +309,7 @@ fn connect_openvpn() -> Request {
     request(Command::ConnectOpenVpn {
         profile_id: "5b0f3c1e-9a43-4f7e-8f5e-2d7f0c6a9e11".into(),
         profile_revision: 1,
-        configuration: mastervpn_ipc::OpenVpnInput {
+        configuration: pyxis_ipc::OpenVpnInput {
             dns: None,
             domains: None,
             source: include_str!("../../../experiments/openvpn/fixture.ovpn")
@@ -335,7 +335,7 @@ fn connect_openvpn() -> Request {
     })
 }
 
-async fn status(controller: &Controller) -> mastervpn_ipc::ControllerStatus {
+async fn status(controller: &Controller) -> pyxis_ipc::ControllerStatus {
     controller
         .handle(1000, Request::status(1))
         .await
@@ -384,11 +384,11 @@ async fn packages_are_a_phones_and_refused_with_openvpn_and_remote_access() {
     let mut controller = Controller::new(1000).unwrap();
     controller.networks.remote = Some(remote);
     controller.networks.openvpn = Some(openvpn);
-    let source = r#"{"format":"mastervpn-remote-access","version":1,"protocol":"SSTP","server":"192.0.2.10","sstp":{"port":443}}"#;
+    let source = r#"{"format":"pyxis-remote-access","version":1,"protocol":"SSTP","server":"192.0.2.10","sstp":{"port":443}}"#;
     let command = request(Command::ConnectRemoteAccess {
         profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
         profile_revision: 1,
-        configuration: mastervpn_ipc::RemoteAccessInput {
+        configuration: pyxis_ipc::RemoteAccessInput {
             source: source.to_owned().into(),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
@@ -424,7 +424,7 @@ async fn packages_are_a_phones_and_refused_with_openvpn_and_remote_access() {
 
 #[tokio::test]
 async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
-    use mastervpn_core::model::Protocol;
+    use pyxis_core::model::Protocol;
     let (wireguard, wireguard_executor) =
         Executor::with_manager(1000, Fake::default(), ConnectionManager::default()).unwrap();
     let (openvpn, openvpn_executor) = Executor::with_manager(
@@ -449,17 +449,17 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
     );
     // Lockdown is enforced only by the system controller, never by a test,
     // and no test has the kernel take the program that marks apps' sockets.
-    let connection: Vec<_> = mastervpn_ipc::ControllerFeature::CONNECTION
+    let connection: Vec<_> = pyxis_ipc::ControllerFeature::CONNECTION
         .iter()
         .copied()
-        .filter(|feature| *feature != mastervpn_ipc::ControllerFeature::AppRules)
+        .filter(|feature| *feature != pyxis_ipc::ControllerFeature::AppRules)
         .collect();
     assert_eq!(idle.supported_features, connection);
     assert!(idle.lockdown.is_none());
     assert!(idle.app_rules.is_none());
     let mut apart = connect();
     if let Command::Connect { app_rules, .. } = &mut apart.command {
-        *app_rules = Some(mastervpn_ipc::AppMode::Direct);
+        *app_rules = Some(pyxis_ipc::AppMode::Direct);
     }
     let mut named = connect();
     if let Command::Connect { apps, .. } = &mut named.command {
@@ -645,7 +645,7 @@ impl Platform for HeldForSignIn {
             return Fake::default().execute(effect, config, cancel).await;
         }
         let sign_in = config.and_then(Self::sign_in).unwrap();
-        let page = mastervpn_core::openvpn::web_sign_in::SignInPage::from_url(
+        let page = pyxis_core::openvpn::web_sign_in::SignInPage::from_url(
             "https://login.example.com/start",
         );
         sign_in.begin(page.unwrap(), None).unwrap();
@@ -699,7 +699,7 @@ async fn a_sign_in_page_opens_for_who_started_the_session_in_both_kinds_of_acces
                 unreachable!()
             };
             configuration.web_sign_in =
-                Some(mastervpn_core::model::OpenVpnWebSignIn { sites: Vec::new() });
+                Some(pyxis_core::model::OpenVpnWebSignIn { sites: Vec::new() });
             request
         };
         let started = controller.handle_peer(peer(1000), connect()).await;
@@ -762,7 +762,7 @@ async fn a_sign_in_page_opens_for_who_started_the_session_in_both_kinds_of_acces
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_openvpn_engine_of_another_abi_is_reported_and_never_started() {
-    use mastervpn_core::{
+    use pyxis_core::{
         model::{Protocol, UnavailableProtocol, UnavailableReason},
         openvpn::abi::ABI_VERSION,
     };
@@ -828,7 +828,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         names::state::{DirectServer, DomainState, LookupPolicy},
         other_vpns::{MAX_DOMAINS, MAX_FOUND, OtherVpn, OtherVpns, Reachable},
     };
-    use mastervpn_core::{
+    use pyxis_core::{
         connection::{MAX_TRANSITIONS, model::*},
         domain::{DomainExit, DomainRules, MAX_AUTOMATIC, lookup::MAX_RESOLVERS},
         model::{DnsChoice, DnsResolver, Protocol, UnavailableProtocol, UnavailableReason},
@@ -979,7 +979,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             events: vec![event; MAX_TRANSITIONS],
         },
         routing: Some(routing),
-        web_sign_in: Some(mastervpn_core::connection::model::WebSignInStatus {
+        web_sign_in: Some(pyxis_core::connection::model::WebSignInStatus {
             host: "a".repeat(253),
             remaining_seconds: u32::MAX,
             site_count: u32::MAX,
@@ -1021,9 +1021,9 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             true,
         )))),
     };
-    let size = mastervpn_ipc::frame::encode(&reply).unwrap().len();
+    let size = pyxis_ipc::frame::encode(&reply).unwrap().len();
     assert!(
-        size <= mastervpn_ipc::frame::MAX_REPLY_BYTES * 3 / 4,
+        size <= pyxis_ipc::frame::MAX_REPLY_BYTES * 3 / 4,
         "{size} bytes"
     );
 }

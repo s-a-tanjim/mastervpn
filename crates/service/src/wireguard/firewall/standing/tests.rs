@@ -12,7 +12,7 @@ fn comments(guard: &StandingGuard<FakeNft>) -> Vec<String> {
         .borrow()
         .iter()
         .filter_map(|object| object["rule"]["comment"].as_str())
-        .map(|comment| comment.trim_start_matches("mastervpn:lockdown:").to_owned())
+        .map(|comment| comment.trim_start_matches("pyxis:lockdown:").to_owned())
         .collect()
 }
 
@@ -41,7 +41,7 @@ async fn blocks_everything_but_address_configuration_and_the_controllers_own_pac
     let rules = policy.objects();
     let lookup = rules
         .iter()
-        .find(|object| object["rule"]["comment"] == "mastervpn:lockdown:lookup")
+        .find(|object| object["rule"]["comment"] == "pyxis:lockdown:lookup")
         .unwrap();
     // Only the lookups' exact mark, from root's sockets, and only to DNS:
     // CAP_NET_RAW alone may set a mark, so the mark proves nothing.
@@ -60,7 +60,7 @@ async fn blocks_everything_but_address_configuration_and_the_controllers_own_pac
     let dhcp: Vec<_> = networkd
         .objects()
         .into_iter()
-        .filter(|object| object["rule"]["comment"] == "mastervpn:lockdown:dhcp")
+        .filter(|object| object["rule"]["comment"] == "pyxis:lockdown:dhcp")
         .map(|object| object["rule"]["expr"][0].clone())
         .collect();
     assert_eq!(

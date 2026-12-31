@@ -6,7 +6,7 @@
 #include <openvpn/common/base64.hpp>
 #include <openvpn/common/options.hpp>
 
-namespace mastervpn {
+namespace pyxis {
 struct ControlPolicyTest;
 
 // PushPolicy::refused() of the session that just ended on this thread, set
@@ -267,4 +267,4 @@ private:
         return true;
     }
 };
-} // namespace mastervpn
+} // namespace pyxis

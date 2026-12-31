@@ -3,7 +3,7 @@
 use super::{
     ControllerClient, SharedState, SystemController, connect_with_input, openvpn, remote_access,
 };
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::AppMode,
     model::{OpenVpnConnectInput, RemoteAccessConnectInput, RuntimeStatus, WireGuardConnectInput},
 };

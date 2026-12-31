@@ -58,7 +58,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual({(p['name'], p['version']) for p in bom['components']},
                          {('core', '1.0'), ('http', '1.0'), ('http', '2.0'), ('builder', '1.0')})
         edges = {n['ref']: n['dependsOn'] for n in bom['dependencies']}
-        self.assertIn('pkg:cargo/builder@1.0', edges['mastervpn:local:app/Cargo.toml'])
+        self.assertIn('pkg:cargo/builder@1.0', edges['pyxis:local:app/Cargo.toml'])
         self.assertEqual(edges['pkg:cargo/http@1.0'], ['pkg:cargo/http@2.0'])
         self.assertEqual(bom['compositions'][0]['aggregate'], 'incomplete')
         self.assertEqual(bom['metadata']['lifecycles'], [{'phase': 'pre-build'}])
@@ -178,7 +178,7 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 inventory.write_new(race, self.bom())
         self.assertEqual(race.read_text(), 'other writer')
-        self.assertEqual(list(self.root.glob('.mastervpn-inventory-*')), [])
+        self.assertEqual(list(self.root.glob('.pyxis-inventory-*')), [])
 
     def test_frontend_uses_offline_lockfile_graph_and_removes_variable_metadata(self):
         source = self.bom()

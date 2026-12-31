@@ -15,15 +15,15 @@ use crate::{
 };
 use ipnet::IpNet;
 #[cfg(mobile)]
-use mastervpn_core::app_rules::PackageRules;
-use mastervpn_core::{
+use pyxis_core::app_rules::PackageRules;
+use pyxis_core::{
     config::parse_profile,
     connection::model::FailureCode,
     domain::{Carriable, DomainRules},
     policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
-use mastervpn_ipc::{ControllerFeature, DomainSelection};
+use pyxis_ipc::{ControllerFeature, DomainSelection};
 use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
@@ -59,22 +59,15 @@ pub(crate) const FEATURES: &[ControllerFeature] = if cfg!(target_os = "macos") {
 /// does not send those; this is the backstop.
 pub(crate) fn refuse_unsupported(
     supported: &[ControllerFeature],
-    domains: Option<&mastervpn_ipc::DomainSelection>,
-    dns: Option<&mastervpn_core::model::DnsChoice>,
+    domains: Option<&pyxis_ipc::DomainSelection>,
+    dns: Option<&pyxis_core::model::DnsChoice>,
     other_vpns: &[String],
     web_sign_in: bool,
     allow_incoming: bool,
 ) -> Result<(), Box<dyn Error>> {
-    match mastervpn_ipc::required_features(
-        domains,
-        dns,
-        other_vpns,
-        web_sign_in,
-        None,
-        allow_incoming,
-    )
-    .into_iter()
-    .find(|feature| !supported.contains(feature))
+    match pyxis_ipc::required_features(domains, dns, other_vpns, web_sign_in, None, allow_incoming)
+        .into_iter()
+        .find(|feature| !supported.contains(feature))
     {
         None => Ok(()),
         Some(ControllerFeature::NameRules) => {
@@ -141,7 +134,7 @@ impl Session {
         destinations: Option<Vec<String>>,
         local: &[IpNet],
         domains: Option<DomainSelection>,
-        dns: Option<mastervpn_core::model::DnsChoice>,
+        dns: Option<pyxis_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
         Self::parse_supported(
             FEATURES,
@@ -163,7 +156,7 @@ impl Session {
         destinations: Option<Vec<String>>,
         local: &[IpNet],
         domains: Option<DomainSelection>,
-        dns: Option<mastervpn_core::model::DnsChoice>,
+        dns: Option<pyxis_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
         refuse_unsupported(supported, domains.as_ref(), dns.as_ref(), &[], false, false)?;
         if dns
@@ -381,14 +374,14 @@ pub(crate) mod tests {
     /// One request per feature, needing only that feature.
     pub(crate) fn samples() -> Vec<(
         ControllerFeature,
-        Option<mastervpn_ipc::DomainSelection>,
-        Option<mastervpn_core::model::DnsChoice>,
+        Option<pyxis_ipc::DomainSelection>,
+        Option<pyxis_core::model::DnsChoice>,
     )> {
-        use mastervpn_core::model::DnsChoice;
+        use pyxis_core::model::DnsChoice;
         vec![
             (
                 ControllerFeature::NameRules,
-                Some(mastervpn_ipc::DomainSelection {
+                Some(pyxis_ipc::DomainSelection {
                     tunnel: vec!["example.com".into()],
                     ..Default::default()
                 }),
@@ -486,7 +479,7 @@ pub(crate) mod tests {
         }
         // What the desktop sends to a controller without these features:
         // empty rule lists, fixed networks and a neutral DNS choice.
-        let fixed = mastervpn_ipc::DomainSelection {
+        let fixed = pyxis_ipc::DomainSelection {
             fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()
         };
@@ -522,7 +515,7 @@ pub(crate) mod tests {
 
     #[test]
     fn split_dns_and_blocked_app_dns_build_the_forwarders_state() {
-        use mastervpn_core::model::DnsChoice;
+        use pyxis_core::model::DnsChoice;
         let parse = |source: Zeroizing<String>, dns: Option<DnsChoice>| {
             Session::parse_supported(MACOS_FEATURES, source, false, None, &[], None, dns)
         };
@@ -576,7 +569,7 @@ pub(crate) mod tests {
             false,
             None,
             &[],
-            Some(mastervpn_ipc::DomainSelection {
+            Some(pyxis_ipc::DomainSelection {
                 fixed: vec!["198.51.100.0/24".into()],
                 ..Default::default()
             }),
@@ -592,7 +585,7 @@ pub(crate) mod tests {
             false,
             None,
             &[],
-            Some(mastervpn_ipc::DomainSelection {
+            Some(pyxis_ipc::DomainSelection {
                 tunnel: vec!["example.com".into()],
                 ..Default::default()
             }),
@@ -620,7 +613,7 @@ pub(crate) mod tests {
     #[test]
     fn added_resolvers_are_routed_or_refused_with_the_plan() {
         use crate::names::state::resolver_choice;
-        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        use pyxis_core::domain::DomainExit::{Direct, Tunnel};
         let parse = |address: &str, exit| {
             Session::parse_supported(
                 MACOS_FEATURES,

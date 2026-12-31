@@ -10,7 +10,7 @@ pub(crate) struct Directory {
 
 impl Directory {
     pub fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("mastervpn-journal-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("pyxis-journal-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self { path }
     }
@@ -37,7 +37,7 @@ impl Drop for Directory {
 
 #[test]
 fn schema_seven_retains_exact_transport_policy_and_rejects_wireguard_recovery() {
-    use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::RoutePlan};
+    use pyxis_core::{openvpn::profile::OpenVpnProfile, policy::RoutePlan};
     let directory = Directory::new();
     let profile = OpenVpnProfile::parse(
         include_str!("../../../../../experiments/openvpn/fixture.ovpn")
@@ -125,20 +125,20 @@ fn schema_seven_retains_exact_transport_policy_and_rejects_wireguard_recovery() 
 #[test]
 fn schema_eight_records_tun_intent_before_index_and_requires_valid_dns_and_owner() {
     let directory = Directory::new();
-    let profile = mastervpn_core::openvpn::profile::OpenVpnProfile::parse(
+    let profile = pyxis_core::openvpn::profile::OpenVpnProfile::parse(
         include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .to_owned()
             .into(),
     )
     .unwrap();
-    let routes = mastervpn_core::policy::RoutePlan::from_destinations(&[
+    let routes = pyxis_core::policy::RoutePlan::from_destinations(&[
         "0.0.0.0/0".parse().unwrap(),
         "::/0".parse().unwrap(),
     ])
     .unwrap();
     let guard =
         GuardPolicy::openvpn(&routes, &profile.remotes()[0].numeric_target().unwrap()).unwrap();
-    let dns: mastervpn_core::policy::DnsPlan =
+    let dns: pyxis_core::policy::DnsPlan =
         serde_json::from_value(serde_json::json!({"servers": ["10.8.0.1"]})).unwrap();
     let mut journal = Journal::open_transport(&directory.path).unwrap();
     let addresses = ["10.8.0.2/24".parse().unwrap()];
@@ -207,7 +207,7 @@ fn schema_eight_records_tun_intent_before_index_and_requires_valid_dns_and_owner
 
 #[test]
 fn schema_six_binds_owner_and_session_through_retry_and_recovery() {
-    use mastervpn_core::{
+    use pyxis_core::{
         config::parse_profile,
         policy::{DnsPlan, RoutePlan, RouteSelection},
     };
@@ -332,7 +332,7 @@ fn reads_legacy_device_records_but_requires_routing_intent_in_schema_two() {
 
 #[test]
 fn schema_three_preserves_validated_guard_policy_without_credentials() {
-    use mastervpn_core::{
+    use pyxis_core::{
         config::parse_profile,
         policy::{RoutePlan, RouteSelection},
     };
@@ -373,7 +373,7 @@ fn schema_three_preserves_validated_guard_policy_without_credentials() {
 
 #[test]
 fn schema_four_requires_consistent_dns_intent_and_preserves_legacy_guards() {
-    use mastervpn_core::{
+    use pyxis_core::{
         config::parse_profile,
         policy::{DnsPlan, RoutePlan, RouteSelection},
     };
@@ -466,7 +466,7 @@ fn schema_four_requires_consistent_dns_intent_and_preserves_legacy_guards() {
 
 #[test]
 fn a_record_with_the_most_domain_patterns_of_the_longest_names_round_trips() {
-    use mastervpn_core::{
+    use pyxis_core::{
         config::parse_profile,
         domain::{DomainRules, MAX_PATTERNS},
         policy::{DnsPlan, RoutePlan, RouteSelection},
@@ -506,7 +506,7 @@ fn a_record_with_the_most_domain_patterns_of_the_longest_names_round_trips() {
     let size = fs::metadata(directory.path.join("device.json"))
         .unwrap()
         .len();
-    assert!(size > mastervpn_ipc::frame::MAX_MESSAGE_BYTES as u64 && size < MAX_RECORD_BYTES);
+    assert!(size > pyxis_ipc::frame::MAX_MESSAGE_BYTES as u64 && size < MAX_RECORD_BYTES);
     let reopened = directory.open();
     let saved = reopened.record().unwrap().guard.as_ref().unwrap();
     assert_eq!(saved, &guard);
@@ -710,14 +710,14 @@ fn keeps_writes_relative_to_the_opened_directory_descriptor() {
 #[test]
 fn schemas_nine_and_ten_track_remote_access_links_helpers_and_dns() {
     use super::super::firewall::{GuardRemote, HelperTransport};
-    use mastervpn_core::{model::Protocol, policy::RoutePlan};
+    use pyxis_core::{model::Protocol, policy::RoutePlan};
     let directory = Directory::new();
     let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
     let guard = GuardPolicy::remote_access(
         &routes,
         &["203.0.113.10:500".parse().unwrap()],
         GuardRemote {
-            link: "mvpp0123456789a".into(),
+            link: "pyxp0123456789a".into(),
             reqid: Some(9),
             helpers: vec![HelperTransport::L2tp("203.0.113.10:1701".parse().unwrap())],
         },

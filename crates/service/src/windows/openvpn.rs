@@ -2,7 +2,7 @@
 //!
 //! [`WindowsOpenVpn`] implements the executor's `Platform` trait like the
 //! WireGuard [`super::tunnel::WindowsTunnel`], with the OpenVPN 3 Core engine
-//! (`mastervpn_openvpn.dll`, see [`super::openvpn_engine`]) in place of
+//! (`pyxis_openvpn.dll`, see [`super::openvpn_engine`]) in place of
 //! WireGuardNT and a Wintun adapter ([`super::wintun`]) as its device. The
 //! engine never configures Windows; this module does, through the same
 //! [`super::net`] and [`super::wfp`] code as WireGuard.
@@ -66,7 +66,7 @@ use crate::{
     sign_in::SignIn,
 };
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
@@ -102,7 +102,7 @@ use windows_sys::{
 
 /// The OpenVPN adapter's fixed identity, distinct from WireGuard's.
 pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x3c1f6a52_8e0d_4b7a_9c41_d2e8a0b5f613);
-const ADAPTER_NAME: &str = "MasterVPN OpenVPN";
+const ADAPTER_NAME: &str = "Pyxis OpenVPN";
 
 pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;
 
@@ -1026,7 +1026,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
         Some(routing)
     }
 
-    fn retry_policy(config: &OpenVpnConfiguration) -> mastervpn_core::connection::RetryPolicy {
+    fn retry_policy(config: &OpenVpnConfiguration) -> pyxis_core::connection::RetryPolicy {
         config.retry_policy()
     }
 
@@ -1168,7 +1168,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_ipc::OpenVpnInput;
+    use pyxis_ipc::OpenVpnInput;
     use zeroize::Zeroizing;
 
     fn config(destinations: &[&str], allow_lan: bool) -> OpenVpnConfiguration {
@@ -1230,11 +1230,11 @@ mod tests {
     }
 
     /// CI (`openvpn-windows`) runs this against the DLL it just built:
-    /// MASTERVPN_OPENVPN_DLL=<path> cargo test -p mastervpn-service --lib -- --ignored engine_dll
+    /// PYXIS_OPENVPN_DLL=<path> cargo test -p pyxis-service --lib -- --ignored engine_dll
     #[test]
-    #[ignore = "needs a built mastervpn_openvpn.dll"]
+    #[ignore = "needs a built pyxis_openvpn.dll"]
     fn engine_dll_creates_pins_and_joins_a_handle() {
-        let path = std::env::var_os("MASTERVPN_OPENVPN_DLL").expect("MASTERVPN_OPENVPN_DLL");
+        let path = std::env::var_os("PYXIS_OPENVPN_DLL").expect("PYXIS_OPENVPN_DLL");
         let library = Library::load(std::path::Path::new(&path)).unwrap();
         let session = config(&["0.0.0.0/0", "::/0"], false);
         let response = session.take_response().unwrap();

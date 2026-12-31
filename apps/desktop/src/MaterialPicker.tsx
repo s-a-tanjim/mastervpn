@@ -86,7 +86,7 @@ export function MaterialPicker({
       ) : (
         <FormField
           label="Certificate and key files"
-          description="Select them all at once. MasterVPN works out which file is which from its contents."
+          description="Select them all at once. Pyxis works out which file is which from its contents."
         >
           {(id) => (
             <Input

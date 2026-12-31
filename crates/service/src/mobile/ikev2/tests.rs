@@ -11,11 +11,11 @@ use crate::{
         },
     },
 };
-use mastervpn_core::{
+use pyxis_core::{
     connection::model::{ConnectionPhase, ConnectionSnapshot},
     model::{DnsChoice, Protocol, UnavailableProtocol, UnavailableReason},
 };
-use mastervpn_ipc::{AppMode, Command, DomainSelection, ErrorCode, RemoteAccessInput, Reply};
+use pyxis_ipc::{AppMode, Command, DomainSelection, ErrorCode, RemoteAccessInput, Reply};
 use serde_json::{Value, json};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -120,7 +120,7 @@ fn phone() -> Arc<FakeHost> {
 
 fn document(ikev2: Value) -> Value {
     json!({
-        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "format": "pyxis-remote-access", "version": 1, "protocol": "IKEv2",
         "server": "192.0.2.1", "ikev2": ikev2,
     })
 }

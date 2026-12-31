@@ -3,7 +3,7 @@
 //!
 //! The service creates the adapter and configures it itself (addresses, MTU,
 //! routes, DNS through [`super::net`], the WFP permit through [`super::wfp`]),
-//! then starts a session and lends it to the engine (`mvp_wintun_io` in
+//! then starts a session and lends it to the engine (`pyxis_wintun_io` in
 //! `experiments/openvpn/adapter.h`). The engine only receives and sends
 //! packets. AnyConnect, GlobalProtect and Fortinet have no engine in this
 //! process: [`super::openconnect`] moves their packets with
@@ -40,7 +40,7 @@ pub type GetReadWaitEvent = unsafe extern "system" fn(SessionHandle) -> *mut c_v
 /// Ring capacity per direction: a power of two between 128 KiB and 64 MiB.
 const RING_CAPACITY: u32 = 0x40_0000;
 
-/// `mvp_wintun_io` from adapter.h: the session plus Wintun's own exports.
+/// `pyxis_wintun_io` from adapter.h: the session plus Wintun's own exports.
 #[repr(C)]
 pub struct Io {
     pub size: u32,
@@ -106,7 +106,7 @@ impl Adapter {
     /// A fixed `guid` keeps one interface identity across guarded retries.
     pub fn create(library: Arc<Library>, name: &str, guid: &GUID) -> io::Result<Self> {
         let name = wide(name);
-        let tunnel_type = wide("MasterVPN");
+        let tunnel_type = wide("Pyxis");
         // SAFETY: NUL-terminated strings and a valid GUID pointer.
         let handle = unsafe { (library.create)(name.as_ptr(), tunnel_type.as_ptr(), guid) };
         if handle.is_null() {

@@ -5,10 +5,10 @@ use crate::{Peer, wireguard::dns::system_bus};
 use std::{collections::HashMap, fs, time::Duration};
 use zbus::Variant;
 
-/// Must match `packaging/linux/app.mastervpn.network-control.policy`.
-pub const ACTION: &str = "app.mastervpn.network-control";
+/// Must match `packaging/linux/app.pyxis.network-control.policy`.
+pub const ACTION: &str = "app.pyxis.network-control";
 /// Editing this computer's connections, in the same policy file.
-pub(crate) const HOST_ACTION: &str = "app.mastervpn.host-network";
+pub(crate) const HOST_ACTION: &str = "app.pyxis.host-network";
 const SERVICE: &str = "org.freedesktop.PolicyKit1";
 const PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const INTERFACE: &str = "org.freedesktop.PolicyKit1.Authority";

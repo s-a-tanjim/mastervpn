@@ -36,7 +36,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 ip link set lo up
 # The guard names the user systemd-resolved runs as, which it reads from the bus.
-lab_private_up mastervpn-openvpn-lab
+lab_private_up pyxis-openvpn-lab
 trap '"$binary" --recover --owner 1000 >/dev/null 2>&1 || true; lab_inner_down' EXIT
 python3 - "$binary" "$root" <<'PY'
 import json, pathlib, subprocess, sys, uuid
@@ -59,7 +59,7 @@ for host, protocol in [('198.51.100.1','udp'), ('198.51.100.1','tcp-client'), ('
         input=json.dumps(request), text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert [json.loads(line)['event'] for line in result.stdout.splitlines()] == ['transport-approval-queued','protection-released']
-    assert not (pathlib.Path('/run/mastervpn-openvpn-transport-lab')/'device.json').exists()
+    assert not (pathlib.Path('/run/pyxis-openvpn-transport-lab')/'device.json').exists()
     assert state() == initial, 'Owned firewall cleanup or unchanged routing verification failed.'
 print('OpenVPN guard lab: IPv4/IPv6 TCP/UDP approvals, joined cleanup, removed journals, and unchanged routing passed; no handshake tested.')
 PY

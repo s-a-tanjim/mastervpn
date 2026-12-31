@@ -1,21 +1,21 @@
 # macOS controller
 
-`mastervpn-service macos-service` runs as the root LaunchDaemon `com.mastervpn.controller` (`/Library/PrivilegedHelperTools/mastervpn-service`) and serves the same JSON protocol as the [Linux controller](linux-controller.md); see [ARCHITECTURE.md](ARCHITECTURE.md) for the shared design. Code: `crates/service/src/macos/`.
+`pyxis-service macos-service` runs as the root LaunchDaemon `com.pyxis.controller` (`/Library/PrivilegedHelperTools/pyxis-service`) and serves the same JSON protocol as the [Linux controller](linux-controller.md); see [ARCHITECTURE.md](ARCHITECTURE.md) for the shared design. Code: `crates/service/src/macos/`.
 
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on a `utun` device, on a thread of its own |
-| OpenVPN | OpenVPN 3 Core as `libmastervpn_openvpn.dylib` on a utun the controller creates; see [OpenVPN](#openvpn) |
+| OpenVPN | OpenVPN 3 Core as `libpyxis_openvpn.dylib` on a utun the controller creates; see [OpenVPN](#openvpn) |
 | IKEv2, L2TP, PPTP, SSTP | Bundled strongSwan charon; System Configuration L2TP; our own PPTP and SSTP clients (`crates/pptp`, `crates/sstp`) on a utun. See [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos) |
-| AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos) as the user `_mastervpnoc`, on a utun the controller owns. AnyConnect: CI only |
+| AnyConnect, GlobalProtect, Fortinet | The bundled [OpenConnect helper](remote-access.md#helper-on-windows-and-macos) as the user `_pyxisoc`, on a utun the controller owns. AnyConnect: CI only |
 | Addresses and routes | `/sbin/ifconfig`, `/sbin/route`; endpoint host routes re-pointed at the default route after network changes |
-| DNS | `State:/Network/Service/com.mastervpn.tunnel/DNS` in SCDynamicStore, `SupplementalMatchDomains` `[""]` |
+| DNS | `State:/Network/Service/com.pyxis.tunnel/DNS` in SCDynamicStore, `SupplementalMatchDomains` `[""]` |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on the lo0 alias `127.77.77.53`; see [Names](#names) |
 | Guard | pf anchor, see [Guard](#guard) |
 | Network changes | `AF_ROUTE` socket; wake detected by comparing monotonic and wall clocks |
-| Socket | `/var/run/mastervpn/control.sock`, mode 0666, root-owned 0755 directory |
-| State | `/Library/Application Support/MasterVPN` (root, 0700): journal, guard files, endpoint routes |
-| Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated; panics and start errors included |
+| Socket | `/var/run/pyxis/control.sock`, mode 0666, root-owned 0755 directory |
+| State | `/Library/Application Support/Pyxis` (root, 0700): journal, guard files, endpoint routes |
+| Logs | `/Library/Logs/Pyxis` (root:admin, 0750), `service.log` rotated; panics and start errors included |
 
 Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRules`. Replacement DNS servers work for every protocol but WireGuard, which refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
 
@@ -29,7 +29,7 @@ CI only: the `protocols` job in `macos-smoke.yml` builds the engine and connects
 - **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a tunnel (`utun`, `ipsec`, `ppp`; not a PPPoE or modem line), and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.
 - **Tunnel:** the controller checks the pushed settings against the selection and creates a utun (`utun.rs`). It sets addresses, MTU, routes and the pushed DNS, permits the utun, and lends Core a duplicate of its descriptor. Core adds and strips the utun's 4-byte family header. On disconnect, the engine is joined and the permit withdrawn before the utun closes.
 - **CRV1 challenge:** as on Linux. The asking engine is joined with its challenge kept, the tunnel is removed under the retained guard, and the prompt is published; the answer goes to a fresh engine handle without credentials. After a challenge, failures end the session instead of retrying.
-- **Web sign-in:** as on [Linux](linux-controller.md#web-sign-in). While the page is open the anchor also passes TCP 443 to `<mvpn_sign_in>` without state, and a DNS entry sends only the sites' names to `127.77.77.53`. A thread of its own empties the table at the deadline. The ordinary guard is verified again before the tunnel is set up. CI only.
+- **Web sign-in:** as on [Linux](linux-controller.md#web-sign-in). While the page is open the anchor also passes TCP 443 to `<pyxis_sign_in>` without state, and a DNS entry sends only the sites' names to `127.77.77.53`. A thread of its own empties the table at the deadline. The ordinary guard is verified again before the tunnel is set up. CI only.
 - **Not built:** a reconnect inside the engine, which ends the attempt for the executor to retry.
 
 ## Names
@@ -37,9 +37,9 @@ CI only: the `protocols` job in `macos-smoke.yml` builds the engine and connects
 The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `macos/names.rs` supplies the platform side. CI only, and without direct resolvers on the map.
 
 - **Listener:** the lo0 alias `127.77.77.53:53`, published as the tunnel's only DNS server. Queries are answered only from a loopback source.
-- **Learned addresses:** pf tables `<mvpn_tunnel>` (blocked off the tunnel) and `<mvpn_direct>` (passed outside it) first, then host routes: into the utun for tunnel-ruled addresses, through the physical default gateway for direct-ruled ones. Direct routes are recorded in `learned-routes` and removed after a crash. The tables are refilled after every anchor load and compared on each full check, with a `netstat -rn` route check.
-- **This Mac's resolvers (split DNS):** the primary service's DNS entry in SCDynamicStore, re-read on each full check. A tunnel's service is skipped (IPv4's primary service, then IPv6's); with none left, a name that only follows its traffic is asked through the tunnel, and one wired to them fails. Queries to them leave by the physical interface (`IP_BOUND_IF`); the guard passes them to `<mvpn_dns>` port 53 for root only (`user 0`).
-- **The map's resolvers:** direct ones join `<mvpn_dns>` and are asked on the physical default route's interface, so one behind a second interface does not answer, nor any while a tunnel holds that route; the pass comes before the block of `<mvpn_tunnel>`, which may hold the same address. Tunnel ones get a host route into the utun.
+- **Learned addresses:** pf tables `<pyxis_tunnel>` (blocked off the tunnel) and `<pyxis_direct>` (passed outside it) first, then host routes: into the utun for tunnel-ruled addresses, through the physical default gateway for direct-ruled ones. Direct routes are recorded in `learned-routes` and removed after a crash. The tables are refilled after every anchor load and compared on each full check, with a `netstat -rn` route check.
+- **This Mac's resolvers (split DNS):** the primary service's DNS entry in SCDynamicStore, re-read on each full check. A tunnel's service is skipped (IPv4's primary service, then IPv6's); with none left, a name that only follows its traffic is asked through the tunnel, and one wired to them fails. Queries to them leave by the physical interface (`IP_BOUND_IF`); the guard passes them to `<pyxis_dns>` port 53 for root only (`user 0`).
+- **The map's resolvers:** direct ones join `<pyxis_dns>` and are asked on the physical default route's interface, so one behind a second interface does not answer, nor any while a tunnel holds that route; the pass comes before the block of `<pyxis_tunnel>`, which may hold the same address. Tunnel ones get a host route into the utun.
 - **At connect:** `dscacheutil -flushcache`, `killall -HUP mDNSResponder`, then a lookup of each exact ruled name.
 - **Per engine:** WireGuard knows what the tunnel carries from its peers; OpenVPN, PPTP and SSTP from the assigned addresses; IKEv2 from its selectors. L2TP routes into its ppp link.
 
@@ -47,28 +47,28 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 
 - Status: any local user who can open the socket.
 - Connect, Disconnect, prompt answers: root, or a caller whose audit token (`LOCAL_PEERTOKEN`) has the console audit session in `State:/Users/ConsoleUser`, for the same UID. SSH sessions are refused.
-- With `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set at build time, non-root callers must also match that code requirement, which keeps programs of other signers out. The kernel's flags for the process must show a valid signature with the hardened runtime, not made by the linker, without `get-task-allow` or a debugger, which keeps injected code and debuggers out. Not yet run with a signed client. Without the variable the console session alone decides.
+- With `PYXIS_MACOS_CLIENT_REQUIREMENT` set at build time, non-root callers must also match that code requirement, which keeps programs of other signers out. The kernel's flags for the process must show a valid signature with the hardened runtime, not made by the linker, without `get-task-allow` or a debugger, which keeps injected code and debuggers out. Not yet run with a signed client. Without the variable the console session alone decides.
 
   The controller builds only with a requirement that holds `anchor apple generic` and a team ID, joined by `and` alone. For a release, with the certificate fields of Developer ID, which leave out the team's development builds:
 
   ```text
-  anchor apple generic and identifier "app.mastervpn.desktop" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "<team ID>"
+  anchor apple generic and identifier "app.pyxis.desktop" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "<team ID>"
   ```
 
   `build-pkg.sh` refuses a signed package without it, one whose app does not satisfy it, and one whose app has an entitlement that lets other code in (`disable-library-validation`, `allow-dyld-environment-variables`, `get-task-allow`).
 
 ## Guard
 
-The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "com.apple/*"` rule evaluates it, so `/etc/pf.conf` is never edited. pf is enabled by reference token (`pfctl -E` / `-X`), so it returns to its earlier state. Rules and tables reach `pfctl` on its standard input. `guard.rules` only records them for the next daemon: before a change that opens something, after one that blocks more. The guard is armed before the tunnel, read again before each attempt creates anything, and blocks everything except:
+The anchor `com.apple/250.pyxis` is loaded with `pfctl`; the stock `anchor "com.apple/*"` rule evaluates it, so `/etc/pf.conf` is never edited. pf is enabled by reference token (`pfctl -E` / `-X`), so it returns to its earlier state. Rules and tables reach `pfctl` on its standard input. `guard.rules` only records them for the next daemon: before a change that opens something, after one that blocks more. The guard is armed before the tunnel, read again before each attempt creates anything, and blocks everything except:
 
 - the tunnel interface;
-- peer endpoints, from any user; for OpenConnect, from `_mastervpnoc` only, whose other TCP and UDP is dropped directly after, whatever is routed;
+- peer endpoints, from any user; for OpenConnect, from `_pyxisoc` only, whose other TCP and UDP is dropped directly after, whatever is routed;
 - DHCP (ports only) and neighbour discovery;
 - loopback;
 - local networks the user allowed;
 - a reachable VPN's pinned networks on its link ([below](#other-vpn-software));
 - with names, the tables above;
-- during a web sign-in, TCP 443 to `<mvpn_sign_in>`, and port 53 to `<mvpn_dns>` for `user 0`.
+- during a web sign-in, TCP 443 to `<pyxis_sign_in>`, and port 53 to `<pyxis_dns>` for `user 0`.
 
 Before each tunnel's pass, `block drop in quick on ! utunN inet to <address>` (`inet6` for IPv6) drops packets for each of its addresses that arrive on another link; loopback has passed before. pf looks for a state before it reads rules, so the tunnel's own passes end in `keep state (if-bound)`: a floating state would let in a forged packet that fits an open connection. The address rules stand before the link gets its address and until the next link or release; IKEv2's and L2TP's follow as soon as the address is known. `block drop in quick on utunN all` keeps out what begins beyond the tunnel; with "Allow incoming connections", `pass in quick` rules before it let in TCP, UDP and echo requests for the tunnel's own addresses while the tunnel is permitted, and end pf's evaluation, so a `block in` of the user's own does not apply to those; replies and ICMP errors fit the state of what this Mac sent. A check fails on an address or route on the link that the controller did not set; on L2TP's, foreign routes are deleted and fail it only if they stay. The rules are the same for a utun, where CI loads them, and for L2TP's ppp link, where they have never run. XNU itself drops packets for a `utun` address on another interface unless forwarding is on, but not for a ppp link, and answers ARP only for the receiving interface's own addresses.
 
@@ -90,7 +90,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never ru
 
 ## Lockdown
 
-"Block traffic without VPN" is a second anchor, `com.apple/251.mastervpn.lockdown` (`guard/standing.rs`, state in `lockdown.rs`), with its own pf reference token, taken afresh by each daemon run. `anchor "com.apple/*"` evaluates anchors in name order and the first `quick` match ends evaluation, so the session's anchor always decides first. The lockdown anchor passes:
+"Block traffic without VPN" is a second anchor, `com.apple/251.pyxis.lockdown` (`guard/standing.rs`, state in `lockdown.rs`), with its own pf reference token, taken afresh by each daemon run. `anchor "com.apple/*"` evaluates anchors in name order and the first `quick` match ends evaluation, so the session's anchor always decides first. The lockdown anchor passes:
 
 - everything, as its first rule, while a session's guard is armed or a pause runs;
 - loopback, DHCP and neighbour discovery;
@@ -103,7 +103,7 @@ then blocks everything outbound. Every pass but the lookups is `no state`, so no
 - **Server names:** with lockdown on, endpoint names are looked up in `/etc/hosts` first, then asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
 - **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed or if pf's listing differs, and turns pf on again if it is off. If the rules cannot be loaded, everything but loopback, DHCP and neighbour discovery is blocked.
 - **Pause:** at most 300 s of a clock that counts sleep, looked at every second.
-- **Setting:** `/Library/Application Support/MasterVPN/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
+- **Setting:** `/Library/Application Support/Pyxis/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
 - **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which removes the anchor and then the setting, and fails if the setting stays. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).
 
 ## Recovery
@@ -115,16 +115,16 @@ The journal and the retained guard survive SIGKILL; after a restart the controll
 
 ## Packaging
 
-[`packaging/macos/build-pkg.sh`](../packaging/macos/build-pkg.sh) builds one package with the app (`/Applications/MasterVPN.app`) and the controller. Signing and notarization use `MASTERVPN_INSTALLER_IDENTITY` and `MASTERVPN_NOTARY_PROFILE`; without them the package is unsigned and Gatekeeper rejects it from the Finder.
+[`packaging/macos/build-pkg.sh`](../packaging/macos/build-pkg.sh) builds one package with the app (`/Applications/Pyxis.app`) and the controller. Signing and notarization use `PYXIS_INSTALLER_IDENTITY` and `PYXIS_NOTARY_PROFILE`; without them the package is unsigned and Gatekeeper rejects it from the Finder.
 
 - **preinstall** refuses while `macos-session-active` reports a session or cannot tell. **postinstall** bootstraps the daemon.
 - **uninstall.sh** (sudo) stops the daemon, waits up to 30 s for it to end, and runs `macos-restore-networking`; if that fails it deletes nothing. Otherwise it removes everything except the user's profiles.
-- `MASTERVPN_BUNDLE_STRONGSWAN=1` adds the component `com.mastervpn.strongswan` ([`build-strongswan.sh`](../packaging/macos/build-strongswan.sh)). The script fails when what it built names a path of the build tree or a home directory, or loads a library from outside the system and its own directory. Without the component IKEv2 is not offered, and status reports `notInBuild` (`engineNotLoaded` if charon is installed but not trusted).
+- `PYXIS_BUNDLE_STRONGSWAN=1` adds the component `com.pyxis.strongswan` ([`build-strongswan.sh`](../packaging/macos/build-strongswan.sh)). The script fails when what it built names a path of the build tree or a home directory, or loads a library from outside the system and its own directory. Without the component IKEv2 is not offered, and status reports `notInBuild` (`engineNotLoaded` if charon is installed but not trusted).
 
-- `MASTERVPN_BUNDLE_OPENVPN=1` adds `libmastervpn_openvpn.dylib` beside the controller (`build-openvpn.sh`). Without it OpenVPN is not offered.
-- [`build-openconnect.sh`](../packaging/macos/build-openconnect.sh) builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) into `target/openconnect-stage`. When that exists, the package gets the component `com.mastervpn.openconnect` (`/Library/PrivilegedHelperTools/mastervpn-openconnect`), whose postinstall creates the hidden user and group `_mastervpnoc` with the first number free for both, from 499 down to 401. Without it AnyConnect, GlobalProtect and Fortinet are reported as `notInBuild`.
+- `PYXIS_BUNDLE_OPENVPN=1` adds `libpyxis_openvpn.dylib` beside the controller (`build-openvpn.sh`). Without it OpenVPN is not offered.
+- [`build-openconnect.sh`](../packaging/macos/build-openconnect.sh) builds the [OpenConnect helper](dependencies.md#openconnect-helper-windows-macos) into `target/openconnect-stage`. When that exists, the package gets the component `com.pyxis.openconnect` (`/Library/PrivilegedHelperTools/pyxis-openconnect`), whose postinstall creates the hidden user and group `_pyxisoc` with the first number free for both, from 499 down to 401. Without it AnyConnect, GlobalProtect and Fortinet are reported as `notInBuild`.
 
-`release.yml` builds an Apple silicon package only and attaches `mastervpn-<version>-macos-arm64.pkg` if its install tests pass. [`install.sh`](../scripts/install.sh) installs it as root with `installer`, which accepts unsigned packages, from a copy that root made and checked.
+`release.yml` builds an Apple silicon package only and attaches `pyxis-<version>-macos-arm64.pkg` if its install tests pass. [`install.sh`](../scripts/install.sh) installs it as root with `installer`, which accepts unsigned packages, from a copy that root made and checked.
 
 CI (`macos-smoke.yml`) runs [`smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1` whose DNS server answers inside the tunnel; it covers split DNS, Block app DNS, a tunnel rule, a retry after the peer goes silent that routes learned names again, and a direct rule across SIGKILL. Then [`package-smoke.sh`](../scripts/macos/package-smoke.sh) (install, update, uninstall). Its `protocols` job builds the dylib and its ABI test, loads it from the controller, and runs [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py) against an OpenVPN 2 server on an lo0 alias: UDP and TCP, guard, pushed DNS, a wrong password, SIGKILL recovery, disconnect, a CRV1 challenge answered with `answer-authentication`, and web sign-in: the page before, while and after it is open, refusal, deadline and SIGKILL. On one host the server's tunnel address is local, so data is shown by packet counters, not a round trip. The same job then runs [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py) against the crate's test peer on an lo0 alias, which answers pings through the tunnel itself: guard, DNS from IPCP, a ping, SIGKILL recovery, reconnect, disconnect and a wrong password. It builds the OpenConnect helper and runs [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) against `anyconnect-sso-peer.py` on an lo0 alias. Last, it builds charon with `build-strongswan.sh`, installs it, and runs [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) against Homebrew's strongSwan on an lo0 alias with EAP-MSCHAPv2: selectors, guard, pushed DNS, data by packet counters on both ends, SIGKILL recovery, reconnect with replacement DNS, a wrong password and an untrusted CA.
 
@@ -147,4 +147,4 @@ Everything so far ran only on CI runners.
     No connection to a local network, a direct name or another VPN's network outlives Disconnect under lockdown, and they work without state.
 12. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.
 13. Web sign-in: a real provider in Safari and Chrome, IPv6, sleep during the window, a network change during it; that opening stays within its 6 s on real networks. CI shows mDNSResponder using the DNS entry.
-14. The OpenConnect helper, most doubtful first: a session under launchd, with its change of user; pf's `user _mastervpnoc` match for IPv6 (CI shows it for IPv4); throughput with the channel's datagram buffers; `IP_BOUND_IF`; the browser sign-in with the helper's `[::1]:29786`.
+14. The OpenConnect helper, most doubtful first: a session under launchd, with its change of user; pf's `user _pyxisoc` match for IPv6 (CI shows it for IPv4); throughput with the channel's datagram buffers; `IP_BOUND_IF`; the browser sign-in with the helper's `[::1]:29786`.

@@ -2,7 +2,7 @@ use super::super::session::Session;
 use super::session::phase;
 use super::*;
 use crate::executor::Executor;
-use mastervpn_core::connection::model::{
+use pyxis_core::connection::model::{
     ConnectionPhase, FailureCode, ProtectionMode, ProtectionState,
 };
 use std::time::Duration;

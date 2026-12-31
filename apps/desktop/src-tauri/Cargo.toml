@@ -1,5 +1,5 @@
 [package]
-name = "mastervpn-desktop"
+name = "pyxis-desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "mastervpn_desktop"
+name = "pyxis_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
@@ -18,9 +18,9 @@ network = []
 # Former name of `network`, kept for existing lab scripts.
 linux-lab = ["network"]
 # For tests on Linux: a system start against the controller that phones run.
-phone-controller = ["mastervpn-service/mobile"]
+phone-controller = ["pyxis-service/mobile"]
 # OpenVPN in a phone app: see crates/service/build.rs.
-openvpn-native = ["mastervpn-mobile/openvpn-native"]
+openvpn-native = ["pyxis-mobile/openvpn-native"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
@@ -28,8 +28,8 @@ tauri-build = { version = "2.7.4", features = [] }
 [dependencies]
 tauri = { version = "2.12.5", features = [] }
 tokio.workspace = true
-mastervpn-core = { path = "../../../crates/core" }
-mastervpn-ipc = { path = "../../../crates/ipc" }
+pyxis-core = { path = "../../../crates/core" }
+pyxis-ipc = { path = "../../../crates/ipc" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -44,8 +44,8 @@ tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-mastervpn-mobile = { path = "../../../crates/mobile" }
-tauri-plugin-mastervpn = { path = "../../../crates/mobile-plugin" }
+pyxis-mobile = { path = "../../../crates/mobile" }
+tauri-plugin-pyxis = { path = "../../../crates/mobile-plugin" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # What Java calls to start a VPN without a window. The version Tauri uses.
@@ -61,7 +61,7 @@ tokio = { workspace = true, features = ["test-util"] }
 
 # The phones' controller, for a system start without a window.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-mastervpn-service = { path = "../../../crates/service" }
+pyxis-service = { path = "../../../crates/service" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

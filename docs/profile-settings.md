@@ -59,7 +59,7 @@ Connect sends the saved revision to the controller, which keeps that configurati
 | Item | Where |
 | --- | --- |
 | Name, summary, revision, credential reference | SQLite `profiles.db` (schema 5) in the app data directory |
-| Raw configuration and secrets | System keychain, under a credential slot, as `mvpn1:` and Base64 on one line |
+| Raw configuration and secrets | System keychain, under a credential slot, as `pyxis1:` and Base64 on one line |
 | Owned keychain slots | `credential_slots` table |
 | On Android and iOS, the request for a start by the system, without a sign-in; on Android also how its sign-ins went | `system_start` table; for iOS see [Connect On Demand](ios.md#connect-on-demand) |
 | Session-only profiles | Memory; gone when the app exits |

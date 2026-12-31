@@ -11,25 +11,25 @@ class TestGateSocket {
     openvpn::ScopedFD fd_;
 public:
     explicit TestGateSocket(std::shared_ptr<SocketTestState> state) : state_(std::move(state)) {}
-    bool capture(int fd, mvp_transport_offer &offer) {
+    bool capture(int fd, pyxis_transport_offer &offer) {
         fd_.reset(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
         state_->duplicate = fd_();
         if (!fd_.defined()) return false;
         offer.socket_cookie = 5; offer.namespace_device = 6; offer.namespace_inode = 7;
         return true;
     }
-    bool approve(const mvp_transport_offer &offer, uint32_t mark) {
+    bool approve(const pyxis_transport_offer &offer, uint32_t mark) {
         CHECK(offer.socket_cookie == 5 && offer.namespace_device == 6 && offer.namespace_inode == 7);
         if (state_->refuse) return false;
         state_->mark = mark; return true;
     }
     void close() { fd_.reset(); }
 };
-template<class Gate> static mvp_transport_offer socket_review(Gate &gate) {
+template<class Gate> static pyxis_transport_offer socket_review(Gate &gate) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
         const auto offer = gate.read();
-        if (offer.state == MVP_TRANSPORT_REVIEW) return offer;
+        if (offer.state == PYXIS_TRANSPORT_REVIEW) return offer;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     CHECK(false); return {};
@@ -44,13 +44,13 @@ public:
     }
 };
 static void check_socket_gate() {
-    static_assert(sizeof(mvp_transport_offer) == 72);
-    static_assert(offsetof(mvp_transport_offer, target) == 16);
-    static_assert(offsetof(mvp_transport_offer, mark) == 44);
-    static_assert(offsetof(mvp_transport_offer, socket_cookie) == 48);
-    static_assert(offsetof(mvp_transport_offer, namespace_inode) == 64);
-    const mvp_transport_target target{{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
-#ifndef MVP_OVPN_PHONE
+    static_assert(sizeof(pyxis_transport_offer) == 72);
+    static_assert(offsetof(pyxis_transport_offer, target) == 16);
+    static_assert(offsetof(pyxis_transport_offer, mark) == 44);
+    static_assert(offsetof(pyxis_transport_offer, socket_cookie) == 48);
+    static_assert(offsetof(pyxis_transport_offer, namespace_inode) == 64);
+    const pyxis_transport_target target{{4, {198, 51, 100, 1}}, 1194, PYXIS_TRANSPORT_UDP};
+#ifndef PYXIS_OVPN_PHONE
     LinuxTransportSocket::Facts facts;
     facts.domain = AF_INET; facts.type = SOCK_DGRAM; facts.protocol = IPPROTO_UDP;
     facts.cookie = 5; facts.device = 6; facts.inode = 7;
@@ -79,13 +79,13 @@ static void check_socket_gate() {
     // Ordinary inspection never accepts the test fixture as a socket.
     TransportGate<> ordinary;
     CHECK(!ordinary.protect(reader(), target, "198.51.100.1", false));
-    CHECK(ordinary.read().state == MVP_TRANSPORT_INVALID && ordinary.read().error == MVP_TRANSPORT_BAD_SOCKET);
+    CHECK(ordinary.read().state == PYXIS_TRANSPORT_INVALID && ordinary.read().error == PYXIS_TRANSPORT_BAD_SOCKET);
     CHECK(::fcntl(reader(), F_GETFD) >= 0);
     auto state = std::make_shared<SocketTestState>();
     TransportGate<TestGateSocket> gate{TestGateSocket(state)};
     for (const auto &address : {"198.51.100.2", "2001:db8::1", "invalid"}) {
         CHECK(!gate.protect(reader(), target, address, false));
-        CHECK(gate.read().state == MVP_TRANSPORT_INVALID && state->duplicate == -1);
+        CHECK(gate.read().state == PYXIS_TRANSPORT_INVALID && state->duplicate == -1);
     }
     CHECK(!gate.protect(reader(), target, "198.51.100.1", true));
     bool allowed = false;
@@ -95,44 +95,44 @@ static void check_socket_gate() {
         const auto offer = socket_review(gate);
         CHECK(offer.generation && offer.target.port == 1194 && offer.socket_cookie == 5 && !offer.mark);
         CHECK(::fcntl(state->duplicate, F_GETFD) & FD_CLOEXEC);
-        CHECK(gate.approve(offer.generation + 1, 42) == MVP_INVALID_STATE);
-        CHECK(gate.approve(offer.generation, 0) == MVP_INVALID_ARGUMENT);
-        CHECK(gate.reject(offer.generation + 1) == MVP_INVALID_STATE);
-        if (mode == 0) CHECK(gate.reject(offer.generation) == MVP_OK);
+        CHECK(gate.approve(offer.generation + 1, 42) == PYXIS_INVALID_STATE);
+        CHECK(gate.approve(offer.generation, 0) == PYXIS_INVALID_ARGUMENT);
+        CHECK(gate.reject(offer.generation + 1) == PYXIS_INVALID_STATE);
+        if (mode == 0) CHECK(gate.reject(offer.generation) == PYXIS_OK);
         else if (mode == 1) gate.close();
-        else CHECK(gate.approve(offer.generation, 42) == (mode == 2 ? MVP_UNSUPPORTED : MVP_OK));
+        else CHECK(gate.approve(offer.generation, 42) == (mode == 2 ? PYXIS_UNSUPPORTED : PYXIS_OK));
         worker.join();
         CHECK(allowed == (mode == 3));
-        CHECK(gate.read().state == (mode == 0 ? MVP_TRANSPORT_REJECTED : mode == 1 ? MVP_TRANSPORT_CLOSED
-            : mode == 2 ? MVP_TRANSPORT_INVALID : MVP_TRANSPORT_RELEASED));
+        CHECK(gate.read().state == (mode == 0 ? PYXIS_TRANSPORT_REJECTED : mode == 1 ? PYXIS_TRANSPORT_CLOSED
+            : mode == 2 ? PYXIS_TRANSPORT_INVALID : PYXIS_TRANSPORT_RELEASED));
         CHECK(!gate.read().target.port && !gate.read().socket_cookie && !gate.read().namespace_inode);
-        CHECK(gate.approve(offer.generation, 42) == MVP_INVALID_STATE);
+        CHECK(gate.approve(offer.generation, 42) == PYXIS_INVALID_STATE);
         CHECK(::fcntl(state->duplicate, F_GETFD) < 0 && errno == EBADF);
         CHECK(::fcntl(reader(), F_GETFD) >= 0);
     }
     CHECK(state->mark == 42);
     TransportGate<TestGateSocket> timed{TestGateSocket(state), std::chrono::milliseconds(20)};
     CHECK(!timed.protect(reader(), target, "198.51.100.1", false));
-    CHECK(timed.read().state == MVP_TRANSPORT_TIMED_OUT);
-    CHECK(timed.approve(timed.read().generation, 42) == MVP_INVALID_STATE);
+    CHECK(timed.read().state == PYXIS_TRANSPORT_TIMED_OUT);
+    CHECK(timed.approve(timed.read().generation, 42) == PYXIS_INVALID_STATE);
     PausedSocketGate paused(state);
     std::thread worker([&] { allowed = paused.protect(reader(), target, "198.51.100.1", false); });
     const auto pending = socket_review(paused);
-    CHECK(paused.approve(pending.generation, 42) == MVP_OK);
+    CHECK(paused.approve(pending.generation, 42) == PYXIS_OK);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!paused.arrived.load()) { CHECK(std::chrono::steady_clock::now() < deadline); std::this_thread::yield(); }
-    CHECK(paused.read().state == MVP_TRANSPORT_APPROVED && !paused.read().socket_cookie);
+    CHECK(paused.read().state == PYXIS_TRANSPORT_APPROVED && !paused.read().socket_cookie);
     paused.cancel(); paused.proceed.store(true); worker.join();
-    CHECK(!allowed && paused.read().state == MVP_TRANSPORT_CANCELLED);
+    CHECK(!allowed && paused.read().state == PYXIS_TRANSPORT_CANCELLED);
     CHECK(!paused.protect(reader(), target, "198.51.100.1", false));
     for (int iteration = 0; iteration < 25; ++iteration) {
         auto race_state = std::make_shared<SocketTestState>();
         TransportGate<TestGateSocket> race{TestGateSocket(race_state)};
         std::thread engine([&] { (void)race.protect(reader(), target, "198.51.100.1", false); });
         const auto offer = socket_review(race);
-        std::thread approve([&] { const int result = race.approve(offer.generation, 42); CHECK(result == MVP_OK || result == MVP_INVALID_STATE); });
+        std::thread approve([&] { const int result = race.approve(offer.generation, 42); CHECK(result == PYXIS_OK || result == PYXIS_INVALID_STATE); });
         race.cancel(); approve.join(); engine.join();
-        CHECK(race.read().state == MVP_TRANSPORT_CANCELLED);
+        CHECK(race.read().state == PYXIS_TRANSPORT_CANCELLED);
         CHECK(::fcntl(race_state->duplicate, F_GETFD) < 0 && errno == EBADF);
         CHECK(::fcntl(reader(), F_GETFD) >= 0);
     }

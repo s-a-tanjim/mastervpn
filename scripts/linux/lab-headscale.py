@@ -17,7 +17,7 @@ names only the lab, and marked Tailscale packets to anywhere else are dropped
 Tailscale, pinned by version and checksum, unless they are in the state folder.
 
 Topology (documentation ranges, so nothing counts as a local network):
-  main, the client: tailscaled, MasterVPN; ovc0 198.51.100.1
+  main, the client: tailscaled, Pyxis; ovc0 198.51.100.1
     --ovc0/ovc1-- ovnet  198.51.100.2: headscale, STUN, the WireGuard server
                          (10.200.0.2: page and DNS), and the "internet" 203.0.113.10
     --ovs0/ovs1-- ovpeer 198.51.100.6: the second tailnet node, with the subnet
@@ -64,7 +64,7 @@ DOWNLOADS = {
 CONTROL = "http://198.51.100.2:8080"
 SUBNET = "192.0.2.0/25"
 TUNNEL_NAME, PEER_NAME, CORP_NAME, PLAIN_NAME = (
-    "probe.mastervpn.test", "ovpeer.tail.test", "app.corp.test", "app.plain.test")
+    "probe.pyxis.test", "ovpeer.tail.test", "app.corp.test", "app.plain.test")
 # Only asked for in `dns doh`. Nothing listens there: the attempt is what counts.
 OUTSIDE, DOH_NAME = "203.0.113.10", "app.doh.test"
 CLIENT_SOCKET = STATE / "client.sock"
@@ -245,7 +245,7 @@ def network():
 
 
 def wireguard():
-    """MasterVPN's server in ovnet, and a plain WireGuard pair, wglab0, as an unknown VPN."""
+    """Pyxis's server in ovnet, and a plain WireGuard pair, wglab0, as an unknown VPN."""
     keys = {}
     for name in ("server", "client", "plain-server", "plain-client"):
         private = run("wg", "genkey")

@@ -14,7 +14,7 @@ use crate::{
         forwarder::{Apply, Host, RawSock, Upstream, Work},
     },
 };
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 use std::{
     collections::BTreeSet,
     io,
@@ -279,7 +279,7 @@ pub(crate) async fn close(mac: &mut impl Opening) -> Result<(), FailureCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::domain::Placement;
+    use pyxis_core::domain::Placement;
     use std::{sync::atomic::AtomicBool, sync::atomic::Ordering::SeqCst, time::Instant};
 
     fn ip(text: &str) -> IpAddr {

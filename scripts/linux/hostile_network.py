@@ -24,14 +24,14 @@ import tempfile
 import time
 
 INTERFACE, PEER, NETNS, BEHIND = "ovh0", "ovh1", "ovlan", "ovnet"
-CONNECTION = "mastervpn-lab"
+CONNECTION = "pyxis-lab"
 # Private networks: a full tunnel leaves them reachable, as it does a real local network.
 PREFIX, OWN_ADDRESS = ipaddress.ip_address("fd00:db8:77::"), "172.31.77.2/24"
 # The address of the server that the network names, by its kind.
 SERVERS = {"unique-local": "fd00:db8:77::1", "IPv4": "172.31.77.1", "link-local": "fe80::77"}
 PREFIX_LENGTHS = {"unique-local": 64, "IPv4": 24, "link-local": 64}
 FALSE_ANSWER = ipaddress.ip_address("192.0.2.66")
-SETTINGS = Path("/run/NetworkManager/conf.d/90-mastervpn-lab.conf")
+SETTINGS = Path("/run/NetworkManager/conf.d/90-pyxis-lab.conf")
 LIFETIME = 600
 
 

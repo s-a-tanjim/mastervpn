@@ -47,7 +47,7 @@ pub(super) struct Attempt {
     pub challenge: bool,
     /// The server holds the attempt for a web sign-in.
     pub waits: bool,
-    /// `mvp_failure` instead of an answer.
+    /// `pyxis_failure` instead of an answer.
     pub failure: u32,
     pub tun: Option<abi::TunOffer>,
 }
@@ -122,7 +122,7 @@ pub(super) fn offer(address: &str, dns: &[&str], mtu: u32) -> abi::TunOffer {
 /// What the engine publishes only after a look found nothing.
 #[derive(Clone, Copy)]
 pub(super) enum Late {
-    /// `mvp_failure`.
+    /// `pyxis_failure`.
     Failure(u32),
     Challenge,
 }
@@ -134,7 +134,7 @@ struct Record {
     credentials: Vec<(String, String)>,
     answers: Vec<String>,
     flags: Vec<u32>,
-    /// `mvp_failure` of the engine that runs now.
+    /// `pyxis_failure` of the engine that runs now.
     failure: u32,
     /// The next look at the tunnel finds it closed, and this right after it.
     late: Option<Late>,
@@ -195,7 +195,7 @@ impl Office {
         self.record().flags.clone()
     }
 
-    /// The running engine reports this `mvp_failure`.
+    /// The running engine reports this `pyxis_failure`.
     pub(super) fn fail(&self, failure: u32) {
         self.record().failure = failure;
     }
@@ -293,7 +293,7 @@ fn text(start: *const u8, length: usize) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// `MVP_OK` or `MVP_INVALID_STATE`.
+/// `PYXIS_OK` or `PYXIS_INVALID_STATE`.
 fn allowed(allowed: bool) -> i32 {
     if allowed { 0 } else { 4 }
 }

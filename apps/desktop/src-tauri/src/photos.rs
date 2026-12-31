@@ -4,7 +4,7 @@
 #[tauri::command]
 pub(super) async fn discard_photos() -> Result<(), String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    tauri_plugin_mastervpn::discard_photos()
+    tauri_plugin_pyxis::discard_photos()
         .await
         .map_err(|_| "The photo could not be deleted.".to_string())?;
     Ok(())

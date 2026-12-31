@@ -50,7 +50,7 @@ use gotatun::{
     tun::tun_async_device::TunDevice,
     x25519::StaticSecret,
 };
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
     model::{FailureCode, ProtectionState, SessionRouting},
 };

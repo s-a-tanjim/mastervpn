@@ -69,6 +69,6 @@ describe("what happens after a restart", () => {
       return [signIn.waits, connect.when, connect.tag?.text];
     };
     expect(at(true)).toEqual([false, "Then", "Connects"]);
-    expect(at(false)).toEqual([true, "When you open MasterVPN", "Connects"]);
+    expect(at(false)).toEqual([true, "When you open Pyxis", "Connects"]);
   });
 });

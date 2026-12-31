@@ -5,18 +5,18 @@
 //! inherited, and then carries packets between openconnect and that channel.
 //!
 //! The channel keeps message boundaries. Its first messages are reports
-//! (`mastervpn_core::remote_access::openconnect::Report`); after the tunnel's,
+//! (`pyxis_core::remote_access::openconnect::Report`); after the tunnel's,
 //! each message is one IP packet.
-use mastervpn_core::remote_access::openconnect::{sign_in_message, tunnel_message};
+use pyxis_core::remote_access::openconnect::{sign_in_message, tunnel_message};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     process::ExitCode,
 };
 
-pub const PROGRAM: &str = "/usr/lib/mastervpn/openconnect-report";
+pub const PROGRAM: &str = "/usr/lib/pyxis/openconnect-report";
 /// The variable that holds the channel's descriptor number.
-pub const CHANNEL: &str = "MASTERVPN_CHANNEL";
+pub const CHANNEL: &str = "PYXIS_CHANNEL";
 /// openconnect's own variable: the descriptor it exchanges packets on.
 const PACKETS: &str = "VPNFD";
 /// Packets moved one way before the other way has a turn.

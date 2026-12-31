@@ -3,7 +3,7 @@
 //! changed or sent. The result goes to the window only, never into logs or
 //! the diagnostics report.
 use crate::text::printable;
-use mastervpn_core::model::{HostDomain, HostNetwork, HostOwner, HostResolver, HostRoute};
+use pyxis_core::model::{HostDomain, HostNetwork, HostOwner, HostResolver, HostRoute};
 use std::net::IpAddr;
 
 #[cfg(any(target_os = "macos", test))]
@@ -34,7 +34,7 @@ pub(crate) use platform::all_routes;
 #[cfg(windows)]
 pub(crate) use platform::{forward_table, ip};
 
-/// Whether an adapter belongs to MasterVPN or VPN software it recognises.
+/// Whether an adapter belongs to Pyxis or VPN software it recognises.
 #[cfg(windows)]
 pub(crate) fn is_vpn(name: &str, description: &str) -> bool {
     owner::windows::interface(name, description).is_some()
@@ -107,7 +107,7 @@ fn resolver(
     };
     for server in servers.into_iter().take(MAX_SERVERS) {
         if owner::is_forwarder(server) {
-            resolver.owner = HostOwner::MasterVpn;
+            resolver.owner = HostOwner::Pyxis;
         }
         let server = server.to_string();
         if !resolver.servers.contains(&server) {
@@ -143,7 +143,7 @@ fn without_repeats(routes: Vec<HostRoute>) -> Vec<HostRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::model::{HostRouteKind, HostRouteOrigin};
+    use pyxis_core::model::{HostRouteKind, HostRouteOrigin};
 
     pub(super) fn route(destination: &str) -> HostRoute {
         HostRoute {
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(resolver(None, [], none, HostOwner::Unknown), None);
         let forwarder = IpAddr::from([127, 77, 12, 34]);
         let found = resolver(None, [forwarder], [], HostOwner::Unknown).unwrap();
-        assert_eq!(found.owner, HostOwner::MasterVpn);
+        assert_eq!(found.owner, HostOwner::Pyxis);
     }
 
     #[test]

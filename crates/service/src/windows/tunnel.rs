@@ -1,7 +1,7 @@
 //! WireGuard session adapter for Windows.
 //!
 //! [`WindowsTunnel`] implements the executor's `Platform` trait, so the shared
-//! connection state machine in `mastervpn_core::connection` drives it the same
+//! connection state machine in `pyxis_core::connection` drives it the same
 //! way it drives `LinuxPlatform` (`crates/service/src/wireguard/session.rs`).
 //!
 //! Sequence per attempt, as on Linux:
@@ -48,7 +48,7 @@ use crate::{
     other_vpns::{Pace, Yield},
 };
 use ipnet::IpNet;
-use mastervpn_core::connection::{
+use pyxis_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
     model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
 };
@@ -66,7 +66,7 @@ use windows_sys::{
 
 /// Fixed adapter identity so a guarded retry reuses the same interface GUID.
 pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
-const ADAPTER_NAME: &str = "MasterVPN";
+const ADAPTER_NAME: &str = "Pyxis";
 
 /// The session input shared with the macOS controller.
 pub type Configuration = crate::session_config::Session;

@@ -1,13 +1,13 @@
 //! The remote-access protocols: connection options and Connect.
 use super::*;
 use crate::store::SavedLogin;
-use mastervpn_core::{
+use pyxis_core::{
     import::ImportedProfile,
     model::{ProfileRecord, RemoteAccessConnectInput, RemoteAccessConnectionOptions, StorageMode},
     policy::MAX_DESTINATIONS,
     remote_access::{Platform, RemoteAccessProfile, credential_ok, openconnect::username_ok},
 };
-use mastervpn_ipc::RemoteAccessInput;
+use pyxis_ipc::RemoteAccessInput;
 
 async fn capable(
     client: &impl ControllerClient,
@@ -248,7 +248,7 @@ pub(super) async fn connect_using(
 mod tests {
     use super::*;
     use crate::tests::app;
-    use mastervpn_core::model::Protocol;
+    use pyxis_core::model::Protocol;
     use std::sync::Mutex;
     use tauri::Manager;
 
@@ -283,7 +283,7 @@ mod tests {
 
     fn document(protocol: &str, server: &str) -> String {
         let mut value = serde_json::json!({
-            "format": "mastervpn-remote-access",
+            "format": "pyxis-remote-access",
             "version": 1,
             "protocol": protocol,
             "server": server,
@@ -295,7 +295,7 @@ mod tests {
     }
 
     async fn save(app: &tauri::App<tauri::test::MockRuntime>, source: String) -> ProfileRecord {
-        use mastervpn_core::model::ImportStep;
+        use pyxis_core::model::ImportStep;
         let preview = match crate::preview_import(source.clone(), None, app.state())
             .await
             .unwrap()
@@ -394,7 +394,7 @@ mod tests {
                 ("passwordAndCode", "123456", true),
             ] {
                 let source = serde_json::json!({
-                    "format": "mastervpn-remote-access",
+                    "format": "pyxis-remote-access",
                     "version": 1,
                     "protocol": "AnyConnect",
                     "server": "192.0.2.1",

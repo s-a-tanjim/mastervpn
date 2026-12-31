@@ -20,7 +20,7 @@ pub(super) fn acquire_listener(directory: &Path, owner: u32) -> io::Result<File>
     lock.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::AddrInUse,
-            "Another MasterVPN controller is already running.",
+            "Another Pyxis controller is already running.",
         ),
         fs::TryLockError::Error(error) => error,
     })?;
@@ -84,8 +84,7 @@ mod tests {
     struct Directory(std::path::PathBuf);
     impl Directory {
         fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("mastervpn-startup-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("pyxis-startup-{}", uuid::Uuid::new_v4()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
@@ -216,7 +215,7 @@ mod tests {
     #[test]
     fn package_scripts_accept_an_idle_remote_access_journal_only() {
         let directory = Directory::new();
-        let journal = directory.0.join("mastervpn/remote-access");
+        let journal = directory.0.join("pyxis/remote-access");
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -257,7 +256,7 @@ mod tests {
     fn actual_package_scripts_and_controller_share_one_lock_across_interruption() {
         use std::os::unix::process::ExitStatusExt;
         let directory = Directory::new();
-        let runtime = directory.0.join("mastervpn");
+        let runtime = directory.0.join("pyxis");
         fs::create_dir(&runtime).unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
         let owner = fs::metadata(&directory.0).unwrap().uid();

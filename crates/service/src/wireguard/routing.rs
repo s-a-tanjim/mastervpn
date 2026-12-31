@@ -4,7 +4,7 @@ use super::{EngineError, backend::cancelled};
 use crate::other_vpns::Yield;
 use futures_util::{Stream, StreamExt};
 use ipnet::IpNet;
-use mastervpn_core::{
+use pyxis_core::{
     app_rules::{APP_RULE_PROTOCOL, AppMode, TUNNEL_ONLY_MARK},
     other_vpn::{
         self, Detected, LinkRoute, MULLVAD_MARK, PolicyRule, RuleSet, SESSION_PRIORITY,

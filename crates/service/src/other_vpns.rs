@@ -5,10 +5,10 @@
 use crate::names::state::DomainState;
 use ipnet::IpNet;
 #[cfg(any(windows, target_os = "macos", test))]
-use mastervpn_core::connection::model::FailureCode;
+use pyxis_core::connection::model::FailureCode;
 #[cfg(any(windows, test))]
-use mastervpn_core::other_vpn::windows::NameRules;
-use mastervpn_core::{
+use pyxis_core::other_vpn::windows::NameRules;
+use pyxis_core::{
     connection::model::SessionOtherVpn,
     domain::DomainPattern,
     other_vpn::{Detected, OtherVpnProgram, registry_name, too_wide, valid_selection},
@@ -75,7 +75,7 @@ impl OtherVpn {
     #[cfg(any(target_os = "linux", test))]
     pub fn valid(&self) -> bool {
         self.index != 0
-            && mastervpn_core::other_vpn::valid_interface(&self.interface)
+            && pyxis_core::other_vpn::valid_interface(&self.interface)
             && self.domains.len() <= MAX_DOMAINS
             && self.reachable.as_ref().is_none_or(|open| {
                 !open.networks.is_empty()
@@ -607,7 +607,7 @@ impl OtherVpns {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::other_vpn::MAX_PREFIXES;
+    use pyxis_core::other_vpn::MAX_PREFIXES;
 
     fn vpn(interface: &str, networks: &[&str], resolvers: &[&str]) -> OtherVpn {
         OtherVpn {
@@ -697,7 +697,7 @@ mod tests {
             FailureCode::OtherVpnTooWide
         );
         assert_eq!(
-            FailureCode::from(mastervpn_core::other_vpn::Conflict::ExitNode),
+            FailureCode::from(pyxis_core::other_vpn::Conflict::ExitNode),
             FailureCode::TailscaleExitNode
         );
     }
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn windows_asks_a_kept_vpn_only_where_no_other_name_can_go() {
         use crate::names::state::LookupPolicy;
-        use mastervpn_core::{domain::DomainRules, other_vpn::windows::StoredRule};
+        use pyxis_core::{domain::DomainRules, other_vpn::windows::StoredRule};
         const LUID: u64 = 0x35_0001_0000_0000;
         let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
         let rule = |names: &[&str], server: &str| StoredRule {

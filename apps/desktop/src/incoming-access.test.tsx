@@ -49,11 +49,11 @@ describe("incoming connections", () => {
 
   it("are off when the storage is damaged", () => {
     for (const value of ["not json", '{"a":true}', "null", "[1]", '"a"']) {
-      localStorage.setItem("mastervpn.incomingProfiles", value);
+      localStorage.setItem("pyxis.incomingProfiles", value);
       expect(loadProfileIncoming("a"), value).toBe(false);
     }
     for (const value of ["1", "TRUE", "null"]) {
-      localStorage.setItem("mastervpn.allowIncoming", value);
+      localStorage.setItem("pyxis.allowIncoming", value);
       expect(loadIncomingEnabled(), value).toBe(false);
     }
   });
@@ -61,8 +61,7 @@ describe("incoming connections", () => {
   it("say so when a choice could not be stored", () => {
     vi.stubGlobal("localStorage", {
       // The switch is on, and turning it off fails.
-      getItem: (key: string) =>
-        key === "mastervpn.allowIncoming" ? "true" : null,
+      getItem: (key: string) => (key === "pyxis.allowIncoming" ? "true" : null),
       setItem: () => {
         throw new Error("full");
       },

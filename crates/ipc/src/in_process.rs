@@ -61,7 +61,7 @@ mod tests {
     async fn the_handler_gets_the_command_and_its_answer_comes_back() {
         let handler = answering(|command| match command {
             Command::Logs { after: Some(7) } => Ok(Reply::Logs(
-                mastervpn_core::logs::LogBuffer::default().read(None),
+                pyxis_core::logs::LogBuffer::default().read(None),
             )),
             _ => Err(ErrorCode::Busy.into()),
         });
