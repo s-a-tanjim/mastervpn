@@ -2,6 +2,10 @@ package app.pyxis.vpn
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import java.io.ByteArrayOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,4 +73,27 @@ internal fun appsInLauncher(context: Context): String {
             apps.put(JSONObject().put("id", it.packageName).put("name", name))
         }
     return apps.toString()
+}
+
+/** Of an icon in pixels: enough for 24 dp on the densest screens. */
+private const val ICON_SIZE = 96
+
+/** An app's icon as a PNG, `null` for one that Android does not show to this app. */
+internal fun iconOf(context: Context, app: String): ByteArray? {
+    val icon =
+        try {
+            context.packageManager.getApplicationIcon(app)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return null
+        }
+    val image = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888)
+    try {
+        icon.setBounds(0, 0, ICON_SIZE, ICON_SIZE)
+        icon.draw(Canvas(image))
+        return ByteArrayOutputStream()
+            .also { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            .toByteArray()
+    } finally {
+        image.recycle()
+    }
 }

@@ -129,7 +129,7 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
 - An app that is not installed is left out, and so is one that Android does not show to Pyxis, for example since an update took its launcher icon away: the rule does not reach it. Diagnostics says how many were left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
 - Pyxis is not in the list of apps, a request that names it is refused, and Android is never given it. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
-- The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
+- The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`. An icon is read when its row comes into view, and drawn as a PNG of 96 pixels.
 - A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
 - An app's DNS goes where the app goes.
 - "Block connections without VPN" also blocks apps outside the VPN.

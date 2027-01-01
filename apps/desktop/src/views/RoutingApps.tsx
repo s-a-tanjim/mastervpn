@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppWindow, X } from "lucide-react";
 import { backend, errorMessage } from "../bridge";
 import { usePhone } from "../platform";
@@ -42,18 +42,31 @@ function iconOf(id: string): Promise<string | null> {
   return icon;
 }
 
+/** Read once its row is in view: a list can have hundreds of apps. */
 function AppIcon({ id }: { id: string }) {
   const [icon, setIcon] = useState<string | null>(null);
+  const placeholder = useRef<SVGSVGElement>(null);
   useEffect(() => {
+    if (!placeholder.current) return;
     let left = false;
-    void iconOf(id).then((found) => {
-      if (!left) setIcon(found);
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      void iconOf(id).then((found) => {
+        if (!left) setIcon(found);
+      });
     });
+    observer.observe(placeholder.current);
     return () => {
       left = true;
+      observer.disconnect();
     };
   }, [id]);
-  return icon ? <img src={icon} alt="" /> : <AppWindow aria-hidden="true" />;
+  return icon ? (
+    <img src={icon} alt="" />
+  ) : (
+    <AppWindow ref={placeholder} aria-hidden="true" />
+  );
 }
 
 /** Null until they are read. */
@@ -239,7 +252,7 @@ export function AppsNode({
                 const restart = outside.includes(app.id);
                 return (
                   <div key={app.id} className="routing-app">
-                    {starts && <AppIcon id={app.id} />}
+                    <AppIcon id={app.id} />
                     <AppText name={name}>
                       {packaged && <Tag>{packaged}</Tag>}
                       {missing && <Tag danger>Not installed</Tag>}
@@ -321,7 +334,7 @@ export function AppsNode({
                     disabled={app.refusal !== null}
                     onClick={() => add(app)}
                   >
-                    {starts && <AppIcon id={app.id} />}
+                    <AppIcon id={app.id} />
                     <AppText name={app.name}>
                       {PACKAGED[app.kind] && <Tag>{PACKAGED[app.kind]!}</Tag>}
                       {app.refusal && <Tag>{REFUSED[app.refusal]}</Tag>}

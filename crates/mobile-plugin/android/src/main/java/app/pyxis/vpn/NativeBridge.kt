@@ -165,6 +165,9 @@ object NativeBridge {
     fun launcherApps(): String = appsInLauncher(ProcessStart.context)
 
     @JvmStatic
+    fun appIcon(app: String): ByteArray? = iconOf(ProcessStart.context, app)
+
+    @JvmStatic
     fun openInBrowser(url: String): Boolean {
         val address = Uri.parse(url)
         if (address.scheme != "https" || address.host.isNullOrEmpty()) return false

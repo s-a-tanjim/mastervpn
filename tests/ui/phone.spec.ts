@@ -246,6 +246,11 @@ async function phoneFixture(
                   kind: "native",
                   refusal: null,
                 }));
+              case "app_icon":
+                // As from an app that Android no longer shows.
+                return args.id === "org.example.maps"
+                  ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                  : null;
               case "place_apps":
                 return;
               case "list_profiles":
@@ -908,7 +913,10 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
   await map.getByRole("button", { name: "Add app" }).tap();
   const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
   const installed = apps.getByRole("group", { name: "Installed apps" });
+  await expect(installed.locator("img")).toHaveCount(1);
   await installed.getByRole("button", { name: "Maps" }).tap();
+  const chosen = apps.getByRole("group", { name: "Chosen apps" });
+  await expect(chosen.locator("img")).toHaveJSProperty("naturalWidth", 1);
   await apps.getByLabel("Add app").fill("bro");
   await installed.getByRole("button", { name: "Browser" }).tap();
   await expect(apps.locator(".routing-via")).toHaveText("Direct");
