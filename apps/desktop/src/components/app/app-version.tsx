@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 export function AppVersion({ version }: { version?: string }) {
   return (
     <span className="flex items-center gap-2">
-      <span className="network-value">v{version ?? "0.3.1"}</span>
+      <span className="network-value">v{version ?? "0.4.0"}</span>
       {import.meta.env.DEV && (
         <Badge variant="secondary" className="text-[10px]">
           Development
