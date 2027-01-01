@@ -273,6 +273,18 @@ async function desktopFixture(
                     required: ["ca"],
                   };
                 }
+                const remote = /^remote (\S+) (\d+) udp$/m.exec(
+                  String(args.content),
+                );
+                if (remote)
+                  Object.assign(summary, {
+                    protocol: "OpenVPN",
+                    addresses: [],
+                    endpoints: [`${remote[1]}:${remote[2]} (udp)`],
+                    routes: [],
+                    dnsServers: [],
+                    routing: "serverAssigned",
+                  });
                 // Like the importer: a profile without a server check gains one.
                 const serverChecks =
                   summary.protocol === "OpenVPN"
@@ -1199,6 +1211,39 @@ test("invalid import reports the backend error without creating a profile", asyn
     page.getByRole("heading", { name: "No connections yet" }),
   ).toBeVisible();
 });
+
+for (const { length, server, whole } of [
+  { length: "usual", server: "vpn.company-region.example", whole: true },
+  {
+    length: "very long",
+    server: `${"gateway-".repeat(7)}1.vpn.example.com`,
+    whole: false,
+  },
+])
+  test(`the import review keeps a ${length} server name clear of the next column`, async ({
+    page,
+  }) => {
+    await desktopFixture(page);
+    await page.goto("/");
+    await openImport(page);
+    await page.getByLabel("Choose VPN configuration").setInputFiles({
+      name: "office.ovpn",
+      mimeType: "text/plain",
+      buffer: Buffer.from(`client\nremote ${server} 1194 udp\n`),
+    });
+    const dialog = page.getByRole("dialog");
+    const transport = (await dialog
+      .getByText("UDP", { exact: true })
+      .boundingBox())!;
+    const routing = (await dialog
+      .getByText("Negotiated on connection")
+      .boundingBox())!;
+    expect(transport.x + transport.width).toBeLessThan(routing.x);
+    const fits = await dialog
+      .getByTitle(`${server}:1194`)
+      .evaluate((element) => element.scrollWidth <= element.clientWidth);
+    expect(fits).toBe(whole);
+  });
 
 test("the controller log streams new records at the chosen level", async ({
   page,
