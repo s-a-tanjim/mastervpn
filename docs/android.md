@@ -29,7 +29,7 @@ The app, its window and the VPN controller are one process. The window is the de
 ## Process
 
 - `crates/mobile` (`pyxis-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
-- `crates/mobile-plugin` (`tauri-plugin-pyxis`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the questions for notifications and the local network, and the system's VPN settings. The WebView can call none of it.
+- `crates/mobile-plugin` (`tauri-plugin-pyxis`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the questions for notifications and the local network, the system's VPN settings and its page of this app. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
 - `PyxisService` is a foreground service while a session holds a TUN or Android wants an [always-on VPN](#always-on-vpn). Closing the window leaves it and the process running; opening the app again makes a new window in that process.
 - When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place, and a hidden one when the user comes back to it. One that loses its renderer within a minute of a rebuild is closed; opening the app makes a new one.
