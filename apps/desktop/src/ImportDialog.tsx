@@ -430,7 +430,7 @@ export function ImportDialog({
               />
             )}
           </FormField>
-          <dl className="grid grid-cols-1 gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-[5fr_6fr]">
+          <dl className="grid grid-cols-1 gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-[fit-content(60%)_1fr]">
             <Detail
               label="Endpoint"
               className={preview.summary.proxy ? "sm:col-span-2" : undefined}

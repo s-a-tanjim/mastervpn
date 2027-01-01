@@ -67,7 +67,9 @@ export function Detail({
   children: React.ReactNode;
 }) {
   return (
-    <div className={cn("grid min-w-0 content-start gap-1", className)}>
+    <div
+      className={cn("grid min-w-0 grid-cols-1 content-start gap-1", className)}
+    >
       <dt className="text-sm text-muted-foreground">{label}</dt>
       <dd
         className={cn(
