@@ -11,6 +11,8 @@ struct Underlying: Codable, Equatable {
   var searchDomains: [String] = []
   var interface: String? = nil
   var privateDns = false
+  /// Android's alone to tell.
+  var localNetworkDenied = false
 
   static let none = Underlying(addresses: [], online: false)
 }

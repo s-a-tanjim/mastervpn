@@ -192,12 +192,7 @@ impl Phone {
         let underlying = underlying(&self.host)
             .await
             .map_err(|_| ErrorCode::NetworkingUnavailable)?;
-        let addresses: Vec<_> = underlying
-            .addresses
-            .iter()
-            .map(|network| (network.addr(), network.prefix_len()))
-            .collect();
-        Ok(pyxis_core::policy::local_networks(&addresses))
+        Ok(underlying.local_networks())
     }
 
     /// The apps a request sets apart. Android either gives the whole VPN to the

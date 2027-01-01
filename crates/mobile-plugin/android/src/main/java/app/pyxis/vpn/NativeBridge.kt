@@ -101,7 +101,10 @@ object NativeBridge {
     fun show(notice: Int) = PyxisService.show(Notice.of(notice))
 
     @JvmStatic
-    fun underlying(): String = Networks.underlying().toJson()
+    fun underlying(): String =
+        Networks.underlying()
+            .copy(localNetworkDenied = localNetworkDenied(ProcessStart.context))
+            .toJson()
 
     @JvmStatic
     fun systemAuthorities(): String =

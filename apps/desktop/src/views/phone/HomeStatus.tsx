@@ -10,6 +10,7 @@ import { ProtectionBadge } from "@/components/app/protection-badge";
 import { StatusDot } from "@/components/app/status-dot";
 import { ProxyTag } from "@/components/app/tags";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 
 const WORKING: ConnectionPhase[] = [
@@ -25,6 +26,7 @@ export function HomeStatus({
   session,
   view,
   chooser,
+  onAppSettings,
 }: {
   status: RuntimeStatus | null;
   /** The session last reported, also while the status cannot be read. */
@@ -32,6 +34,8 @@ export function HomeStatus({
   view: ReturnType<typeof connectionView>;
   /** Takes the place of the profile's name. */
   chooser?: ReactNode;
+  /** Opens the system's page of this app. */
+  onAppSettings: () => void;
 }) {
   const connection = status?.connection;
   const { active, displayed, failure, note } = view;
@@ -73,6 +77,11 @@ export function HomeStatus({
         <p role="alert" className="text-sm text-destructive">
           {failure}
         </p>
+      )}
+      {connection?.failure === "localNetworkDenied" && (
+        <Button variant="outline" className="w-fit" onClick={onAppSettings}>
+          Open settings
+        </Button>
       )}
       {note && (
         <p id="connection-note" className="text-sm text-muted-foreground">

@@ -125,7 +125,7 @@ class Smoke:
             self.grant(dump, device.NOTIFICATIONS)
         if self.sdk >= 37 and self.grant(dump, device.LOCAL_NETWORK) is None:
             raise Refused("Android 17 keeps an app that targets it from the network the device is in unless it asks for "
-                          "ACCESS_LOCAL_NETWORK, which this one does not. The server of this test is there: use Android 16 or earlier.")
+                          "ACCESS_LOCAL_NETWORK, which this build does not. The server of this test is there.")
         mode = device.consent_mode(self.adb.shell(f"appops get {PACKAGE} {device.CONSENT}"))
         self.undo.add("restore the VPN consent", lambda: self.adb.shell(f"appops set {PACKAGE} {device.CONSENT} {mode}"))
         self.adb.shell(f"appops set {PACKAGE} {device.CONSENT} allow")

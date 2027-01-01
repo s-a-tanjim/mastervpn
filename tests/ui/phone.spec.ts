@@ -33,6 +33,7 @@ declare global {
       /** What Android says of its setting; null as on iOS. */
       alwaysOn: string | null;
       vpnSettingsOpened: number;
+      appSettingsOpened: number;
       photosDiscarded: number;
       /** What the system starts by itself, and each request left for it. */
       systemStart: SystemStart;
@@ -122,6 +123,7 @@ async function phoneFixture(
         phase,
         alwaysOn: "unknown",
         vpnSettingsOpened: 0,
+        appSettingsOpened: 0,
         photosDiscarded: 0,
         systemStart: { refused: null, paused: false },
         settingsCopies: [],
@@ -215,6 +217,9 @@ async function phoneFixture(
                 return state.alwaysOn;
               case "open_vpn_settings":
                 state.vpnSettingsOpened += 1;
+                return;
+              case "open_app_settings":
+                state.appSettingsOpened += 1;
                 return;
               case "system_start":
                 return structuredClone(state.systemStart);
@@ -972,6 +977,18 @@ test("a refused IKEv2 sign-in may be a refused certificate", async ({
   await expect(page.getByRole("alert")).toHaveText(
     "The server refused the sign-in, or its certificate was not accepted.",
   );
+});
+
+test("a refused local network leads to the app's settings", async ({
+  page,
+}) => {
+  await phoneFixture(page, { phase: "failed", failure: "localNetworkDenied" });
+  await expect(page.getByRole("alert")).toHaveText(
+    "Local network access is off. Turn it on to reach this server.",
+  );
+  await page.getByRole("button", { name: "Open settings" }).tap();
+  expect(await page.evaluate(() => window.__PHONE__.appSettingsOpened)).toBe(1);
+  expect(await overflow(page)).toEqual([]);
 });
 
 test("a phone without IKEv2 says why beside the profile", async ({ page }) => {

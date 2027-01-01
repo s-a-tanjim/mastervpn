@@ -106,6 +106,8 @@ export const backend = {
   /** The system's page of VPNs, the only place to change it. */
   openVpnSettings: (): Promise<void> =>
     isDesktop() ? invoke("open_vpn_settings") : desktopOnly(),
+  openAppSettings: (): Promise<void> =>
+    isDesktop() ? invoke("open_app_settings") : desktopOnly(),
   /** Null where the system starts no VPN by itself. */
   systemStart: (): Promise<SystemStart | null> =>
     isDesktop() ? invoke("system_start") : Promise.resolve(null),

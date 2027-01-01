@@ -4,5 +4,6 @@
   "dnsServers": ["192.0.2.53", "fe80::53"],
   "searchDomains": ["home.example"],
   "interface": "wlan0",
-  "privateDns": false
+  "privateDns": false,
+  "localNetworkDenied": false
 }

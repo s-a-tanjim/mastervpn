@@ -1081,6 +1081,7 @@ export type FailureCode =
   | "alwaysOnVpn"
   | "privateDns"
   | "serverAuthorityNeeded"
+  | "localNetworkDenied"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -1404,6 +1405,7 @@ export const FAILURE_REACH: Record<FailureCode, Reach> = {
   dnsMissing: "retry",
   endpointResolutionFailed: "retry",
   engineFailed: "retry",
+  localNetworkDenied: "retry",
   otherDns: "retry",
   otherVpnChanged: "retry",
   otherVpnInternet: "retry",

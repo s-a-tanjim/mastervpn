@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Environment
@@ -20,11 +21,16 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
 private const val NOTIFICATIONS = "notifications"
+private const val LOCAL_NETWORK = "localNetwork"
+
+/** Each permission that the user is asked for, with the first Android that has it. */
+private val ASKED_SINCE = mapOf(NOTIFICATIONS to 33, LOCAL_NETWORK to LOCAL_NETWORK_SINCE)
 
 /** What needs a window. Only Rust calls it (`crates/mobile-plugin/src/lib.rs`). */
 @TauriPlugin(
     permissions = [
         Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = NOTIFICATIONS),
+        Permission(strings = [Manifest.permission.ACCESS_LOCAL_NETWORK], alias = LOCAL_NETWORK),
     ],
 )
 class VpnPlugin(activity: Activity) : Plugin(activity) {
@@ -38,7 +44,7 @@ class VpnPlugin(activity: Activity) : Plugin(activity) {
     fun askToConnect(invoke: Invoke) {
         val question = VpnService.prepare(ProcessStart.context)
         if (question == null) {
-            askForNotifications(invoke)
+            askForPermissions(invoke)
             return
         }
         try {
@@ -51,38 +57,49 @@ class VpnPlugin(activity: Activity) : Plugin(activity) {
 
     @ActivityCallback
     fun connectAnswered(invoke: Invoke, result: ActivityResult) {
-        if (NativeBridge.permitted()) askForNotifications(invoke) else answer(invoke)
+        if (NativeBridge.permitted()) askForPermissions(invoke) else answer(invoke)
     }
 
-    /** Without it the VPN works and Android hides its notification. */
-    private fun askForNotifications(invoke: Invoke) {
-        val state = getPermissionState(NOTIFICATIONS)
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            state != PermissionState.GRANTED &&
-            state != PermissionState.DENIED
-        ) {
-            requestPermissionForAlias(NOTIFICATIONS, invoke, "notificationsAnswered")
-        } else {
+    /**
+     * The VPN works without them: Android then hides its notification, and a
+     * server in the device's own network is out of reach.
+     */
+    private fun askForPermissions(invoke: Invoke) {
+        val states = getPermissionStates()
+        val open = ASKED_SINCE.filter { (permission, since) ->
+            Build.VERSION.SDK_INT >= since &&
+                states[permission] != PermissionState.GRANTED &&
+                states[permission] != PermissionState.DENIED
+        }.keys
+        if (open.isEmpty()) {
             answer(invoke)
+        } else {
+            requestPermissionForAliases(open.toTypedArray(), invoke, "permissionsAnswered")
         }
     }
 
     @PermissionCallback
-    fun notificationsAnswered(invoke: Invoke) = answer(invoke)
+    fun permissionsAnswered(invoke: Invoke) = answer(invoke)
 
     private fun answer(invoke: Invoke) =
         invoke.resolve(JSObject().put("allowed", NativeBridge.permitted()))
 
     @Command
-    fun openVpnSettings(invoke: Invoke) {
+    fun openVpnSettings(invoke: Invoke) = open(Intent(Settings.ACTION_VPN_SETTINGS), invoke)
+
+    /** The system's page of this app, with its permissions. */
+    @Command
+    fun openAppSettings(invoke: Invoke) {
+        val app = Uri.fromParts("package", ProcessStart.context.packageName, null)
+        open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app), invoke)
+    }
+
+    private fun open(settings: Intent, invoke: Invoke) {
         try {
-            ProcessStart.context.startActivity(
-                Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
+            ProcessStart.context.startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             invoke.resolve()
         } catch (_: ActivityNotFoundException) {
-            invoke.reject("This device has no VPN settings.")
+            invoke.reject("This device has no such settings.")
         }
     }
 

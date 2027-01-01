@@ -94,6 +94,8 @@ const failures: Record<FailureCode, string> = {
   privateDns: "Private DNS is on. Turn it off to route names.",
   serverAuthorityNeeded:
     "This device has added CA certificates. Add the server's CA to the profile.",
+  localNetworkDenied:
+    "Local network access is off. Turn it on to reach this server.",
   appsMissing: "None of the chosen apps is installed.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:

@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
   ConnectionSnapshot,
+  FailureCode,
   ProfileRecord,
   Protocol,
   RuntimeStatus,
@@ -116,6 +117,7 @@ function render(
         status={connection && runtime(connection, status)}
         session={connection?.session ?? null}
         pending={false}
+        onAppSettings={() => {}}
         history={{
           now: 1000,
           points: connection?.statistics
@@ -276,6 +278,15 @@ describe("a phone's Home", () => {
     expect(
       buttonTag(renderActions(runtime(connection)), "Restore networking"),
     ).not.toContain('disabled=""');
+  });
+
+  it("leads to the system's settings only for a refused permission", () => {
+    const failed = (failure: FailureCode) =>
+      render(inSession({ phase: "failed", failure }));
+    const denied = failed("localNetworkDenied");
+    expect(denied).toContain("Local network access is off.");
+    expect(buttonTag(denied, "Open settings")).toBeTruthy();
+    expect(failed("peerUnreachable")).not.toContain("Open settings");
   });
 
   it("offers a pause of the standing guard beside Connect", () => {

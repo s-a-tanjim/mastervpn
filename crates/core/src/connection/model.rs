@@ -87,6 +87,9 @@ pub enum FailureCode {
     /// The profile names no authority for its server, and on this device others
     /// than the system's own could vouch for one.
     ServerAuthorityNeeded,
+    /// The server is in the device's own network, which Android keeps the app
+    /// from until the user allows it.
+    LocalNetworkDenied,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,

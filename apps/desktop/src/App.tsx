@@ -1073,6 +1073,11 @@ export function App() {
         (phone ? (
           <PhoneHome
             {...overview}
+            onAppSettings={() =>
+              void backend
+                .openAppSettings()
+                .catch((err) => setError(errorMessage(err)))
+            }
             routing={
               <HomeRouting
                 {...routing}

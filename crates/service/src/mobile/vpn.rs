@@ -111,6 +111,32 @@ impl Vpn {
         &self.host
     }
 
+    /// Refuses a session whose server the system keeps this app from. Only
+    /// before the VPN is up: a later attempt may be on another network, and
+    /// nobody's network ends a session for good.
+    pub(super) async fn require_reachable(
+        &self,
+        servers: impl IntoIterator<Item = IpAddr>,
+    ) -> Result<(), FailureCode> {
+        if self.is_up() {
+            return Ok(());
+        }
+        let underlying = underlying(&self.host).await?;
+        if !underlying.local_network_denied {
+            return Ok(());
+        }
+        let local = underlying.local_networks();
+        let is_local = |server: IpAddr| local.iter().any(|network| network.contains(&server));
+        if servers.into_iter().any(is_local) {
+            crate::log_error!(
+                "host",
+                "The server is in the device's own network, which the system keeps this app from."
+            );
+            return Err(FailureCode::LocalNetworkDenied);
+        }
+        Ok(())
+    }
+
     pub(super) fn is_up(&self) -> bool {
         self.armed.is_some()
     }

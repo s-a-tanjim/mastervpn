@@ -34,9 +34,12 @@ export function PhoneHome({
   onSignIn,
   onImport,
   routing,
+  onAppSettings,
 }: OverviewProps & {
   /** What the routing map does, in short; opens its page. */
   routing: ReactNode;
+  /** Opens the system's page of this app. */
+  onAppSettings: () => void;
 }) {
   const view = connectionView({
     status,
@@ -74,6 +77,7 @@ export function PhoneHome({
         session={session}
         view={view}
         chooser={choice && !inRows ? <ProfileSelect {...choice} /> : undefined}
+        onAppSettings={onAppSettings}
       />
       {view.newerSettings && (
         <FormWarning>
