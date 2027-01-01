@@ -107,7 +107,7 @@ function StatusTags({
           {unavailableTag(blocked.reason)}
         </Badge>
       )}
-      <ProtectionBadge status={status} />
+      <ProtectionBadge status={status} hiddenWhenIdle />
       {displayed?.storage === "session" && (
         <Badge variant="secondary">Session only</Badge>
       )}

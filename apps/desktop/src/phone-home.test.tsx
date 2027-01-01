@@ -256,6 +256,13 @@ describe("a phone's Home", () => {
     expect(html.match(/Assigned on connection/g)).toHaveLength(1);
   });
 
+  it("leaves the protection out while nothing runs or blocks", () => {
+    expect(render(idle)).not.toContain("Protection off");
+    expect(render({ ...idle, protection: "blocking" })).toContain(
+      "Blocking traffic",
+    );
+  });
+
   it("says that a failed connection still blocks", () => {
     const connection = inSession({
       phase: "failed",
