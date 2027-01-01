@@ -43,9 +43,9 @@ use windows_sys::{
 };
 
 /// Lockdown's WFP provider. Never reuse for anything else.
-pub const LOCKDOWN_PROVIDER_KEY: GUID = GUID::from_u128(0x54120230_cad2_4d45_a52d_44b84dc7217c);
+pub const LOCKDOWN_PROVIDER_KEY: GUID = GUID::from_u128(0x2e1ac5c9_bf35_4d48_9227_78dd7da098fe);
 /// Lockdown's WFP sublayer.
-pub const LOCKDOWN_SUBLAYER_KEY: GUID = GUID::from_u128(0x2f227dbe_286c_4447_a6a1_8a44ade88e8e);
+pub const LOCKDOWN_SUBLAYER_KEY: GUID = GUID::from_u128(0x69b3bdd4_9abf_4bdc_b8d9_beb016c06b17);
 
 const LOCKDOWN: Owner = Owner {
     provider: LOCKDOWN_PROVIDER_KEY,

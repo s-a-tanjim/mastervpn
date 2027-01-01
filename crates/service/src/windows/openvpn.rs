@@ -101,7 +101,7 @@ use windows_sys::{
 };
 
 /// The OpenVPN adapter's fixed identity, distinct from WireGuard's.
-pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x3c1f6a52_8e0d_4b7a_9c41_d2e8a0b5f613);
+pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x4289004d_dad2_45c6_99f6_53bf9d97eccc);
 const ADAPTER_NAME: &str = "Pyxis OpenVPN";
 
 pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;

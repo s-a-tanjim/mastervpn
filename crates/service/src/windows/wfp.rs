@@ -157,9 +157,9 @@ pub(super) mod standing;
 pub(super) use standing::local_system;
 
 /// Pyxis's WFP provider for a session's guard. Never reuse for anything else.
-pub const PROVIDER_KEY: GUID = GUID::from_u128(0xd12e9fa5_9bd8_42c8_b567_4ee9fbb11994);
+pub const PROVIDER_KEY: GUID = GUID::from_u128(0x5dba9528_f8dc_4442_bfea_b5e40ebb70cb);
 /// Pyxis's WFP sublayer for a session's guard.
-pub const SUBLAYER_KEY: GUID = GUID::from_u128(0xa987ce89_b0f7_49af_bcde_f706308642cd);
+pub const SUBLAYER_KEY: GUID = GUID::from_u128(0x493cfe8e_eba8_4bd7_84d3_6e7126b50ef7);
 
 /// Who owns a set of filters: a provider and its sublayer.
 struct Owner {

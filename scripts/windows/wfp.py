@@ -9,8 +9,8 @@ import ipaddress
 import re
 import xml.etree.ElementTree as ElementTree
 
-GUARD = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
-LOCKDOWN = "54120230-cad2-4d45-a52d-44b84dc7217c"
+GUARD = "5dba9528-f8dc-4442-bfea-b5e40ebb70cb"
+LOCKDOWN = "2e1ac5c9-bf35-4d48-9227-78dd7da098fe"
 LOCKDOWN_PASS = "Pyxis lockdown: a session's guard or a pause decides"
 # Where Windows judges what it forwards for others.
 FORWARD_LAYERS = {"FWPM_LAYER_IPFORWARD_V4", "FWPM_LAYER_IPFORWARD_V6"}
