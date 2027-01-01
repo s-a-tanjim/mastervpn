@@ -44,7 +44,7 @@ Look in `crates/service/src/mobile/` and `crates/ipc/src/in_process.rs`. The hos
 
 ## Android (AND)
 
-Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Ikev2PlanTest`, `Ikev2SessionTest`, `AppsTest`, `AuthoritiesTest`, `PhotosTest`, `PreferredNetworkTest`, `SealedTest`, `SystemStartTest`, `LostRendererTest` and `RendererWatchClientTest` run on a computer. What Android itself does is `UNVERIFIED` until it ran on a device; judge the manifest after its merge, in the built APK.
+Look in `crates/mobile/` and `crates/mobile-plugin/`. `TunnelPlanTest`, `Ikev2PlanTest`, `Ikev2SessionTest`, `AppsTest`, `AuthoritiesTest`, `PhotosTest`, `PreferredNetworkTest`, `SealedTest`, `SystemStartTest`, `LostRendererTest`, `RendererWatchClientTest` and `ScreenEdgesTest` run on a computer. What Android itself does is `UNVERIFIED` until it ran on a device; judge the manifest after its merge, in the built APK.
 
 - **AND-1** Profiles and sign-ins are sealed with AES-256-GCM by a key that the Android Keystore generated and does not hand out. Each has a new IV, and its version, purpose and slot are authenticated, so a file moved to another slot does not open. A missing key is an error, never a reason to replace it while opening. A profile that cannot be sealed is not saved.
 - **AND-2** No backup and no device transfer takes the app's data (`allowBackup`, `dataExtractionRules`, `fullBackupContent`).

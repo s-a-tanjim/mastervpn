@@ -20,6 +20,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
 | QR code of a profile | A photo by the system's camera app, read in the window (`qr-image.ts`) and deleted (`Photos.kt`); see [QR code](#qr-code) |
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
+| Status bar, navigation bar, cutout | The page is drawn under them and leaves the room that `ScreenEdges.kt` measures. The keyboard makes the page shorter |
 | Backups | Off, also from device to device |
 | Screenshots, recordings, recent apps | Show nothing of the window (`FLAG_SECURE`, `ProcessStart.kt`) |
 | Notification | "Connecting", "Connected" or "Not connected", never a profile, server or address |
