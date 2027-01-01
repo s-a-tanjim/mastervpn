@@ -10,3 +10,8 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]
 # A value from the Tauri CLI or Xcode wins. Builds for other systems ignore it.
 [env]
 IPHONEOS_DEPLOYMENT_TARGET = "15.0"
+
+# C code in Rust crates, such as AWS-LC: Ubuntu's compiler adds a stack
+# protector by itself, Debian's does not. packaging/binary_hardening.py checks it.
+CFLAGS_x86_64_unknown_linux_gnu = "-fstack-protector-strong"
+CFLAGS_aarch64_unknown_linux_gnu = "-fstack-protector-strong"

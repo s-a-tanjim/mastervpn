@@ -65,7 +65,7 @@ use windows_sys::{
 };
 
 /// Fixed adapter identity so a guarded retry reuses the same interface GUID.
-pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
+pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x7a3f882a_906b_453f_9b39_1af0272a70f3);
 const ADAPTER_NAME: &str = "Pyxis";
 
 /// The session input shared with the macOS controller.

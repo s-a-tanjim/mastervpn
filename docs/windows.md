@@ -28,7 +28,7 @@ Status reports every feature in `supportedFeatures` but `hostNetwork` and `appRu
 
 ## Traffic guard (WFP)
 
-Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bcde-f706308642cd`, in the four ALE authorization layers, for the rule on the tunnel's address the two inbound IP packet layers, and for what this computer forwards the two IP forward layers. The highest-weight match decides:
+Provider `5dba9528-f8dc-4442-bfea-b5e40ebb70cb`, sublayer `493cfe8e-eba8-4bd7-84d3-6e7126b50ef7`, in the four ALE authorization layers, for the rule on the tunnel's address the two inbound IP packet layers, and for what this computer forwards the two IP forward layers. The highest-weight match decides:
 
 | Weight | Action | Match |
 | --- | --- | --- |
@@ -89,7 +89,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Code: `w
 
 ## Lockdown
 
-"Block traffic without VPN" is a second guard (`wfp/standing.rs`, state in `lockdown.rs`): provider `54120230-cad2-4d45-a52d-44b84dc7217c`, sublayer `2f227dbe-286c-4447-a6a1-8a44ade88e8e`, in the same four ALE and two IP forward layers. A block in either sublayer wins, so while a session's guard is armed the standing guard lets everything through and the session's guard decides alone.
+"Block traffic without VPN" is a second guard (`wfp/standing.rs`, state in `lockdown.rs`): provider `2e1ac5c9-bf35-4d48-9227-78dd7da098fe`, sublayer `69b3bdd4-9abf-4bdc-b8d9-beb016c06b17`, in the same four ALE and two IP forward layers. A block in either sublayer wins, so while a session's guard is armed the standing guard lets everything through and the session's guard decides alone.
 
 | Weight | Action | Match | Persistent |
 | --- | --- | --- | --- |

@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "idna",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-ipc"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "pyxis-core",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-pptp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "des",
  "md4",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-service"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "core-foundation",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-sstp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "pyxis-pptp",
