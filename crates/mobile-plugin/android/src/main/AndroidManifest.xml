@@ -40,12 +40,16 @@
             </intent-filter>
         </service>
 
-        <!-- Android itself starts it, with what became of an IKEv2 session. -->
+        <!-- Android itself starts it, with what became of an IKEv2 session. It
+             finds only a filter that names the category of the event. -->
         <service
             android:name=".VpnEventService"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.net.action.VPN_MANAGER_EVENT" />
+                <category android:name="android.net.category.EVENT_IKE_ERROR" />
+                <category android:name="android.net.category.EVENT_NETWORK_ERROR" />
+                <category android:name="android.net.category.EVENT_DEACTIVATED_BY_USER" />
             </intent-filter>
         </service>
 
