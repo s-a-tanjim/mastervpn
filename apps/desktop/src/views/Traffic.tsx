@@ -85,6 +85,25 @@ function peaks(data: readonly ChartPoint[]) {
   return { download, upload };
 }
 
+/** What the rate charts draw of a session's recent traffic. */
+export function trafficSeries(history: TrafficHistory, direct?: DirectTraffic) {
+  const data = chartData(
+    splitHistory(history, direct?.samples ?? []),
+    history.now,
+  );
+  return {
+    data,
+    peak: peaks(data),
+    time: timeScale(data),
+    hasRates: data.some(
+      (point) => point.tunnelDown !== null || point.tunnelUp !== null,
+    ),
+    hasDirect: data.some(
+      (point) => point.directDown !== null || point.directUp !== null,
+    ),
+  };
+}
+
 const UNITS = ["B", "KiB", "MiB", "GiB"];
 const STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
 
@@ -320,18 +339,10 @@ export function Traffic({
     [outside.download, outside.upload],
   );
   const labels = share === null ? null : shares(share);
-  const data = chartData(
-    splitHistory(history, direct?.samples ?? []),
-    history.now,
+  const { data, peak, time, hasRates, hasDirect } = trafficSeries(
+    history,
+    direct,
   );
-  const hasRates = data.some(
-    (point) => point.tunnelDown !== null || point.tunnelUp !== null,
-  );
-  const hasDirect = data.some(
-    (point) => point.directDown !== null || point.directUp !== null,
-  );
-  const peak = peaks(data);
-  const time = timeScale(data);
   return (
     <Card aria-label="Traffic" role="region">
       <h2 className="sr-only">Traffic</h2>
@@ -575,47 +586,55 @@ function Amount({
  * One direction over time, a line per path. The two charts share a time
  * axis, drawn under the lower one, and hovering either marks both.
  */
-function RateChart({
+export function RateChart({
   direction,
   data,
   time,
   peak,
   hasDirect,
+  alone = false,
 }: {
   direction: "Download" | "Upload";
   data: ChartPoint[];
   time: ReturnType<typeof timeScale>;
   peak: number;
   hasDirect: boolean;
+  /** The only chart, as tall as there is room, with its scale over the plot. */
+  alone?: boolean;
 }) {
   const download = direction === "Download";
   const rates = rateScale(peak);
   const span = time.span < WINDOW ? `${time.span / 60} min` : "five minutes";
   return (
-    <div className="relative">
+    <div className={alone ? "relative min-h-40 flex-1" : "relative"}>
       <ChartContainer
         config={chartConfig}
-        className={`aspect-auto w-full [&_.recharts-cartesian-grid_line]:stroke-border [&_.recharts-curve.recharts-tooltip-cursor]:stroke-muted-foreground/60 [&_.recharts-tooltip-wrapper]:z-10 ${download ? "h-34" : "h-30"}`}
+        className={`aspect-auto w-full [&_.recharts-cartesian-grid_line]:stroke-border [&_.recharts-curve.recharts-tooltip-cursor]:stroke-muted-foreground/60 [&_.recharts-tooltip-wrapper]:z-10 ${alone ? "absolute inset-0" : download ? "h-34" : "h-30"}`}
         role="img"
         aria-label={`${direction} rate over the last ${span}${hasDirect ? ", Tunnel and Direct" : ""}. Gaps are unavailable measurements.`}
       >
         <AreaChart
           data={data}
           syncId="traffic"
-          margin={{ left: 0, right: 0, top: 22, bottom: download ? 8 : 0 }}
+          margin={{
+            left: 0,
+            right: 0,
+            top: alone ? 8 : 22,
+            bottom: download && !alone ? 8 : 0,
+          }}
         >
           <CartesianGrid vertical={false} />
           <XAxis
             dataKey="seconds"
             type="number"
             domain={[-time.span, 0]}
-            ticks={time.ticks}
+            ticks={alone ? [-time.span, 0] : time.ticks}
             interval={0}
             tick={<TimeTick scale={time} />}
             tickLine={false}
             axisLine={false}
             tickMargin={8}
-            hide={download}
+            hide={download && !alone}
           />
           <YAxis
             orientation="right"
@@ -627,6 +646,7 @@ function RateChart({
             tickLine={false}
             axisLine={false}
             tickMargin={8}
+            hide={alone}
           />
           {/* One tooltip gives both directions; the other chart only marks
               the same moment. */}
@@ -657,9 +677,16 @@ function RateChart({
           />
         </AreaChart>
       </ChartContainer>
-      <span className="pointer-events-none absolute top-0 left-0 text-xs text-muted-foreground">
+      <span
+        className={`pointer-events-none absolute top-0 text-xs text-muted-foreground ${alone ? "right-0 bg-background pl-2" : "left-0"}`}
+      >
         <Amount direction={direction}>{direction}</Amount>
       </span>
+      {alone && (
+        <span className="pointer-events-none absolute top-0 left-0 bg-background pr-2 text-xs text-muted-foreground tabular-nums">
+          {rates.label(rates.max)}
+        </span>
+      )}
     </div>
   );
 }

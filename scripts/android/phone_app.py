@@ -6,10 +6,10 @@ from webview import PageError, target
 STATUS = 'section[aria-label="Connection status"]'
 DIALOG = "dialog[open]"
 MAP = 'section[aria-label="Routing map"]'
-FALLBACK = ".routing-fallback"
-RULE = f".routing-rule:not({FALLBACK})"
-OPEN_RULE = f"{RULE}[data-open]"
-SHEET = "Toggle Sidebar"
+SHEET = '[role="dialog"]'
+TABS = 'nav[aria-label="Main navigation"]'
+EVERYTHING_ELSE = '[data-item="fallback"]'
+DESTINATION = f'{MAP} [data-item]:not({EVERYTHING_ELSE}, [data-item="apps"])'
 LABELS = {"connected": "Connected", "reconnecting": "Reconnecting", "disconnected": "Disconnected", "failed": "Connection failed"}
 # The controller answers a second Connect only half a second after the first.
 CONNECT_PAUSE = 1
@@ -41,14 +41,9 @@ class PhoneApp:
         return self.page.text("h1")
 
     def visit(self, name):
-        """On a narrow screen the navigation is a sheet; on a tablet it is always there."""
-        entry = {"css": 'nav[aria-label="Main navigation"] button', "name": name}
         if self.page.text("h1") != name:
-            if not self.page.count(**entry):
-                self.page.click("button", SHEET)
-            self.page.click(**entry)
+            self.page.click("button", name, within=target(TABS))
         self.page.wait("h1", name)
-        self.page.wait('[role="dialog"]', "Sidebar", gone=True)
 
     def import_profile(self, text, name):
         """Pastes a profile by hand and saves it. Returns its ID."""
@@ -82,17 +77,30 @@ class PhoneApp:
         """A saved map that sends one name through the tunnel and leaves everything else outside."""
         self.visit("Routing")
         inside = target(MAP)
+        # A new map has a destination for the networks of the profile: here everything.
+        self._edit(DESTINATION)
+        self.page.click("button", "Remove destination", within=target(SHEET))
+        self.page.wait(SHEET, gone=True)
         self.page.click("button", "Add destination", within=inside)
-        self.page.fill("input", name, "Networks, names and groups", within=inside)
+        self.page.fill("input", name, "Networks, names and groups", within=target(SHEET))
         self.page.press_enter()
-        self.page.click('[role="radio"]', "Tunnel", within=target(OPEN_RULE))
-        # A new map also has a rule for the networks of the profile: here everything.
-        self.page.click(f"{RULE}:not([data-open]) .routing-node-face")
-        self.page.click("button", "Remove destination", within=target(OPEN_RULE))
-        self.page.click(f"{FALLBACK} .routing-node-face")
-        self.page.click('[role="radio"]', "Direct", within=target(FALLBACK))
-        self.page.click("button", "Save routing", within=inside)
+        self.page.click('[role="radio"]', "Tunnel", within=target(SHEET))
+        self._close_sheet()
+        self._edit(EVERYTHING_ELSE)
+        self.page.click('[role="radio"]', "Direct", within=target(SHEET))
+        self._close_sheet()
+        self.page.click("button", "Save routing")
         self.page.wait("button", "Remove saved map", within=inside)
+
+    def _edit(self, item):
+        """A tap picks an item of the map, and the bar below leads to its sheet."""
+        self.page.click(item)
+        self.page.click("button", "Edit")
+        self.page.wait(SHEET)
+
+    def _close_sheet(self):
+        self.page.click("button", "Close", within=target(SHEET))
+        self.page.wait(SHEET, gone=True)
 
     def remove_routing_map(self):
         self.visit("Routing")
@@ -101,9 +109,9 @@ class PhoneApp:
 
     def connect(self, name, traffic="profile", timeout=30):
         """`traffic`: "profile" for what the profile carries, "map" for the saved routing map."""
-        self.visit("Overview")
+        self.visit("Home")
         time.sleep(CONNECT_PAUSE)
-        self.page.click("button", "Connect", within=target(STATUS))
+        self.page.click("button", "Connect")
         dialog = target(DIALOG, f"Connect {name}")
         self.page.choose("select", traffic, "Traffic to protect", within=dialog)
         self.page.click("button", "Connect", within=dialog)
@@ -115,13 +123,13 @@ class PhoneApp:
             raise PageError(f"The app did not start the connection: {reason or 'it gave no reason'}") from None
 
     def disconnect(self):
-        self.visit("Overview")
-        self.page.click("button", "Disconnect", within=target(STATUS))
+        self.visit("Home")
+        self.page.click("button", "Disconnect")
 
     def clear_failure(self):
         """After an attempt that left nothing behind."""
-        self.visit("Overview")
-        self.page.click("button", "Clear failed attempt", within=target(STATUS))
+        self.visit("Home")
+        self.page.click("button", "Clear failed attempt")
 
     def end_session(self):
         """Whatever the window shows, for the cleanup."""

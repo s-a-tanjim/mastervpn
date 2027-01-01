@@ -1,0 +1,112 @@
+/*
+ * The routing map on a phone: one wire to the area of each exit. The wires
+ * themselves are drawn as on the desktop's board, see visuals.css.
+ */
+.phone-routing,
+.phone-routing-sheet {
+  /* What shows through a hollow wire. */
+  --well: var(--background);
+}
+
+/* An item that a question lights stays clear of the question. */
+.routing-areas[data-asked] .routing-chip {
+  scroll-margin-block: 11rem 2rem;
+}
+
+/* Carries nothing in this session. */
+.routing-wires path[data-idle] {
+  opacity: 0.3;
+}
+
+.routing-wire-sample .routing-wire,
+.routing-wire-sample .routing-wire-core {
+  animation: none;
+}
+
+/* The lens switch and the question, without the board's frame. */
+.phone-routing .routing-lens {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+/* The question and its answer stay in view beside the row they light. */
+.phone-routing .routing-lens:has(input) {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  padding-block: 8px;
+  background: var(--background);
+}
+
+.phone-routing .routing-lens [role="group"],
+.phone-routing .routing-lens [role="group"] button {
+  flex: 1;
+}
+
+/* A step that wraps takes its arrow along. */
+.phone-order-sheet .routing-order {
+  gap: 6px 4px;
+}
+
+.phone-order-sheet .routing-order-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* The sheet's own title names the resolver. */
+.phone-exit-sheet .routing-exit {
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.phone-exit-sheet
+  :is(
+    .routing-port,
+    .routing-resolver > svg,
+    .routing-resolver-name > :is(strong, small)
+  ) {
+  display: none;
+}
+
+.phone-exit-sheet .routing-resolver {
+  padding-inline: 1rem;
+}
+
+/* Its servers, with the button that changes them beside. */
+.phone-exit-sheet .routing-resolver-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.phone-exit-sheet .routing-resolver-servers {
+  flex: 1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.phone-exit-sheet .routing-resolver-name {
+  order: 1;
+}
+
+.phone-exit-sheet .routing-resolver-counts {
+  flex-basis: 100%;
+  order: 2;
+  text-align: left;
+}
+
+/* The sheet's own title stands in for the card's. */
+.phone-outcome-sheet .routing-outcome > * {
+  padding-inline: 1rem;
+}
+
+.phone-outcome-sheet [data-slot="card-title"],
+.phone-outcome-sheet
+  [data-slot="card-header"]:not(:has(select, [data-slot="card-description"])) {
+  display: none;
+}

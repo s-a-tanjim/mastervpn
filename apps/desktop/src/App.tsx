@@ -9,18 +9,6 @@ import {
 import { CircleAlert, Info, KeyRound, Plus, TriangleAlert } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
-import {
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbList,
-  BreadcrumbPage,
-} from "@/components/ui/breadcrumb";
-import {
-  SidebarInset,
-  SidebarProvider,
-  SidebarTrigger,
-} from "@/components/ui/sidebar";
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
 import { backStack, visit } from "./back-stack";
@@ -91,13 +79,20 @@ import { desktopQuit } from "./quit";
 import { watchTray, validateTrayAction, type PauseAction } from "./tray";
 import { AllowTraffic } from "./AllowTraffic";
 import type { TrayAction } from "./bindings/models";
-import { Sidebar, navigation, type Page } from "./views/Sidebar";
-import { Overview } from "./views/Overview";
+import type { Page } from "./views/Sidebar";
+import { DesktopShell } from "./views/DesktopShell";
+import { Overview, type OverviewProps } from "./views/Overview";
 import type { ProfileLoadState } from "./views/FirstRun";
 import { Connections } from "./views/Connections";
 import { Diagnostics } from "./views/Diagnostics";
 import { Settings, type Theme } from "./views/Settings";
+import { PhoneRouting } from "./views/phone/PhoneRouting";
+import { HomeRouting } from "./views/phone/HomeRouting";
+import type { RoutingProps } from "./use-routing-page";
 import { Routing } from "./views/Routing";
+import { AboutApp } from "./views/phone/AboutApp";
+import { PhoneHome } from "./views/phone/PhoneHome";
+import { PhoneShell } from "./views/phone/PhoneShell";
 import {
   TUNNEL,
   appMode,
@@ -145,6 +140,7 @@ export function App() {
   const page = trail.at(-1) ?? "overview";
   const setPage = (next: Page) =>
     setTrail((current) => visit(current, next, "overview"));
+  const leavePage = () => setTrail((current) => current.slice(0, -1));
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(loadSelected);
   const [managedId, setManagedId] = useState<string | null>(null);
@@ -165,15 +161,15 @@ export function App() {
     ? isPhonePlatform(status.platform)
     : looksLikePhone(navigator);
   useEffect(() => (phone ? backStack.start() : undefined), [phone]);
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle("phone", phone);
+  }, [phone]);
   // One is left if the app or its window ended before the import read it.
   useEffect(() => {
     if (phone) void backend.discardPhotos().catch(() => {});
   }, [phone]);
   useLayoutEffect(
-    () =>
-      backStack.setPages(trail.length, () =>
-        setTrail((current) => current.slice(0, -1)),
-      ),
+    () => backStack.setPages(trail.length, leavePage),
     [trail.length],
   );
   const [autoConnect] = useState(() => new AutoConnectRunner(controller));
@@ -905,13 +901,380 @@ export function App() {
     }
   }
 
-  const pageInfo = navigation.find((item) => item.id === page);
   const activeProfile = profiles.find(
     (profile) => profile.id === session?.profileId,
   );
 
-  const shell = (
-    <SidebarProvider className="h-svh overflow-hidden">
+  const routing: RoutingProps = {
+    profiles,
+    selected,
+    saved: routingMap ?? undefined,
+    tunnelDns: oldTunnelDns,
+    draft: routingDraft ?? undefined,
+    connectedId: status?.connection?.session?.profileId,
+    live:
+      appliedRouting?.session === status?.connection?.session?.id
+        ? appliedRouting
+        : null,
+    onSelect: setSelectedId,
+    onImport: () => setImporting(true),
+    onDraft: setRoutingDraft,
+    onSave: saveRouting,
+    dns: dnsSettings,
+    onDns: changeDns,
+    features,
+    appsDetached: appsLost,
+    session: status?.connection?.session
+      ? {
+          dns: status.connection.routing?.dns,
+          localNetworksExcluded:
+            status.connection.routing?.localNetworksExcluded,
+          phase: status.connection.phase,
+          reconnecting: status.connection.phase === "reconnecting",
+          statistics: status.connection.statistics,
+        }
+      : undefined,
+    host: hostNetwork,
+    others,
+    onReachable: (vpn, reachable) => {
+      setBlockedVpns(storeReachable(vpn, reachable, others));
+      const { program, interface: name } = vpn;
+      void backend
+        .setOtherVpn({ program, interface: name, reachable })
+        .catch((err) => setError(errorMessage(err)));
+    },
+    onEditProfile: (id) => {
+      const profile = profiles.find((p) => p.id === id);
+      if (profile) void openSettings(profile);
+    },
+  };
+
+  const overview: OverviewProps = {
+    profileLoadState,
+    onRetryProfiles: () => void refresh(),
+    onDiagnostics: () => setPage("diagnostics"),
+    profiles,
+    selected,
+    onSelect: setSelectedId,
+    activeProfile,
+    status,
+    session,
+    history,
+    pending: connecting || busy || signingIn,
+    onConnect: () => void connect(),
+    onDisconnect: () => {
+      if (session) void controller.disconnect(session.id);
+    },
+    onPauseLockdown: (seconds) => void controller.pauseLockdown(seconds),
+    onSignIn: (signIn) => void openSignIn(signIn),
+    onImport: () => setImporting(true),
+  };
+  const action = page === "profiles" && profiles.length > 0 && (
+    <Button variant="outline" size="sm" onClick={() => setImporting(true)}>
+      <Plus />
+      Import profile
+    </Button>
+  );
+
+  const content = (
+    <>
+      {!status && !(session && page === "overview") && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Info className="size-3.5 shrink-0" />
+          <p>
+            {profileLoadState === "loading" || statusLoading
+              ? "Checking app status…"
+              : "App status is unavailable. Open Diagnostics to retry."}
+          </p>
+        </div>
+      )}
+      {(error || connectionError) && !editing && (
+        <Alert
+          variant="destructive"
+          role="alert"
+          className="flex items-center gap-3"
+        >
+          <CircleAlert className="size-4 shrink-0" />
+          <span className="flex-1">{error || connectionError}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-my-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => {
+              setError("");
+              controller.clearError();
+            }}
+          >
+            Dismiss
+          </Button>
+        </Alert>
+      )}
+      <p className="sr-only" role="status">
+        {message}
+      </p>
+      {waitingSession && (
+        <Alert
+          variant="warning"
+          className="flex items-center gap-3 phone:flex-wrap"
+        >
+          <KeyRound className="size-4 shrink-0" />
+          <p role="status" className="flex-1 phone:min-w-[calc(100%-2rem)]">
+            Your VPN server needs an authentication response. Selected traffic
+            remains blocked.
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="phone:ml-7"
+            disabled={
+              connecting ||
+              busy ||
+              importing ||
+              Boolean(editing || settings || openVpn || wireguard)
+            }
+            onClick={() =>
+              setAuthentication({
+                sessionId: waitingSession,
+                sequence: status!.connection!.sequence,
+              })
+            }
+          >
+            Answer challenge
+          </Button>
+        </Alert>
+      )}
+      {credentialCleanup && (
+        <Alert
+          variant="warning"
+          role="status"
+          className="flex items-center gap-3 phone:flex-wrap"
+        >
+          <TriangleAlert className="size-4 shrink-0" />
+          <p className="flex-1 phone:min-w-[calc(100%-2rem)]">
+            An earlier profile change left unused{" "}
+            {phone
+              ? "credentials. Retry"
+              : "keychain entries. Unlock your keychain, then retry"}{" "}
+            cleanup. Current saved credentials will be kept.
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="phone:ml-7"
+            disabled={busy}
+            onClick={() => void cleanupCredentials()}
+          >
+            Retry credential cleanup
+          </Button>
+        </Alert>
+      )}
+
+      {page === "overview" &&
+        (phone ? (
+          <PhoneHome
+            {...overview}
+            routing={
+              <HomeRouting
+                {...routing}
+                profile={activeProfile ?? selected}
+                onOpen={() => setPage("routing")}
+              />
+            }
+          />
+        ) : (
+          <Overview {...overview} />
+        ))}
+
+      {page === "profiles" && (
+        <Connections
+          busy={busy}
+          onEdit={(profile) => {
+            setManagedId(profile.id);
+            void openSettings(profile);
+          }}
+          supported={
+            status?.controllerReachable ? status.supportedProtocols : undefined
+          }
+          unavailable={status?.unavailableProtocols}
+          profiles={profiles}
+          activeId={status?.connection?.session?.profileId}
+          phase={status?.connection?.phase}
+          protection={status?.connection?.protection}
+          onImport={() => setImporting(true)}
+          onRename={(profile) => {
+            setManagedId(profile.id);
+            setName(profile.name);
+            setError("");
+            setEditing("rename");
+          }}
+          onDelete={(profile) => {
+            setManagedId(profile.id);
+            setError("");
+            setEditing("delete");
+          }}
+        />
+      )}
+
+      {page === "routing" &&
+        (phone ? <PhoneRouting {...routing} /> : <Routing {...routing} />)}
+
+      {page === "diagnostics" && (
+        <Diagnostics
+          status={status}
+          busy={busy || connecting}
+          onRefresh={() => void refresh()}
+        />
+      )}
+
+      {page === "settings" && (
+        <Settings
+          theme={theme}
+          setTheme={setTheme}
+          openAtLogin={openAtLogin ?? undefined}
+          onOpenAtLogin={changeOpenAtLogin}
+          alwaysOn={alwaysOn}
+          onVpnSettings={() =>
+            void backend
+              .openVpnSettings()
+              .catch((err) => setError(errorMessage(err)))
+          }
+          autoConnect={
+            isDesktop()
+              ? {
+                  label: phone
+                    ? status?.platform === "ios"
+                      ? "Connect On Demand"
+                      : "Always-on profile"
+                    : undefined,
+                  settings: choice,
+                  candidates: profiles.map((profile) => ({
+                    id: profile.id,
+                    name: profile.name,
+                    tag: candidateTag(
+                      candidates.find((c) => c.profileId === profile.id)
+                        ?.block ?? null,
+                      profile.summary.protocol,
+                      status,
+                    ),
+                  })),
+                  traffic: marked
+                    ? trafficOptions(
+                        marked,
+                        mapFits(routingFor(marked)),
+                        choice ?? undefined,
+                      )
+                    : [],
+                  problem:
+                    choice &&
+                    (refused
+                      ? rejectionTag(refused)
+                      : autoConnectProblem(
+                          choice,
+                          marked,
+                          marked ? routingFor(marked) : null,
+                          status,
+                          phone ? null : conflicting,
+                        )),
+                  paused: phone && systemStart.state?.paused,
+                  pending: connecting || busy,
+                  onProfile: (id) => {
+                    const profile = profiles.find((p) => p.id === id);
+                    storeAutoConnect(
+                      profile
+                        ? firstChoice(profile, mapFits(routingFor(profile)))
+                        : null,
+                    );
+                    // Only the open app connects, so it opens at login.
+                    if (profile && openAtLogin === false)
+                      changeOpenAtLogin(true);
+                  },
+                  onTraffic: (traffic) =>
+                    saveAutoConnect({
+                      traffic,
+                      destinations:
+                        traffic === "selected" && marked
+                          ? typedDestinations(marked)
+                          : [],
+                    }),
+                  onAllowLan: (allowLan) => saveAutoConnect({ allowLan }),
+                  onApproveLookup: () => {
+                    if (!choice) return;
+                    changeAutoConnect(
+                      phone
+                        ? systemStart.change(
+                            backend.approveAutoConnectLookup(
+                              choice.profileId,
+                              choice.serverNames,
+                            ),
+                          )
+                        : autoConnect.approveLookup(choice),
+                    );
+                  },
+                  trusted: phone
+                    ? undefined
+                    : {
+                        network: automatic.network,
+                        lockdown: status?.lockdown?.enabled === true,
+                        onStayOff: (enabled) =>
+                          changeAutoConnect(
+                            autoConnect.setStayOffTrusted(enabled),
+                          ),
+                        onTrust: () =>
+                          changeAutoConnect(autoConnect.trustNetwork()),
+                        onForget: (id) =>
+                          changeAutoConnect(autoConnect.forgetNetwork(id)),
+                      },
+                }
+              : undefined
+          }
+          lockdown={
+            status?.controllerReachable && !phone
+              ? (status.lockdown ?? null)
+              : undefined
+          }
+          lockdownPending={connecting || busy}
+          onLockdown={(enabled) =>
+            void controller.setLockdown(enabled, loadLockdownAllowLan())
+          }
+          onLockdownLan={(allowLan) => {
+            storeLockdownAllowLan(allowLan);
+            void controller.setLockdown(true, allowLan);
+          }}
+          incoming={
+            features.includes("incomingConnections")
+              ? { enabled: incomingEnabled, stale: incomingStale }
+              : undefined
+          }
+          onIncoming={(enabled) => {
+            try {
+              storeIncomingEnabled(enabled);
+              setIncomingEnabled(enabled);
+            } catch (err) {
+              setError(errorMessage(err));
+            }
+          }}
+          closeToTray={closeToTray ?? undefined}
+          trayName={status?.platform === "macos" ? "menu bar" : "tray"}
+          onCloseToTray={(enabled) => {
+            setCloseToTray(enabled);
+            void backend.setCloseToTray(enabled).catch((err) => {
+              setCloseToTray(!enabled);
+              setError(errorMessage(err));
+            });
+          }}
+        />
+      )}
+      {page === "settings" && phone && (
+        <AboutApp
+          version={status?.version}
+          onDiagnostics={() => setPage("diagnostics")}
+        />
+      )}
+    </>
+  );
+
+  return (
+    <PhoneContext value={phone}>
       <QuitManager
         token={quitToken}
         onRequest={setQuitToken}
@@ -921,392 +1284,34 @@ export function App() {
         busy={busy || connecting}
         refresh={controller.refresh}
       />
-      <Sidebar
-        page={page}
-        version={status?.version}
-        onNavigate={setPage}
-        onQuit={() => {
-          void desktopQuit
-            .request()
-            .then(setQuitToken)
-            .catch((error) => setError(errorMessage(error)));
-        }}
-      />
-
-      <SidebarInset className="min-w-0 overflow-hidden">
-        <header className="flex h-[calc(3.5rem+var(--inset-top))] shrink-0 items-center gap-2 border-b px-4 pt-(--inset-top) lg:px-6">
-          <SidebarTrigger className="-ml-1" />
-          <Separator
-            orientation="vertical"
-            className="mx-2 data-[orientation=vertical]:h-4"
-          />
-          <h1 className="sr-only">{pageInfo?.label}</h1>
-          <Breadcrumb className="min-w-0 flex-1">
-            <BreadcrumbList>
-              <BreadcrumbItem>
-                <BreadcrumbPage>{pageInfo?.label}</BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
-          {page === "profiles" && profiles.length > 0 && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setImporting(true)}
-            >
-              <Plus />
-              Import profile
-            </Button>
-          )}
-        </header>
-
-        <main className="@container/main flex-1 overflow-y-auto pb-(--inset-bottom)">
-          <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
-            {!status && !(session && page === "overview") && (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Info className="size-3.5 shrink-0" />
-                <p>
-                  {profileLoadState === "loading" || statusLoading
-                    ? "Checking app status…"
-                    : "App status is unavailable. Open Diagnostics to retry."}
-                </p>
-              </div>
-            )}
-            {(error || connectionError) && !editing && (
-              <Alert
-                variant="destructive"
-                role="alert"
-                className="flex items-center gap-3"
-              >
-                <CircleAlert className="size-4 shrink-0" />
-                <span className="flex-1">{error || connectionError}</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="-my-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  onClick={() => {
-                    setError("");
-                    controller.clearError();
-                  }}
-                >
-                  Dismiss
-                </Button>
-              </Alert>
-            )}
-            <p className="sr-only" role="status">
-              {message}
-            </p>
-            {waitingSession && (
-              <Alert variant="warning" className="flex items-center gap-3">
-                <KeyRound className="size-4 shrink-0" />
-                <p role="status" className="flex-1">
-                  Your VPN server needs an authentication response. Selected
-                  traffic remains blocked.
-                </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={
-                    connecting ||
-                    busy ||
-                    importing ||
-                    Boolean(editing || settings || openVpn || wireguard)
-                  }
-                  onClick={() =>
-                    setAuthentication({
-                      sessionId: waitingSession,
-                      sequence: status!.connection!.sequence,
-                    })
-                  }
-                >
-                  Answer challenge
-                </Button>
-              </Alert>
-            )}
-            {credentialCleanup && (
-              <Alert
-                variant="warning"
-                role="status"
-                className="flex items-center gap-3"
-              >
-                <TriangleAlert className="size-4 shrink-0" />
-                <p className="flex-1">
-                  An earlier profile change left unused{" "}
-                  {phone
-                    ? "credentials. Retry"
-                    : "keychain entries. Unlock your keychain, then retry"}{" "}
-                  cleanup. Current saved credentials will be kept.
-                </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void cleanupCredentials()}
-                >
-                  Retry credential cleanup
-                </Button>
-              </Alert>
-            )}
-
-            {page === "overview" && (
-              <Overview
-                profileLoadState={profileLoadState}
-                onRetryProfiles={() => void refresh()}
-                onDiagnostics={() => setPage("diagnostics")}
-                profiles={profiles}
-                selected={selected}
-                onSelect={setSelectedId}
-                activeProfile={activeProfile}
-                status={status}
-                session={session}
-                history={history}
-                pending={connecting || busy || signingIn}
-                onConnect={() => void connect()}
-                onDisconnect={() => {
-                  if (session) void controller.disconnect(session.id);
-                }}
-                onPauseLockdown={(seconds) =>
-                  void controller.pauseLockdown(seconds)
-                }
-                onSignIn={(signIn) => void openSignIn(signIn)}
-                onImport={() => setImporting(true)}
-              />
-            )}
-
-            {page === "profiles" && (
-              <Connections
-                busy={busy}
-                onEdit={(profile) => {
-                  setManagedId(profile.id);
-                  void openSettings(profile);
-                }}
-                supported={
-                  status?.controllerReachable
-                    ? status.supportedProtocols
-                    : undefined
-                }
-                unavailable={status?.unavailableProtocols}
-                profiles={profiles}
-                activeId={status?.connection?.session?.profileId}
-                phase={status?.connection?.phase}
-                onImport={() => setImporting(true)}
-                onRename={(profile) => {
-                  setManagedId(profile.id);
-                  setName(profile.name);
-                  setError("");
-                  setEditing("rename");
-                }}
-                onDelete={(profile) => {
-                  setManagedId(profile.id);
-                  setError("");
-                  setEditing("delete");
-                }}
-              />
-            )}
-
-            {page === "routing" && (
-              <Routing
-                profiles={profiles}
-                selected={selected}
-                saved={routingMap ?? undefined}
-                tunnelDns={oldTunnelDns}
-                draft={routingDraft ?? undefined}
-                connectedId={status?.connection?.session?.profileId}
-                live={
-                  appliedRouting?.session === status?.connection?.session?.id
-                    ? appliedRouting
-                    : null
-                }
-                onSelect={setSelectedId}
-                onImport={() => setImporting(true)}
-                onDraft={setRoutingDraft}
-                onSave={saveRouting}
-                dns={dnsSettings}
-                onDns={changeDns}
-                features={features}
-                appsDetached={appsLost}
-                session={
-                  status?.connection?.session
-                    ? {
-                        dns: status.connection.routing?.dns,
-                        localNetworksExcluded:
-                          status.connection.routing?.localNetworksExcluded,
-                        reconnecting:
-                          status.connection.phase === "reconnecting",
-                        statistics: status.connection.statistics,
-                      }
-                    : undefined
-                }
-                host={hostNetwork}
-                others={others}
-                onReachable={(vpn, reachable) => {
-                  setBlockedVpns(storeReachable(vpn, reachable, others));
-                  const { program, interface: name } = vpn;
-                  void backend
-                    .setOtherVpn({ program, interface: name, reachable })
-                    .catch((err) => setError(errorMessage(err)));
-                }}
-                onEditProfile={(id) => {
-                  const profile = profiles.find((p) => p.id === id);
-                  if (profile) void openSettings(profile);
-                }}
-              />
-            )}
-
-            {page === "diagnostics" && (
-              <Diagnostics
-                status={status}
-                busy={busy || connecting}
-                onRefresh={() => void refresh()}
-              />
-            )}
-
-            {page === "settings" && (
-              <Settings
-                theme={theme}
-                setTheme={setTheme}
-                openAtLogin={openAtLogin ?? undefined}
-                onOpenAtLogin={changeOpenAtLogin}
-                alwaysOn={alwaysOn}
-                onVpnSettings={() =>
-                  void backend
-                    .openVpnSettings()
-                    .catch((err) => setError(errorMessage(err)))
-                }
-                autoConnect={
-                  isDesktop()
-                    ? {
-                        label: phone
-                          ? status?.platform === "ios"
-                            ? "Connect On Demand"
-                            : "Always-on profile"
-                          : undefined,
-                        settings: choice,
-                        candidates: profiles.map((profile) => ({
-                          id: profile.id,
-                          name: profile.name,
-                          tag: candidateTag(
-                            candidates.find((c) => c.profileId === profile.id)
-                              ?.block ?? null,
-                            profile.summary.protocol,
-                            status,
-                          ),
-                        })),
-                        traffic: marked
-                          ? trafficOptions(
-                              marked,
-                              mapFits(routingFor(marked)),
-                              choice ?? undefined,
-                            )
-                          : [],
-                        problem:
-                          choice &&
-                          (refused
-                            ? rejectionTag(refused)
-                            : autoConnectProblem(
-                                choice,
-                                marked,
-                                marked ? routingFor(marked) : null,
-                                status,
-                                phone ? null : conflicting,
-                              )),
-                        paused: phone && systemStart.state?.paused,
-                        pending: connecting || busy,
-                        onProfile: (id) => {
-                          const profile = profiles.find((p) => p.id === id);
-                          storeAutoConnect(
-                            profile
-                              ? firstChoice(
-                                  profile,
-                                  mapFits(routingFor(profile)),
-                                )
-                              : null,
-                          );
-                          // Only the open app connects, so it opens at login.
-                          if (profile && openAtLogin === false)
-                            changeOpenAtLogin(true);
-                        },
-                        onTraffic: (traffic) =>
-                          saveAutoConnect({
-                            traffic,
-                            destinations:
-                              traffic === "selected" && marked
-                                ? typedDestinations(marked)
-                                : [],
-                          }),
-                        onAllowLan: (allowLan) => saveAutoConnect({ allowLan }),
-                        onApproveLookup: () => {
-                          if (!choice) return;
-                          changeAutoConnect(
-                            phone
-                              ? systemStart.change(
-                                  backend.approveAutoConnectLookup(
-                                    choice.profileId,
-                                    choice.serverNames,
-                                  ),
-                                )
-                              : autoConnect.approveLookup(choice),
-                          );
-                        },
-                        trusted: phone
-                          ? undefined
-                          : {
-                              network: automatic.network,
-                              lockdown: status?.lockdown?.enabled === true,
-                              onStayOff: (enabled) =>
-                                changeAutoConnect(
-                                  autoConnect.setStayOffTrusted(enabled),
-                                ),
-                              onTrust: () =>
-                                changeAutoConnect(autoConnect.trustNetwork()),
-                              onForget: (id) =>
-                                changeAutoConnect(
-                                  autoConnect.forgetNetwork(id),
-                                ),
-                            },
-                      }
-                    : undefined
-                }
-                lockdown={
-                  status?.controllerReachable && !phone
-                    ? (status.lockdown ?? null)
-                    : undefined
-                }
-                lockdownPending={connecting || busy}
-                onLockdown={(enabled) =>
-                  void controller.setLockdown(enabled, loadLockdownAllowLan())
-                }
-                onLockdownLan={(allowLan) => {
-                  storeLockdownAllowLan(allowLan);
-                  void controller.setLockdown(true, allowLan);
-                }}
-                incoming={
-                  features.includes("incomingConnections")
-                    ? { enabled: incomingEnabled, stale: incomingStale }
-                    : undefined
-                }
-                onIncoming={(enabled) => {
-                  try {
-                    storeIncomingEnabled(enabled);
-                    setIncomingEnabled(enabled);
-                  } catch (err) {
-                    setError(errorMessage(err));
-                  }
-                }}
-                closeToTray={closeToTray ?? undefined}
-                trayName={status?.platform === "macos" ? "menu bar" : "tray"}
-                onCloseToTray={(enabled) => {
-                  setCloseToTray(enabled);
-                  void backend.setCloseToTray(enabled).catch((err) => {
-                    setCloseToTray(!enabled);
-                    setError(errorMessage(err));
-                  });
-                }}
-              />
-            )}
-          </div>
-        </main>
-      </SidebarInset>
+      {phone ? (
+        <PhoneShell
+          page={page}
+          status={status}
+          session={session}
+          activeProfile={activeProfile}
+          action={action}
+          onNavigate={setPage}
+          onBack={leavePage}
+        >
+          {content}
+        </PhoneShell>
+      ) : (
+        <DesktopShell
+          page={page}
+          version={status?.version}
+          action={action}
+          onNavigate={setPage}
+          onQuit={() => {
+            void desktopQuit
+              .request()
+              .then(setQuitToken)
+              .catch((error) => setError(errorMessage(error)));
+          }}
+        >
+          {content}
+        </DesktopShell>
+      )}
       {importing && (
         <ImportDialog
           onClose={() => {
@@ -1498,7 +1503,7 @@ export function App() {
                 and its stored credentials from Pyxis? Your original
                 configuration file is kept.
                 {status?.connection?.session?.profileId === managed.id &&
-                  " The active VPN session will continue. Use Disconnect on Overview to end it."}
+                  ` The active VPN session will continue. Use Disconnect on ${phone ? "Home" : "Overview"} to end it.`}
               </ModalDescription>
             ) : (
               <FormField label="Connection name">
@@ -1535,7 +1540,6 @@ export function App() {
           </form>
         </Modal>
       )}
-    </SidebarProvider>
+    </PhoneContext>
   );
-  return <PhoneContext value={phone}>{shell}</PhoneContext>;
 }

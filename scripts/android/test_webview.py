@@ -261,7 +261,7 @@ class Window(Browser):
         self.page.wait("h1")
         self.addCleanup(self.page.evaluate, "() => localStorage.clear()")
         app = PhoneApp(self.page)
-        self.assertEqual(app.wait_drawn(), "Overview")
+        self.assertEqual(app.wait_drawn(), "Home")
         return app
 
     def smoke(self, expression):

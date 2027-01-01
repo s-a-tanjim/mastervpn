@@ -4,9 +4,12 @@ import { cn } from "@/lib/utils";
 /** A small phase marker; colour is defined in visuals.css by data-phase. */
 export function StatusDot({
   phase,
+  protection,
   className,
 }: {
   phase?: string;
+  /** Where a phone's connection may be without it: see phone.css. */
+  protection?: ProtectionState;
   className?: string;
 }) {
   return (
@@ -14,6 +17,7 @@ export function StatusDot({
       aria-hidden="true"
       className={cn("status-dot", className)}
       data-phase={phase}
+      data-protection={protection}
     />
   );
 }

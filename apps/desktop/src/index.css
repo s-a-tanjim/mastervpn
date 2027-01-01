@@ -3,8 +3,11 @@
 @import "./theme.css";
 @import "./visuals.css";
 @import "./touch.css";
+@import "./phone.css";
+@import "./phone-routing.css";
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant phone (&:is(.phone *));
 
 /* Stock shadcn/ui "neutral" theme. Status colors are the only additions, and
    the dark chart colors are changed. */

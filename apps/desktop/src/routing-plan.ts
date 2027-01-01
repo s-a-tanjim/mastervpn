@@ -216,6 +216,10 @@ export const UNSUPPORTED = {
   directNames: "No direct names in a full tunnel",
 };
 
+const NO_EFFECT = "Not connected, so it has no effect.";
+/** Said of an unwired destination where wires can be dragged. */
+export const DRAG_TO_WIRE = "Drag its dot to an exit.";
+
 export const FALLBACK = "fallback";
 export const MAX_DESTINATIONS = 256;
 /** A UI limit; the controller limits are MAX_DESTINATIONS and MAX_PATTERNS. */
@@ -771,7 +775,7 @@ function readRule(
   )
     issues.push({
       target: rule.id,
-      message: "Not connected, so it has no effect. Drag its dot to an exit.",
+      message: `${NO_EFFECT} ${DRAG_TO_WIRE}`,
       blocking: false,
       traffic: true,
     });

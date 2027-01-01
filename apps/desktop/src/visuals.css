@@ -174,7 +174,8 @@ dialog.modal[open] {
 }
 
 /* In the DNS lens dashes say something else, see below. */
-.routing-board[data-lens="dns"] .routing-wire[data-path="blocked"] {
+:is(.routing-board, .routing-areas)[data-lens="dns"]
+  .routing-wire[data-path="blocked"] {
   stroke-width: 1.5;
   stroke-dasharray: none;
 }
@@ -192,7 +193,9 @@ dialog.modal[open] {
 }
 
 /* A question lights its row, its wire and where that ends. */
-.routing-board[data-asked] .routing-wires path:not([data-lit]) {
+:is(.routing-board, .routing-areas)[data-asked]
+  .routing-wires
+  path:not([data-lit]) {
   opacity: 0.25;
 }
 
@@ -1410,6 +1413,10 @@ button.routing-node-face {
   margin-left: 4px;
 }
 
+.routing-order-step {
+  display: contents;
+}
+
 .routing-legend .routing-tag {
   background: var(--surface);
   font-weight: 500;
@@ -1461,7 +1468,7 @@ button.routing-node-face {
     min-width: 0;
     padding: 12px;
   }
-  .routing-wires,
+  .routing-board .routing-wires,
   .routing-board .routing-port,
   .routing-legend > p:not(.routing-order) {
     display: none;

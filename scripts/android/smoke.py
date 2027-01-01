@@ -162,7 +162,7 @@ class Smoke:
         self.attach()
         self.app = PhoneApp(self.page)
         title = self.app.wait_drawn()
-        self.check("The window shows the app, and its controller answers", title == "Overview", title)
+        self.check("The window shows the app, and its controller answers", title == "Home", title)
         if self.page.evaluate("() => document.visibilityState") != "visible":
             raise Failed("The app is not on the screen: unlock the device")
         time.sleep(STEADY_SECONDS)

@@ -27,12 +27,6 @@ export function FirstRun({
   onDiagnostics: () => void;
 }) {
   const desktop = isDesktop();
-  const controller = status?.checks.find((check) => check.id === "controller");
-  const startupBlock = status?.checks.find(
-    (check) => check.id === "controller-startup" && check.state === "blocked",
-  );
-  // Setup problems appear only when there is one; Diagnostics has the rest.
-  const controllerIssue = desktop && controller?.state !== "detected";
   return (
     <section className="grid gap-4" aria-label="Getting started">
       <Empty className="border bg-card">
@@ -66,31 +60,48 @@ export function FirstRun({
           )}
         </EmptyContent>
       </Empty>
-      {(controllerIssue || startupBlock) && (
-        <Card className="gap-1 px-4 py-3" role="status" aria-label="Setup">
-          {controllerIssue && (
-            <ReadinessRow
-              title="VPN controller"
-              state={controller?.state ?? "unverified"}
-              detail={
-                controller?.detail ?? "Controller access has not been verified."
-              }
-            />
-          )}
-          {startupBlock && (
-            <ReadinessRow
-              title={startupBlock.label}
-              detail={startupBlock.detail}
-              state={startupBlock.state}
-            />
-          )}
-          <div className="px-2 pb-1">
-            <Button variant="outline" size="sm" onClick={onDiagnostics}>
-              View setup checks
-            </Button>
-          </div>
-        </Card>
-      )}
+      <SetupProblems status={status} onDiagnostics={onDiagnostics} />
     </section>
+  );
+}
+
+/** What keeps a first connection from starting; Diagnostics has the rest. */
+export function SetupProblems({
+  status,
+  onDiagnostics,
+}: {
+  status: RuntimeStatus | null;
+  onDiagnostics: () => void;
+}) {
+  const controller = status?.checks.find((check) => check.id === "controller");
+  const startupBlock = status?.checks.find(
+    (check) => check.id === "controller-startup" && check.state === "blocked",
+  );
+  const controllerIssue = isDesktop() && controller?.state !== "detected";
+  if (!controllerIssue && !startupBlock) return null;
+  return (
+    <Card className="gap-1 px-4 py-3" role="status" aria-label="Setup">
+      {controllerIssue && (
+        <ReadinessRow
+          title="VPN controller"
+          state={controller?.state ?? "unverified"}
+          detail={
+            controller?.detail ?? "Controller access has not been verified."
+          }
+        />
+      )}
+      {startupBlock && (
+        <ReadinessRow
+          title={startupBlock.label}
+          detail={startupBlock.detail}
+          state={startupBlock.state}
+        />
+      )}
+      <div className="px-2 pb-1">
+        <Button variant="outline" size="sm" onClick={onDiagnostics}>
+          View setup checks
+        </Button>
+      </div>
+    </Card>
   );
 }

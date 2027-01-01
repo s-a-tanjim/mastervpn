@@ -63,6 +63,10 @@ A VPN another program runs is an exit of its own, named after the program (**Tai
 - A Tailscale exit node, or other software that answers all DNS, claims Everything else: the row says what to turn off, **When you connect** shows only that, and Connect is disabled with the same sentence. So does any VPN that carries the Internet on macOS.
 - Without `otherVpns` from the controller there is no switch, and the exits are tagged **Blocked while connected**.
 
+## On a phone
+
+The same map is drawn as areas (`views/phone/`): each exit is a box with its items as chips, and one wire per exit leaves "This phone". A tap picks a chip and a tap on another area moves it; "Edit" opens the item's sheet, and "Order" shows the order of the destinations. Both graphs share `use-routing-board.ts` and `use-routing-page.ts`. Connections, Settings and the dialogs are the desktop's.
+
 ## DNS lens
 
 **Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`pyxis.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). A dashed wire follows the traffic: names in the tunnel are asked at the VPN's DNS, the others at this network's. A solid one was set by dragging its dot to a resolver, or with **Look up with** in the row's editor; dropped elsewhere, it follows the traffic again. The wires are saved with the map (`MapRule.resolver`, `RoutingMap.fallbackResolver`) and never change where traffic goes.

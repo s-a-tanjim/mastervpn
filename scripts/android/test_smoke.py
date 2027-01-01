@@ -148,7 +148,7 @@ class FakeApp:
         self.page, self.failure, self.gone, self.profiles = page, None, 0, []
 
     def wait_drawn(self):
-        return "Overview"
+        return "Home"
 
     def import_profile(self, text, name):
         assert text == "PrivateKey = secret"

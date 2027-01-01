@@ -9,9 +9,8 @@ import {
 } from "lucide-react";
 import logo from "../../app-icon.svg";
 import { isDesktop } from "../bridge";
-import { usePhone } from "../platform";
 import { ProjectLink } from "../ProjectLink";
-import { Badge } from "@/components/ui/badge";
+import { AppVersion } from "@/components/app/app-version";
 import {
   Sidebar as SidebarRoot,
   SidebarContent,
@@ -48,7 +47,6 @@ export function Sidebar({
   onQuit?: () => void;
 }) {
   const { setOpenMobile } = useSidebar();
-  const phone = usePhone();
   const go = (page: Page) => {
     // On a narrow window the sidebar is a sheet over the page.
     setOpenMobile(false);
@@ -71,11 +69,9 @@ export function Sidebar({
                 <img src={logo} alt="" className="size-8 shrink-0" />
                 <span className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-medium">Pyxis</span>
-                  {!phone && (
-                    <span className="truncate text-xs text-muted-foreground">
-                      Desktop client
-                    </span>
-                  )}
+                  <span className="truncate text-xs text-muted-foreground">
+                    Desktop client
+                  </span>
                 </span>
               </a>
             </SidebarMenuButton>
@@ -110,7 +106,7 @@ export function Sidebar({
 
       <SidebarFooter>
         {/* An action, not a destination: kept apart from the navigation. */}
-        {isDesktop() && !phone && onQuit && (
+        {isDesktop() && onQuit && (
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton
@@ -129,14 +125,7 @@ export function Sidebar({
           </SidebarMenu>
         )}
         <div className="flex items-center justify-between gap-2 pr-1 pl-2 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
-          <span className="flex items-center gap-2">
-            <span className="network-value">v{version ?? "0.3.1"}</span>
-            {import.meta.env.DEV && (
-              <Badge variant="secondary" className="text-[10px]">
-                Development
-              </Badge>
-            )}
-          </span>
+          <AppVersion version={version} />
           <ProjectLink
             page="repository"
             label="Pyxis on GitHub"
