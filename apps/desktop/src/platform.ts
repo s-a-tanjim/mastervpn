@@ -19,8 +19,8 @@ export function looksLikePhone({
 }
 
 /**
- * True on a phone. For what a phone does not have, such as a tray or
- * dropping files; layout follows the width instead.
+ * True on a phone, which has its own shell and home page, and has no tray and
+ * no dropping of files. Within a page, layout follows the width instead.
  */
 export const PhoneContext = createContext(false);
 export const usePhone = () => useContext(PhoneContext);

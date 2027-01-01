@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { ExternalLink, Power, RefreshCw } from "lucide-react";
+import { ExternalLink, Power } from "lucide-react";
 import type {
   DomainActivity,
   ProfileRecord,
@@ -9,27 +9,21 @@ import type {
   WebSignInStatus,
 } from "../bindings/models";
 import {
-  connectionControl,
-  connectionDescription,
-  connectionFailure,
   connectionLabel,
-  installPlan,
-  pauseLeft,
-  protectionLabel,
   signInTime,
   standingGuard,
-  unavailableReason,
-  unavailableRemedy,
   unavailableTag,
-  usesSystemClient,
 } from "../connection";
 import { useDirectTraffic } from "../direct-statistics";
 import { usePhone } from "../platform";
 import { routingLabel } from "../profile";
 import { formatDuration, type TrafficHistory } from "../traffic";
+import { connectionView } from "./connection-view";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
+import { ProfilesLoading } from "./ProfilesLoading";
 import { Traffic } from "./Traffic";
-import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
+import { ProtectionBadge } from "@/components/app/protection-badge";
+import { StatusDot } from "@/components/app/status-dot";
 import { ProxyTag } from "@/components/app/tags";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,24 +35,7 @@ import {
 import { FormWarning } from "@/components/app/form-field";
 import { InstallCommand } from "@/components/app/install-command";
 
-export function Overview({
-  profiles = [],
-  selected,
-  onSelect,
-  activeProfile,
-  status,
-  session = null,
-  pending,
-  history = { points: [], now: 0 },
-  profileLoadState,
-  onRetryProfiles,
-  onDiagnostics,
-  onConnect,
-  onDisconnect,
-  onPauseLockdown,
-  onSignIn,
-  onImport,
-}: {
+export type OverviewProps = {
   profiles?: ProfileRecord[];
   selected?: ProfileRecord;
   onSelect?: (id: string) => void;
@@ -78,30 +55,50 @@ export function Overview({
   /** Opens the sign-in page the server waits for. */
   onSignIn?: (signIn: WebSignInStatus) => void;
   onImport: () => void;
-}) {
+};
+
+export function Overview({
+  profiles = [],
+  selected,
+  onSelect,
+  activeProfile,
+  status,
+  session = null,
+  pending,
+  history = { points: [], now: 0 },
+  profileLoadState,
+  onRetryProfiles,
+  onDiagnostics,
+  onConnect,
+  onDisconnect,
+  onPauseLockdown,
+  onSignIn,
+  onImport,
+}: OverviewProps) {
   const connection = status?.connection;
-  const active = Boolean(connection ? connection.session : session);
   const phone = usePhone();
   // Read only while the traffic card shows.
   const direct = useDirectTraffic(Boolean(connection?.statistics));
-  const needsAttention = Boolean(
-    active ||
-    (connection &&
-      (connection.phase !== "disconnected" ||
-        connection.protection !== "off" ||
-        connection.cleanupRequired)),
-  );
-  // A protocol the controller cannot run: its state is a tag beside the
-  // protocol, and the line below says only what to do about it.
-  const blocked =
-    !active &&
-    selected &&
-    connection &&
-    status?.controllerAvailable &&
-    !status.supportedProtocols.includes(selected.summary.protocol)
-      ? { reason: unavailableReason(status, selected.summary.protocol) }
-      : undefined;
-  const plan = installPlan(blocked?.reason);
+  const {
+    active,
+    needsAttention,
+    blocked,
+    plan,
+    displayed,
+    newerSettings,
+    control,
+    controllable,
+    note,
+    describedBy,
+    failure,
+  } = connectionView({
+    status,
+    session,
+    selected,
+    activeProfile,
+    pending,
+    phone,
+  });
   // The block goes once the packages are in. If it held focus, Connect,
   // now enabled, takes it instead of the page.
   const connectButton = useRef<HTMLButtonElement>(null);
@@ -114,28 +111,11 @@ export function Overview({
   }, [plan]);
   if (!selected && !needsAttention && profileLoadState !== "ready")
     return (
-      <Card
-        className="items-start gap-4 px-6"
-        role="region"
-        aria-label="Saved profiles"
-      >
-        <p role="status" className="text-sm text-muted-foreground">
-          {profileLoadState === "loading"
-            ? "Loading saved profiles…"
-            : "Saved profiles could not be loaded. Retry before adding your first connection."}
-        </p>
-        {profileLoadState === "failed" && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={pending}
-            onClick={onRetryProfiles}
-          >
-            <RefreshCw />
-            Retry profile loading
-          </Button>
-        )}
-      </Card>
+      <ProfilesLoading
+        state={profileLoadState}
+        pending={pending}
+        onRetry={onRetryProfiles}
+      />
     );
   if (!selected && !needsAttention)
     return (
@@ -146,31 +126,6 @@ export function Overview({
         onDiagnostics={onDiagnostics}
       />
     );
-  const displayed = active ? activeProfile : selected;
-  const systemClient = usesSystemClient(displayed?.summary.protocol, phone);
-  const newerSettings = Boolean(
-    connection?.session &&
-    displayed &&
-    displayed.revision !== connection.session.profileRevision,
-  );
-  const control = connectionControl(
-    status,
-    Boolean(selected),
-    pending,
-    selected?.summary.protocol,
-    session,
-  );
-  const controllable = Boolean(selected || active);
-  // One line under the status: why the button is disabled, else what to do.
-  // Without a controller report the status itself is the reason.
-  const note = !connection
-    ? ""
-    : blocked?.reason
-      ? (unavailableRemedy(blocked.reason) ?? "")
-      : controllable
-        ? control.reason || connectionDescription(status, systemClient)
-        : "The controller has not confirmed an idle connection.";
-  const failure = connectionFailure(connection, systemClient);
   // With no session, lockdown's standing guard is the protection to show.
   const standing = standingGuard(status);
   const domains = active ? connection?.routing?.domains : undefined;
@@ -257,32 +212,7 @@ export function Overview({
                     </Badge>
                   </>
                 )}
-                {connection && (
-                  <Badge
-                    variant="outline"
-                    className="gap-1.5 font-normal text-muted-foreground"
-                    data-lockdown={standing?.state}
-                  >
-                    <ProtectionDot
-                      protection={
-                        standing?.state === "blocking"
-                          ? "blocking"
-                          : standing?.state === "attention"
-                            ? "degraded"
-                            : connection.protection
-                      }
-                    />
-                    <span>
-                      {standing?.state === "blocking"
-                        ? "Blocking"
-                        : standing?.state === "paused"
-                          ? `Blocking paused · ${pauseLeft(standing.pausedSeconds)}`
-                          : standing?.state === "attention"
-                            ? "Blocking not in place"
-                            : protectionLabel(connection)}
-                    </span>
-                  </Badge>
-                )}
+                <ProtectionBadge status={status} />
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -319,17 +249,7 @@ export function Overview({
                   ref={connectButton}
                   disabled={control.disabled}
                   aria-busy={pending}
-                  aria-describedby={
-                    blocked
-                      ? plan || note
-                        ? "protocol-state connection-note"
-                        : "protocol-state"
-                      : !control.reason
-                        ? undefined
-                        : connection
-                          ? "connection-note"
-                          : "connection-status"
-                  }
+                  aria-describedby={describedBy}
                   onClick={
                     control.action === "connect" ? onConnect : onDisconnect
                   }

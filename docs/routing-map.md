@@ -35,7 +35,7 @@ On Android apps need no start from here. While Everything else goes direct, a ru
 
 On both:
 
-- A profile whose plan sends Everything else the other way than the map does connects without app rules. Without `appRules` from the controller there is no **Add app**, the row of a map with apps only lets them be removed, and such a map is not offered on Connect ("App rules unsupported").
+- The row counts for every profile on the map, also for one that takes only the networks wired to it. Without `appRules` from the controller there is no **Add app**, the row of a map with apps only lets them be removed, and such a map is not offered on Connect ("App rules unsupported").
 
 ## This computer
 
@@ -62,6 +62,10 @@ A VPN another program runs is an exit of its own, named after the program (**Tai
 - **When you connect** lists its networks with their own exit or Blocked. A blocked unknown VPN's networks follow the map where it sends them to the tunnel. The row's badge and wire say where most of its networks go, from the same rows.
 - A Tailscale exit node, or other software that answers all DNS, claims Everything else: the row says what to turn off, **When you connect** shows only that, and Connect is disabled with the same sentence. So does any VPN that carries the Internet on macOS.
 - Without `otherVpns` from the controller there is no switch, and the exits are tagged **Blocked while connected**.
+
+## On a phone
+
+The same map is drawn as areas (`views/phone/`): each exit is a box with its items as chips, and one wire per exit leaves "This phone". A tap picks a chip and a tap on another area moves it; "Edit" opens the item's sheet, and "Order" shows the order of the destinations. Both graphs share `use-routing-board.ts` and `use-routing-page.ts`. Connections, Settings and the dialogs are the desktop's.
 
 ## DNS lens
 

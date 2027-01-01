@@ -237,6 +237,18 @@ pub struct Underlying {
     /// Android sends every lookup to a provider that the user named, encrypted,
     /// and so past any resolver of the VPN's. On whatever network.
     pub private_dns: bool,
+    /// Android keeps this app from every host in the device's own networks,
+    /// until the user allows it.
+    pub local_network_denied: bool,
+}
+
+impl Underlying {
+    /// The private networks the device is attached to.
+    pub(super) fn local_networks(&self) -> Vec<IpNet> {
+        let own = self.addresses.iter();
+        let own: Vec<_> = own.map(|net| (net.addr(), net.prefix_len())).collect();
+        pyxis_core::policy::local_networks(&own)
+    }
 }
 
 /// Asks the host off the threads that carry packets. A host that panics gave

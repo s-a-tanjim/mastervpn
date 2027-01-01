@@ -4,11 +4,13 @@ import type {
   DirectNetwork,
   LatencyStatistics,
   ProfileRecord,
+  TrafficStatistics,
 } from "../bindings/models";
 import { backend } from "../bridge";
 import { onDesktopChange } from "../desktop-changes";
 import { useDirectStatistics } from "../direct-statistics";
 import { readEndpoint } from "../profile";
+import type { ProfileUse } from "../routing-plan";
 import { formatLatency, formatRate } from "../traffic";
 
 /** What a profile's tunnel can carry, as far as the profile says. */
@@ -44,6 +46,83 @@ export function ProfileFacts({ profile }: { profile: ProfileRecord }) {
         </div>
       )}
     </dl>
+  );
+}
+
+/** What the Tunnel exit leads to, and how the session does. */
+export function TunnelFacts({
+  single,
+  followers,
+  statistics,
+}: {
+  /** The one profile, when the exit is simply that. */
+  single?: ProfileRecord;
+  /** The profiles that take the exit's wires. */
+  followers: ProfileRecord[];
+  statistics?: TrafficStatistics | null;
+}) {
+  return (
+    <>
+      {single ? (
+        <ProfileFacts profile={single} />
+      ) : (
+        followers.length > 0 && (
+          <p className="routing-exit-line">
+            Used by
+            {followers.map((profile) => (
+              <span key={profile.id} className="routing-tag">
+                {profile.name}
+              </span>
+            ))}
+          </p>
+        )
+      )}
+      {statistics?.current && (
+        <LiveFacts
+          download={statistics.downloadBytesPerSecond}
+          upload={statistics.uploadBytesPerSecond}
+          latency={statistics.latency}
+          latencyTitle="Round trip to the tunnel's DNS server"
+        />
+      )}
+    </>
+  );
+}
+
+/** How a profile with an exit of its own uses the map. */
+export function ProfileExitFacts({
+  profile,
+  use,
+}: {
+  profile: ProfileRecord;
+  use?: ProfileUse;
+}) {
+  return (
+    <>
+      <p className="routing-exit-line">
+        {use?.kind !== "map" ? (
+          <span className="routing-tag">Own routing</span>
+        ) : !use.compiled.valid ? (
+          <>
+            <span className="routing-tag" data-tone="danger">
+              Does not fit
+            </span>
+            <span className="routing-tag">Own routing</span>
+          </>
+        ) : use.via === "profile" ? (
+          <span className="routing-tag" data-tone="brand">
+            Only what is wired here
+          </span>
+        ) : (
+          <span className="routing-tag" data-tone="brand">
+            Follows Tunnel
+          </span>
+        )}
+      </p>
+      {use?.kind === "map" && use.via === "profile" && (
+        <ProfileFacts profile={profile} />
+      )}
+    </>
   );
 }
 

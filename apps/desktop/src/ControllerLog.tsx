@@ -137,7 +137,7 @@ export function ControllerLog() {
             type="search"
             aria-label="Filter records"
             placeholder="Filter"
-            className="h-8 w-44 max-sm:w-24 max-sm:flex-1"
+            className="h-8 w-44 max-sm:w-24 max-sm:flex-1 phone:basis-full"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />

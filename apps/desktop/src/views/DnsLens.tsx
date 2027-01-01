@@ -377,7 +377,7 @@ function OtherResolverCard({
 }
 
 /** A resolver the user added, edited in place. */
-function AddedResolverCard({
+export function AddedResolverCard({
   resolver,
   live,
   issues,
@@ -433,7 +433,7 @@ function AddedResolverCard({
   );
 }
 
-function ResolverForm({
+export function ResolverForm({
   resolver,
   onSave,
   onCancel,
@@ -535,7 +535,7 @@ function ResolverForm({
 }
 
 /** This computer's own DNS servers. */
-function NetworkResolverCard({
+export function NetworkResolverCard({
   servers,
   live,
   ...card
@@ -563,7 +563,7 @@ function NetworkResolverCard({
  * else a WireGuard profile's own, or the replacements set here for what a
  * server assigns, which are edited in place.
  */
-function VpnResolverCard({
+export function VpnResolverCard({
   name,
   kind,
   profile,

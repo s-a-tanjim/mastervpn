@@ -54,7 +54,7 @@ internal object LostRenderer {
     }
 
     /**
-     * Handles the loss for each WebView that [activity] will show. Tauri's own
+     * Handles the loss, and the screen's edges, for each WebView that [activity] will show. Tauri's own
      * hook, `Plugin.load`, tells a plugin of the process's first WebView only.
      * wry gives a WebView its client, once, before it adds it to the activity,
      * and it does that after the activity's `onCreate`.
@@ -72,6 +72,7 @@ internal object LostRenderer {
                             RendererWatchClient(child.webViewClient) { webView, crashed ->
                                 giveUp(activity, webView, crashed)
                             }
+                        ScreenEdges.follow(activity.window, content, child)
                     }
                 }
 

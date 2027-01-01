@@ -5,5 +5,6 @@
   "searchDomains": ["home.example"],
   "interface": "wlan0",
   "handle": 7,
-  "privateDns": true
+  "privateDns": true,
+  "localNetworkDenied": true
 }

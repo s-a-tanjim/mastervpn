@@ -1,0 +1,32 @@
+/*
+ * What only a phone has. `App` marks the document, since sheets and dialogs
+ * are outside its shell.
+ */
+.phone {
+  --tap-size: 44px;
+}
+
+/* Green says that protection is in force, which a session here may not have. */
+.phone .status-dot[data-phase="connected"][data-protection="off"] {
+  border-color: var(--foreground);
+  background: var(--foreground);
+}
+
+.phone
+  .status-dot[data-phase="connected"]:is(
+    [data-protection="blocking"],
+    [data-protection="degraded"]
+  ) {
+  border-color: var(--warning);
+  background: var(--warning);
+}
+
+/* Beside Home's large type, and hollow while there is no connection. */
+.phone h2 .status-dot {
+  width: 10px;
+  height: 10px;
+}
+
+.phone h2 .status-dot:is([data-phase="disconnected"], [data-phase="unknown"]) {
+  border-color: var(--muted-foreground);
+}

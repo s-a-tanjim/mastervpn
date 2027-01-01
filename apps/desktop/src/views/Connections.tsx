@@ -11,11 +11,15 @@ import {
 import type {
   ConnectionPhase,
   ProfileRecord,
+  ProtectionState,
   Protocol,
   UnavailableProtocol,
 } from "../bindings/models";
-import { protocolTags, readEndpoint } from "../profile";
+import { usePhone } from "../platform";
+import { readEndpoint } from "../profile";
 import { unavailableTag } from "../connection";
+import { ConnectionTags } from "./ConnectionTags";
+import { ConnectionList } from "./phone/ConnectionList";
 import { Endpoint, Endpoints } from "@/components/app/endpoints";
 import { StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
@@ -42,6 +46,7 @@ export function Connections({
   profiles,
   activeId,
   phase,
+  protection,
   onImport,
   onRename,
   onDelete,
@@ -54,6 +59,7 @@ export function Connections({
   /** The profile holding the session, if any. */
   activeId?: string;
   phase?: ConnectionPhase;
+  protection?: ProtectionState;
   onImport: () => void;
   onRename: (profile: ProfileRecord) => void;
   onDelete: (profile: ProfileRecord) => void;
@@ -64,6 +70,7 @@ export function Connections({
   unavailable?: UnavailableProtocol[];
   busy?: boolean;
 }) {
+  const phone = usePhone();
   const [query, setQuery] = useState("");
   if (profiles.length === 0)
     return (
@@ -74,6 +81,12 @@ export function Connections({
   const filtered = profiles.filter((p) =>
     p.name.toLowerCase().includes(query.toLowerCase()),
   );
+  const unavailableTagOf = ({ summary: { protocol } }: ProfileRecord) =>
+    supported && !supported.includes(protocol)
+      ? unavailableTag(
+          unavailable?.find((item) => item.protocol === protocol)?.reason,
+        )
+      : undefined;
   return (
     <section className="grid gap-3">
       {profiles.length >= SEARCH_FROM && (
@@ -89,29 +102,35 @@ export function Connections({
         </div>
       )}
       <Card className="gap-0 overflow-hidden py-0">
-        <ul className="divide-y @2xl/main:grid @2xl/main:grid-cols-[minmax(0,auto)_minmax(0,auto)_fit-content(50%)_max-content] @2xl/main:gap-x-4">
-          {filtered.map((profile) => (
-            <Row
-              key={profile.id}
-              profile={profile}
-              phase={profile.id === activeId ? phase : undefined}
-              active={profile.id === activeId}
-              unavailable={
-                supported && !supported.includes(profile.summary.protocol)
-                  ? unavailableTag(
-                      unavailable?.find(
-                        (item) => item.protocol === profile.summary.protocol,
-                      )?.reason,
-                    )
-                  : undefined
-              }
-              busy={busy}
-              onEdit={onEdit}
-              onRename={onRename}
-              onDelete={onDelete}
-            />
-          ))}
-        </ul>
+        {phone ? (
+          <ConnectionList
+            profiles={filtered}
+            activeId={activeId}
+            phase={phase}
+            protection={protection}
+            unavailableTagOf={unavailableTagOf}
+            busy={busy}
+            onEdit={onEdit}
+            onRename={onRename}
+            onDelete={onDelete}
+          />
+        ) : (
+          <ul className="divide-y @2xl/main:grid @2xl/main:grid-cols-[minmax(0,auto)_minmax(0,auto)_fit-content(50%)_max-content] @2xl/main:gap-x-4">
+            {filtered.map((profile) => (
+              <Row
+                key={profile.id}
+                profile={profile}
+                phase={profile.id === activeId ? phase : undefined}
+                active={profile.id === activeId}
+                unavailable={unavailableTagOf(profile)}
+                busy={busy}
+                onEdit={onEdit}
+                onRename={onRename}
+                onDelete={onDelete}
+              />
+            ))}
+          </ul>
+        )}
         {filtered.length === 0 && (
           <p className="px-4 py-6 text-center text-sm text-muted-foreground">
             No connections match “{query}”.
@@ -164,16 +183,7 @@ function Row({
       </span>
       <Server endpoints={summary.endpoints} proxy={summary.proxy?.endpoint} />
       <span className="col-span-full flex flex-wrap items-center gap-1.5 @2xl/main:col-span-1 @2xl/main:col-start-3">
-        <Badge variant="outline">{summary.protocol}</Badge>
-        {protocolTags(summary).map((tag) => (
-          <Badge key={tag} variant="secondary">
-            {tag}
-          </Badge>
-        ))}
-        {profile.storage === "session" && (
-          <Badge variant="secondary">Session only</Badge>
-        )}
-        {unavailable && <Badge variant="secondary">{unavailable}</Badge>}
+        <ConnectionTags profile={profile} unavailable={unavailable} />
         {summary.warnings.length > 0 && (
           <button
             type="button"

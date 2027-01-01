@@ -11,6 +11,7 @@ pub mod vault;
 pub use bridge::BridgeError;
 pub use host::AndroidHost;
 
+use jni::objects::JByteArray;
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -60,6 +61,26 @@ pub fn launcher_apps() -> Result<Vec<LauncherApp>, BridgeError> {
     let apps = bridge::text_of("launcherApps")?;
     apps.and_then(|apps| serde_json::from_str(&apps).ok())
         .ok_or(BridgeError::Refused)
+}
+
+/// The icon of a package as a PNG, `None` for one that Android does not show
+/// to this app. It is drawn anew each time.
+pub fn app_icon(package: &str) -> Result<Option<Vec<u8>>, BridgeError> {
+    bridge::call(|env, class| {
+        let package = env.new_string(package)?;
+        let image = env
+            .call_static_method(
+                class,
+                "appIcon",
+                "(Ljava/lang/String;)[B",
+                &[(&package).into()],
+            )?
+            .l()?;
+        if image.is_null() {
+            return Ok(None);
+        }
+        env.convert_byte_array(JByteArray::from(image)).map(Some)
+    })
 }
 
 /// Opens an `https` address in the browser; Kotlin refuses any other.

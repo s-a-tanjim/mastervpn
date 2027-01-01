@@ -1,4 +1,5 @@
 mod always_on;
+mod app_settings;
 mod apps;
 mod auto_connect;
 #[cfg_attr(mobile, path = "phone/background.rs")]
@@ -684,6 +685,7 @@ pub fn run() {
             background::set_open_at_login,
             always_on::always_on_vpn,
             always_on::open_vpn_settings,
+            app_settings::open_app_settings,
             system_start::system_start,
             system_start::prepare_system_start,
             saved_settings::saved_settings,

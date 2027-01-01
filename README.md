@@ -32,26 +32,26 @@
 
 | Protocol                | Linux    | Windows  | macOS          | Android        | iOS            |
 | ----------------------- | -------- | -------- | -------------- | -------------- | -------------- |
-| WireGuard               | Works    | Works    | CI only        | In development | In development |
-| OpenVPN                 | Works    | Works    | CI only        | In development | In development |
-| IKEv2/IPsec             | Works    | Works    | CI only        | In development | —              |
+| WireGuard               | Works    | Works    | CI only        | Works          | In development |
+| OpenVPN                 | Works    | Works    | CI only        | Works          | In development |
+| IKEv2/IPsec             | Works    | Works    | CI only        | Works          | —              |
 | L2TP/IPsec              | Works    | Works    | In development | —              | —              |
 | PPTP                    | Works    | Works    | CI only        | —              | —              |
-| SSTP                    | Works    | Works    | In development | In development | In development |
+| SSTP                    | Works    | Works    | In development | Works          | In development |
 | AnyConnect              | Works    | Works    | CI only        | —              | —              |
 | GlobalProtect, Fortinet | Untested | Untested | Untested       | —              | —              |
 
 | Routing                   | Linux | Windows | macOS   | Android        | iOS |
 | ------------------------- | ----- | ------- | ------- | -------------- | --- |
-| Domain routing, split DNS | Works | Works   | CI only | In development | —   |
-| App routing               | Works | —       | —       | In development | —   |
+| Domain routing, split DNS | Works | Works   | CI only | Works          | —   |
+| App routing               | Works | —       | —       | Works          | —   |
 
-**Works**: passes leak tests in VMs. **CI only**: passes a smoke test on a hosted Mac. **In development**: not ready to use. **Untested**: no server to test against.
+**Works**: passes leak tests in VMs, on Android on a phone. **CI only**: passes a smoke test on a hosted Mac. **In development**: not ready to use. **Untested**: no server to test against.
 
 - **PPTP** is insecure; use it only when nothing else is offered.
 - **Linux:** some protocols need extra packages; the app shows the command to install them.
 - **Windows IKEv2** cannot reach servers that refuse 1024-bit key exchange ([details](docs/remote-access.md)).
-- **Android IKEv2** runs without Pyxis's traffic protection ([details](docs/android.md#ikev2)).
+- **Android IKEv2** runs without Pyxis's traffic protection and cannot reach servers that accept only MODP 2048 key exchange ([details](docs/android.md#ikev2)).
 
 [Full compatibility list](docs/compatibility.md). More on each system: [Linux](docs/linux-controller.md), [Windows](docs/windows.md), [macOS](docs/macos.md), [Android](docs/android.md), [iOS](docs/ios.md).
 

@@ -33,6 +33,7 @@ declare global {
       /** What Android says of its setting; null as on iOS. */
       alwaysOn: string | null;
       vpnSettingsOpened: number;
+      appSettingsOpened: number;
       photosDiscarded: number;
       /** What the system starts by itself, and each request left for it. */
       systemStart: SystemStart;
@@ -58,7 +59,7 @@ declare global {
 const WIREGUARD =
   "[Interface]\nPrivateKey = test\n\n[Peer]\nPublicKey = test\n";
 const OPENVPN = "# Office\nclient\ndev tun\nremote vpn.example.com 1194 udp\n";
-const PAGES = ["Overview", "Connections", "Routing", "Diagnostics", "Settings"];
+const PAGES = ["Home", "Connections", "Routing", "Diagnostics", "Settings"];
 const LONG_MESSAGE =
   "Session 0a1b2c3d: the server at vpn-gateway.frankfurt.example.com:51820 has not answered a handshake for 45 seconds, so the tunnel is started again.";
 
@@ -72,6 +73,7 @@ async function phoneFixture(
     noIkev2,
     failure,
     savedSettings = null,
+    noProfiles = false,
   }: {
     host?: Host;
     phase?: ConnectionPhase;
@@ -83,6 +85,8 @@ async function phoneFixture(
     failure?: FailureCode;
     /** The app's copy of the settings, or an app that never answers. */
     savedSettings?: SavedSettings | "silent" | null;
+    /** As the app is first opened. */
+    noProfiles?: boolean;
   } = {},
 ) {
   await quitFixture(page, host);
@@ -94,6 +98,7 @@ async function phoneFixture(
       noIkev2,
       failure,
       savedSettings,
+      noProfiles,
       longMessage,
     }) => {
       Object.defineProperty(window, "isTauri", { value: true });
@@ -118,6 +123,7 @@ async function phoneFixture(
         phase,
         alwaysOn: "unknown",
         vpnSettingsOpened: 0,
+        appSettingsOpened: 0,
         photosDiscarded: 0,
         systemStart: { refused: null, paused: false },
         settingsCopies: [],
@@ -139,6 +145,7 @@ async function phoneFixture(
           id: "8d0f4c5e-4a43-4f0b-9d3b-0d4b8f3f7a11",
           name: second,
         });
+      if (noProfiles) state.profiles = [];
       Object.defineProperty(window, "__PHONE__", { value: state });
       const connection = (): ConnectionSnapshot => ({
         phase: state.phase,
@@ -211,6 +218,9 @@ async function phoneFixture(
               case "open_vpn_settings":
                 state.vpnSettingsOpened += 1;
                 return;
+              case "open_app_settings":
+                state.appSettingsOpened += 1;
+                return;
               case "system_start":
                 return structuredClone(state.systemStart);
               case "saved_settings":
@@ -246,6 +256,11 @@ async function phoneFixture(
                   kind: "native",
                   refusal: null,
                 }));
+              case "app_icon":
+                // As from an app that Android no longer shows.
+                return args.id === "org.example.maps"
+                  ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                  : null;
               case "place_apps":
                 return;
               case "list_profiles":
@@ -354,6 +369,7 @@ async function phoneFixture(
       noIkev2,
       failure,
       savedSettings,
+      noProfiles,
       longMessage: LONG_MESSAGE,
     },
   );
@@ -361,15 +377,30 @@ async function phoneFixture(
 }
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
-const sheet = (page: Page) => page.getByRole("dialog", { name: "Sidebar" });
-const openSheet = (page: Page) =>
-  page.getByRole("button", { name: "Toggle Sidebar" }).tap();
+const tabs = (page: Page) =>
+  page.getByRole("navigation", { name: "Main navigation" });
+const openTab = (page: Page, name: string) =>
+  tabs(page).getByRole("button", { name, exact: true }).tap();
 
+/** Opens a page. The desktop's Overview is Home here. */
 async function visit(page: Page, name: string) {
-  await openSheet(page);
-  await sheet(page).getByRole("button", { name, exact: true }).tap();
-  await expect(sheet(page)).toBeHidden();
-  await expect(heading(page)).toHaveText(name);
+  const title = name === "Overview" ? "Home" : name;
+  if (title === "Diagnostics") {
+    await openTab(page, "Settings");
+    await page.getByRole("button", { name: title }).tap();
+  } else await openTab(page, title);
+  await expect(heading(page)).toHaveText(title);
+}
+
+/** Opens a profile's sheet on the Connections page. */
+async function openConnection(page: Page, name = "Office") {
+  await page
+    .locator("main main")
+    .getByRole("button", { name: new RegExp(`^${name}`) })
+    .tap();
+  const sheet = page.getByRole("dialog", { name: new RegExp(`^${name}`) });
+  await expect(sheet).toBeVisible();
+  return sheet;
 }
 
 /** What the system's back button does while the webview has history. */
@@ -383,7 +414,7 @@ const overflow = (page: Page) =>
       .filter((item) => item.scrollWidth > item.clientWidth)
       .map((item) => `${item.tagName} ${item.scrollWidth}`);
     const cards = document.querySelectorAll(
-      "[data-slot=card], .routing-canvas, dialog[open]",
+      "[data-slot=card], .routing-areas, [data-area], [role=dialog], dialog[open]",
     );
     const cut = [...cards].flatMap((card) => {
       const edge = card.getBoundingClientRect().right;
@@ -412,7 +443,7 @@ async function expectInViewport(page: Page, name: string | RegExp) {
   return dialog;
 }
 
-/** Controls a finger can hit on less than 40px. */
+/** Controls a finger can hit on less than 44px. */
 const tooSmall = (page: Page) =>
   page.evaluate(() =>
     [
@@ -431,7 +462,7 @@ const tooSmall = (page: Page) =>
         const widened = area.content === '""' && area.position === "absolute";
         const width = widened ? parseFloat(area.width) : box.width;
         const height = widened ? parseFloat(area.height) : box.height;
-        return Math.min(width, height) < 39.5
+        return Math.min(width, height) < 43.5
           ? [
               `${item.getAttribute("aria-label") ?? item.textContent} ${width}x${height}`,
             ]
@@ -444,7 +475,7 @@ test("every page fits the screen, and has nothing of the desktop's", async ({
 }) => {
   await phoneFixture(page);
   for (const name of PAGES) {
-    if (name !== "Overview") await visit(page, name);
+    if (name !== "Home") await visit(page, name);
     await expect(heading(page)).toHaveText(name);
     await page.screenshot({
       path: test.info().outputPath(`${name}.png`),
@@ -456,11 +487,16 @@ test("every page fits the screen, and has nothing of the desktop's", async ({
   }
   await expect(page.getByText("Close to")).toHaveCount(0);
   await expect(page.getByText("Open at login")).toHaveCount(0);
-  await openSheet(page);
-  await expect(sheet(page)).toBeVisible();
-  await page.waitForTimeout(600);
-  await page.screenshot({ path: test.info().outputPath("Sheet.png") });
-  expect(await tooSmall(page)).toEqual([]);
+  await expect(tabs(page).getByRole("button")).toHaveText([
+    "Home",
+    "Routing",
+    "Connections",
+    "Settings",
+  ]);
+  await expect(tabs(page).locator("[aria-current=page]")).toHaveText(
+    "Settings",
+  );
+  await expect(page.getByRole("button", { name: /Sidebar/ })).toHaveCount(0);
   await expect(page.getByText("Quit Pyxis…")).toHaveCount(0);
   await expect(page.getByText("Desktop client")).toHaveCount(0);
 });
@@ -471,35 +507,96 @@ test("back closes what is open, then returns to the previous page", async ({
   await phoneFixture(page);
   const start = await page.evaluate(() => history.length);
   await visit(page, "Connections");
-  await page.getByRole("button", { name: "Rename" }).tap();
+  const connection = await openConnection(page);
+  await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(2);
+  await goBack(page);
+  await expect(connection).toHaveCount(0);
+  await expect(heading(page)).toHaveText("Connections");
+
+  // The dialog takes the place of the sheet it was opened from.
+  await openConnection(page);
+  await connection.getByRole("button", { name: "Rename" }).tap();
   const dialog = page.getByRole("dialog", { name: "Rename connection" });
   await expect(dialog).toBeVisible();
+  await expect(connection).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(2);
   await goBack(page);
   await expect(dialog).toHaveCount(0);
   await expect(heading(page)).toHaveText("Connections");
 
   // A dialog closed by its own button leaves nothing to go back over.
-  await page.getByRole("button", { name: "Rename" }).tap();
+  await openConnection(page);
+  await connection.getByRole("button", { name: "Rename" }).tap();
   await dialog.getByRole("button", { name: "Cancel" }).tap();
   await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(1);
 
-  await openSheet(page);
-  await expect(sheet(page)).toBeVisible();
-  await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(2);
-  await goBack(page);
-  await expect(sheet(page)).toBeHidden();
-  await expect(heading(page)).toHaveText("Connections");
-
   await visit(page, "Routing");
   await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(2);
+  await page.getByRole("button", { name: "Groups" }).tap();
+  const groups = page.getByRole("dialog", { name: "Groups" });
+  await expect(groups).toBeVisible();
+  await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(3);
+  await goBack(page);
+  await expect(groups).toBeHidden();
+  await expect(heading(page)).toHaveText("Routing");
+
   await goBack(page);
   await expect(heading(page)).toHaveText("Connections");
   await goBack(page);
-  await expect(heading(page)).toHaveText("Overview");
+  await expect(heading(page)).toHaveText("Home");
   // The next one leaves the app.
   expect(await page.evaluate(() => history.state)).toBeNull();
   expect(await page.evaluate(() => history.length)).toBeGreaterThan(start);
+});
+
+test("the status is on every page, and leads Home", async ({ page }) => {
+  await phoneFixture(page, {
+    host: { ...PHONE, supportedProtocols: ["WireGuard", "SSTP", "IKEv2"] },
+    protocol: "IKEv2",
+    phase: "connected",
+  });
+  for (const name of PAGES.slice(1)) {
+    await visit(page, name);
+    const strip = page.getByRole("button", { name: /^Connected Office/ });
+    await expect(strip, name).toContainText("Protection off");
+    // A session without protection is not shown in green.
+    const [dot, text] = await strip.evaluate((item) => [
+      getComputedStyle(item.querySelector(".status-dot")!).backgroundColor,
+      getComputedStyle(item).color,
+    ]);
+    expect(dot).toBe(text);
+  }
+  await visit(page, "Diagnostics");
+  await page.getByRole("button", { name: "Back" }).tap();
+  await expect(heading(page)).toHaveText("Settings");
+  await page.getByRole("button", { name: /^Connected Office/ }).tap();
+  await expect(heading(page)).toHaveText("Home");
+});
+
+test("the profile to connect is chosen on Home", async ({ page }) => {
+  await phoneFixture(page, { second: "Home lab" });
+  const profiles = page.getByRole("radiogroup", { name: "Profile" });
+  await expect(profiles.getByRole("radio", { name: /^Office/ })).toBeChecked();
+  const status = page.getByRole("region", { name: "Connection status" });
+  await expect(status).toContainText("Office");
+  await profiles.getByText("Home lab").tap();
+  await expect(
+    profiles.getByRole("radio", { name: /^Home lab/ }),
+  ).toBeChecked();
+  // The headline names it, and its row gives way to the other's.
+  await expect(status).toContainText("Home lab");
+  await expect(profiles.getByText("Home lab")).not.toBeInViewport();
+  await expect(profiles.getByText(/^Office/)).toBeInViewport();
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  // The choice is kept while another page shows.
+  await visit(page, "Connections");
+  await visit(page, "Home");
+  await expect(
+    profiles.getByRole("radio", { name: /^Home lab/ }),
+  ).toBeChecked();
+  await page.getByRole("button", { name: "Routing" }).first().tap();
+  await expect(heading(page)).toHaveText("Routing");
 });
 
 test("a pasted profile is recognised and previewed", async ({
@@ -671,21 +768,54 @@ test("a server is added with SSTP, the one such protocol a phone runs", async ({
   });
 });
 
+const routingMap = (page: Page) =>
+  page.getByRole("region", { name: "Routing map" });
+/** A chip of the graph, by its name and by where it goes. */
+const mapItem = (page: Page, name: string | RegExp) =>
+  routingMap(page)
+    .locator("[data-item]")
+    .and(page.getByRole("button", { name }));
+const area = (page: Page, name: string) =>
+  routingMap(page).getByRole("group", { name, exact: true });
+const pickBar = (page: Page, name: string) =>
+  page.getByRole("group", { name: `Move ${name}`, exact: true });
+
+/** Opens an item's sheet: a tap picks it, and the bar leads to the sheet. */
+async function openItem(page: Page, name: string) {
+  await mapItem(page, new RegExp(`^${name}`)).tap();
+  await pickBar(page, name).getByRole("button", { name: "Edit" }).tap();
+  const sheet = page.getByRole("dialog", { name });
+  await expect(sheet).toBeVisible();
+  return sheet;
+}
+
+/** The apps cannot be moved, so a tap on them opens their sheet. */
+async function openApps(page: Page) {
+  await routingMap(page).locator("[data-item=apps]").tap();
+  const sheet = page.getByRole("dialog", { name: "Apps" });
+  await expect(sheet).toBeVisible();
+  return sheet;
+}
+
+async function closeItem(page: Page) {
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Close", exact: true })
+    .tap();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+}
+
 /** Has only the app Maps use the VPN. */
 async function chooseOneApp(page: Page) {
   await visit(page, "Routing");
-  const map = page.getByRole("region", { name: "Routing map" });
-  await map.getByRole("button", { name: "Add app" }).tap();
-  await map
+  await routingMap(page).getByRole("button", { name: "Add app" }).tap();
+  await page
     .getByRole("group", { name: "Installed apps" })
     .getByRole("button", { name: "Maps" })
     .tap();
-  await map
-    .locator(".routing-fallback")
-    .getByRole("button", { name: /Everything else/ })
-    .tap();
-  await map.getByRole("radio", { name: "Direct" }).tap();
-  await map.getByRole("button", { name: "Save routing" }).tap();
+  await closeItem(page);
+  await sendEverythingElseDirect(page);
+  await page.getByRole("button", { name: "Save routing" }).tap();
 }
 
 test("an OpenVPN profile connects with its sign-in and code, for chosen apps alone", async ({
@@ -810,6 +940,14 @@ test("an IKEv2 session has no protection and no traffic to show", async ({
   await expect(status).toContainText("Connected");
   await expect(status).toContainText("Protection off");
   await expect(page.getByRole("region", { name: /traffic/i })).toHaveCount(0);
+  await expect(
+    page.getByText("vpn-gateway.frankfurt.example.com:51820"),
+  ).toBeVisible();
+  const [dot, text] = await status.evaluate((item) => [
+    getComputedStyle(item.querySelector(".status-dot")!).backgroundColor,
+    getComputedStyle(item).color,
+  ]);
+  expect(dot).toBe(text);
   const [sent] = await page.evaluate(() => window.__PHONE__.connections);
   expect(sent).toMatchObject({ appRules: null, domains: null });
   expect(sent.dns).toMatchObject({ split: false, blockAppDns: false });
@@ -841,6 +979,18 @@ test("a refused IKEv2 sign-in may be a refused certificate", async ({
   );
 });
 
+test("a refused local network leads to the app's settings", async ({
+  page,
+}) => {
+  await phoneFixture(page, { phase: "failed", failure: "localNetworkDenied" });
+  await expect(page.getByRole("alert")).toHaveText(
+    "Local network access is off. Turn it on to reach this server.",
+  );
+  await page.getByRole("button", { name: "Open settings" }).tap();
+  expect(await page.evaluate(() => window.__PHONE__.appSettingsOpened)).toBe(1);
+  expect(await overflow(page)).toEqual([]);
+});
+
 test("a phone without IKEv2 says why beside the profile", async ({ page }) => {
   await phoneFixture(page, {
     protocol: "IKEv2",
@@ -854,36 +1004,39 @@ test("a phone without IKEv2 says why beside the profile", async ({ page }) => {
   await expect(page.locator("main main")).toContainText("Needs Android 14.");
 });
 
-test("a destination's exit is chosen in the list and sent on connect", async ({
+test("a destination's exit is chosen in its sheet and sent on connect", async ({
   page,
 }) => {
   await phoneFixture(page);
   await visit(page, "Routing");
-  const map = page.getByRole("region", { name: "Routing map" });
-  await expect(map.locator(".routing-wires")).toBeHidden();
+  const map = routingMap(page);
+  await expect(map.locator(".routing-wires")).toBeVisible();
   await map.getByRole("button", { name: "Add destination" }).tap();
-  await map.getByLabel("Networks, names and groups").fill("192.0.2.0/25");
-  await map.getByLabel("Networks, names and groups").press("Enter");
-  const rule = map
-    .locator(".routing-rule")
-    .filter({ hasText: "Destination 1" });
-  await rule.getByRole("radio", { name: "Direct" }).tap();
-  await expect(rule.locator(".routing-via")).toHaveText("Direct");
+  const destination = page.getByRole("dialog", { name: "Destination 1" });
+  await destination
+    .getByLabel("Networks, names and groups")
+    .fill("192.0.2.0/25");
+  await destination.getByLabel("Networks, names and groups").press("Enter");
+  await destination.getByRole("radio", { name: "Direct" }).tap();
+  await page.waitForTimeout(600);
   expect(await overflow(page)).toEqual([]);
   expect(await tooSmall(page)).toEqual([]);
   await page.screenshot({ path: test.info().outputPath("open.png") });
-  await map
-    .locator(".routing-canvas")
-    .screenshot({ path: test.info().outputPath("list.png") });
+  await closeItem(page);
+  await expect(mapItem(page, /^Destination 1.*goes Direct/)).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await map.screenshot({ path: test.info().outputPath("graph.png") });
 
   await map.getByRole("button", { name: "DNS", exact: true }).tap();
-  await expect(map.getByText("Looked up by")).toBeVisible();
+  await expect(mapItem(page, /^Everything else.*looked up by/)).toBeVisible();
+  // A destination of networks alone has no names to look up.
+  await expect(mapItem(page, /^Destination 1/)).toHaveCount(0);
+  await expect(map.getByText("1 destination has no names.")).toBeVisible();
   expect(await overflow(page)).toEqual([]);
-  await map
-    .locator(".routing-canvas")
-    .screenshot({ path: test.info().outputPath("dns.png") });
+  await map.screenshot({ path: test.info().outputPath("dns.png") });
 
-  await map.getByRole("button", { name: "Save routing" }).tap();
+  await page.getByRole("button", { name: "Save routing" }).tap();
   await visit(page, "Overview");
   await page.getByRole("button", { name: "Connect", exact: true }).tap();
   const dialog = await expectInViewport(page, /^Connect Office/);
@@ -904,25 +1057,27 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
 }) => {
   await phoneFixture(page);
   await visit(page, "Routing");
-  const map = page.getByRole("region", { name: "Routing map" });
+  const map = routingMap(page);
   await map.getByRole("button", { name: "Add app" }).tap();
-  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  const apps = page.getByRole("dialog", { name: "Apps" });
   const installed = apps.getByRole("group", { name: "Installed apps" });
+  await expect(installed.locator("img")).toHaveCount(1);
   await installed.getByRole("button", { name: "Maps" }).tap();
+  const chosen = apps.getByRole("group", { name: "Chosen apps" });
+  await expect(chosen.locator("img")).toHaveJSProperty("naturalWidth", 1);
   await apps.getByLabel("Add app").fill("bro");
   await installed.getByRole("button", { name: "Browser" }).tap();
-  await expect(apps.locator(".routing-via")).toHaveText("Direct");
   // The system applies the rules: nothing has to be opened from here.
   await expect(apps.getByRole("button", { name: /^Open/ })).toHaveCount(0);
   await expect(apps.getByText("Open from Pyxis")).toHaveCount(0);
   expect(await overflow(page)).toEqual([]);
   expect(await tooSmall(page)).toEqual([]);
-  await map
-    .locator(".routing-canvas")
-    .screenshot({ path: test.info().outputPath("apps.png") });
+  await page.screenshot({ path: test.info().outputPath("apps.png") });
+  await closeItem(page);
+  await expect(mapItem(page, /^2 apps.*goes Direct/)).toBeVisible();
 
   const connect = async () => {
-    await map.getByRole("button", { name: "Save routing" }).tap();
+    await page.getByRole("button", { name: "Save routing" }).tap();
     await visit(page, "Overview");
     await page.getByRole("button", { name: "Connect", exact: true }).tap();
     const dialog = await expectInViewport(page, /^Connect Office/);
@@ -934,12 +1089,8 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
   await review.getByRole("button", { name: "Cancel" }).tap();
 
   await visit(page, "Routing");
-  await map
-    .locator(".routing-fallback")
-    .getByRole("button", { name: /Everything else/ })
-    .tap();
-  await map.getByRole("radio", { name: "Direct" }).tap();
-  await expect(apps.locator(".routing-via")).toHaveText("Tunnel");
+  await sendEverythingElseDirect(page);
+  await expect(mapItem(page, /^2 apps.*goes through Tunnel/)).toBeVisible();
   await expect(page.getByText("Only the apps use the VPN.")).toBeVisible();
   expect(await overflow(page)).toEqual([]);
   const dialog = await connect();
@@ -957,9 +1108,10 @@ test("chosen apps are sent by name, apart from everything else or alone", async 
   // A session keeps the apps it was started with.
   await visit(page, "Routing");
   await expect(map.getByText("In use", { exact: true })).toBeVisible();
-  await apps.locator(".routing-node-face").tap();
+  await openApps(page);
   await apps.getByRole("button", { name: "Remove Browser" }).tap();
-  await map.getByRole("button", { name: "Save routing" }).tap();
+  await closeItem(page);
+  await page.getByRole("button", { name: "Save routing" }).tap();
   await expect(map.getByText("Not in use yet")).toBeVisible();
   await expect(map.getByText(/Disconnect and connect again/)).toBeVisible();
   await page.screenshot({ path: test.info().outputPath("changed.png") });
@@ -976,19 +1128,19 @@ const PLAIN_DNS = {
 
 /** Adds a destination with these entries, for one exit. */
 async function addDestination(page: Page, entries: string, exit: string) {
-  const map = page.getByRole("region", { name: "Routing map" });
-  await map.getByRole("button", { name: "Add destination" }).tap();
-  const input = map.getByLabel("Networks, names and groups");
+  await routingMap(page).getByRole("button", { name: "Add destination" }).tap();
+  const sheet = page.getByRole("dialog");
+  const input = sheet.getByLabel("Networks, names and groups");
   await input.fill(entries);
   await input.press("Enter");
-  const rule = map.locator(".routing-rule[data-open]");
-  await rule.getByRole("radio", { name: exit }).tap();
+  await sheet.getByRole("radio", { name: exit }).tap();
+  await closeItem(page);
 }
 
 async function sendEverythingElseDirect(page: Page) {
-  const fallback = page.locator(".routing-fallback");
-  await fallback.getByRole("button", { name: /Everything else/ }).tap();
-  await fallback.getByRole("radio", { name: "Direct" }).tap();
+  const sheet = await openItem(page, "Everything else");
+  await sheet.getByRole("radio", { name: "Direct" }).tap();
+  await closeItem(page);
 }
 
 async function connectWithMap(page: Page) {
@@ -1031,17 +1183,17 @@ test("names go through the tunnel, and lookups where they are wired", async ({
   const appDns = map.getByRole("switch", { name: /app DNS/i });
   await appDns.tap();
   await expect(appDns).toBeChecked();
-  const fallback = map.locator(".routing-fallback");
-  if (!(await fallback.getByRole("combobox").isVisible()))
-    await fallback.getByRole("button", { name: /Everything else/ }).tap();
+  const fallback = await openItem(page, "Everything else");
   await fallback
-    .getByRole("combobox")
+    .getByLabel("Look up with")
     .selectOption({ label: "This network's DNS" });
+  await closeItem(page);
+  await expect(
+    mapItem(page, /^Everything else.*looked up by Network DNS/),
+  ).toBeVisible();
   expect(await overflow(page)).toEqual([]);
   expect(await tooSmall(page)).toEqual([]);
-  await map
-    .locator(".routing-canvas")
-    .screenshot({ path: test.info().outputPath("names-dns.png") });
+  await map.screenshot({ path: test.info().outputPath("names-dns.png") });
 
   const dialog = await connectWithMap(page);
   await expect(dialog.getByText(/1 pattern through the tunnel/)).toBeVisible();
@@ -1084,16 +1236,8 @@ for (const { system, host, reason } of [
 test("overlapping destinations scroll in their own table", async ({ page }) => {
   await phoneFixture(page);
   await visit(page, "Routing");
-  const map = page.getByRole("region", { name: "Routing map" });
-  for (const [entry, exit] of [
-    ["YouTube", "Tunnel"],
-    ["youtube.com", "Direct"],
-  ]) {
-    await map.getByRole("button", { name: "Add destination" }).tap();
-    await map.getByLabel("Networks, names and groups").fill(entry);
-    await map.getByLabel("Networks, names and groups").press("Enter");
-    await map.getByRole("radio", { name: exit }).tap();
-  }
+  await addDestination(page, "YouTube", "Tunnel");
+  await addDestination(page, "youtube.com", "Direct");
   await expect(
     page.getByRole("region", { name: "Applied where destinations overlap" }),
   ).toBeVisible();
@@ -1104,17 +1248,496 @@ test("overlapping destinations scroll in their own table", async ({ page }) => {
   });
 });
 
-test("a profile's servers and notes open under it", async ({ page }) => {
-  await phoneFixture(page);
-  await visit(page, "Connections");
-  await page.getByRole("button", { name: "Show all 3 servers" }).tap();
-  await expect(page.getByText("[2001:db8::4]:51820")).toBeVisible();
-  await page.getByRole("button", { name: "Has profile notes" }).tap();
+/** Destinations for every exit of two profiles, one of them not wired. */
+const LARGE_MAP = {
+  fallback: "tunnel",
+  apps: [{ id: "org.example.maps", name: "Maps" }],
+  rules: [
+    ["tools", "tools.example.com", "tunnel"],
+    ["wiki", "wiki.example.com", "tunnel"],
+    ["build", "203.0.113.0/27", "tunnel"],
+    ["storage", "203.0.113.32/27", "tunnel"],
+    ["archive", "203.0.113.64/27", "tunnel"],
+    [
+      "Headquarters finance and reporting",
+      "198.51.100.0/24",
+      "8d0f4c5e-4a43-4f0b-9d3b-0d4b8f3f7a11",
+    ],
+    ["printer", "192.0.2.0/25", "direct"],
+    ["idle", "192.0.2.128/25", null],
+  ].map(([name, networks, exit]) => ({ id: name, name, networks, exit })),
+};
+
+async function openLargeMap(page: Page) {
+  await page.addInitScript(
+    (map) => localStorage.setItem("pyxis-routing-map", JSON.stringify(map)),
+    LARGE_MAP,
+  );
+  await phoneFixture(page, { second: "Home lab" });
+  await visit(page, "Routing");
+  await expect(mapItem(page, /^printer/)).toBeVisible();
+}
+
+/** Wires that do not run from the phone to the head of their own area. */
+const looseWires = (page: Page) =>
+  page.evaluate(() => {
+    const graph = document.querySelector(".routing-areas")!;
+    const edge = graph.getBoundingClientRect();
+    const phone = [...graph.querySelectorAll("p")]
+      .find((item) => item.textContent === "This phone")!
+      .getBoundingClientRect();
+    return [
+      ...graph.querySelectorAll<SVGPathElement>("path.routing-wire"),
+    ].flatMap((wire) => {
+      const area = graph.querySelector(`[data-area="${wire.dataset.exit}"]`)!;
+      const box = area.getBoundingClientRect();
+      const head = area.querySelector("[data-exit]")!.getBoundingClientRect();
+      const from = wire.getPointAtLength(0);
+      const to = wire.getPointAtLength(wire.getTotalLength());
+      const x = from.x + edge.x;
+      const leaves =
+        x > phone.left + 4 &&
+        x < phone.right - 4 &&
+        Math.abs(from.y + edge.y - phone.bottom) < 1.5;
+      const arrives =
+        Math.abs(to.x + edge.x - box.left) < 1.5 &&
+        Math.abs(to.y + edge.y - (head.top + head.height / 2)) < 1.5;
+      const clear = from.x < box.left - edge.x - 8 && wire.getBBox().x >= 0;
+      return leaves && arrives && clear ? [] : [wire.getAttribute("d")];
+    });
+  });
+
+for (const width of [360, 390, 430])
+  test(`every area in use has its wire at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await openLargeMap(page);
+    const map = routingMap(page);
+    for (const { lens, items, wires } of [
+      { lens: "Traffic", items: 10, wires: 3 },
+      { lens: "DNS", items: 3, wires: 1 },
+    ]) {
+      await map.getByRole("button", { name: lens, exact: true }).tap();
+      await expect(map.locator("[data-item]")).toHaveCount(items);
+      await expect(map.locator(".routing-areas path.routing-wire")).toHaveCount(
+        wires,
+      );
+      await expect.poll(() => looseWires(page)).toEqual([]);
+      expect(await overflow(page)).toEqual([]);
+      expect(await tooSmall(page)).toEqual([]);
+      await map.screenshot({ path: test.info().outputPath(`${lens}.png`) });
+    }
+    // The wires follow as areas are added to move an item to.
+    await mapItem(page, /^tools/).tap();
+    await expect(area(page, "Network DNS")).toBeVisible();
+    await expect.poll(() => looseWires(page)).toEqual([]);
+    expect(await overflow(page)).toEqual([]);
+    expect(await tooSmall(page)).toEqual([]);
+  });
+
+test("a question lights one path", async ({ page }) => {
+  await openLargeMap(page);
+  const map = routingMap(page);
+  await map.getByRole("button", { name: "Where does this go?" }).tap();
+  const question = map.getByRole("searchbox", { name: "Where does this go?" });
+  await question.fill("203.0.113.70");
+  const lit = map.locator("[data-item][data-lit]");
+  await expect(lit).toHaveCount(1);
+  await expect(lit).toContainText("archive");
+  await expect(lit).toBeInViewport();
+  await expect(map.locator("path.routing-wire[data-lit]")).toHaveCount(1);
+  await expect(map.locator("button[data-exit][data-lit]")).toContainText(
+    "Tunnel",
+  );
+  await expect(question).toBeInViewport();
+  await page.screenshot({ path: test.info().outputPath("asked.png") });
+
+  // The question is put away before the page is left.
+  await goBack(page);
+  await expect(question).toHaveCount(0);
+  await expect(lit).toHaveCount(0);
+  await expect(heading(page)).toHaveText("Routing");
+});
+
+test("an item is picked and moved to another area", async ({ page }) => {
+  await openLargeMap(page);
+  const map = routingMap(page);
+  const printer = mapItem(page, /^printer/);
+  await expect(printer).toHaveAccessibleName(/goes Direct$/);
+  await printer.tap();
+  await expect(printer).toHaveAttribute("aria-pressed", "true");
+  await expect(pickBar(page, "printer")).toContainText("192.0.2.0/25");
   await expect(
-    page.getByRole("listitem").getByText("The profile's PostUp command"),
-  ).toHaveCount(2);
+    area(page, "Direct").getByRole("button", { name: /^Direct/ }),
+  ).toHaveAttribute("aria-current", "true");
+  // Every other exit is offered, and one of them can be reached at once.
+  const offered = map.locator("[data-offer=offered]");
+  await expect(offered).toHaveCount(4);
+  await expect(offered.getByText("Move here").last()).toBeInViewport();
+  await page.screenshot({ path: test.info().outputPath("picked.png") });
+
+  // Its own area is no target.
+  await area(page, "Direct")
+    .getByRole("button", { name: /^Direct/ })
+    .tap();
+  await expect(printer).toHaveAttribute("aria-pressed", "true");
+
+  await map.getByRole("button", { name: /^Home lab.*Move here/ }).tap();
+  await expect(
+    map
+      .getByRole("status")
+      .filter({ hasText: "printer goes through Home lab" }),
+  ).toHaveCount(1);
+  await expect(pickBar(page, "printer")).toHaveCount(0);
+  await expect(
+    area(page, "Home lab").getByRole("button", { name: /^printer/ }),
+  ).toHaveAccessibleName(/goes through Home lab\. Unsaved, was Direct$/);
+  await expect(printer).toBeInViewport();
+  await expect(printer).toBeFocused();
+  await expect(
+    page.getByRole("button", { name: "Save routing" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Discard changes" }).tap();
+  await expect(printer).toHaveAccessibleName(/goes Direct$/);
+});
+
+test("a moved destination is sent on connect", async ({ page }) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  await addDestination(page, "192.0.2.0/25", "Tunnel");
+  await mapItem(page, /^Destination 1/).tap();
+  await routingMap(page)
+    .getByRole("button", { name: /^Direct.*Move here/ })
+    .tap();
+  await expect(mapItem(page, /^Destination 1.*goes Direct/)).toBeVisible();
+  const dialog = await connectWithMap(page);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  const [sent] = await page.evaluate(() => window.__PHONE__.connections);
+  expect(sent.destinations).toContain("192.0.2.128/25");
+  expect(sent.destinations).not.toContain("192.0.2.0/25");
+  expect(sent.destinations).not.toContain("0.0.0.0/0");
+});
+
+test("a pick ends with back, Close or a second tap, and changes nothing", async ({
+  page,
+}) => {
+  await openLargeMap(page);
+  const bar = pickBar(page, "wiki");
+  const wiki = mapItem(page, /^wiki/);
+  await wiki.tap();
+  await expect(bar).toBeVisible();
+  await expect.poll(() => page.evaluate(() => history.state?.depth)).toBe(2);
+  await goBack(page);
+  await expect(bar).toHaveCount(0);
+  await expect(heading(page)).toHaveText("Routing");
+
+  await wiki.tap();
+  await bar.getByRole("button", { name: "Close" }).tap();
+  await expect(bar).toHaveCount(0);
+  await wiki.tap();
+  await expect(bar).toBeVisible();
+  await wiki.tap();
+  await expect(bar).toHaveCount(0);
+  await expect(wiki).not.toHaveAttribute("aria-pressed");
+  await expect(page.getByRole("button", { name: "Save routing" })).toHaveCount(
+    0,
+  );
+  // With nothing picked, an exit opens its facts again.
+  await routingMap(page).locator("button[data-exit=tunnel]").tap();
+  await expect(page.getByRole("dialog", { name: "Tunnel" })).toBeVisible();
+});
+
+test("a destination is unwired, and everything else cannot be", async ({
+  page,
+}) => {
+  await openLargeMap(page);
+  const unwired = area(page, "Not wired");
+  await mapItem(page, /^Everything else/).tap();
+  await expect(
+    unwired.getByRole("button", { name: /^Not wired/ }),
+  ).toBeDisabled();
+  await mapItem(page, /^build/).tap();
+  await unwired.getByRole("button", { name: /^Not wired.*Move here/ }).tap();
+  const build = unwired.getByRole("button", { name: /^build/ });
+  await expect(build).toHaveAccessibleName(
+    /is not wired\. Not connected, so it has no effect\. Unsaved, was Tunnel$/,
+  );
+  // The note is not written in the graph.
+  await build.tap();
+  await expect(pickBar(page, "build")).toContainText(
+    "Not connected, so it has no effect.",
+  );
+  await expect(pickBar(page, "build")).toContainText("Unsaved, was Tunnel");
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+});
+
+test("names are moved to a resolver, and follow their traffic again", async ({
+  page,
+}) => {
+  await openLargeMap(page);
+  const map = routingMap(page);
+  await map.getByRole("button", { name: "DNS", exact: true }).tap();
+  const wiki = mapItem(page, /^wiki/);
+  await expect(wiki).toHaveAccessibleName(/Follows traffic$/);
+  const follow = page.getByRole("button", { name: "Follow traffic" });
+  await wiki.tap();
+  await expect(area(page, "Not wired")).toHaveCount(0);
+  await expect(follow).toHaveCount(0);
+  await map.getByRole("button", { name: /^Network DNS.*Move here/ }).tap();
+  await expect(wiki).toHaveAccessibleName(
+    /is looked up by Network DNS.*Unsaved, was following traffic$/,
+  );
+  await wiki.tap();
+  await page.screenshot({ path: test.info().outputPath("picked.png") });
+  await follow.tap();
+  await expect(
+    map.getByRole("status").filter({ hasText: "wiki follows its traffic" }),
+  ).toHaveCount(1);
+  await expect(wiki).toHaveAccessibleName(
+    /is looked up by Tunnel DNS\. Follows traffic$/,
+  );
+  await expect(page.getByRole("button", { name: "Save routing" })).toHaveCount(
+    0,
+  );
+});
+
+test("destinations are put in another order", async ({ page }) => {
+  await openLargeMap(page);
+  await expect(page.getByText("When destinations overlap")).toHaveCount(0);
+  await page.getByRole("button", { name: "Order" }).tap();
+  const order = page.getByRole("dialog", { name: "Order" });
+  const places = order.getByRole("listitem");
+  await expect(places.first()).toContainText("tools");
+  await expect(order.getByText("When destinations overlap")).toBeVisible();
+  await expect(
+    order.getByRole("button", { name: "Move tools up" }),
+  ).toBeDisabled();
+  await page.waitForTimeout(600);
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("order.png") });
+  await order.getByRole("button", { name: "Move tools down" }).tap();
+  await expect(places.first()).toContainText("wiki");
+  await closeItem(page);
+  await page.getByRole("button", { name: "Save routing" }).tap();
+  const saved = await page.evaluate(
+    () =>
+      JSON.parse(localStorage.getItem("pyxis-routing-map")!).rules as Array<{
+        id: string;
+      }>,
+  );
+  expect(saved.slice(0, 2).map(({ id }) => id)).toEqual(["wiki", "tools"]);
+});
+
+test("the order has no row for fewer than two destinations", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const order = page.getByRole("button", { name: "Order" });
+  await addDestination(page, "192.0.2.0/25", "Direct");
+  await expect(order).toHaveCount(0);
+  await addDestination(page, "198.51.100.0/24", "Direct");
+  await expect(order).toBeVisible();
+});
+
+test("a problem is written in the area of its destination", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  await addDestination(page, "not an entry!", "Direct");
+  const direct = area(page, "Direct");
+  await expect(direct.getByText(/^Destination 1: /)).toBeVisible();
+  await expect(mapItem(page, /^Destination 1/)).toHaveAccessibleName(
+    /goes Direct\. .*entry.*Unsaved$/,
+  );
+  await expect(
+    page.getByRole("button", { name: "Save routing" }),
+  ).toBeDisabled();
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("problem.png") });
+});
+
+test("what Connect refuses for IKEv2 is said at the profile's exit", async ({
+  page,
+}) => {
+  await phoneFixture(page, { host: IKEV2, protocol: "IKEv2" });
+  await chooseOneApp(page);
+  await visit(page, "Routing");
+  await expect(
+    area(page, "Tunnel").getByText("App rules unsupported"),
+  ).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("refused.png") });
+});
+
+test("a session marks what it does not use", async ({ page }) => {
+  // Connecting to a profile with wires of its own leaves out Tunnel's.
+  const own = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+  await page.addInitScript(
+    (map) => localStorage.setItem("pyxis-routing-map", JSON.stringify(map)),
+    {
+      fallback: "tunnel",
+      rules: [
+        { id: "lab", name: "lab", networks: "203.0.113.0/27", exit: own },
+        {
+          id: "wiki",
+          name: "wiki",
+          networks: "198.51.100.0/24",
+          exit: "tunnel",
+        },
+      ],
+    },
+  );
+  await phoneFixture(page, { second: "Home lab" });
+  await page.getByRole("button", { name: "Connect", exact: true }).tap();
+  const dialog = await expectInViewport(page, /^Connect Office/);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).tap();
+  await expect(dialog).toHaveCount(0);
+  await visit(page, "Routing");
+  const map = routingMap(page);
+  await expect(map.getByText("In use", { exact: true })).toBeVisible();
+  // The long name of the profile beside them does not break their line.
+  const top = async (state: string) =>
+    (await map.getByText(state, { exact: true }).boundingBox())!.y;
+  expect(await top("In use")).toBe(await top("Saved"));
+  await expect(mapItem(page, /^lab/)).toHaveAccessibleName(
+    /^lab.*goes through Office[^.]*$/,
+  );
+  await expect(mapItem(page, /^wiki/)).toHaveAccessibleName(
+    /Not used by Office/,
+  );
+  await expect(mapItem(page, /^Everything else/)).toHaveAccessibleName(
+    /Direct with Office/,
+  );
+  await expect(area(page, "Tunnel")).toContainText("Not connected");
+  await expect(map.locator("path.routing-wire[data-idle]")).toHaveCount(1);
+  await page.screenshot({ path: test.info().outputPath("in-use.png") });
+});
+
+test("back closes an item's sheet, which keeps what was typed", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const add = routingMap(page).getByRole("button", { name: "Add destination" });
+  const dialog = page.getByRole("dialog");
+  await add.tap();
+  await dialog.getByLabel("Networks, names and groups").fill("192.0.2.0/25");
+  await goBack(page);
+  await expect(dialog).toHaveCount(0);
+  await mapItem(page, /^Destination 1.*not wired/).tap();
+  await expect(pickBar(page, "Destination 1")).toContainText("192.0.2.0/25");
+  await goBack(page);
+
+  // One left as it was added goes away again.
+  await add.tap();
+  await expect(dialog).toBeVisible();
+  await goBack(page);
+  await expect(dialog).toHaveCount(0);
+  await expect(mapItem(page, /^Destination/)).toHaveCount(1);
+  await expect(heading(page)).toHaveText("Routing");
+});
+
+test("a group is chosen from the list over a sheet", async ({ page }) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  await routingMap(page).getByRole("button", { name: "Add destination" }).tap();
+  await page.getByRole("button", { name: "Show groups" }).tap();
+  const option = page.getByRole("option", { name: /YouTube/ });
+  await option.scrollIntoViewIfNeeded();
+  await option.tap();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await closeItem(page);
+  await mapItem(page, /^Destination 1/).tap();
+  await expect(pickBar(page, "Destination 1")).toContainText("YouTube");
+});
+
+test("an exit's facts and an added resolver open in sheets", async ({
+  page,
+}) => {
+  await phoneFixture(page);
+  await visit(page, "Routing");
+  const map = routingMap(page);
+  await map.locator("button[data-exit=tunnel]").tap();
+  const exit = page.getByRole("dialog", { name: "Tunnel" });
+  await expect(exit).toContainText("vpn-gateway.frankfurt.example.com:51820");
+  await page.waitForTimeout(600);
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await goBack(page);
+  await expect(exit).toHaveCount(0);
+
+  await map.getByRole("button", { name: "DNS", exact: true }).tap();
+  await map.getByRole("button", { name: "Add resolver" }).tap();
+  const added = page.getByRole("dialog", { name: "Add resolver" });
+  await added.getByLabel("Resolver name").fill("Filter");
+  await added.getByLabel("Server addresses").fill("192.0.2.53");
+  await added.getByRole("button", { name: "Add", exact: true }).tap();
+  await expect(added).toHaveCount(0);
+  // It shows before anything is wired to it, so that it can be changed.
+  await map.getByRole("button", { name: /^Filter/ }).tap();
+  const resolver = page.getByRole("dialog", { name: "Filter" });
+  await expect(resolver).toContainText("192.0.2.53");
+  await resolver.getByRole("button", { name: "Edit Filter" }).tap();
+  await page.waitForTimeout(600);
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await resolver.getByRole("button", { name: "Remove" }).tap();
+  await expect(resolver).toHaveCount(0);
+  await expect(map.getByRole("button", { name: /^Filter/ })).toHaveCount(0);
+});
+
+test("a connection's details and actions are in its sheet", async ({
+  page,
+}) => {
+  await phoneFixture(page, { second: "Home lab" });
+  await visit(page, "Connections");
+  await expect(
+    page.getByRole("button", { name: /^Office.*Has profile notes$/ }),
+  ).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+
+  const sheet = await openConnection(page, "Home lab");
+  await expect(sheet.getByText("[2001:db8::4]:51820")).toBeVisible();
+  await expect(sheet.getByText("The profile's PostUp command")).toBeVisible();
+  await page.waitForTimeout(600);
   await page.screenshot({ path: test.info().outputPath("open.png") });
   expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+
+  await sheet.getByRole("button", { name: "Rename" }).tap();
+  const rename = page.getByRole("dialog", { name: "Rename connection" });
+  await expect(rename.getByRole("textbox")).toHaveValue("Home lab");
+  await rename.getByRole("button", { name: "Cancel" }).tap();
+  await openConnection(page, "Home lab");
+  await sheet.getByRole("button", { name: "Delete" }).tap();
+  await expect(
+    page.getByRole("dialog", { name: /^Delete|^Remove/ }),
+  ).toContainText("Home lab");
+});
+
+test("the first page names the app and the ways to add a connection", async ({
+  page,
+}) => {
+  await phoneFixture(page, { noProfiles: true });
+  await expect(page.getByRole("img", { name: "Pyxis VPN" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "No connection yet" }),
+  ).toBeVisible();
+  expect(await overflow(page)).toEqual([]);
+  expect(await tooSmall(page)).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("first.png") });
+  const add = page.getByRole("dialog", { name: "Add a connection" });
+  await page.getByRole("button", { name: /^Scan QR code/ }).tap();
+  await expect(add).toBeVisible();
+  await goBack(page);
+  await expect(add).toHaveCount(0);
+  await page.getByRole("button", { name: "Add a connection" }).tap();
+  await expect(add).toBeVisible();
 });
 
 /** How many lines the text of `locator` takes. */
@@ -1145,8 +1768,10 @@ test("a long server name stays on one line", async ({ page }) => {
 test("the profile to connect is chosen under the heading", async ({ page }) => {
   await phoneFixture(page, { second: "Home" });
   await visit(page, "Routing");
-  const card = page.getByRole("region", { name: "When you connect" });
+  await page.getByRole("button", { name: "When you connect" }).tap();
+  const card = page.getByRole("dialog", { name: "When you connect" });
   const title = card.getByRole("heading", { name: "When you connect" });
+  await page.waitForTimeout(600);
   expect(await lines(title)).toBe(1);
   const above = (await title.boundingBox())!;
   const select = (await card.getByLabel("Profile").boundingBox())!;
@@ -1227,19 +1852,8 @@ test("what the system connects with follows the routing map", async ({
   page,
 }) => {
   await phoneFixture(page, { protocol: "SSTP" });
-  await visit(page, "Routing");
-  const map = page.getByRole("region", { name: "Routing map" });
-  await map.getByRole("button", { name: "Add app" }).tap();
-  await map
-    .getByRole("group", { name: "Installed apps" })
-    .getByRole("button", { name: "Maps" })
-    .tap();
-  await map
-    .locator(".routing-fallback")
-    .getByRole("button", { name: /Everything else/ })
-    .tap();
-  await map.getByRole("radio", { name: "Direct" }).tap();
-  await map.getByRole("button", { name: "Save routing" }).tap();
+  await chooseOneApp(page);
+  const map = routingMap(page);
   await visit(page, "Settings");
   await page.getByLabel("Always-on profile").selectOption({ index: 1 });
   await expect(page.getByLabel("Traffic")).toHaveValue("map");
@@ -1255,13 +1869,14 @@ test("what the system connects with follows the routing map", async ({
 
   // A later change of the map reaches it too.
   await visit(page, "Routing");
-  await map.locator(".routing-rule .routing-node-face").first().tap();
-  await map.getByLabel("Add app").fill("bro");
-  await map
+  const apps = await openApps(page);
+  await apps.getByLabel("Add app").fill("bro");
+  await apps
     .getByRole("group", { name: "Installed apps" })
     .getByRole("button", { name: "Browser" })
     .tap();
-  await map.getByRole("button", { name: "Save routing" }).tap();
+  await closeItem(page);
+  await page.getByRole("button", { name: "Save routing" }).tap();
   await expect
     .poll(async () => (await prepared(page))?.input?.apps)
     .toEqual(["org.example.maps", "org.example.browser"]);
@@ -1354,12 +1969,12 @@ test("nothing is under the status bar or the gesture bar", async ({ page }) => {
     expect(box.y).toBeGreaterThanOrEqual(47);
     expect(box.y + box.height).toBeLessThanOrEqual(844 - 34);
   };
-  await within(page.getByRole("button", { name: "Toggle Sidebar" }));
-  await openSheet(page);
-  await expect(sheet(page)).toBeVisible();
-  await within(sheet(page).getByRole("link", { name: "Pyxis overview" }));
-  await within(sheet(page).getByRole("link", { name: "Pyxis on GitHub" }));
-  await goBack(page);
+  await within(page.getByRole("region", { name: "Connection status" }));
+  await within(tabs(page).getByRole("button", { name: "Home" }));
+  await visit(page, "Settings");
+  await within(heading(page));
+  await page.getByRole("link", { name: "Pyxis on GitHub" }).focus();
+  await within(page.getByRole("link", { name: "Pyxis on GitHub" }));
   await visit(page, "Routing");
   await page.getByRole("button", { name: "Groups" }).tap();
   const groups = page.getByRole("dialog", { name: "Groups" });
@@ -1381,7 +1996,7 @@ test("a setting that the webview lost comes back before anything is drawn", asyn
   await phoneFixture(page, {
     savedSettings: { revision: 7, values: { "pyxis-theme": "dark" } },
   });
-  await expect(heading(page)).toHaveText("Overview");
+  await expect(heading(page)).toHaveText("Home");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 });
 
@@ -1389,7 +2004,7 @@ test("a changed setting is copied, and an app that does not answer delays the wi
   page,
 }) => {
   await phoneFixture(page, { savedSettings: "silent" });
-  await expect(heading(page)).toHaveText("Overview");
+  await expect(heading(page)).toHaveText("Home");
   await visit(page, "Settings");
   await page.getByRole("button", { name: "Dark" }).tap();
   await expect

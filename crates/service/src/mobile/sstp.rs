@@ -118,6 +118,9 @@ impl PhoneSstp {
                 crate::bootstrap::resolve_host(&host, |answer| answer.is_ipv4(), cancel).await?;
             let _ = config.server.set(address);
         }
+        self.vpn
+            .require_reachable(config.server.get().copied())
+            .await?;
         Ok(Event::Prepared)
     }
 

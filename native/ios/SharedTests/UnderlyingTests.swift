@@ -21,7 +21,7 @@ final class UnderlyingTests: XCTestCase {
       object,
       [
         "addresses": [String](), "online": false, "dnsServers": [String](),
-        "searchDomains": [String](), "privateDns": false,
+        "searchDomains": [String](), "privateDns": false, "localNetworkDenied": false,
       ])
   }
 

@@ -80,6 +80,7 @@ pub fn reach(failure: FailureCode) -> Reach {
         | AlwaysOnVpn
         | PrivateDns
         | ServerAuthorityNeeded
+        | LocalNetworkDenied
         | ControllerStopped => Reach::Retry,
     }
 }

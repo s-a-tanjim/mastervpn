@@ -201,6 +201,141 @@ function LookupSelect({ value, options, onChange }: LookupChoice) {
   );
 }
 
+/** `a, b +2`: a row's second line. */
+export const firstTwo = (values: string[]) =>
+  `${values.slice(0, 2).join(", ")}${values.length > 2 ? ` +${values.length - 2}` : ""}`;
+
+/** What a rule holds. Group names lead: they say more than their first entries. */
+const ruleHeld = (map: RoutingMap, rule: MapRule) => [
+  ...(rule.groups ?? []).map((id) => groupLabel(map, id) ?? "Missing group"),
+  ...networkList(rule.networks).map((entry) => readEntry(entry).value),
+];
+
+export const ruleSummary = (map: RoutingMap, rule: MapRule) =>
+  firstTwo(ruleHeld(map, rule)) || "Nothing added yet";
+
+/** Whether an open rule shows the issue at its foot, not under its field. */
+export const beyondField = (issue: MapIssue) => issue.field !== "networks";
+
+/** Everything that can be changed about a destination. */
+export function RuleEditor({
+  rule,
+  map,
+  first,
+  last,
+  exit,
+  options,
+  lookup,
+  issues,
+  onUpdate,
+  onMap,
+  onMove,
+  onRemove,
+}: {
+  rule: MapRule;
+  /** The whole map, for the groups the rule can attach. */
+  map: RoutingMap;
+  first: boolean;
+  last: boolean;
+  /** The rule's exit, or null when it is unwired or its exit is gone. */
+  exit: ExitId | null;
+  options: ExitOption[] | null;
+  /** Absent where the row's names cannot be wired to a resolver. */
+  lookup?: LookupChoice;
+  issues: MapIssue[];
+  onUpdate: (patch: Partial<MapRule>) => void;
+  onMap: (map: RoutingMap) => void;
+  onMove: (by: -1 | 1) => void;
+  onRemove: () => void;
+}) {
+  // An empty field says what it takes itself, so the note that nothing is
+  // added waits until the editor closes.
+  const fieldIssues =
+    ruleHeld(map, rule).length > 0
+      ? issues.filter((issue) => !beyondField(issue))
+      : [];
+  return (
+    <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
+      <FormField label="Name">
+        {(id) => (
+          <Input
+            id={id}
+            value={rule.name}
+            maxLength={MAX_NAME}
+            onChange={(event) => onUpdate({ name: event.target.value })}
+          />
+        )}
+      </FormField>
+      <FormField
+        label="Networks, names and groups"
+        description={
+          fieldIssues.length > 0
+            ? undefined
+            : "A CIDR, a hostname (*.example.com for subdomains only) or a group’s name. Enter or a comma adds it."
+        }
+      >
+        {(id) => (
+          <>
+            <RuleEntries
+              id={id}
+              map={map}
+              rule={rule}
+              invalid={fieldIssues.some((issue) => issue.blocking)}
+              describedBy={fieldIssues.length > 0 ? `${id}-issues` : undefined}
+              onChange={onMap}
+            />
+            {fieldIssues.length > 0 && (
+              <div id={`${id}-issues`} className="grid gap-1.5">
+                <Issues issues={fieldIssues} inline />
+              </div>
+            )}
+          </>
+        )}
+      </FormField>
+      <ExitChoice
+        name={`exit-${rule.id}`}
+        value={exit}
+        options={options}
+        optional
+        onChange={(next) => onUpdate({ exit: next })}
+      />
+      {lookup && <LookupSelect {...lookup} />}
+      <div className="flex flex-wrap items-center gap-1">
+        <Button
+          variant="ghost"
+          size="xs"
+          className="text-destructive hover:bg-destructive-soft hover:text-destructive"
+          onClick={onRemove}
+        >
+          <Trash2 />
+          Remove destination
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="ml-auto"
+          aria-label="Move up"
+          title="Move up"
+          disabled={first}
+          onClick={() => onMove(-1)}
+        >
+          <ArrowUp />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Move down"
+          title="Move down"
+          disabled={last}
+          onClick={() => onMove(1)}
+        >
+          <ArrowDown />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function RuleNode({
   rule,
   map,
@@ -243,18 +378,9 @@ export function RuleNode({
   onRemove: () => void;
   onFix: (issue: MapIssue) => void;
 }) {
-  const entries = networkList(rule.networks).map(readEntry);
-  // Group names lead the summary: they say more than their first entries.
-  const shown = [
-    ...(rule.groups ?? []).map((id) => groupLabel(map, id) ?? "Missing group"),
-    ...entries.map((entry) => entry.value),
-  ];
   // While the field is visible its problems sit under it; a closed card
-  // still shows them at its foot. An open, empty field says what it takes
-  // itself, so the note that nothing is added waits until the card closes.
-  const about = issues.filter((issue) => issue.field === "networks");
-  const fieldIssues = open && shown.length > 0 ? about : [];
-  const cardIssues = issues.filter((issue) => !(open && about.includes(issue)));
+  // still shows them at its foot.
+  const cardIssues = open ? issues.filter(beyondField) : issues;
   return (
     <li
       className="routing-node routing-rule"
@@ -274,95 +400,26 @@ export function RuleNode({
       >
         <span className="routing-node-text">
           <strong>{rule.name.trim() || "Unnamed destination"}</strong>
-          <small className="network-value">
-            {shown.slice(0, 2).join(", ") || "Nothing added yet"}
-            {shown.length > 2 && ` +${shown.length - 2}`}
-          </small>
+          <small className="network-value">{ruleSummary(map, rule)}</small>
         </span>
         <Via>{look.via}</Via>
         <RowTags tags={look.tags} />
       </button>
       {open && (
-        <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
-          <FormField label="Name">
-            {(id) => (
-              <Input
-                id={id}
-                value={rule.name}
-                maxLength={MAX_NAME}
-                onChange={(event) => onUpdate({ name: event.target.value })}
-              />
-            )}
-          </FormField>
-          <FormField
-            label="Networks, names and groups"
-            description={
-              fieldIssues.length > 0
-                ? undefined
-                : "A CIDR, a hostname (*.example.com for subdomains only) or a group’s name. Enter or a comma adds it."
-            }
-          >
-            {(id) => (
-              <>
-                <RuleEntries
-                  id={id}
-                  map={map}
-                  rule={rule}
-                  invalid={fieldIssues.some((issue) => issue.blocking)}
-                  describedBy={
-                    fieldIssues.length > 0 ? `${id}-issues` : undefined
-                  }
-                  onChange={onMap}
-                />
-                {fieldIssues.length > 0 && (
-                  <div id={`${id}-issues`} className="grid gap-1.5">
-                    <Issues issues={fieldIssues} inline />
-                  </div>
-                )}
-              </>
-            )}
-          </FormField>
-          <ExitChoice
-            name={`exit-${rule.id}`}
-            value={exit}
-            options={options}
-            optional
-            onChange={(next) => onUpdate({ exit: next })}
-          />
-          {lookup && <LookupSelect {...lookup} />}
-          <div className="flex flex-wrap items-center gap-1">
-            <Button
-              variant="ghost"
-              size="xs"
-              className="text-destructive hover:bg-destructive-soft hover:text-destructive"
-              onClick={onRemove}
-            >
-              <Trash2 />
-              Remove destination
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="ml-auto"
-              aria-label="Move up"
-              title="Move up"
-              disabled={first}
-              onClick={() => onMove(-1)}
-            >
-              <ArrowUp />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              aria-label="Move down"
-              title="Move down"
-              disabled={last}
-              onClick={() => onMove(1)}
-            >
-              <ArrowDown />
-            </Button>
-          </div>
-        </div>
+        <RuleEditor
+          rule={rule}
+          map={map}
+          first={first}
+          last={last}
+          exit={exit}
+          options={options}
+          lookup={lookup}
+          issues={issues}
+          onUpdate={onUpdate}
+          onMap={onMap}
+          onMove={onMove}
+          onRemove={onRemove}
+        />
       )}
       <Issues issues={cardIssues} onFix={onFix} />
       <span
@@ -374,6 +431,34 @@ export function RuleNode({
         {...port}
       />
     </li>
+  );
+}
+
+/** The names of a row the session adds, and how to override it. */
+export function AutomaticEditor({
+  row,
+  full,
+  onCopy,
+}: {
+  row: Automatic;
+  /** No room for another destination. */
+  full: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
+      <Chips kind="name" values={row.names} />
+      <Button
+        variant="outline"
+        size="sm"
+        className="justify-self-start"
+        disabled={full}
+        onClick={onCopy}
+      >
+        <Plus />
+        {row.action}
+      </Button>
+    </div>
   );
 }
 
@@ -419,27 +504,41 @@ export function AutomaticNode({
         <Via>{look.via}</Via>
         <RowTags tags={look.tags} />
       </button>
-      {open && (
-        <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
-          <Chips kind="name" values={row.names} />
-          <Button
-            variant="outline"
-            size="sm"
-            className="justify-self-start"
-            disabled={full}
-            onClick={onCopy}
-          >
-            <Plus />
-            {row.action}
-          </Button>
-        </div>
-      )}
+      {open && <AutomaticEditor row={row} full={full} onCopy={onCopy} />}
       <span
         className="routing-port routing-port-out"
         data-port={`out:${row.id}`}
         aria-hidden="true"
       />
     </li>
+  );
+}
+
+/** Where everything else goes, and who looks up its names. */
+export function FallbackEditor({
+  exit,
+  options,
+  lookup,
+  onWire,
+}: {
+  /** Null only when its exit is gone. */
+  exit: ExitId | null;
+  options: ExitOption[] | null;
+  /** Absent where the row's names cannot be wired to a resolver. */
+  lookup?: LookupChoice;
+  onWire: (exit: ExitId) => void;
+}) {
+  return (
+    <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
+      <ExitChoice
+        name="exit-fallback"
+        value={exit}
+        options={options}
+        optional={false}
+        onChange={(next) => next && onWire(next)}
+      />
+      {lookup && <LookupSelect {...lookup} />}
+    </div>
   );
 }
 
@@ -495,16 +594,12 @@ export function FallbackNode({
         <RowTags tags={look.tags} />
       </button>
       {open && (
-        <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
-          <ExitChoice
-            name="exit-fallback"
-            value={exit}
-            options={options}
-            optional={false}
-            onChange={(next) => next && onWire(next)}
-          />
-          {lookup && <LookupSelect {...lookup} />}
-        </div>
+        <FallbackEditor
+          exit={exit}
+          options={options}
+          lookup={lookup}
+          onWire={onWire}
+        />
       )}
       <Issues issues={issues} onFix={onFix} />
       <span

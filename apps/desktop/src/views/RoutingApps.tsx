@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppWindow, X } from "lucide-react";
 import { backend, errorMessage } from "../bridge";
 import { usePhone } from "../platform";
@@ -15,7 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FormError, FormField } from "@/components/app/form-field";
-import type { RowLook } from "./RoutingNodes";
+import { firstTwo, type RowLook } from "./RoutingNodes";
 
 export const APPS_ROW = "apps";
 /** How often running apps are looked at while the page shows. */
@@ -42,18 +42,43 @@ function iconOf(id: string): Promise<string | null> {
   return icon;
 }
 
-function AppIcon({ id }: { id: string }) {
-  const [icon, setIcon] = useState<string | null>(null);
+/** The icons of these apps as far as they are read; null without one. */
+export function useAppIcons(ids: string[]): Array<string | null> {
+  const [found, setFound] = useState<Record<string, string | null>>({});
+  const wanted = JSON.stringify(ids);
   useEffect(() => {
     let left = false;
-    void iconOf(id).then((found) => {
-      if (!left) setIcon(found);
-    });
+    for (const id of JSON.parse(wanted) as string[])
+      void iconOf(id).then((icon) => {
+        if (!left) setFound((current) => ({ ...current, [id]: icon }));
+      });
     return () => {
       left = true;
     };
-  }, [id]);
-  return icon ? <img src={icon} alt="" /> : <AppWindow aria-hidden="true" />;
+  }, [wanted]);
+  return ids.map((id) => found[id] ?? null);
+}
+
+/** Read once its row is in view: a list can have hundreds of apps. */
+function AppIcon({ id }: { id: string }) {
+  const placeholder = useRef<SVGSVGElement>(null);
+  const [seen, setSeen] = useState(false);
+  const [icon] = useAppIcons(seen ? [id] : []);
+  useEffect(() => {
+    if (!placeholder.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      setSeen(true);
+    });
+    observer.observe(placeholder.current);
+    return () => observer.disconnect();
+  }, []);
+  return icon ? (
+    <img src={icon} alt="" />
+  ) : (
+    <AppWindow ref={placeholder} aria-hidden="true" />
+  );
 }
 
 /** Null until they are read. */
@@ -120,6 +145,202 @@ const AppText = ({ name, children }: { name: string; children: ReactNode }) => (
   </span>
 );
 
+/** The chosen apps, what is known of them here, and what is typed to add one. */
+export function useAppsRow({
+  map,
+  saved,
+  supported,
+}: {
+  map: RoutingMap;
+  /** The map connections use, and so the way an app is opened. */
+  saved?: RoutingMap;
+  supported: boolean;
+}) {
+  // A phone's system knows its apps: they need no start from here.
+  const starts = !usePhone();
+  const installed = useInstalledApps();
+  const [question, setQuestion] = useState("");
+  const [error, setError] = useState("");
+  const [opening, setOpening] = useState<string | null>(null);
+  const apps = map.apps ?? [];
+  const known = new Map(installed?.map((app) => [app.id, app]));
+  const mode = appMode(saved ?? map);
+  const ready = new Set(
+    starts && supported && saved && appMode(map) === mode
+      ? saved.apps?.map(({ id }) => id)
+      : [],
+  );
+  const outside = useAppsOutside([...ready], mode);
+
+  const start = async (app: MapApp) => {
+    setError("");
+    setOpening(app.id);
+    try {
+      await backend.openApp(app.id, mode);
+    } catch (problem) {
+      setError(`${app.name}: ${errorMessage(problem)}`);
+    } finally {
+      setOpening(null);
+    }
+  };
+  return {
+    apps,
+    error,
+    installed,
+    known,
+    opening,
+    outside,
+    question,
+    ready,
+    setQuestion,
+    start,
+    starts,
+  };
+}
+
+/** Everything that can be changed about the apps with a way of their own. */
+export function AppsEditor({
+  row,
+  map,
+  supported,
+  onMap,
+}: {
+  row: ReturnType<typeof useAppsRow>;
+  map: RoutingMap;
+  /** Else it only lists the apps, so that they can be removed. */
+  supported: boolean;
+  onMap: (map: RoutingMap) => void;
+}) {
+  const {
+    apps,
+    error,
+    installed,
+    known,
+    opening,
+    outside,
+    question,
+    ready,
+    setQuestion,
+    start,
+    starts,
+  } = row;
+  const text = question.trim().toLowerCase();
+  const found = (installed ?? []).filter(
+    (app) =>
+      !apps.some(({ id }) => id === app.id) &&
+      app.name.toLowerCase().includes(text),
+  );
+  const add = ({ id, name }: MapApp) => {
+    setQuestion("");
+    onMap(withApps(map, [...apps, { id, name }]));
+  };
+  return (
+    <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
+      {apps.length > 0 && (
+        <div className="grid" role="group" aria-label="Chosen apps">
+          {apps.map((app) => {
+            const entry = known.get(app.id);
+            const name = entry?.name ?? app.name;
+            const packaged = entry && PACKAGED[entry.kind];
+            const missing = supported && installed !== null && !entry;
+            const refusal = supported ? entry?.refusal : null;
+            const restart = outside.includes(app.id);
+            return (
+              <div key={app.id} className="routing-app">
+                <AppIcon id={app.id} />
+                <AppText name={name}>
+                  {packaged && <Tag>{packaged}</Tag>}
+                  {missing && <Tag danger>Not installed</Tag>}
+                  {refusal && <Tag danger>{REFUSED[refusal]}</Tag>}
+                  {restart && <Tag danger>Restart needed</Tag>}
+                </AppText>
+                {starts && supported && !refusal && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    aria-label={`Open ${name}`}
+                    title={ready.has(app.id) ? undefined : "Save the map first"}
+                    disabled={!entry || !ready.has(app.id) || opening !== null}
+                    onClick={() => void start({ ...app, name })}
+                  >
+                    Open
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`Remove ${name}`}
+                  onClick={() =>
+                    onMap(
+                      withApps(
+                        map,
+                        apps.filter(({ id }) => id !== app.id),
+                      ),
+                    )
+                  }
+                >
+                  <X />
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {error && <FormError>{error}</FormError>}
+      {supported && apps.length < MAX_APPS && (
+        <FormField label="Add app">
+          {(id) => (
+            <Input
+              id={id}
+              type="search"
+              autoComplete="off"
+              placeholder="Name"
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                event.preventDefault();
+                const first = found.find((app) => app.refusal === null);
+                if (text && first) add(first);
+              }}
+            />
+          )}
+        </FormField>
+      )}
+      {/* Under a chosen list the whole catalog would only be in the way. */}
+      {supported &&
+        apps.length < MAX_APPS &&
+        (text || apps.length === 0) &&
+        found.length > 0 && (
+          <div
+            className="max-h-48 overflow-y-auto rounded-md border p-1"
+            role="group"
+            aria-label="Installed apps"
+          >
+            {found.map((app) => (
+              <button
+                key={app.id}
+                type="button"
+                className="routing-app w-full rounded-sm px-2 outline-none enabled:cursor-pointer enabled:hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:text-muted-foreground"
+                disabled={app.refusal !== null}
+                onClick={() => add(app)}
+              >
+                <AppIcon id={app.id} />
+                <AppText name={app.name}>
+                  {PACKAGED[app.kind] && <Tag>{PACKAGED[app.kind]!}</Tag>}
+                  {app.refusal && <Tag>{REFUSED[app.refusal]}</Tag>}
+                </AppText>
+              </button>
+            ))}
+          </div>
+        )}
+      {text && installed && found.length === 0 && (
+        <p className="text-xs text-muted-foreground">No such app.</p>
+      )}
+    </div>
+  );
+}
+
 /** The apps that leave the other way than everything else. */
 export function AppsNode({
   map,
@@ -145,44 +366,9 @@ export function AppsNode({
   onToggle: () => void;
   onMap: (map: RoutingMap) => void;
 }) {
-  // A phone's system knows its apps: they need no start from here.
-  const starts = !usePhone();
-  const installed = useInstalledApps();
-  const [question, setQuestion] = useState("");
-  const [error, setError] = useState("");
-  const [opening, setOpening] = useState<string | null>(null);
-  const apps = map.apps ?? [];
-  const known = new Map(installed?.map((app) => [app.id, app]));
-  const mode = appMode(saved ?? map);
-  const ready = new Set(
-    starts && supported && saved && appMode(map) === mode
-      ? saved.apps?.map(({ id }) => id)
-      : [],
-  );
-  const outside = useAppsOutside([...ready], mode);
+  const row = useAppsRow({ map, saved, supported });
+  const { starts, known, outside, apps } = row;
   const native = apps.some(({ id }) => known.get(id)?.kind === "native");
-
-  const text = question.trim().toLowerCase();
-  const found = (installed ?? []).filter(
-    (app) =>
-      !apps.some(({ id }) => id === app.id) &&
-      app.name.toLowerCase().includes(text),
-  );
-  const add = ({ id, name }: MapApp) => {
-    setQuestion("");
-    onMap(withApps(map, [...apps, { id, name }]));
-  };
-  const start = async (app: MapApp) => {
-    setError("");
-    setOpening(app.id);
-    try {
-      await backend.openApp(app.id, mode);
-    } catch (problem) {
-      setError(`${app.name}: ${errorMessage(problem)}`);
-    } finally {
-      setOpening(null);
-    }
-  };
   const names = apps.map(({ id, name }) => known.get(id)?.name ?? name);
   const tags = [
     ...(starts && supported && native ? ["Open from Pyxis"] : []),
@@ -209,10 +395,7 @@ export function AppsNode({
       >
         <span className="routing-node-text">
           <strong>Apps</strong>
-          <small>
-            {names.slice(0, 2).join(", ") || "None added"}
-            {names.length > 2 && ` +${names.length - 2}`}
-          </small>
+          <small>{firstTwo(names) || "None added"}</small>
         </span>
         <span className="routing-via">{look.via}</span>
         {(tags.length > 0 || restart || detached || !supported) && (
@@ -227,113 +410,7 @@ export function AppsNode({
         )}
       </button>
       {open && (
-        <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
-          {apps.length > 0 && (
-            <div className="grid" role="group" aria-label="Chosen apps">
-              {apps.map((app) => {
-                const entry = known.get(app.id);
-                const name = entry?.name ?? app.name;
-                const packaged = entry && PACKAGED[entry.kind];
-                const missing = supported && installed !== null && !entry;
-                const refusal = supported ? entry?.refusal : null;
-                const restart = outside.includes(app.id);
-                return (
-                  <div key={app.id} className="routing-app">
-                    {starts && <AppIcon id={app.id} />}
-                    <AppText name={name}>
-                      {packaged && <Tag>{packaged}</Tag>}
-                      {missing && <Tag danger>Not installed</Tag>}
-                      {refusal && <Tag danger>{REFUSED[refusal]}</Tag>}
-                      {restart && <Tag danger>Restart needed</Tag>}
-                    </AppText>
-                    {starts && supported && !refusal && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        aria-label={`Open ${name}`}
-                        title={
-                          ready.has(app.id) ? undefined : "Save the map first"
-                        }
-                        disabled={
-                          !entry || !ready.has(app.id) || opening !== null
-                        }
-                        onClick={() => void start({ ...app, name })}
-                      >
-                        Open
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={`Remove ${name}`}
-                      onClick={() =>
-                        onMap(
-                          withApps(
-                            map,
-                            apps.filter(({ id }) => id !== app.id),
-                          ),
-                        )
-                      }
-                    >
-                      <X />
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {error && <FormError>{error}</FormError>}
-          {supported && apps.length < MAX_APPS && (
-            <FormField label="Add app">
-              {(id) => (
-                <Input
-                  id={id}
-                  type="search"
-                  autoComplete="off"
-                  placeholder="Name"
-                  value={question}
-                  onChange={(event) => setQuestion(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter") return;
-                    event.preventDefault();
-                    const first = found.find((app) => app.refusal === null);
-                    if (text && first) add(first);
-                  }}
-                />
-              )}
-            </FormField>
-          )}
-          {/* Under a chosen list the whole catalog would only be in the way. */}
-          {supported &&
-            apps.length < MAX_APPS &&
-            (text || apps.length === 0) &&
-            found.length > 0 && (
-              <div
-                className="max-h-48 overflow-y-auto rounded-md border p-1"
-                role="group"
-                aria-label="Installed apps"
-              >
-                {found.map((app) => (
-                  <button
-                    key={app.id}
-                    type="button"
-                    className="routing-app w-full rounded-sm px-2 outline-none enabled:cursor-pointer enabled:hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:text-muted-foreground"
-                    disabled={app.refusal !== null}
-                    onClick={() => add(app)}
-                  >
-                    {starts && <AppIcon id={app.id} />}
-                    <AppText name={app.name}>
-                      {PACKAGED[app.kind] && <Tag>{PACKAGED[app.kind]!}</Tag>}
-                      {app.refusal && <Tag>{REFUSED[app.refusal]}</Tag>}
-                    </AppText>
-                  </button>
-                ))}
-              </div>
-            )}
-          {text && installed && found.length === 0 && (
-            <p className="text-xs text-muted-foreground">No such app.</p>
-          )}
-        </div>
+        <AppsEditor row={row} map={map} supported={supported} onMap={onMap} />
       )}
       <span
         className="routing-port routing-port-out"

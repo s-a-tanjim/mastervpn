@@ -125,6 +125,7 @@ class TunnelPlanTest {
                 interfaceName = "wlan0",
                 handle = 7,
                 privateDns = true,
+                localNetworkDenied = true,
             )
         val written = JSONObject(underlying.toJson())
         val expected = JSONObject(File(fixtures, "underlying-android.json").readText())

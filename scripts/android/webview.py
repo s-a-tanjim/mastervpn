@@ -211,11 +211,24 @@ class Page:
                 raise PageError(f"{describe(wanted)} could not be clicked: {point.get('why', 'it keeps moving')}.")
             last = point
             time.sleep(POLL)
-        for kind in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent", type=kind, x=point["x"], y=point["y"], button="left", clickCount=1)
+        # A finger, not a mouse: the press of a mouse takes the focus from a field at once, the keyboard
+        # goes, and the element has moved away before the release. A tap's click goes to what was touched.
+        for kind, points in (("touchStart", [{"x": point["x"], "y": point["y"]}]), ("touchEnd", [])):
+            self.call("Input.dispatchTouchEvent", type=kind, touchPoints=points)
 
     def fill(self, css, text, name=None, within=None, timeout=5):
-        self.click(css, name, within)
+        wanted = target(css, name, within)
+        self.wait(css, name, within)
+        deadline = time.monotonic() + timeout
+        # The app gives some fields the focus itself. The keyboard then moves the page, and a tap can miss.
+        while not self.has_focus(wanted):
+            if time.monotonic() > deadline:
+                raise PageError(f"{describe(wanted)} did not take the focus.")
+            self.click(css, name, within)
+            # A tap's click, and with it the focus, comes a moment after the finger has left.
+            tapped = time.monotonic() + 1
+            while not self.has_focus(wanted) and time.monotonic() < tapped:
+                time.sleep(POLL)
         deadline = time.monotonic() + timeout
         while True:
             # A keyboard marks the word at the click as being composed, and new text replaces that word
@@ -230,6 +243,9 @@ class Page:
                 # Without the text: it can be a profile.
                 raise PageError(f"{describe(target(css, name, within))} did not take the text.")
             time.sleep(POLL)
+
+    def has_focus(self, wanted):
+        return self.evaluate("(target) => locate(target).includes(document.activeElement)", wanted)
 
     def press_enter(self):
         for kind in ("keyDown", "keyUp"):

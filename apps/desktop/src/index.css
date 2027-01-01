@@ -3,13 +3,17 @@
 @import "./theme.css";
 @import "./visuals.css";
 @import "./touch.css";
+@import "./phone.css";
+@import "./phone-routing.css";
 
 @custom-variant dark (&:is(.dark *));
+@custom-variant phone (&:is(.phone *));
 
 /* Stock shadcn/ui "neutral" theme. Status colors are the only additions, and
    the dark chart colors are changed. */
 :root {
-  /* What a phone's cutout, status bar and gesture bar cover; 0 elsewhere. */
+  /* What a phone's cutout and system bars cover; 0 elsewhere. On Android
+     `ScreenEdges.kt` sets them, as a WebView may know of the cutout alone. */
   --inset-top: env(safe-area-inset-top, 0px);
   --inset-right: env(safe-area-inset-right, 0px);
   --inset-bottom: env(safe-area-inset-bottom, 0px);

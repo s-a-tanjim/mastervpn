@@ -151,7 +151,8 @@ impl PhoneOpenVpn {
         if config.domains.is_some() {
             names::await_usable(&self.vpn, &mut self.network, cancel).await?;
         }
-        config.prepare_target(clean, cancel).await?;
+        let target = config.prepare_target(clean, cancel).await?;
+        self.vpn.require_reachable([target.address().ip()]).await?;
         // A fresh, unstarted handle for every attempt.
         self.stop_engine().await;
         let response = config.take_response()?;

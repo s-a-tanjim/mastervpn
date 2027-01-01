@@ -1,6 +1,8 @@
 package app.pyxis.vpn
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -14,6 +16,14 @@ import androidx.annotation.RequiresApi
 import java.net.InetAddress
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** The first Android that keeps an app from the local network without the user's leave. */
+internal const val LOCAL_NETWORK_SINCE = 37
+
+internal fun localNetworkDenied(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= LOCAL_NETWORK_SINCE &&
+        context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) !=
+            PackageManager.PERMISSION_GRANTED
 
 /** One network under the VPN. */
 internal data class KnownNetwork(
@@ -52,6 +62,8 @@ internal data class Underlying(
     val handle: Long? = null,
     /** The user named a provider in Android's Private DNS, on whatever network. */
     val privateDns: Boolean = false,
+    /** Android keeps this app from every host in the device's own networks. */
+    val localNetworkDenied: Boolean = false,
 ) {
     fun toJson(): String =
         JSONObject()
@@ -63,6 +75,7 @@ internal data class Underlying(
             .put("interface", interfaceName)
             .put("handle", handle)
             .put("privateDns", privateDns)
+            .put("localNetworkDenied", localNetworkDenied)
             .toString()
 
     companion object {

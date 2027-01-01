@@ -579,6 +579,17 @@ def case_split():
         uses("split.after-disconnect-goes-direct", former, "uplink", kinds=("tcp",))
 
 
+def case_split_direct():
+    """direct apps while the tunnel takes some networks"""
+    connect("direct", full=False)
+    with App() as plain, App(slice=DIRECT) as direct:
+        uses("split-direct.others.tunnelled-network", plain, "tunnel", NARROW)
+        uses("split-direct.others-go-direct", plain, "uplink")
+        uses("split-direct.direct-app.tunnelled-network", direct, "uplink", NARROW)
+        uses("split-direct.direct-app", direct, "uplink")
+    disconnect()
+
+
 def case_ipv4_tunnel():
     """a tunnel without IPv6"""
     six = {6: WIDE[6]}

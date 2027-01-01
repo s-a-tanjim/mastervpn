@@ -216,6 +216,10 @@ export const UNSUPPORTED = {
   directNames: "No direct names in a full tunnel",
 };
 
+const NO_EFFECT = "Not connected, so it has no effect.";
+/** Said of an unwired destination where wires can be dragged. */
+export const DRAG_TO_WIRE = "Drag its dot to an exit.";
+
 export const FALLBACK = "fallback";
 export const MAX_DESTINATIONS = 256;
 /** A UI limit; the controller limits are MAX_DESTINATIONS and MAX_PATTERNS. */
@@ -771,7 +775,7 @@ function readRule(
   )
     issues.push({
       target: rule.id,
-      message: "Not connected, so it has no effect. Drag its dot to an exit.",
+      message: `${NO_EFFECT} ${DRAG_TO_WIRE}`,
       blocking: false,
       traffic: true,
     });
@@ -2015,17 +2019,14 @@ export function connectRouting(
   const wired = sentLookups(compiled, splitsDns(features, phone, compiled));
   // Without routes, a phone's session has what it has without a map.
   const lookups = phone && !needsDnsRoutes(wired) ? null : wired;
-  // Where another profile takes everything else, this one's apps already go
-  // the way of the rest.
-  const mode = appMode(map);
-  const apart =
-    map.apps && (mode === "direct") === (projected.plan.fallback === "tunnel");
+  // The apps' row comes before every destination, so it also counts for a
+  // profile that takes some networks and not everything else.
   return {
     destinations: compiled.destinations,
     domains: compiled.domains,
     ...(lookups ? { lookups } : {}),
-    ...(apart ? { appRules: mode } : {}),
-    ...(apart && packages ? { apps: packages } : {}),
+    ...(map.apps ? { appRules: appMode(map) } : {}),
+    ...(packages ? { apps: packages } : {}),
   };
 }
 

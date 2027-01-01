@@ -67,8 +67,10 @@ def shell(state, line):
     match words:
         case ["getprop", name]:
             return properties.get(name, "") + "\n"
-        case ["pm", "path", name]:
+        case ["pm", "path", name, *otherwise]:
             there = state["installed"] if name == PACKAGE else state["dialogs"]
+            if not there and otherwise:
+                return ""
             return f"package:/data/app/{name}/base.apk\n" if there else None
         case ["dumpsys", "connectivity"]:
             return (FIXTURES / f"connectivity-{state['vpn'] or 'none'}.txt").read_text()
@@ -107,8 +109,9 @@ def shell(state, line):
             return "Num       RefCount Protocol Flags    Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 38177 @webview_devtools_remote_4242\n"
         case ["date", _]:
             return "12-25 10:00:00.000\n"
-        case ["ip", "-o", "addr", *_]:
-            return "9: tun0    inet 198.51.100.2/32 scope global tun0\\       valid_lft forever preferred_lft forever\n"
+        case ["ip", "addr", "show", "dev", "tun0"]:
+            return ("9: tun0: <POINTOPOINT,UP,LOWER_UP> mtu 1380 qdisc pfifo_fast state UNKNOWN group default qlen 500\n    link/none\n"
+                    "    inet 198.51.100.2/32 scope global tun0\n       valid_lft forever preferred_lft forever\n")
         case ["input", "keyevent", "KEYCODE_WAKEUP"] | ["wm", "dismiss-keyguard"]:
             return ""
         case ["input", "tap", "210", "1563"]:

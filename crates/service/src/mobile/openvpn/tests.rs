@@ -230,6 +230,22 @@ async fn before_the_server_answers_the_placeholder_blocks_and_is_never_enforcing
 }
 
 #[tokio::test]
+async fn a_server_in_a_denied_local_network_is_refused_before_anything_starts() {
+    let (host, office, controller) = phone(vec![Attempt::good()]);
+    host.system().underlying.local_network_denied = true;
+    let remote = FIXTURE.lines().find(|line| line.starts_with("remote "));
+    let source = FIXTURE.replace(remote.unwrap(), "remote 192.168.7.50 1194");
+    ask(&controller, command(input(&source, EVERYTHING)))
+        .await
+        .unwrap();
+    let refused = wait_for(&controller, failed).await;
+    assert_eq!(refused.failure, Some(FailureCode::LocalNetworkDenied));
+    assert_eq!(refused.protection, ProtectionState::Off);
+    assert!(office.steps().is_empty());
+    assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
 async fn an_unprotected_socket_is_given_up_and_never_connects() {
     let (host, office, controller) = phone(vec![Attempt::good()]);
     host.system().protects = false;

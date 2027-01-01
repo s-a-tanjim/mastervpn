@@ -104,6 +104,10 @@ impl PhoneTunnel {
                 .set(resolved)
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?;
         }
+        let servers = config.endpoints.get().into_iter().flatten();
+        self.vpn
+            .require_reachable(servers.map(|server| server.ip()))
+            .await?;
         Ok(Event::Prepared)
     }
 

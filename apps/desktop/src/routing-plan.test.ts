@@ -1887,7 +1887,7 @@ describe("apps set apart", () => {
     expect(sent(withApps(full, []))).not.toHaveProperty("appRules");
   });
 
-  it("are left alone where another profile takes everything else", () => {
+  it("leave a profile's own networks where another takes everything else", () => {
     const map: RoutingMap = {
       ...full,
       fallback: "home",
@@ -1895,7 +1895,7 @@ describe("apps set apart", () => {
     };
     expect(sent(map, "home")?.appRules).toBe("direct");
     expect(sent(map, "work")?.destinations).toEqual(["10.8.0.0/16"]);
-    expect(sent(map, "work")).not.toHaveProperty("appRules");
+    expect(sent(map, "work")?.appRules).toBe("direct");
   });
 
   it("need a controller that can tell them apart", () => {
@@ -1921,6 +1921,18 @@ describe("apps set apart", () => {
       expect(loadApplied()).toEqual(applied);
       const other = withApps(full, [{ ...browser, id: "org.example.other" }]);
       expect(sameRouting(applied, onPhone(other)!)).toBe(false);
+    });
+
+    it("go direct on the first map of several profiles, whose networks have wires", () => {
+      const home = record("home", "Home", { routes: ["0.0.0.0/0"] });
+      const other = record("work", "Work", { routes: [] });
+      const map = withApps(defaultMap([home, other]), [browser]);
+      expect(map.rules).toMatchObject([{ exit: "home" }]);
+      expect(connectRouting(map, home, ALL_FEATURES, true)).toMatchObject({
+        destinations: ["0.0.0.0/0"],
+        appRules: "direct",
+        apps: [browser.id],
+      });
     });
 
     it("alone take the whole VPN, without a destination", () => {

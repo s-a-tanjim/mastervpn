@@ -24,9 +24,31 @@ export function trace(from: Point, to: Point, lane: number, jog = 0): string {
   const rise = to.y - from.y;
   if (Math.abs(rise) < 1 || lane <= from.x || lane >= to.x)
     return `M${from.x} ${from.y}L${to.x} ${to.y}`;
-  const cut = Math.min(9, Math.abs(rise) / 2, lane - from.x, to.x - lane);
+  return bend(from, to, lane);
+}
+
+/**
+ * The same trace from its target back, so that the dashes of wires that merge
+ * there fall on each other.
+ */
+export function traceBack(from: Point, to: Point, lane: number): string {
+  return Math.abs(to.y - from.y) < 1
+    ? `M${to.x} ${to.y}L${from.x} ${from.y}`
+    : bend(to, from, lane);
+}
+
+/** Level to the lane, along it and level again, with cut corners. */
+function bend(from: Point, to: Point, lane: number): string {
+  const rise = to.y - from.y;
+  const cut = Math.min(
+    9,
+    Math.abs(rise) / 2,
+    Math.abs(lane - from.x),
+    Math.abs(to.x - lane),
+  );
   const turn = Math.sign(rise) * cut;
-  return `M${from.x} ${from.y}H${lane - cut}L${lane} ${from.y + turn}V${to.y - turn}L${lane + cut} ${to.y}H${to.x}`;
+  const side = Math.sign(to.x - from.x) * cut;
+  return `M${from.x} ${from.y}H${lane - side}L${lane} ${from.y + turn}V${to.y - turn}L${lane + side} ${to.y}H${to.x}`;
 }
 
 const level = (a: number, b: number) => Math.abs(a - b) < LEVEL;

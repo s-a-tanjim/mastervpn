@@ -974,6 +974,39 @@ async fn local_networks_come_from_the_host() {
     );
 }
 
+/// With one peer, whose server is at `server`.
+fn served_at(server: &str) -> String {
+    profile(BOTH_FAMILIES, 51820).replace("127.0.0.1:", &format!("{server}:"))
+}
+
+#[tokio::test]
+async fn a_server_in_a_denied_local_network_is_refused_before_anything_starts() {
+    let host = FakeHost::new();
+    host.system().underlying.local_network_denied = true;
+    let controller = controller(&host);
+    ask(&controller, connect(served_at("192.168.7.50"), None, false))
+        .await
+        .unwrap();
+    let refused = wait_for(&controller, |s| s.phase == ConnectionPhase::Failed).await;
+    assert_eq!(refused.failure, Some(FailureCode::LocalNetworkDenied));
+    assert_eq!(refused.protection, ProtectionState::Off);
+    assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_denied_server_in_the_local_network_is_refused() {
+    for (denied, server) in [(true, "192.0.2.1"), (false, "192.168.7.50")] {
+        let host = FakeHost::new();
+        host.system().underlying.local_network_denied = denied;
+        let controller = controller(&host);
+        ask(&controller, connect(served_at(server), None, false))
+            .await
+            .unwrap();
+        let armed = wait_for(&controller, |s| s.protection == ProtectionState::Blocking).await;
+        assert_ne!(armed.failure, Some(FailureCode::LocalNetworkDenied));
+    }
+}
+
 /// No phone's guard decides about what comes in, so none may be told that it does.
 #[tokio::test]
 async fn incoming_connections_are_refused_before_anything_starts() {

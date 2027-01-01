@@ -44,8 +44,9 @@ async fn run<T: DeserializeOwned>(
 }
 
 /// Whether the user lets this app run a VPN, after asking if they have not
-/// said so yet. Android also asks to show notifications, whose answer changes
-/// nothing here. `false` when nobody could be asked.
+/// said so yet. Android also asks to show notifications and, from Android 17
+/// on, to reach the local network; those answers change nothing here. `false`
+/// when nobody could be asked.
 pub async fn ask_to_connect() -> bool {
     #[derive(Deserialize)]
     struct Answer {
@@ -60,6 +61,12 @@ pub async fn ask_to_connect() -> bool {
 /// lets an app open its own page in the settings only.
 pub async fn open_vpn_settings() -> Result<(), PluginInvokeError> {
     run("openVpnSettings", ()).await
+}
+
+/// Shows Android's page of this app, where the user changes its permissions.
+#[cfg(target_os = "android")]
+pub async fn open_app_settings() -> Result<(), PluginInvokeError> {
+    run("openAppSettings", ()).await
 }
 
 /// Deletes what the system wrote for the web view's file inputs: photos and, on

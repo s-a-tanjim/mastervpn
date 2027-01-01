@@ -16,10 +16,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 
 /**
- * Handles the end of a WebView's renderer and leaves everything else to
- * [client], wry's, which serves the app's files and decides on navigation. A
- * callback that is missing here would never reach it: `RendererWatchClientTest`
- * compares them with Android's.
+ * Handles the end of a WebView's renderer, tells each new page the
+ * [ScreenEdges], and leaves everything else to [client], wry's, which serves
+ * the app's files and decides on navigation. A callback that is missing here
+ * would never reach it: `RendererWatchClientTest` compares them with Android's.
  */
 @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
 internal class RendererWatchClient(
@@ -53,8 +53,10 @@ internal class RendererWatchClient(
 
     override fun onPageFinished(view: WebView?, url: String?) = client.onPageFinished(view, url)
 
-    override fun onPageCommitVisible(view: WebView?, url: String?) =
+    override fun onPageCommitVisible(view: WebView?, url: String?) {
+        view?.let(ScreenEdges::tell)
         client.onPageCommitVisible(view, url)
+    }
 
     override fun onLoadResource(view: WebView?, url: String?) = client.onLoadResource(view, url)
 

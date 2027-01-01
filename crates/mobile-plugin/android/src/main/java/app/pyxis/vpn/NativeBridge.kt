@@ -101,7 +101,10 @@ object NativeBridge {
     fun show(notice: Int) = PyxisService.show(Notice.of(notice))
 
     @JvmStatic
-    fun underlying(): String = Networks.underlying().toJson()
+    fun underlying(): String =
+        Networks.underlying()
+            .copy(localNetworkDenied = localNetworkDenied(ProcessStart.context))
+            .toJson()
 
     @JvmStatic
     fun systemAuthorities(): String =
@@ -163,6 +166,9 @@ object NativeBridge {
 
     @JvmStatic
     fun launcherApps(): String = appsInLauncher(ProcessStart.context)
+
+    @JvmStatic
+    fun appIcon(app: String): ByteArray? = iconOf(ProcessStart.context, app)
 
     @JvmStatic
     fun openInBrowser(url: String): Boolean {

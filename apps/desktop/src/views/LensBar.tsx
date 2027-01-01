@@ -3,6 +3,7 @@ import { ChevronRight, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { useBackToClose } from "../back-stack";
 import { saveSettings } from "../saved-settings";
 
 /** The same map by where traffic goes, or by who answers names. */
@@ -65,6 +66,7 @@ export function LensBar({
     setSearching(false);
     toggle.current?.focus();
   };
+  useBackToClose(searching, close);
 
   useEffect(() => {
     const onFind = (event: KeyboardEvent) => {

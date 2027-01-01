@@ -388,6 +388,22 @@ async fn a_lost_call_is_retried_behind_the_vpn_that_is_up() {
 }
 
 #[tokio::test]
+async fn a_server_in_a_denied_local_network_is_refused_before_anything_starts() {
+    let host = phone();
+    host.system().underlying.local_network_denied = true;
+    let input = input(&document(json!({ "port": 443 })), EVERYTHING);
+    let request = Request::parse(input, &[], Platform::Android).unwrap();
+    let server = "192.168.7.50".parse().unwrap();
+    request.server.set(server).unwrap();
+    let controller = controller(&host);
+    start(&controller, request).await;
+    let refused = wait_for(&controller, failed).await;
+    assert_eq!(refused.failure, Some(FailureCode::LocalNetworkDenied));
+    assert_eq!(refused.protection, ProtectionState::Off);
+    assert!(host.system().established.is_empty());
+}
+
+#[tokio::test]
 async fn a_refused_sign_in_and_an_unproven_server_are_told_apart() {
     let other = der(include_str!(
         "../../../../../tests/fixtures/sstp/other-ca.crt"

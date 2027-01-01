@@ -59,7 +59,9 @@ pub(super) async fn app_icon(id: String) -> Result<Option<String>, String> {
     check(std::slice::from_ref(&id))?;
     #[cfg(target_os = "linux")]
     return work(move || Ok(linux::icon(&id))).await;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    return work(move || android::icon(&id)).await;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     Ok(None)
 }
 

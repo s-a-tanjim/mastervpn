@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -8,34 +8,24 @@ import {
   ShieldCheck,
   Waypoints,
 } from "lucide-react";
-import type {
-  ControllerFeature,
-  HostNetwork,
-  ProfileRecord,
-} from "../bindings/models";
-import { HostRouting } from "../host-routes";
+import type { ControllerFeature, ProfileRecord } from "../bindings/models";
+import type { HostRouting } from "../host-routes";
 import { loadAllowLan } from "../lan-access";
-import type { DnsSettings } from "../dns-settings";
 import { failureLabel } from "../connection";
 import { usePhone } from "../platform";
 import { vpnConflict, type OtherVpn } from "../other-vpns";
 import {
   UNSUPPORTED,
-  checkMap,
-  connectRouting,
-  defaultMap,
-  isAppsAlone,
-  lookedUpThroughTunnel,
-  offersMap,
-  sameMap,
-  sameRouting,
-  unsupportedFeature,
   type CompiledRouting,
-  type ConnectRouting,
   type MapCheck,
-  type MapIssue,
   type RoutingMap,
 } from "../routing-plan";
+import {
+  outcomeNote,
+  useRoutingPage,
+  type RoutingPage,
+  type RoutingProps,
+} from "../use-routing-page";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -62,136 +52,38 @@ import { Chips } from "@/components/app/chips";
 import { cn } from "@/lib/utils";
 import { FormError, FormWarning } from "@/components/app/form-field";
 import { Issues } from "./RoutingIssues";
-import { GroupsSheet, Overlaps, groupProblem } from "./RoutingGroups";
-import { RoutingGraph, type LiveSession } from "./RoutingGraph";
+import { GroupsSheet, Overlaps } from "./RoutingGroups";
+import { RoutingGraph } from "./RoutingGraph";
 import { NowAndAfter } from "./HostRouting";
 
 /** Networks or names listed in the breakdown before the rest fold away. */
 const SHOWN_CHIPS = 6;
 
-export function Routing({
-  profiles,
-  selected,
-  saved,
-  draft,
-  connectedId,
-  live,
-  onSelect,
-  onImport,
-  onDraft,
-  onSave,
-  tunnelDns = false,
-  dns,
-  onDns,
-  features,
-  appsDetached = false,
-  session,
-  host,
-  others,
-  onReachable,
-  onEditProfile,
-}: {
-  profiles: ProfileRecord[];
-  selected?: ProfileRecord;
-  /** The one map every profile shares, if one is saved. */
-  saved?: RoutingMap;
-  /** Without a saved map, everything else is wired to the VPN's DNS. */
-  tunnelDns?: boolean;
-  /** Unsaved edits, kept while moving between pages. */
-  draft?: RoutingMap;
-  /** The profile with a session right now, if any. */
-  connectedId?: string;
-  /** What that session was started with, when this app started it. */
-  live?: ConnectRouting | null;
-  onSelect: (id: string) => void;
-  onImport: () => void;
-  onDraft: (map: RoutingMap | null) => void;
-  /** Null removes the saved map so connections use each profile's own routing. */
-  onSave: (map: RoutingMap | null) => void;
-  /** DNS choices beside the map; they apply at once, without saving it. */
-  dns: DnsSettings;
-  onDns: (dns: DnsSettings) => void;
-  /** What the controller builds; controls for the rest are hidden. */
-  features: readonly ControllerFeature[];
-  /** The controller lost the slice of the session's apps. */
-  appsDetached?: boolean;
-  /** The session of the profile `connectedId` names. */
-  session?: LiveSession;
-  /** This computer's own network; null until it is read. */
-  host: HostNetwork | null;
-  others: OtherVpn[];
-  onReachable: (vpn: OtherVpn, reachable: boolean) => void;
-  /** Opens a profile's settings, for problems only the profile can fix. */
-  onEditProfile?: (id: string) => void;
-}) {
+export function Routing(props: RoutingProps) {
+  const {
+    profiles,
+    selected,
+    saved,
+    connectedId,
+    onSelect,
+    onDraft,
+    onSave,
+    dns,
+    onDns,
+    features,
+    appsDetached = false,
+    session,
+    others,
+    onReachable,
+    onEditProfile,
+  } = props;
   const [message, setMessage] = useState("");
   const [groupsOpen, setGroupsOpen] = useState(false);
-  const phone = usePhone();
-  // checkMap compiles the map once per profile, so it runs only when its
-  // inputs change, not on every render.
-  const base = useMemo(() => {
-    if (saved) return saved;
-    const own = defaultMap(profiles);
-    return tunnelDns ? lookedUpThroughTunnel(own) : own;
-  }, [saved, profiles, tunnelDns]);
-  const map = draft ?? base;
-  const replacements = features.includes("dnsServers")
-    ? dns.servers
-    : undefined;
-  const check = useMemo(
-    () => checkMap(map, profiles, replacements, phone),
-    [map, profiles, replacements, phone],
-  );
-  const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
-  const connected = profiles.find((profile) => profile.id === connectedId);
-  const offered = useMemo(
-    () =>
-      saved && connected
-        ? connectRouting(saved, connected, features, phone)
-        : null,
-    [saved, connected, features, phone],
-  );
-  if (!selected)
-    return (
-      <Empty className="border bg-card">
-        <EmptyHeader>
-          <EmptyMedia variant="icon">
-            <Waypoints />
-          </EmptyMedia>
-          <EmptyTitle>
-            <h2>No profile to route yet</h2>
-          </EmptyTitle>
-          <EmptyDescription>
-            Import a profile, then wire its destinations to the tunnel or to
-            your ordinary connection.
-          </EmptyDescription>
-        </EmptyHeader>
-        <EmptyContent>
-          <Button onClick={onImport}>
-            <Plus />
-            Import a profile
-          </Button>
-        </EmptyContent>
-      </Empty>
-    );
+  const page = useRoutingPage(props);
+  const { base, map, check, issues, hostRouting, connected, dirty, unused } =
+    page;
+  if (!selected) return <NoProfile onImport={props.onImport} />;
 
-  const dirty = !sameMap(map, base);
-  const unsupported = Object.values(check.uses)
-    .map((use) =>
-      use.kind === "map" && use.compiled.valid
-        ? unsupportedFeature(map, use.compiled, features, phone)
-        : null,
-    )
-    .find((feature) => feature !== null);
-  const issues = shownIssues(check.issues, profiles);
-  const problems = issues.filter((issue) => issue.blocking).length;
-  const groupMarked = groupProblem(check.issues);
-  // A map applies when a connection starts, so a session from before it was
-  // saved (or started with other routing) keeps what it started with.
-  const inUse = Boolean(
-    offered && offersMap(offered) && live && sameRouting(live, offered),
-  );
-  const unused = offersMap(offered) && !inUse;
   const change = (next: RoutingMap) => {
     setMessage("");
     onDraft(next);
@@ -205,42 +97,7 @@ export function Routing({
           className="routing-state flex flex-wrap items-center gap-1.5 max-md:basis-full md:ml-auto"
           data-dirty={dirty || undefined}
         >
-          {(dirty || saved) && problems > 0 ? (
-            <Badge
-              variant="outline"
-              className="border-destructive/40 text-destructive"
-            >
-              <CircleAlert />
-              {`${problems} ${problems === 1 ? "problem" : "problems"}`}
-            </Badge>
-          ) : dirty ? (
-            <Badge
-              variant="outline"
-              className="border-warning-border bg-warning-soft text-warning-foreground"
-            >
-              Unsaved changes
-            </Badge>
-          ) : saved ? (
-            <>
-              <Badge variant="secondary">
-                <Check />
-                Saved
-              </Badge>
-              {inUse && (
-                <Badge className="bg-success-soft text-success-foreground">
-                  In use
-                </Badge>
-              )}
-              {unused && <Badge variant="outline">Not in use yet</Badge>}
-            </>
-          ) : (
-            <Badge variant="outline" className="text-muted-foreground">
-              No saved map
-            </Badge>
-          )}
-          {unsupported && (
-            <Badge variant="outline">{UNSUPPORTED[unsupported]}</Badge>
-          )}
+          <RoutingState page={page} />
         </p>
         {/* Short labels beside the title; each keeps its full accessible name. */}
         <div className="flex flex-wrap items-center gap-2">
@@ -248,12 +105,14 @@ export function Routing({
             variant="outline"
             size="sm"
             className="routing-groups-button"
-            data-issue={groupMarked ? "" : undefined}
+            data-issue={page.groupMarked ? "" : undefined}
             onClick={() => setGroupsOpen(true)}
           >
-            {groupMarked && <CircleAlert className="text-destructive" />}
+            {page.groupMarked && <CircleAlert className="text-destructive" />}
             Groups
-            {groupMarked && <span className="sr-only">, has a problem</span>}
+            {page.groupMarked && (
+              <span className="sr-only">, has a problem</span>
+            )}
           </Button>
           {saved && (
             <Button
@@ -296,12 +155,7 @@ export function Routing({
       <p className="sr-only" role="status">
         {message}
       </p>
-      {unused && connected && (
-        <FormWarning>
-          {connected.name} is connected without this map. Disconnect and connect
-          again to use it.
-        </FormWarning>
-      )}
+      {unused && connected && <UnusedMap name={connected.name} />}
 
       <RoutingGraph
         profiles={profiles}
@@ -333,7 +187,7 @@ export function Routing({
 
       <Outcome
         map={map}
-        appsAlone={isAppsAlone(map, phone)}
+        appsAlone={page.appsAlone}
         profiles={profiles}
         selected={selected}
         blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
@@ -356,42 +210,89 @@ export function Routing({
   );
 }
 
-/**
- * Issues as shown on the board. With several profiles, a problem about how a
- * profile fits names it, and profiles with the same problem share one line.
- */
-function shownIssues(
-  issues: MapIssue[],
-  profiles: ProfileRecord[],
-): MapIssue[] {
-  if (profiles.length < 2) return issues;
-  const shown: MapIssue[] = [];
-  const groups = new Map<string, { index: number; names: string[] }>();
-  for (const issue of issues) {
-    const name = profiles.find((profile) => profile.id === issue.profile)?.name;
-    if (!issue.fit || !name) {
-      shown.push(issue);
-      continue;
-    }
-    const key = `${issue.target}\n${issue.message}`;
-    const group = groups.get(key);
-    if (group) {
-      group.names.push(name);
-      const first = shown[group.index];
-      shown[group.index] = {
-        ...first,
-        message: `${group.names.join(", ")}: ${issue.message}`,
-        blocking: first.blocking || issue.blocking,
-      };
-    } else {
-      groups.set(key, { index: shown.length, names: [name] });
-      shown.push({ ...issue, message: `${name}: ${issue.message}` });
-    }
-  }
-  return shown;
+/** There is nothing to route before the first import. */
+export function NoProfile({ onImport }: { onImport: () => void }) {
+  return (
+    <Empty className="border bg-card">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <Waypoints />
+        </EmptyMedia>
+        <EmptyTitle>
+          <h2>No profile to route yet</h2>
+        </EmptyTitle>
+        <EmptyDescription>
+          Import a profile, then wire its destinations to the tunnel or to your
+          ordinary connection.
+        </EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <Button onClick={onImport}>
+          <Plus />
+          Import a profile
+        </Button>
+      </EmptyContent>
+    </Empty>
+  );
 }
 
-function Outcome({
+/** The session was not started with the saved map. */
+export function UnusedMap({ name }: { name: string }) {
+  return (
+    <FormWarning>
+      {name} is connected without this map. Disconnect and connect again to use
+      it.
+    </FormWarning>
+  );
+}
+
+/** How the map stands: its problems, whether it is saved and whether in use. */
+export function RoutingState({ page }: { page: RoutingPage }) {
+  const { saved, dirty, inUse, unused, problems, unsupported } = page;
+  return (
+    <>
+      {(dirty || saved) && problems > 0 ? (
+        <Badge
+          variant="outline"
+          className="border-destructive/40 text-destructive"
+        >
+          <CircleAlert />
+          {`${problems} ${problems === 1 ? "problem" : "problems"}`}
+        </Badge>
+      ) : dirty ? (
+        <Badge
+          variant="outline"
+          className="border-warning-border bg-warning-soft text-warning-foreground"
+        >
+          Unsaved changes
+        </Badge>
+      ) : saved ? (
+        <>
+          <Badge variant="secondary">
+            <Check />
+            Saved
+          </Badge>
+          {inUse && (
+            <Badge className="bg-success-soft text-success-foreground">
+              In use
+            </Badge>
+          )}
+          {unused && <Badge variant="outline">Not in use yet</Badge>}
+        </>
+      ) : (
+        <Badge variant="outline" className="text-muted-foreground">
+          No saved map
+        </Badge>
+      )}
+      {unsupported && (
+        <Badge variant="outline">{UNSUPPORTED[unsupported]}</Badge>
+      )}
+    </>
+  );
+}
+
+/** What each exit receives from one profile's connection. */
+export function Outcome({
   map,
   appsAlone,
   profiles,
@@ -404,6 +305,8 @@ function Outcome({
   allowLan,
   connected,
   onSelect,
+  hideOverlaps = false,
+  className,
 }: {
   map: RoutingMap;
   /** Only the map's apps use the VPN. */
@@ -420,6 +323,9 @@ function Outcome({
   /** Whether any session is running. */
   connected: boolean;
   onSelect: (id: string) => void;
+  /** The page lists the overlaps itself. */
+  hideOverlaps?: boolean;
+  className?: string;
 }) {
   const several = profiles.length > 1;
   const use = check.uses[selected.id];
@@ -441,16 +347,10 @@ function Outcome({
     ? null
     : marked
       ? "Fix the marked parts of the map to see what it sends."
-      : appsAlone
-        ? "Only the apps use the VPN. What the profile does not carry is blocked for them."
-        : !compiled
-          ? `${selected.name} is not on the map. It connects with the profile's own routing.`
-          : !compiled.valid
-            ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
-            : null;
+      : outcomeNote(selected, use, appsAlone);
   return (
     <Card
-      className="routing-outcome gap-4"
+      className={cn("routing-outcome gap-4", className)}
       role="region"
       aria-label="When you connect"
     >
@@ -501,7 +401,7 @@ function Outcome({
             connected={connected}
           />
         )}
-        {result && <Overlaps map={map} compiled={result} />}
+        {result && !hideOverlaps && <Overlaps map={map} compiled={result} />}
         {nameRules && (
           <DomainLimits
             wireguard={selected.summary.protocol === "WireGuard"}

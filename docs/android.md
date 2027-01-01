@@ -1,6 +1,6 @@
 # Android app
 
-In development and never run on a phone. WireGuard passes the [smoke test](#smoke-test) on an emulator with Android 14; of the rest only the parts that need no Android are tested. WireGuard, OpenVPN and SSTP, Android 10 (API 29) or later; IKEv2, Android 14 or later. App ID `app.pyxis.mobile`.
+WireGuard, OpenVPN, SSTP, [names](#names) and [apps with their own exit](#apps) pass their tests on a 64-bit phone with Android 17 and a 32-bit one with Android 10. Names and apps ran with WireGuard only. IKEv2 passes on the 64-bit one: a connection with a password, a wrong password and a key exchange group that the client does not begin with. Needed for WireGuard, OpenVPN and SSTP: Android 10 (API 29) or later, on 64-bit and 32-bit (ARMv7) phones; IKEv2, Android 14 or later. App ID `app.pyxis.mobile`.
 
 The app, its window and the VPN controller are one process. The window is the desktop app's; the controller is the desktops' too, with a phone's platform (`crates/service/src/mobile/`) in place of root's tools.
 
@@ -20,6 +20,7 @@ The app, its window and the VPN controller are one process. The window is the de
 | Profiles and sign-ins | Files in the app's directory, AES-256-GCM with a key that the Android Keystore made and keeps, in StrongBox where there is one (`Vault.kt`) |
 | QR code of a profile | A photo by the system's camera app, read in the window (`qr-image.ts`) and deleted (`Photos.kt`); see [QR code](#qr-code) |
 | Loss of the WebView's renderer | Costs the window, not the VPN (`LostRenderer.kt`); see [Process](#process) |
+| Status bar, navigation bar, cutout | The page is drawn under them and leaves the room that `ScreenEdges.kt` measures. The keyboard makes the page shorter |
 | Backups | Off, also from device to device |
 | Screenshots, recordings, recent apps | Show nothing of the window (`FLAG_SECURE`, `ProcessStart.kt`) |
 | Notification | "Connecting", "Connected" or "Not connected", never a profile, server or address |
@@ -28,7 +29,7 @@ The app, its window and the VPN controller are one process. The window is the de
 ## Process
 
 - `crates/mobile` (`pyxis-mobile`) starts the one controller of the process on a runtime of its own and holds the JNI side. It does not know Tauri.
-- `crates/mobile-plugin` (`tauri-plugin-pyxis`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the notification question and the system's VPN settings. The WebView can call none of it.
+- `crates/mobile-plugin` (`tauri-plugin-pyxis`) has all Kotlin, as a Gradle module that Tauri adds to the app. The plugin itself does what needs a window: the VPN question, the questions for notifications and the local network, the system's VPN settings and its page of this app. The WebView can call none of it.
 - `NativeBridge` is the only class with calls in either direction.
 - `PyxisService` is a foreground service while a session holds a TUN or Android wants an [always-on VPN](#always-on-vpn). Closing the window leaves it and the process running; opening the app again makes a new window in that process.
 - When the WebView's renderer crashes or Android ends it, a visible window is rebuilt in place, and a hidden one when the user comes back to it. One that loses its renderer within a minute of a rebuild is closed; opening the app makes a new one.
@@ -93,7 +94,7 @@ Android's own client (`VpnManager`) runs the session, from a profile the app han
 - **A lost connection** is Android's to repair and shown as "Reconnecting". A final error, or the VPN turned off in the system's settings, ends the session.
 - **The server** is the address found at Connect; Android gets the name only as the identity that the server must prove. It proves it with a certificate or with the pre-shared key. If the profile has a CA, only that one vouches for the certificate. Without one Android's client trusts every authority on the device, those that the user or an administrator added included; the app can take none out, so Connect is refused while there is an added one (`serverAuthorityNeeded`). One added during a session counts from its next sign-in. With a key and no client identity in the profile, the client names itself by the device's address.
 - **The profile**, with the password or key, is stopped and then deleted on Disconnect, after a failure and before the app deletes the connection, which waits until the session is gone and is refused otherwise. One that does not stop stays, as an unfinished cleanup that no other session connects beside: Android turns its always-on VPN off when a running one is deleted. If the app's process ends, the session goes on, and Android keeps the profile. When the user opens the app it shows the session as failed until Disconnect, or removes it at once if it is over or its record cannot be read. If Android tells of a final error before that, the app removes it without being opened.
-- **Android's events** reach `VpnEventService`, which is not exported. Those of another session are dropped.
+- **Android's events** reach `VpnEventService`, which is not exported. Its filter names the category of each, without which Android does not find it. Those of another session are dropped.
 - **Not beside another session** of the app, and not while Pyxis is Android's always-on VPN; it is not offered as the always-on profile either. Android tells of its setting only while a VPN runs. If it was on when the app last learned of it, Connect is refused once, before Android gets the profile; the next one finds out whether the user has turned it off, and a session that finds it on ends.
 
 Refused with a reason:
@@ -129,7 +130,7 @@ The apps of the [routing map](routing-map.md#apps), 1 to 64 packages, are part o
 - With the apps alone in the VPN no destination can be wired to the tunnel, as other apps have none. The controller refuses destinations then.
 - An app that is not installed is left out, and so is one that Android does not show to Pyxis, for example since an update took its launcher icon away: the rule does not reach it. Diagnostics says how many were left out. If none of the apps alone in the VPN is left, Connect fails (`appsMissing`), as an empty list would mean every app.
 - Pyxis is not in the list of apps, a request that names it is refused, and Android is never given it. With the apps alone in the VPN it is outside, else inside like any other app; its engines' sockets are protected either way.
-- The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`.
+- The list offers apps with a launcher icon, which the manifest's `<queries>` makes visible; the app has no `QUERY_ALL_PACKAGES`. An icon is read when its row comes into view, and drawn as a PNG of 96 pixels.
 - A changed list applies from the next connection. So does an app installed or reinstalled during one: Android turns packages into user IDs when the VPN starts. Apps that share a user ID go together.
 - An app's DNS goes where the app goes.
 - "Block connections without VPN" also blocks apps outside the VPN.
@@ -160,7 +161,7 @@ wry has the camera app write to `Android/data/app.pyxis.mobile/files/Pictures` a
 Needs the [Android prerequisites](development.md#prerequisites), and CMake for the OpenVPN engine.
 
 ```sh
-scripts/android/build.sh --debug --apk --target aarch64 --target x86_64
+scripts/android/build.sh --debug --apk --target aarch64 --target armv7 --target x86_64
 (cd apps/desktop/src-tauri/gen/android && ./gradlew :tauri-plugin-pyxis:testDebugUnitTest :tauri-plugin-pyxis:lintDebug :app:lintArm64Debug -x :app:rustBuildArm64Debug)
 ```
 
@@ -170,7 +171,7 @@ The release build has no signature, so Android does not install it:
 scripts/android/build.sh --apk --target aarch64
 ```
 
-The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64` and `x86_64`; the app is for no other. A release must start from an empty `target/openvpn-mobile`, as what is there already is only checked in part. OpenSSL's directories (`ENGINESDIR`, `MODULESDIR`) in the library hold the build's path; nothing uses them. CI checks that the app's library exports only `Java_` and `JNI_` functions and needs none outside the system.
+The script first builds the OpenVPN engine for each target with [`build-openvpn.sh`](../packaging/mobile/build-openvpn.sh), under `target/openvpn-mobile`: OpenSSL, LZ4 and Asio from the vcpkg commit of the desktops' builds, once, and the adapter around them. It is linked statically into the app's one library with the feature `openvpn-native`, and adds 8.6 MB to the debug app for arm64. Without a target the script builds `aarch64`, `armv7` (32-bit phones) and `x86_64`; the app is for no other. CI builds the app for `aarch64` alone; for `armv7` it builds the engine and checks the Rust code. A release must start from an empty `target/openvpn-mobile`, as what is there already is only checked in part. OpenSSL's directories (`ENGINESDIR`, `MODULESDIR`) in the library hold the build's path; nothing uses them. CI checks that the app's library exports only `Java_` and `JNI_` functions and needs none outside the system.
 
 The release build is not debuggable, allows no cleartext traffic, and R8 shrinks and renames its Kotlin. Rust and Tauri find classes and methods by name; the rules that keep those are in `crates/mobile-plugin/android/consumer-rules.pro`, Tauri's and wry's. CI does not build it.
 
@@ -186,10 +187,10 @@ The list has the Android build tool of Linux on x86-64, so the app builds only t
 
 ## Smoke test
 
-[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. It has passed on an emulator with Android 14 and WebView 113, not on a phone yet. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
+[`smoke.py`](../scripts/android/smoke.py) drives the debug app through its own window, on a running emulator or a phone over USB, against a WireGuard server on this computer that needs no root. It has passed on an emulator with Android 14 and WebView 113, on a 32-bit phone with Android 10 and on a 64-bit one with Android 17. Its parts are tested without one, against a stand-in for `adb` and the built window in Chromium.
 
 ```sh
-scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone
+scripts/android/build.sh --debug --apk --target x86_64    # aarch64 for a phone, armv7 for a 32-bit one
 cargo build -p pyxis-service --features mobile --example smoke_peer --locked
 python3 scripts/android/smoke.py --names --private-dns
 ```
@@ -208,8 +209,8 @@ It needs `adb` on `PATH` or `ANDROID_HOME`, and an image of Android 10 to 16 wit
 
 - **What it changes** it puts back, also after a failure or Ctrl+C; `--help` has the list. An app that was installed before stays, with its profiles.
 - **After a failure** it prints a directory with its log, the app's logcat, page and status. A screenshot of the device shows the app black (`FLAG_SECURE`).
-- **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in.
-- **Android 17** is refused: this computer is in the emulator's or phone's local network, which the app cannot reach there ([Known gaps](#known-gaps)).
+- **A phone** needs `--host-address` with this computer's address in a network that both are in, and a firewall that lets the printed ports in. It must stay unlocked. If it asks its user about each installation, install the APK once and pass `--installed`.
+- **Android 17** reaches this computer, which is in its local network, only with `ACCESS_LOCAL_NETWORK` ([Known gaps](#known-gaps)). The test grants it; a build that does not ask for it is refused.
 - **IPv6 outside the tunnel** is checked only while the emulator has a route for it. The Private DNS stage takes that route away, so restart the emulator before the next run, or the check says `[SKIP]`.
 - **Not covered:** apps with their own exit, OpenVPN, SSTP, IKEv2, always-on VPN and a change of network.
 
@@ -221,7 +222,7 @@ A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with
 - wry asks the WebView for its version when the app starts, and panics if Android's main thread answers only after 10 seconds. No session exists yet.
 - At a start by Android, traffic is held back only by "Block connections without VPN" until the session has its TUN.
 - The end of the process, by a panic, for memory or by a force-stop, ends the TUN. Without "Block connections without VPN" traffic then goes outside.
-- On Android 17 and later an app that targets it, as this one does, reaches the [local network](https://developer.android.com/privacy-and-security/local-network-permission) only with the permission `ACCESS_LOCAL_NETWORK`, which the app does not ask for. A VPN server on the user's own network is then expected to be unreachable, as Android's source has no exception for protected sockets: `UNVERIFIED`.
+- From Android 17 on the app reaches the [local network](https://developer.android.com/privacy-and-security/local-network-permission) only with the permission `ACCESS_LOCAL_NETWORK`, which it asks for at Connect. If the user refuses, Connect to a server in a private network that the phone is attached to is refused (`localNetworkDenied`), and Home leads to the app's page in Android's settings. Left out, as the app cannot tell: a private address beyond that network, which ends as `peerUnreachable`, and IKEv2, whose client is Android's own (`UNVERIFIED`).
 - `protect` and the settings in force are what Android answered to the app's calls and `onRevoke`; Android has no query for them.
 - The copies of a key that `NativeBridge` makes are wiped. The Keystore's cipher may keep others, and an imported profile crosses the WebView's bridge as a Java `String`, which nothing can wipe.
 - The camera app sees the photo of a QR code, and some keep a copy of their own in the gallery or a cloud. Until the photo is deleted, Android 10 lets apps with the storage permission read it.
@@ -229,6 +230,7 @@ A run that passes is evidence for judging MOB-2 to MOB-5, AND-4, AND-5, and with
 - The checksums of the Gradle plugins and libraries are those of the first download. No signature of theirs is checked.
 
 - An [IKEv2](#ikev2) session blocks nothing while it connects, and after a final error traffic goes outside at once. Anyone on the network path can cause such an error: the answers that begin a connection prove nothing. "Block connections without VPN" cannot be combined with IKEv2, as it needs the always-on VPN.
+- Android's IKEv2 client begins with Curve25519 and does not try again when the server asks for another group (seen on Android 17), so a server that takes only MODP 2048 cannot be reached. Nor does it ask for the server's certificate: strongSwan needs `send_cert = always`.
 - An always-on VPN that the user turns on during an IKEv2 session ends that session at the next look at it.
 - With a provider in Private DNS, lookups during an IKEv2 session go to that provider, for a split selection outside the tunnel.
 - Clearing the app's data deletes its record of an IKEv2 session. What Android then keeps of the profile and its sign-in is `UNVERIFIED`.
